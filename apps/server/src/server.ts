@@ -6,12 +6,7 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   applicationMappingSchema,
-  buildEnvironmentSpecs,
-  buildTriggerRequestSchema,
-  buildTriggerResultSchema,
   consoleSettingsUpdateSchema,
-  deployMultipleRequestSchema,
-  deployMultipleResultSchema,
   defaultTapdOwner,
   defaultTapdWorkspaceId,
   loginRequestSchema,
@@ -39,7 +34,7 @@ import {
   createCachedBoardProvider,
   type BoardCacheStore,
 } from './aggregator/board-cache.js'
-import { DevOpsAdapter, isDevOpsSessionExpired } from './integrations/devops.js'
+import { DevOpsAdapter } from './integrations/devops.js'
 import { GitLabAdapter } from './integrations/gitlab.js'
 import { TapdAdapter } from './integrations/tapd.js'
 import { ApplicationMappingStore } from './integrations/application-mappings.js'
@@ -90,12 +85,12 @@ import { registerCronRoutes } from './routes/crons.js'
 import { registerStoryServiceRoutes } from './routes/story-services.js'
 import { registerJobRoutes } from './routes/jobs.js'
 import { registerUploadRoutes } from './routes/uploads.js'
+import { registerDevOpsRoutes } from './routes/devops.js'
+import { registerGitLabRoutes } from './routes/gitlab.js'
 import { registerAuditRoutes } from './routes/audit.js'
 import { registerStoryRoutes } from './routes/stories.js'
 import { invalidParameters } from './routes/support.js'
-import { checkHarnessGate } from './routes/gate.js'
-import { errorMessage, withWriteAudit } from './routes/audit-writer.js'
-import { relayUpstreamRead, StoryWorkspaceUnavailableError } from './routes/errors.js'
+import { StoryWorkspaceUnavailableError } from './routes/errors.js'
 import { restoreCronOwners } from './services/cron-recovery.js'
 
 export interface ServerOptions {
@@ -319,6 +314,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     client: scheduledTasks,
     mappings: cronMappings,
   })
+  registerDevOpsRoutes(app, { devOps, audit: auditLog, snapshotProvider })
+  registerGitLabRoutes(app, { gitLab })
   // 空工作区从 0 到 1：创建最小 Story 骨架，供实例页启动 CodeBuddy 后用 /start 补全
   registerStoryRoutes(app, {
     workspacesRoot,
@@ -722,220 +719,6 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     }
   })
 
-  app.get('/api/v1/devops/groups', async (request, reply) => {
-    return relayUpstreamRead(request, reply, 'DevOps', () => devOps.getGroups())
-  })
-
-  app.get('/api/v1/devops/groups/:group/applications', async (request, reply) => {
-    const params = z.object({ group: z.string().min(1).max(200) }).safeParse(request.params)
-    if (!params.success) return invalidParameters(reply)
-    return relayUpstreamRead(request, reply, 'DevOps', () =>
-      devOps.getApplications(params.data.group),
-    )
-  })
-
-  app.get('/api/v1/devops/apps/:app/branches', async (request, reply) => {
-    const params = z.object({ app: z.string().min(1).max(200) }).safeParse(request.params)
-    if (!params.success) return invalidParameters(reply)
-    return relayUpstreamRead(request, reply, 'DevOps', () => devOps.getBranches(params.data.app))
-  })
-
-  app.get('/api/v1/devops/apps/:app/builds', async (request, reply) => {
-    const params = z.object({ app: z.string().min(1).max(200) }).safeParse(request.params)
-    const query = z
-      .object({
-        pageNo: z.coerce.number().int().min(1).default(1),
-        pageSize: z.coerce.number().int().min(1).max(100).default(20),
-      })
-      .safeParse(request.query)
-    if (!params.success || !query.success) return invalidParameters(reply)
-    return relayUpstreamRead(request, reply, 'DevOps', () =>
-      devOps.getBuildRecords(params.data.app, query.data.pageNo, query.data.pageSize),
-    )
-  })
-
-  /**
-   * 触发构建（发布页写操作兜底）。
-   * 硬规则：Harness Phase 4-6 期间站点所有发布写操作禁用；high-risk 环境必须显式解锁；
-   * 不可乐观，必须等 DevOps 真实回执后才返回，并写审计。
-   */
-  app.post('/api/v1/devops/build', async (request, reply) => {
-    const parsed = buildTriggerRequestSchema.safeParse(request.body)
-    if (!parsed.success) return invalidParameters(reply)
-    const input = parsed.data
-
-    // 门控 1：Harness Phase 4-6 期间由发布助手负责，站点一律拒绝写操作
-    const gate = await checkHarnessGate(() => snapshotProvider(false), '触发构建')
-    if (!gate.ok) {
-      if (gate.cause !== undefined) {
-        request.log.error({ err: gate.cause }, 'Failed to read harness gate before build')
-      }
-      return reply.code(gate.status).send(gate.body)
-    }
-
-    // 环境固定口径：分支 / build_other / env 字段均由后端映射决定，不信任前端传参
-    const spec = buildEnvironmentSpecs[input.env]
-    const requestSummary = { branch: spec.branch, env: input.env, buildOther: spec.buildOther }
-    try {
-      return await withWriteAudit({
-        audit: auditLog,
-        action: 'build.trigger',
-        target: `${input.group}/${input.app}`,
-        afterSuccess: (result) => ({
-          ...requestSummary,
-          ...(result.number ? { number: result.number } : {}),
-        }),
-        afterFailure: requestSummary,
-        fallbackMessage: '触发构建失败。',
-        run: async () => {
-          const raw = await devOps.triggerBuild({
-            group: input.group,
-            app: input.app,
-            branch: spec.branch,
-            buildOther: spec.buildOther,
-            ...(spec.sendEnv ? { env: input.env } : {}),
-          })
-          const number = extractBuildNumber(raw)
-          return buildTriggerResultSchema.parse({
-            group: input.group,
-            app: input.app,
-            env: input.env,
-            branch: spec.branch,
-            buildOther: spec.buildOther,
-            ...(number ? { number } : {}),
-            ...(raw !== undefined ? { raw } : {}),
-            triggeredAt: new Date().toISOString(),
-          })
-        },
-      })
-    } catch (error) {
-      const message = errorMessage(error, '触发构建失败。')
-      const expiredSession = isDevOpsSessionExpired(error)
-      request.log.error({ channel: 'DevOps', err: error }, 'Trigger build failed')
-      return reply.code(expiredSession ? 403 : 502).send({
-        error: {
-          code: expiredSession ? 'DEVOPS_SESSION_EXPIRED' : 'BUILD_TRIGGER_FAILED',
-          message,
-        },
-      })
-    }
-  })
-
-  /**
-   * 批量发布制品（发布页 M6-11 写操作兜底）。
-   * 仅放行 dev / pre / pre-txnj（由 zod schema 的环境白名单保证），env 原样透传；
-   * Harness Phase 4-6 期间一律拒绝，必须等 DevOps 真实回执并写审计，不伪装成"已上线"。
-   */
-  app.post('/api/v1/devops/deploy-multiple', async (request, reply) => {
-    const parsed = deployMultipleRequestSchema.safeParse(request.body)
-    if (!parsed.success) return invalidParameters(reply)
-    const input = parsed.data
-
-    // 门控 1：Harness Phase 4-6 期间由发布助手负责，站点一律拒绝写操作
-    const gate = await checkHarnessGate(() => snapshotProvider(false), '批量发布')
-    if (!gate.ok) {
-      if (gate.cause !== undefined) {
-        request.log.error({ err: gate.cause }, 'Failed to read harness gate before deploy')
-      }
-      return reply.code(gate.status).send(gate.body)
-    }
-
-    const requestSummary = {
-      urls: input.urls,
-      env: input.env,
-      force: input.force,
-      timeout: input.timeout,
-    }
-    try {
-      return await withWriteAudit({
-        audit: auditLog,
-        action: 'deploy.multiple',
-        target: input.env,
-        afterSuccess: requestSummary,
-        afterFailure: requestSummary,
-        fallbackMessage: '批量发布失败。',
-        run: async () => {
-          const raw = await devOps.deployMultiple({
-            urls: input.urls,
-            env: input.env,
-            force: input.force,
-            timeout: input.timeout,
-          })
-          return deployMultipleResultSchema.parse({
-            env: input.env,
-            urls: input.urls,
-            force: input.force,
-            timeout: input.timeout,
-            ...(raw !== undefined ? { raw } : {}),
-            deployedAt: new Date().toISOString(),
-          })
-        },
-      })
-    } catch (error) {
-      const message = errorMessage(error, '批量发布失败。')
-      const expiredSession = isDevOpsSessionExpired(error)
-      request.log.error({ channel: 'DevOps', err: error }, 'Batch deploy failed')
-      return reply.code(expiredSession ? 403 : 502).send({
-        error: {
-          code: expiredSession ? 'DEVOPS_SESSION_EXPIRED' : 'DEPLOY_MULTIPLE_FAILED',
-          message,
-        },
-      })
-    }
-  })
-
-  app.get('/api/v1/gitlab/projects', async (request, reply) => {
-    const query = z.object({ search: z.string().min(1).max(200) }).safeParse(request.query)
-    if (!query.success) return invalidParameters(reply)
-    return relayUpstreamRead(request, reply, 'GitLab', () => gitLab.findProjects(query.data.search))
-  })
-
-  app.get('/api/v1/gitlab/projects/:projectId/merge-requests', async (request, reply) => {
-    const params = z
-      .object({ projectId: z.coerce.number().int().positive() })
-      .safeParse(request.params)
-    const query = z.object({ sourceBranch: z.string().min(1).max(250) }).safeParse(request.query)
-    if (!params.success || !query.success) return invalidParameters(reply)
-    return relayUpstreamRead(request, reply, 'GitLab', () =>
-      gitLab.listMergeRequests(params.data.projectId, query.data.sourceBranch),
-    )
-  })
-
-  app.get('/api/v1/gitlab/projects/:projectId/merge-requests/:iid', async (request, reply) => {
-    const params = z
-      .object({
-        projectId: z.coerce.number().int().positive(),
-        iid: z.string().min(1).max(100),
-      })
-      .safeParse(request.params)
-    if (!params.success) return invalidParameters(reply)
-    return relayUpstreamRead(request, reply, 'GitLab', () =>
-      gitLab.getMergeRequestDetails(params.data.projectId, params.data.iid),
-    )
-  })
-
-  app.get(
-    '/api/v1/gitlab/projects/:projectId/merge-requests/:iid/diff-summary',
-    async (request, reply) => {
-      const params = z
-        .object({
-          projectId: z.coerce.number().int().positive(),
-          iid: z.string().min(1).max(100),
-        })
-        .safeParse(request.params)
-      if (!params.success) return invalidParameters(reply)
-      return relayUpstreamRead(request, reply, 'GitLab', () =>
-        gitLab.getMergeRequestDiffSummary(params.data.projectId, params.data.iid),
-      )
-    },
-  )
-
-  app.get('/api/v1/release/facts', async (request, reply) => {
-    const query = z.object({ app: z.string().trim().min(1).max(200) }).safeParse(request.query)
-    if (!query.success) return invalidParameters(reply)
-    return devOps.getReleaseFacts(query.data.app)
-  })
-
   app.get('/api/v1/snapshot', async (request, reply) => {
     // refresh=1：用户手动刷新，重建全部缓存段并刷新连通性。
     // segments=local[,tapd]：按段定向失效，仅重建指定段、其余复用缓存；
@@ -1017,25 +800,6 @@ function createSingleFlight<TArgs extends unknown[], TResult>(
     }
     return pending
   }
-}
-
-/**
- * 从 DevOps 触发构建的原始响应里尽力解析构建号。
- * 响应格式不固定，解析不出时返回 undefined，不伪装成有构建号。
- * @param raw DevOps 原始响应
- * @returns 构建号字符串，或 undefined
- */
-function extractBuildNumber(raw: unknown): string | undefined {
-  if (typeof raw !== 'object' || raw === null) return undefined
-  const record = raw as Record<string, unknown>
-  const candidates = [record.number, record.build_no, record.buildNo, record.id]
-  for (const candidate of candidates) {
-    if (typeof candidate === 'string' && candidate) return candidate
-    if (typeof candidate === 'number' && Number.isFinite(candidate)) return String(candidate)
-  }
-  const data = record.data
-  if (typeof data === 'object' && data !== null) return extractBuildNumber(data)
-  return undefined
 }
 
 function workspaceInitializationError(
