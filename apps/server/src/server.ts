@@ -104,19 +104,14 @@ import { AuditLog } from './services/audit-log.js'
 import { CronDispatchStore } from './services/cron-dispatch.js'
 import { ServiceMonitor } from './services/service-monitor.js'
 import { registerCronRoutes } from './routes/crons.js'
-import { registerServiceRoutes } from './routes/services.js'
+import { registerStoryServiceRoutes } from './routes/story-services.js'
 import { registerAuditRoutes } from './routes/audit.js'
 import { registerStoryRoutes } from './routes/stories.js'
 import { invalidParameters } from './routes/support.js'
 import { checkHarnessGate } from './routes/gate.js'
 import { errorMessage, withWriteAudit } from './routes/audit-writer.js'
 import { relayUpstreamRead, StoryWorkspaceUnavailableError } from './routes/errors.js'
-import {
-  jobIdSchema,
-  storyParamsSchema,
-  storyIdSchema,
-  uploadStoryIdSchema,
-} from './routes/schemas.js'
+import { jobIdSchema, storyIdSchema, uploadStoryIdSchema } from './routes/schemas.js'
 import { restoreCronOwners } from './services/cron-recovery.js'
 
 export interface ServerOptions {
@@ -320,13 +315,15 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     dispatches: cronDispatches,
     audit: auditLog,
   })
-  registerServiceRoutes(app, {
+  registerStoryServiceRoutes(app, {
     supervisor: storyServiceSupervisor,
     ...(options.serviceMonitor ? { monitor: options.serviceMonitor } : {}),
     mappings: cronMappings,
     client: scheduledTasks,
     dispatches: cronDispatches,
     audit: auditLog,
+    workspacesRoot,
+    snapshotProvider,
   })
   registerAuditRoutes(app, {
     audit: auditLog,
@@ -596,61 +593,6 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     const effectiveOwner = query.data.owner || configuredOwner || defaultTapdOwner
     const board = await boardProvider(effectiveOwner, includeReleased, query.data.refresh === '1')
     return board
-  })
-
-  app.get('/api/v1/stories/:storyId/service', async (request, reply) => {
-    const params = storyParamsSchema.safeParse(request.params)
-    if (!params.success) return invalidParameters(reply)
-    const service = await storyServiceSupervisor.inspect(params.data.storyId)
-    if (!service)
-      return reply.code(404).send({
-        error: {
-          code: 'STORY_SERVICE_NOT_FOUND',
-          message: 'No CodeBuddy service has been assigned to this Story.',
-        },
-      })
-    return publicStoryService(service)
-  })
-
-  app.get('/api/v1/stories/services', async () => {
-    const services = await storyServiceSupervisor.inspectAll()
-    return services.map(publicStoryService)
-  })
-
-  app.post('/api/v1/stories/:storyId/service', async (request, reply) => {
-    const params = storyParamsSchema.safeParse(request.params)
-    if (!params.success) return invalidParameters(reply)
-    try {
-      const snapshot = await snapshotProvider(false)
-      const requirement = snapshot.requirements.find((item) => item.storyId === params.data.storyId)
-      if (!requirement?.workspacePath) {
-        return reply.code(409).send({
-          error: {
-            code: 'STORY_WORKSPACE_UNAVAILABLE',
-            message:
-              'This Story has no associated workspace; initialize and associate its workspace first.',
-          },
-        })
-      }
-      const service = await storyServiceSupervisor.ensureRunning(
-        requirement.storyId,
-        resolve(workspacesRoot, requirement.workspacePath),
-        workspacesRoot,
-      )
-      return reply.code(200).send(publicStoryService(service))
-    } catch (error) {
-      request.log.error(
-        { code: 'STORY_SERVICE_START_FAILED' },
-        'Unable to start Story CodeBuddy service',
-      )
-      return reply.code(503).send({
-        error: {
-          code: 'STORY_SERVICE_START_FAILED',
-          message:
-            error instanceof Error ? error.message : 'Unable to start the Story CodeBuddy service.',
-        },
-      })
-    }
   })
 
   /**
@@ -1435,24 +1377,6 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   }
 
   return app
-}
-
-function publicStoryService(service: StoryService): {
-  storyId: string
-  port: number
-  cwd: string
-  status: StoryService['status']
-  updatedAt: string
-  error?: string
-} {
-  return {
-    storyId: service.storyId,
-    port: service.port,
-    cwd: service.cwd,
-    status: service.status,
-    updatedAt: service.updatedAt,
-    ...(service.error ? { error: service.error } : {}),
-  }
 }
 
 async function relayCodeBuddyJob(

@@ -1,15 +1,16 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
-import type { ServiceEvent } from '@devtask/shared'
+import type { ServiceEvent, Snapshot } from '@devtask/shared'
+import { resolve } from 'node:path'
 import type { CronMappingStore } from '../aggregator/cron-data.js'
 import type { AuditLog } from '../services/audit-log.js'
 import type { CronDispatchStore } from '../services/cron-dispatch.js'
 import type { ScheduledTaskClient } from '../services/scheduled-tasks.js'
-import type { StoryServiceSupervisor } from '../services/story-service-supervisor.js'
+import type { StoryService, StoryServiceSupervisor } from '../services/story-service-supervisor.js'
 import { RouteError, controlError, invalidParameters } from './support.js'
 
-/** Story 服务生命周期路由依赖 */
-export interface ServiceRouteDeps {
+/** Story 服务路由依赖 */
+export interface StoryServiceRouteDeps {
   /** 服务登记表 */
   supervisor: StoryServiceSupervisor
   /** 运行期监督事件来源；未启用监督时缺省 */
@@ -22,24 +23,89 @@ export interface ServiceRouteDeps {
   dispatches: CronDispatchStore
   /** 审计流水 */
   audit: AuditLog
+  /** 工作区根目录；启动服务时用于解析 Story 工作区绝对路径 */
+  workspacesRoot: string
+  /** 快照获取函数；启动服务前用于确认 Story 已关联工作区 */
+  snapshotProvider: (force?: boolean) => Promise<Snapshot>
 }
 
 const storyIdSchema = z.string().min(1).max(200)
 
 /**
- * 注册 Story 服务生命周期与监督事件路由。
+ * 注册 Story 服务全生命周期路由：查询、启动、停止、删除与监督事件。
+ * 原先查询/启动在 server.ts、停止/删除在 services.ts，现统一归入本文件。
  * @param app Fastify 实例
  * @param deps 路由依赖
  * @returns 无返回值
  */
-export function registerServiceRoutes(app: FastifyInstance, deps: ServiceRouteDeps): void {
+export function registerStoryServiceRoutes(
+  app: FastifyInstance,
+  deps: StoryServiceRouteDeps,
+): void {
   app.get('/api/v1/services/events', async (request, reply) => {
-    const query = z.object({ limit: z.coerce.number().int().min(1).max(200).optional() }).safeParse(request.query)
+    const query = z
+      .object({ limit: z.coerce.number().int().min(1).max(200).optional() })
+      .safeParse(request.query)
     if (!query.success) return invalidParameters(reply)
     try {
       return { events: deps.monitor?.list(query.data.limit) ?? [] }
     } catch (error) {
       return controlError(request, reply, error)
+    }
+  })
+
+  app.get('/api/v1/stories/:storyId/service', async (request, reply) => {
+    const params = z.object({ storyId: storyIdSchema }).safeParse(request.params)
+    if (!params.success) return invalidParameters(reply)
+    const service = await deps.supervisor.inspect(params.data.storyId)
+    if (!service)
+      return reply.code(404).send({
+        error: {
+          code: 'STORY_SERVICE_NOT_FOUND',
+          message: 'No CodeBuddy service has been assigned to this Story.',
+        },
+      })
+    return publicStoryService(service)
+  })
+
+  app.get('/api/v1/stories/services', async () => {
+    const services = await deps.supervisor.inspectAll()
+    return services.map(publicStoryService)
+  })
+
+  app.post('/api/v1/stories/:storyId/service', async (request, reply) => {
+    const params = z.object({ storyId: storyIdSchema }).safeParse(request.params)
+    if (!params.success) return invalidParameters(reply)
+    try {
+      const snapshot = await deps.snapshotProvider(false)
+      const requirement = snapshot.requirements.find((item) => item.storyId === params.data.storyId)
+      if (!requirement?.workspacePath) {
+        return reply.code(409).send({
+          error: {
+            code: 'STORY_WORKSPACE_UNAVAILABLE',
+            message:
+              'This Story has no associated workspace; initialize and associate its workspace first.',
+          },
+        })
+      }
+      const service = await deps.supervisor.ensureRunning(
+        requirement.storyId,
+        resolve(deps.workspacesRoot, requirement.workspacePath),
+        deps.workspacesRoot,
+      )
+      return reply.code(200).send(publicStoryService(service))
+    } catch (error) {
+      request.log.error(
+        { code: 'STORY_SERVICE_START_FAILED' },
+        'Unable to start Story CodeBuddy service',
+      )
+      return reply.code(503).send({
+        error: {
+          code: 'STORY_SERVICE_START_FAILED',
+          message:
+            error instanceof Error ? error.message : 'Unable to start the Story CodeBuddy service.',
+        },
+      })
     }
   })
 
@@ -49,9 +115,18 @@ export function registerServiceRoutes(app: FastifyInstance, deps: ServiceRouteDe
     try {
       const service = await deps.supervisor.inspect(params.data.storyId)
       if (!service) {
-        throw new RouteError(404, 'STORY_SERVICE_NOT_FOUND', 'No CodeBuddy service has been assigned to this Story.')
+        throw new RouteError(
+          404,
+          'STORY_SERVICE_NOT_FOUND',
+          'No CodeBuddy service has been assigned to this Story.',
+        )
       }
-      const pause = await pauseOwnedTasks(deps, params.data.storyId, service.port, service.status === 'running')
+      const pause = await pauseOwnedTasks(
+        deps,
+        params.data.storyId,
+        service.port,
+        service.status === 'running',
+      )
       let stopped
       try {
         stopped = await deps.supervisor.stop(params.data.storyId)
@@ -72,7 +147,12 @@ export function registerServiceRoutes(app: FastifyInstance, deps: ServiceRouteDe
         after: { status: stopped.status, pausedTasks: pause.paused },
         reversible: false,
       })
-      return { storyId: stopped.storyId, status: stopped.status, pausedTasks: pause.paused, warnings: pause.warnings }
+      return {
+        storyId: stopped.storyId,
+        status: stopped.status,
+        pausedTasks: pause.paused,
+        warnings: pause.warnings,
+      }
     } catch (error) {
       return controlError(request, reply, error)
     }
@@ -93,7 +173,9 @@ export function registerServiceRoutes(app: FastifyInstance, deps: ServiceRouteDe
         )
       }
       const removed = await deps.supervisor.remove(params.data.storyId)
-      const mappings = (await deps.mappings.list()).filter((mapping) => mapping.storyId === params.data.storyId)
+      const mappings = (await deps.mappings.list()).filter(
+        (mapping) => mapping.storyId === params.data.storyId,
+      )
       await deps.audit.record({
         action: 'service.remove',
         target: params.data.storyId,
@@ -123,7 +205,7 @@ export function registerServiceRoutes(app: FastifyInstance, deps: ServiceRouteDe
  * @returns 已暂停的任务 ID 与告警
  */
 async function pauseOwnedTasks(
-  deps: ServiceRouteDeps,
+  deps: StoryServiceRouteDeps,
   storyId: string,
   port: number,
   reachable: boolean,
@@ -147,7 +229,10 @@ async function pauseOwnedTasks(
       // 已经是暂停状态时不做任何标记：无法区分「用户手动暂停」与「上次停服暂停」，
       // 一旦打标就会在服务恢复时把手动暂停的任务重新启用。
       if (task.enabled === false) continue
-      await deps.client.update(port, mapping.taskId, { enabled: false, ownerSessionId: mapping.ownerSessionId })
+      await deps.client.update(port, mapping.taskId, {
+        enabled: false,
+        ownerSessionId: mapping.ownerSessionId,
+      })
       await deps.mappings.update(mapping.taskId, { pausedByServiceStop: true })
       paused.push(mapping.taskId)
     } catch (error) {
@@ -166,7 +251,7 @@ async function pauseOwnedTasks(
  * @returns 成功恢复的任务数量
  */
 async function resumePausedTasks(
-  deps: ServiceRouteDeps,
+  deps: StoryServiceRouteDeps,
   port: number,
   taskIds: string[],
 ): Promise<number> {
@@ -175,7 +260,10 @@ async function resumePausedTasks(
     try {
       const mapping = await deps.mappings.find(taskId)
       if (!mapping) continue
-      await deps.client.update(port, taskId, { enabled: true, ownerSessionId: mapping.ownerSessionId })
+      await deps.client.update(port, taskId, {
+        enabled: true,
+        ownerSessionId: mapping.ownerSessionId,
+      })
       await deps.mappings.update(taskId, { pausedByServiceStop: false })
       restored += 1
     } catch {
@@ -185,6 +273,34 @@ async function resumePausedTasks(
   return restored
 }
 
+/**
+ * 把内部 Story 服务记录裁剪为对外暴露的公开字段（不泄露 pid 等内部信息）。
+ * @param service 内部服务记录
+ * @returns 公开字段；error 仅在存在时输出
+ */
+function publicStoryService(service: StoryService): {
+  storyId: string
+  port: number
+  cwd: string
+  status: StoryService['status']
+  updatedAt: string
+  error?: string
+} {
+  return {
+    storyId: service.storyId,
+    port: service.port,
+    cwd: service.cwd,
+    status: service.status,
+    updatedAt: service.updatedAt,
+    ...(service.error ? { error: service.error } : {}),
+  }
+}
+
+/**
+ * 提取错误文案。
+ * @param error 原始错误
+ * @returns 错误消息，非 Error 时返回 unknown error
+ */
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : 'unknown error'
 }
