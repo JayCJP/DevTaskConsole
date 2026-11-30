@@ -1,13 +1,12 @@
-import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import {
   REPOSITORY_CANDIDATES_CACHE_VERSION,
   repositoryCandidatesCacheSchema,
   type RepositoryCandidate,
   type RepositoryCandidatesCacheFile,
 } from '@devtask/shared'
+import { JsonFileCache } from '../cache/json-file-cache.js'
+import { createCachedProvider } from '../cache/cached-provider.js'
 import { resolveCacheDirectory } from '../settings/cache-directory.js'
 
 /** 候选项目缓存文件默认文件名（位于 resolveCacheDirectory() 目录下） */
@@ -33,7 +32,7 @@ export interface CandidateCacheStore {
  * 构造带文件缓存的候选项目 provider：普通请求命中缓存直接返回（零 readdir），
  * 未命中 / force 回源扫描并写盘。缓存不设 TTL——文件存在且合法即命中；
  * 目录结构更新完全靠 force（保存源目录配置 / 手动刷新）穿透重建。
- * 空结果不写缓存，避免把“临时扫不到”永久固化；写盘失败仅记日志降级。
+ * 空结果不写缓存，避免把"临时扫不到"永久固化；写盘失败仅记日志降级。
  *
  * @param options.cache 缓存存储（RepositoryCandidatesCache 实例或测试替身）
  * @param options.scan 源扫描器，接收源根目录，返回候选数组
@@ -45,42 +44,33 @@ export function createCachedCandidateProvider(options: {
   scan: (sourceRoot: string) => Promise<RepositoryCandidate[]>
   logError?: (message: string) => void
 }): (sourceRoot: string, force?: boolean) => Promise<RepositoryCandidate[]> {
-  return async (sourceRoot, force = false) => {
-    const key = candidateCacheKey(sourceRoot)
-    if (!force) {
-      const hit = options.cache.read(key)
-      if (hit) return hit
-    }
-    const candidates = await options.scan(sourceRoot)
-    if (candidates.length > 0) {
-      try {
-        await options.cache.write(key, candidates)
-      } catch (error) {
-        options.logError?.(
-          `Failed to write repository candidates cache: ${error instanceof Error ? error.message : String(error)}`,
-        )
-      }
-    }
-    return candidates
-  }
+  return createCachedProvider<[string], RepositoryCandidate[]>({
+    label: 'repository candidates cache',
+    arity: 1,
+    read: (sourceRoot) => options.cache.read(candidateCacheKey(sourceRoot)),
+    write: (candidates, sourceRoot) =>
+      options.cache.write(candidateCacheKey(sourceRoot), candidates),
+    build: (sourceRoot) => options.scan(sourceRoot),
+    shouldCache: (candidates) => candidates.length > 0,
+    logError: options.logError,
+  })
 }
 
 /**
  * 工作区候选项目文件缓存。
  *
  * 整个候选列表按 cacheKey（源根目录）缓存在单个 JSON 文件中，命中时零 readdir。
- * 读取走同步 I/O（调用方在单飞临界区内使用），写入走串行队列 + 临时文件 + rename
- * 原子替换，沿用 board-cache.ts / snapshot-cache.ts 的写盘模式。任何缓存异常都视为未命中，
- * 绝不让坏缓存阻断候选接口。
+ * 读取走同步 I/O（调用方在单飞临界区内使用），写入的串行化与原子替换由 JsonFileCache 负责。
+ * 任何缓存异常都视为未命中，绝不让坏缓存阻断候选接口。
  */
-export class RepositoryCandidatesCache implements CandidateCacheStore {
-  private readonly filePath: string
-  private queue: Promise<void> = Promise.resolve()
+export class RepositoryCandidatesCache extends JsonFileCache implements CandidateCacheStore {
+  protected readonly filePath: string
 
   /**
    * @param directory 缓存文件所在目录；默认复用可配置缓存目录，测试可注入临时目录
    */
   constructor(directory: string = resolveCacheDirectory()) {
+    super()
     this.filePath = join(directory, REPOSITORY_CANDIDATES_CACHE_FILENAME)
   }
 
@@ -91,15 +81,7 @@ export class RepositoryCandidatesCache implements CandidateCacheStore {
    * @returns 命中的候选数组，或 undefined
    */
   read(key: string): RepositoryCandidate[] | undefined {
-    try {
-      if (!existsSync(this.filePath)) return undefined
-      const raw: unknown = JSON.parse(readFileSync(this.filePath, 'utf8'))
-      const parsed = repositoryCandidatesCacheSchema.safeParse(raw)
-      if (!parsed.success) return undefined
-      return parsed.data.entries[key]?.candidates
-    } catch {
-      return undefined
-    }
+    return this.readAll()?.entries[key]?.candidates
   }
 
   /**
@@ -110,30 +92,16 @@ export class RepositoryCandidatesCache implements CandidateCacheStore {
    * @returns Promise<void>
    */
   async write(key: string, candidates: RepositoryCandidate[]): Promise<void> {
-    await this.serialize(async () => {
-      await mkdir(dirname(this.filePath), { recursive: true })
-      const current = this.readAll()
-      const fetchedAt = new Date().toISOString()
-      const entry: RepositoryCandidatesCacheFile = {
-        version: REPOSITORY_CANDIDATES_CACHE_VERSION,
-        entries: {
-          ...current?.entries,
-          [key]: { fetchedAt, candidates },
-        },
-      }
-      const temporaryPath = `${this.filePath}.${randomUUID()}.tmp`
-      await writeFile(temporaryPath, `${JSON.stringify(entry, null, 2)}\n`, {
-        encoding: 'utf8',
-        mode: 0o600,
-      })
-      try {
-        await rename(temporaryPath, this.filePath)
-      } catch (error) {
-        // 清理残留临时文件，避免脏文件堆积；原错误照常抛出，由调用方记日志降级
-        await rm(temporaryPath, { force: true }).catch(() => {})
-        throw error
-      }
-    })
+    const current = this.readAll()
+    const fetchedAt = new Date().toISOString()
+    const entry: RepositoryCandidatesCacheFile = {
+      version: REPOSITORY_CANDIDATES_CACHE_VERSION,
+      entries: {
+        ...current?.entries,
+        [key]: { fetchedAt, candidates },
+      },
+    }
+    await this.writeFileAtomic(entry)
   }
 
   /**
@@ -142,32 +110,9 @@ export class RepositoryCandidatesCache implements CandidateCacheStore {
    * @returns 完整缓存文件结构，或 undefined
    */
   private readAll(): RepositoryCandidatesCacheFile | undefined {
-    try {
-      if (!existsSync(this.filePath)) return undefined
-      const raw: unknown = JSON.parse(readFileSync(this.filePath, 'utf8'))
-      const parsed = repositoryCandidatesCacheSchema.safeParse(raw)
-      return parsed.success ? parsed.data : undefined
-    } catch {
-      return undefined
-    }
-  }
-
-  /**
-   * 串行化写操作，避免并发写坏同一文件。
-   * @param operation 待串行执行的写操作
-   * @returns 操作结果
-   */
-  private async serialize<T>(operation: () => Promise<T>): Promise<T> {
-    const previous = this.queue
-    let release: () => void = () => {}
-    this.queue = new Promise<void>((resolveQueue) => {
-      release = resolveQueue
-    })
-    await previous
-    try {
-      return await operation()
-    } finally {
-      release()
-    }
+    const raw = this.readFileRaw()
+    if (raw === undefined) return undefined
+    const parsed = repositoryCandidatesCacheSchema.safeParse(raw)
+    return parsed.success ? parsed.data : undefined
   }
 }

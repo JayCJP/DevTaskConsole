@@ -1,17 +1,16 @@
-import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import {
   BOARD_CACHE_VERSION,
   boardCacheSchema,
   type BoardCacheFile,
   type BoardResponse,
 } from '@devtask/shared'
+import { JsonFileCache } from '../cache/json-file-cache.js'
+import { createCachedProvider } from '../cache/cached-provider.js'
 import { resolveCacheDirectory } from '../settings/cache-directory.js'
 import { defaultBoardOwner } from './board.js'
 
-/** 看板缓存文件默认文件名（位于 getDataDirectory() 目录下） */
+/** 看板缓存文件默认文件名（位于缓存目录下） */
 const BOARD_CACHE_FILENAME = 'board-cache.json'
 
 /**
@@ -47,24 +46,16 @@ export function createCachedBoardProvider(options: {
   build: (owner: string, includeReleased: boolean) => Promise<BoardResponse>
   logError?: (message: string) => void
 }): (owner: string, includeReleased: boolean, force?: boolean) => Promise<BoardResponse> {
-  return async (owner, includeReleased, force = false) => {
-    const key = boardCacheKey(owner, includeReleased)
-    if (!force) {
-      const hit = options.cache.read(key)
-      if (hit) return hit
-    }
-    const board = await options.build(owner, includeReleased)
-    if (board.ok) {
-      try {
-        await options.cache.write(key, board)
-      } catch (error) {
-        options.logError?.(
-          `Failed to write board cache: ${error instanceof Error ? error.message : String(error)}`,
-        )
-      }
-    }
-    return board
-  }
+  return createCachedProvider<[string, boolean], BoardResponse>({
+    label: 'board cache',
+    arity: 2,
+    read: (owner, includeReleased) => options.cache.read(boardCacheKey(owner, includeReleased)),
+    write: (board, owner, includeReleased) =>
+      options.cache.write(boardCacheKey(owner, includeReleased), board),
+    build: (owner, includeReleased) => options.build(owner, includeReleased),
+    shouldCache: (board) => board.ok,
+    logError: options.logError,
+  })
 }
 
 /**
@@ -72,17 +63,17 @@ export function createCachedBoardProvider(options: {
  *
  * 以「文件缓存」替代内存缓存：整个 BoardResponse 按 cacheKey（owner|includeReleased）
  * 缓存在单个 JSON 文件中，命中时零 MCP 调用。读取走同步 I/O（调用方在单飞临界区内
- * 使用，简单直接），写入走串行队列 + 临时文件 + rename 原子替换，沿用 audit-log.ts 与
- * snapshot-cache.ts 的写盘模式。任何缓存异常都视为未命中，绝不让坏缓存阻断看板接口。
+ * 使用，简单直接），写入的串行化与原子替换由 JsonFileCache 负责。
+ * 任何缓存异常都视为未命中，绝不让坏缓存阻断看板接口。
  */
-export class BoardCache {
-  private readonly filePath: string
-  private queue: Promise<void> = Promise.resolve()
+export class BoardCache extends JsonFileCache implements BoardCacheStore {
+  protected readonly filePath: string
 
   /**
    * @param directory 缓存文件所在目录；默认回落数据目录（与其它缓存口径一致），测试可注入临时目录
    */
   constructor(directory: string = resolveCacheDirectory()) {
+    super()
     this.filePath = join(directory, BOARD_CACHE_FILENAME)
   }
 
@@ -93,15 +84,7 @@ export class BoardCache {
    * @returns 命中的看板响应，或 undefined
    */
   read(key: string): BoardResponse | undefined {
-    try {
-      if (!existsSync(this.filePath)) return undefined
-      const raw: unknown = JSON.parse(readFileSync(this.filePath, 'utf8'))
-      const parsed = boardCacheSchema.safeParse(raw)
-      if (!parsed.success) return undefined
-      return parsed.data.entries[key]?.response
-    } catch {
-      return undefined
-    }
+    return this.readAll()?.entries[key]?.response
   }
 
   /**
@@ -112,30 +95,16 @@ export class BoardCache {
    * @returns Promise<void>
    */
   async write(key: string, response: BoardResponse): Promise<void> {
-    await this.serialize(async () => {
-      await mkdir(dirname(this.filePath), { recursive: true })
-      const current = this.readAll()
-      const fetchedAt = response.fetchedAt ?? new Date().toISOString()
-      const entry: BoardCacheFile = {
-        version: BOARD_CACHE_VERSION,
-        entries: {
-          ...current?.entries,
-          [key]: { fetchedAt, response },
-        },
-      }
-      const temporaryPath = `${this.filePath}.${randomUUID()}.tmp`
-      await writeFile(temporaryPath, `${JSON.stringify(entry, null, 2)}\n`, {
-        encoding: 'utf8',
-        mode: 0o600,
-      })
-      try {
-        await rename(temporaryPath, this.filePath)
-      } catch (error) {
-        // 清理残留临时文件，避免脏文件堆积；原错误照常抛出，由调用方记日志降级
-        await rm(temporaryPath, { force: true }).catch(() => {})
-        throw error
-      }
-    })
+    const current = this.readAll()
+    const fetchedAt = response.fetchedAt ?? new Date().toISOString()
+    const entry: BoardCacheFile = {
+      version: BOARD_CACHE_VERSION,
+      entries: {
+        ...current?.entries,
+        [key]: { fetchedAt, response },
+      },
+    }
+    await this.writeFileAtomic(entry)
   }
 
   /**
@@ -144,32 +113,9 @@ export class BoardCache {
    * @returns 完整缓存文件结构，或 undefined
    */
   private readAll(): BoardCacheFile | undefined {
-    try {
-      if (!existsSync(this.filePath)) return undefined
-      const raw: unknown = JSON.parse(readFileSync(this.filePath, 'utf8'))
-      const parsed = boardCacheSchema.safeParse(raw)
-      return parsed.success ? parsed.data : undefined
-    } catch {
-      return undefined
-    }
-  }
-
-  /**
-   * 串行化写操作，避免并发写坏同一文件。
-   * @param operation 待串行执行的写操作
-   * @returns 操作结果
-   */
-  private async serialize<T>(operation: () => Promise<T>): Promise<T> {
-    const previous = this.queue
-    let release: () => void = () => {}
-    this.queue = new Promise<void>((resolveQueue) => {
-      release = resolveQueue
-    })
-    await previous
-    try {
-      return await operation()
-    } finally {
-      release()
-    }
+    const raw = this.readFileRaw()
+    if (raw === undefined) return undefined
+    const parsed = boardCacheSchema.safeParse(raw)
+    return parsed.success ? parsed.data : undefined
   }
 }
