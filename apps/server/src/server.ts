@@ -50,7 +50,7 @@ import {
   createCachedBoardProvider,
   type BoardCacheStore,
 } from './aggregator/board-cache.js'
-import { DevOpsAdapter } from './integrations/devops.js'
+import { DevOpsAdapter, isDevOpsSessionExpired } from './integrations/devops.js'
 import { GitLabAdapter } from './integrations/gitlab.js'
 import { TapdAdapter } from './integrations/tapd.js'
 import { ApplicationMappingStore } from './integrations/application-mappings.js'
@@ -108,6 +108,8 @@ import { registerServiceRoutes } from './routes/services.js'
 import { registerAuditRoutes } from './routes/audit.js'
 import { registerStoryRoutes } from './routes/stories.js'
 import { invalidParameters } from './routes/support.js'
+import { checkHarnessGate } from './routes/gate.js'
+import { errorMessage, withWriteAudit } from './routes/audit-writer.js'
 import {
   jobIdSchema,
   storyParamsSchema,
@@ -1201,78 +1203,52 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     const input = parsed.data
 
     // 门控 1：Harness Phase 4-6 期间由发布助手负责，站点一律拒绝写操作
-    let gatePhase: number | undefined
-    try {
-      const snapshot = await snapshotProvider(false)
-      gatePhase = snapshot.harnessActive
-        .map((active) => active.phase)
-        .find((phase): phase is number => typeof phase === 'number' && phase >= 4 && phase <= 6)
-    } catch (error) {
-      request.log.error({ err: error }, 'Failed to read harness gate before build')
-      return reply.code(502).send({
-        error: {
-          code: 'GATE_CHECK_FAILED',
-          message: '无法确认 Harness 流程阶段，已拒绝触发构建以避免竞态。',
-        },
-      })
-    }
-    if (gatePhase !== undefined) {
-      return reply.code(409).send({
-        error: {
-          code: 'HARNESS_PHASE_GATE',
-          message: `Harness 正在执行 Phase ${gatePhase}，由发布助手负责；该阶段站点禁止触发构建。`,
-          phase: gatePhase,
-        },
-      })
+    const gate = await checkHarnessGate(() => snapshotProvider(false), '触发构建')
+    if (!gate.ok) {
+      if (gate.cause !== undefined) {
+        request.log.error({ err: gate.cause }, 'Failed to read harness gate before build')
+      }
+      return reply.code(gate.status).send(gate.body)
     }
 
     // 环境固定口径：分支 / build_other / env 字段均由后端映射决定，不信任前端传参
     const spec = buildEnvironmentSpecs[input.env]
+    const requestSummary = { branch: spec.branch, env: input.env, buildOther: spec.buildOther }
     try {
-      const raw = await devOps.triggerBuild({
-        group: input.group,
-        app: input.app,
-        branch: spec.branch,
-        buildOther: spec.buildOther,
-        ...(spec.sendEnv ? { env: input.env } : {}),
-      })
-      const number = extractBuildNumber(raw)
-      const result = buildTriggerResultSchema.parse({
-        group: input.group,
-        app: input.app,
-        env: input.env,
-        branch: spec.branch,
-        buildOther: spec.buildOther,
-        ...(number ? { number } : {}),
-        ...(raw !== undefined ? { raw } : {}),
-        triggeredAt: new Date().toISOString(),
-      })
-      await auditLog.record({
+      return await withWriteAudit({
+        audit: auditLog,
         action: 'build.trigger',
         target: `${input.group}/${input.app}`,
-        reversible: false,
-        result: 'succeeded',
-        after: {
-          branch: spec.branch,
-          env: input.env,
-          buildOther: spec.buildOther,
-          ...(number ? { number } : {}),
+        afterSuccess: (result) => ({
+          ...requestSummary,
+          ...(result.number ? { number: result.number } : {}),
+        }),
+        afterFailure: requestSummary,
+        fallbackMessage: '触发构建失败。',
+        run: async () => {
+          const raw = await devOps.triggerBuild({
+            group: input.group,
+            app: input.app,
+            branch: spec.branch,
+            buildOther: spec.buildOther,
+            ...(spec.sendEnv ? { env: input.env } : {}),
+          })
+          const number = extractBuildNumber(raw)
+          return buildTriggerResultSchema.parse({
+            group: input.group,
+            app: input.app,
+            env: input.env,
+            branch: spec.branch,
+            buildOther: spec.buildOther,
+            ...(number ? { number } : {}),
+            ...(raw !== undefined ? { raw } : {}),
+            triggeredAt: new Date().toISOString(),
+          })
         },
       })
-      return result
     } catch (error) {
-      const message = error instanceof Error ? error.message : '触发构建失败。'
-      const expiredSession = message.includes('session expired')
-      await auditLog
-        .record({
-          action: 'build.trigger',
-          target: `${input.group}/${input.app}`,
-          reversible: false,
-          result: 'failed',
-          error: message,
-          after: { branch: spec.branch, env: input.env, buildOther: spec.buildOther },
-        })
-        .catch(() => undefined)
+      const message = errorMessage(error, '触发构建失败。')
+      const expiredSession = isDevOpsSessionExpired(error)
       request.log.error({ channel: 'DevOps', err: error }, 'Trigger build failed')
       return reply.code(expiredSession ? 403 : 502).send({
         error: {
@@ -1294,67 +1270,48 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     const input = parsed.data
 
     // 门控 1：Harness Phase 4-6 期间由发布助手负责，站点一律拒绝写操作
-    let gatePhase: number | undefined
-    try {
-      const snapshot = await snapshotProvider(false)
-      gatePhase = snapshot.harnessActive
-        .map((active) => active.phase)
-        .find((phase): phase is number => typeof phase === 'number' && phase >= 4 && phase <= 6)
-    } catch (error) {
-      request.log.error({ err: error }, 'Failed to read harness gate before deploy')
-      return reply.code(502).send({
-        error: {
-          code: 'GATE_CHECK_FAILED',
-          message: '无法确认 Harness 流程阶段，已拒绝批量发布以避免竞态。',
-        },
-      })
-    }
-    if (gatePhase !== undefined) {
-      return reply.code(409).send({
-        error: {
-          code: 'HARNESS_PHASE_GATE',
-          message: `Harness 正在执行 Phase ${gatePhase}，由发布助手负责；该阶段站点禁止批量发布。`,
-          phase: gatePhase,
-        },
-      })
+    const gate = await checkHarnessGate(() => snapshotProvider(false), '批量发布')
+    if (!gate.ok) {
+      if (gate.cause !== undefined) {
+        request.log.error({ err: gate.cause }, 'Failed to read harness gate before deploy')
+      }
+      return reply.code(gate.status).send(gate.body)
     }
 
+    const requestSummary = {
+      urls: input.urls,
+      env: input.env,
+      force: input.force,
+      timeout: input.timeout,
+    }
     try {
-      const raw = await devOps.deployMultiple({
-        urls: input.urls,
-        env: input.env,
-        force: input.force,
-        timeout: input.timeout,
-      })
-      const result = deployMultipleResultSchema.parse({
-        env: input.env,
-        urls: input.urls,
-        force: input.force,
-        timeout: input.timeout,
-        ...(raw !== undefined ? { raw } : {}),
-        deployedAt: new Date().toISOString(),
-      })
-      await auditLog.record({
+      return await withWriteAudit({
+        audit: auditLog,
         action: 'deploy.multiple',
         target: input.env,
-        reversible: false,
-        result: 'succeeded',
-        after: { urls: input.urls, env: input.env, force: input.force, timeout: input.timeout },
+        afterSuccess: requestSummary,
+        afterFailure: requestSummary,
+        fallbackMessage: '批量发布失败。',
+        run: async () => {
+          const raw = await devOps.deployMultiple({
+            urls: input.urls,
+            env: input.env,
+            force: input.force,
+            timeout: input.timeout,
+          })
+          return deployMultipleResultSchema.parse({
+            env: input.env,
+            urls: input.urls,
+            force: input.force,
+            timeout: input.timeout,
+            ...(raw !== undefined ? { raw } : {}),
+            deployedAt: new Date().toISOString(),
+          })
+        },
       })
-      return result
     } catch (error) {
-      const message = error instanceof Error ? error.message : '批量发布失败。'
-      const expiredSession = message.includes('session expired')
-      await auditLog
-        .record({
-          action: 'deploy.multiple',
-          target: input.env,
-          reversible: false,
-          result: 'failed',
-          error: message,
-          after: { urls: input.urls, env: input.env, force: input.force, timeout: input.timeout },
-        })
-        .catch(() => undefined)
+      const message = errorMessage(error, '批量发布失败。')
+      const expiredSession = isDevOpsSessionExpired(error)
       request.log.error({ channel: 'DevOps', err: error }, 'Batch deploy failed')
       return reply.code(expiredSession ? 403 : 502).send({
         error: {
@@ -1576,7 +1533,7 @@ async function relayRead(
     return await operation()
   } catch (error) {
     const message = error instanceof Error ? error.message : `${channel} request failed.`
-    const expiredSession = channel === 'DevOps' && message.includes('session expired')
+    const expiredSession = channel === 'DevOps' && isDevOpsSessionExpired(error)
     request.log.error(
       { channel, code: expiredSession ? 'SESSION_EXPIRED' : 'UPSTREAM_ERROR' },
       'Read-only upstream request failed',

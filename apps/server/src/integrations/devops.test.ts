@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { DevOpsAdapter } from './devops.js'
+import { DevOpsAdapter, DevOpsSessionExpiredError, isDevOpsSessionExpired } from './devops.js'
 
 let server: Server | undefined
 let tempDirectory: string | undefined
@@ -198,6 +198,25 @@ describe('DevOps read adapter', () => {
     await expect(
       new DevOpsAdapter().deployMultiple({ urls: ['https://artifacts.example/a.zip'], env: 'dev' }),
     ).rejects.toThrow('session expired (HTTP 403)')
+  })
+})
+
+describe('isDevOpsSessionExpired', () => {
+  it('recognizes the typed error thrown by the adapter', () => {
+    expect(isDevOpsSessionExpired(new DevOpsSessionExpiredError())).toBe(true)
+  })
+
+  it('falls back to message matching for plain Error instances (test stubs / wrapped errors)', () => {
+    expect(isDevOpsSessionExpired(new Error('DevOps session expired (HTTP 403). Refresh.'))).toBe(
+      true,
+    )
+  })
+
+  it('rejects unrelated upstream errors and non-Error values', () => {
+    expect(isDevOpsSessionExpired(new Error('DevOps request failed with HTTP 504.'))).toBe(false)
+    expect(isDevOpsSessionExpired(new Error('session missing'))).toBe(false)
+    expect(isDevOpsSessionExpired('session expired')).toBe(false)
+    expect(isDevOpsSessionExpired(undefined)).toBe(false)
   })
 })
 

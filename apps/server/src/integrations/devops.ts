@@ -7,6 +7,31 @@ interface DevOpsCredentials {
   csrfToken: string
 }
 
+/**
+ * DevOps 会话过期（上游 HTTP 403）。
+ * 与其它上游错误区分开，路由层可据此返回 403 + DEVOPS_SESSION_EXPIRED，
+ * 提示用户刷新浏览器会话凭据，而不是笼统报 502。
+ */
+export class DevOpsSessionExpiredError extends Error {
+  constructor() {
+    super('DevOps session expired (HTTP 403). Refresh the browser session credentials.')
+    this.name = 'DevOpsSessionExpiredError'
+  }
+}
+
+/**
+ * 判断错误是否为 DevOps 会话过期。
+ * 双轨判断：真实适配器抛出的是 DevOpsSessionExpiredError；
+ * 测试桩或经序列化/包装的错误可能退化为普通 Error，此时回落到文案匹配，
+ * 保证两种来源都能被识别为会话过期。
+ * @param error 待判断的错误
+ * @returns 是否为会话过期
+ */
+export function isDevOpsSessionExpired(error: unknown): boolean {
+  if (error instanceof DevOpsSessionExpiredError) return true
+  return error instanceof Error && error.message.includes('session expired')
+}
+
 export class DevOpsAdapter {
   async checkConnection(): Promise<boolean> {
     const credentials = await this.getCredentials()
@@ -260,7 +285,7 @@ export class DevOpsAdapter {
       signal: AbortSignal.timeout(init?.timeoutMs ?? 30_000),
     })
     if (response.status === 403) {
-      throw new Error('DevOps session expired (HTTP 403). Refresh the browser session credentials.')
+      throw new DevOpsSessionExpiredError()
     }
     if (!response.ok) {
       // 5xx（如 504 网关超时）常由参数格式或 DevOps 侧处理异常引起，
