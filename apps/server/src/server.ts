@@ -107,6 +107,13 @@ import { registerCronRoutes } from './routes/crons.js'
 import { registerServiceRoutes } from './routes/services.js'
 import { registerAuditRoutes } from './routes/audit.js'
 import { registerStoryRoutes } from './routes/stories.js'
+import { invalidParameters } from './routes/support.js'
+import {
+  jobIdSchema,
+  storyParamsSchema,
+  storyIdSchema,
+  uploadStoryIdSchema,
+} from './routes/schemas.js'
 import { restoreCronOwners } from './services/cron-recovery.js'
 
 export interface ServerOptions {
@@ -183,21 +190,6 @@ function createStoryServiceSupervisor(appSpaceFolder: string): StoryServiceSuper
   })
 }
 
-const storyIdSchema = z.string().min(1).max(200)
-const jobIdSchema = z
-  .string()
-  .min(1)
-  .max(200)
-  .regex(/^[A-Za-z0-9._:-]+$/)
-/**
- * 用于拼接上传目录的严格 Story ID：只允许字母、数字、点、下划线与连字符。
- * 拒绝 `..` 与任意路径分隔符，防止写入 `.docs/<storyId>/` 时发生路径穿越。
- */
-const uploadStoryIdSchema = z
-  .string()
-  .min(1)
-  .max(200)
-  .regex(/^[A-Za-z0-9._-]+$/)
 /** 上传文件的扩展名安全规则：点 + 1~16 位字母数字，覆盖任意类型同时排除路径穿越字符 */
 const uploadExtensionPattern = /^\.[A-Za-z0-9]{1,16}$/
 
@@ -604,7 +596,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   })
 
   app.get('/api/v1/stories/:storyId/service', async (request, reply) => {
-    const params = z.object({ storyId: z.string().min(1).max(200) }).safeParse(request.params)
+    const params = storyParamsSchema.safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
     const service = await storyServiceSupervisor.inspect(params.data.storyId)
     if (!service)
@@ -623,7 +615,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   })
 
   app.post('/api/v1/stories/:storyId/service', async (request, reply) => {
-    const params = z.object({ storyId: z.string().min(1).max(200) }).safeParse(request.params)
+    const params = storyParamsSchema.safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
     try {
       const snapshot = await snapshotProvider(false)
@@ -1621,12 +1613,6 @@ function createSingleFlight<TArgs extends unknown[], TResult>(
     }
     return pending
   }
-}
-
-function invalidParameters(reply: FastifyReply): FastifyReply {
-  return reply.code(400).send({
-    error: { code: 'INVALID_PARAMETERS', message: 'The request parameters are invalid.' },
-  })
 }
 
 /**

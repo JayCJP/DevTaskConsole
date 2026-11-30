@@ -2,8 +2,13 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { BOARD_CACHE_VERSION, boardCacheSchema, type BoardCacheFile, type BoardResponse } from '@devtask/shared'
-import { getDataDirectory } from '../security/token-store.js'
+import {
+  BOARD_CACHE_VERSION,
+  boardCacheSchema,
+  type BoardCacheFile,
+  type BoardResponse,
+} from '@devtask/shared'
+import { resolveCacheDirectory } from '../settings/cache-directory.js'
 import { defaultBoardOwner } from './board.js'
 
 /** 看板缓存文件默认文件名（位于 getDataDirectory() 目录下） */
@@ -53,7 +58,9 @@ export function createCachedBoardProvider(options: {
       try {
         await options.cache.write(key, board)
       } catch (error) {
-        options.logError?.(`Failed to write board cache: ${error instanceof Error ? error.message : String(error)}`)
+        options.logError?.(
+          `Failed to write board cache: ${error instanceof Error ? error.message : String(error)}`,
+        )
       }
     }
     return board
@@ -73,9 +80,9 @@ export class BoardCache {
   private queue: Promise<void> = Promise.resolve()
 
   /**
-   * @param directory 缓存文件所在目录；默认复用数据目录，测试可注入临时目录
+   * @param directory 缓存文件所在目录；默认回落数据目录（与其它缓存口径一致），测试可注入临时目录
    */
-  constructor(directory: string = getDataDirectory()) {
+  constructor(directory: string = resolveCacheDirectory()) {
     this.filePath = join(directory, BOARD_CACHE_FILENAME)
   }
 
@@ -155,7 +162,9 @@ export class BoardCache {
   private async serialize<T>(operation: () => Promise<T>): Promise<T> {
     const previous = this.queue
     let release: () => void = () => {}
-    this.queue = new Promise<void>((resolveQueue) => { release = resolveQueue })
+    this.queue = new Promise<void>((resolveQueue) => {
+      release = resolveQueue
+    })
     await previous
     try {
       return await operation()

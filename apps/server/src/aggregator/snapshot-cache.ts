@@ -12,7 +12,7 @@ import {
   requirementSchema,
   workspaceSummarySchema,
 } from '@devtask/shared'
-import { getDataDirectory } from '../security/token-store.js'
+import { resolveCacheDirectory } from '../settings/cache-directory.js'
 
 /** 缓存文件格式版本；结构变更时递增，读取时版本不匹配即丢弃重建 */
 export const SNAPSHOT_CACHE_VERSION = 1
@@ -42,18 +42,21 @@ export const snapshotCacheSchema = z.object({
       fetchedAt: z.string().datetime(),
       channel: channelStateSchema,
       /** tapdStoryId → 原始增强字段与缺陷；合并时以本地需求为骨架 */
-      enrichment: z.record(z.string(), z.object({
-        enrichment: z.object({
-          title: z.string().optional(),
-          status: z.string().optional(),
-          priority: z.string().optional(),
-          owner: z.string().optional(),
-          iterationName: z.string().optional(),
-          bugNew: z.number().int().nonnegative().optional(),
-          bugReopened: z.number().int().nonnegative().optional(),
+      enrichment: z.record(
+        z.string(),
+        z.object({
+          enrichment: z.object({
+            title: z.string().optional(),
+            status: z.string().optional(),
+            priority: z.string().optional(),
+            owner: z.string().optional(),
+            iterationName: z.string().optional(),
+            bugNew: z.number().int().nonnegative().optional(),
+            bugReopened: z.number().int().nonnegative().optional(),
+          }),
+          bugs: z.array(bugSchema.omit({ storyId: true })),
         }),
-        bugs: z.array(bugSchema.omit({ storyId: true })),
-      })),
+      ),
     }),
   }),
 })
@@ -77,9 +80,9 @@ export class SnapshotCache {
   private queue: Promise<void> = Promise.resolve()
 
   /**
-   * @param directory 缓存文件所在目录；默认复用数据目录，测试可注入临时目录
+   * @param directory 缓存文件所在目录；默认回落数据目录（与其它缓存口径一致），测试可注入临时目录
    */
-  constructor(directory: string = getDataDirectory()) {
+  constructor(directory: string = resolveCacheDirectory()) {
     this.filePath = join(directory, 'snapshot-cache.json')
   }
 
@@ -134,7 +137,9 @@ export class SnapshotCache {
   private async serialize<T>(operation: () => Promise<T>): Promise<T> {
     const previous = this.queue
     let release: () => void = () => {}
-    this.queue = new Promise<void>((resolveQueue) => { release = resolveQueue })
+    this.queue = new Promise<void>((resolveQueue) => {
+      release = resolveQueue
+    })
     await previous
     try {
       return await operation()
