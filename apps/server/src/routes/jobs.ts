@@ -20,7 +20,7 @@ import {
   extractJobPrefs,
 } from '../services/codebuddy-api.js'
 import type { StoryService, StoryServiceSupervisor } from '../services/story-service-supervisor.js'
-import { StoryWorkspaceUnavailableError } from './errors.js'
+import { codeBuddyError } from './errors.js'
 import { jobParamsSchema, jobIdSchema, storyParamsSchema } from './schemas.js'
 import { invalidParameters } from './support.js'
 
@@ -318,42 +318,6 @@ async function relayJob(
   } catch (error) {
     return codeBuddyError(request, reply, error)
   }
-}
-
-/**
- * 映射 CodeBuddy 转发链路的错误。
- * 工作区未关联 → 409；上游返回错误 → 502；本地服务不可用 → 503。
- * @param request Fastify 请求，用于写日志
- * @param reply Fastify 响应
- * @param error 原始错误
- * @returns 已发送的响应；连接已断开时返回 undefined
- */
-function codeBuddyError(
-  request: FastifyRequest,
-  reply: FastifyReply,
-  error: unknown,
-): FastifyReply | undefined {
-  if (reply.raw.destroyed) return undefined
-  if (error instanceof StoryWorkspaceUnavailableError) {
-    return reply.code(409).send({
-      error: { code: 'STORY_WORKSPACE_UNAVAILABLE', message: error.message },
-    })
-  }
-  const isUpstream = error instanceof CodeBuddyApiError
-  const status = isUpstream ? 502 : 503
-  request.log.error(
-    {
-      code: isUpstream ? 'CODEBUDDY_UPSTREAM_ERROR' : 'STORY_SERVICE_UNAVAILABLE',
-      ...(isUpstream ? { upstreamStatus: error.status } : {}),
-    },
-    'CodeBuddy API request failed',
-  )
-  return reply.code(status).send({
-    error: {
-      code: isUpstream ? 'CODEBUDDY_UPSTREAM_ERROR' : 'STORY_SERVICE_UNAVAILABLE',
-      message: error instanceof Error ? error.message : 'CodeBuddy API request failed.',
-    },
-  })
 }
 
 /**
