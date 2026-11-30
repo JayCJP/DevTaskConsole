@@ -110,6 +110,7 @@ import { registerStoryRoutes } from './routes/stories.js'
 import { invalidParameters } from './routes/support.js'
 import { checkHarnessGate } from './routes/gate.js'
 import { errorMessage, withWriteAudit } from './routes/audit-writer.js'
+import { relayUpstreamRead, StoryWorkspaceUnavailableError } from './routes/errors.js'
 import {
   jobIdSchema,
   storyParamsSchema,
@@ -1163,19 +1164,21 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   })
 
   app.get('/api/v1/devops/groups', async (request, reply) => {
-    return relayRead(request, reply, 'DevOps', () => devOps.getGroups())
+    return relayUpstreamRead(request, reply, 'DevOps', () => devOps.getGroups())
   })
 
   app.get('/api/v1/devops/groups/:group/applications', async (request, reply) => {
     const params = z.object({ group: z.string().min(1).max(200) }).safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
-    return relayRead(request, reply, 'DevOps', () => devOps.getApplications(params.data.group))
+    return relayUpstreamRead(request, reply, 'DevOps', () =>
+      devOps.getApplications(params.data.group),
+    )
   })
 
   app.get('/api/v1/devops/apps/:app/branches', async (request, reply) => {
     const params = z.object({ app: z.string().min(1).max(200) }).safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
-    return relayRead(request, reply, 'DevOps', () => devOps.getBranches(params.data.app))
+    return relayUpstreamRead(request, reply, 'DevOps', () => devOps.getBranches(params.data.app))
   })
 
   app.get('/api/v1/devops/apps/:app/builds', async (request, reply) => {
@@ -1187,7 +1190,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       })
       .safeParse(request.query)
     if (!params.success || !query.success) return invalidParameters(reply)
-    return relayRead(request, reply, 'DevOps', () =>
+    return relayUpstreamRead(request, reply, 'DevOps', () =>
       devOps.getBuildRecords(params.data.app, query.data.pageNo, query.data.pageSize),
     )
   })
@@ -1325,7 +1328,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   app.get('/api/v1/gitlab/projects', async (request, reply) => {
     const query = z.object({ search: z.string().min(1).max(200) }).safeParse(request.query)
     if (!query.success) return invalidParameters(reply)
-    return relayRead(request, reply, 'GitLab', () => gitLab.findProjects(query.data.search))
+    return relayUpstreamRead(request, reply, 'GitLab', () => gitLab.findProjects(query.data.search))
   })
 
   app.get('/api/v1/gitlab/projects/:projectId/merge-requests', async (request, reply) => {
@@ -1334,7 +1337,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       .safeParse(request.params)
     const query = z.object({ sourceBranch: z.string().min(1).max(250) }).safeParse(request.query)
     if (!params.success || !query.success) return invalidParameters(reply)
-    return relayRead(request, reply, 'GitLab', () =>
+    return relayUpstreamRead(request, reply, 'GitLab', () =>
       gitLab.listMergeRequests(params.data.projectId, query.data.sourceBranch),
     )
   })
@@ -1347,7 +1350,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       })
       .safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
-    return relayRead(request, reply, 'GitLab', () =>
+    return relayUpstreamRead(request, reply, 'GitLab', () =>
       gitLab.getMergeRequestDetails(params.data.projectId, params.data.iid),
     )
   })
@@ -1362,7 +1365,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         })
         .safeParse(request.params)
       if (!params.success) return invalidParameters(reply)
-      return relayRead(request, reply, 'GitLab', () =>
+      return relayUpstreamRead(request, reply, 'GitLab', () =>
         gitLab.getMergeRequestDiffSummary(params.data.projectId, params.data.iid),
       )
     },
@@ -1514,39 +1517,6 @@ function isResumableSession(value: unknown, sessionId: string): boolean {
         entry.sessionId === sessionId,
     )
   )
-}
-
-class StoryWorkspaceUnavailableError extends Error {
-  constructor() {
-    super('This Story has no associated workspace; initialize and associate its workspace first.')
-    this.name = 'StoryWorkspaceUnavailableError'
-  }
-}
-
-async function relayRead(
-  request: FastifyRequest,
-  reply: FastifyReply,
-  channel: 'DevOps' | 'GitLab',
-  operation: () => Promise<unknown>,
-): Promise<unknown> {
-  try {
-    return await operation()
-  } catch (error) {
-    const message = error instanceof Error ? error.message : `${channel} request failed.`
-    const expiredSession = channel === 'DevOps' && isDevOpsSessionExpired(error)
-    request.log.error(
-      { channel, code: expiredSession ? 'SESSION_EXPIRED' : 'UPSTREAM_ERROR' },
-      'Read-only upstream request failed',
-    )
-    return reply.code(expiredSession ? 403 : 502).send({
-      error: {
-        code: expiredSession ? 'DEVOPS_SESSION_EXPIRED' : 'UPSTREAM_ERROR',
-        message: expiredSession
-          ? message
-          : `${channel} request failed. Check the connection status and server logs.`,
-      },
-    })
-  }
 }
 
 /**
