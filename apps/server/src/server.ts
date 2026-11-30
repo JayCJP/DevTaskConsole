@@ -4,7 +4,6 @@ import multipart from '@fastify/multipart'
 import { createWriteStream, existsSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 import {
@@ -17,15 +16,7 @@ import {
   deployMultipleResultSchema,
   defaultTapdOwner,
   defaultTapdWorkspaceId,
-  jobCreateRequestSchema,
-  jobDetailSchema,
-  jobPinRequestSchema,
-  jobPrefsSchema,
-  jobRenameRequestSchema,
-  jobReplyRequestSchema,
-  jobSchema,
   loginRequestSchema,
-  resumableSessionSchema,
   snapshotSchema,
   workspaceBindingRequestSchema,
   workspaceDeleteRequestSchema,
@@ -91,13 +82,7 @@ import {
   resolveStoryServiceLauncher,
 } from './services/herdr-story-service.js'
 import { createAppHcLifecycle, createCliRunner } from './services/app-hc-story-service.js'
-import {
-  CodeBuddyApi,
-  CodeBuddyApiError,
-  extractJob,
-  extractJobList,
-  extractJobPrefs,
-} from './services/codebuddy-api.js'
+import { CodeBuddyApi, CodeBuddyApiError } from './services/codebuddy-api.js'
 import { ScheduledTaskClient } from './services/scheduled-tasks.js'
 import { CronExecutionReader } from './services/cron-executions.js'
 import { AuditLog } from './services/audit-log.js'
@@ -105,13 +90,14 @@ import { CronDispatchStore } from './services/cron-dispatch.js'
 import { ServiceMonitor } from './services/service-monitor.js'
 import { registerCronRoutes } from './routes/crons.js'
 import { registerStoryServiceRoutes } from './routes/story-services.js'
+import { registerJobRoutes } from './routes/jobs.js'
 import { registerAuditRoutes } from './routes/audit.js'
 import { registerStoryRoutes } from './routes/stories.js'
 import { invalidParameters } from './routes/support.js'
 import { checkHarnessGate } from './routes/gate.js'
 import { errorMessage, withWriteAudit } from './routes/audit-writer.js'
 import { relayUpstreamRead, StoryWorkspaceUnavailableError } from './routes/errors.js'
-import { jobIdSchema, storyIdSchema, uploadStoryIdSchema } from './routes/schemas.js'
+import { uploadStoryIdSchema } from './routes/schemas.js'
 import { restoreCronOwners } from './services/cron-recovery.js'
 
 export interface ServerOptions {
@@ -324,6 +310,11 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     audit: auditLog,
     workspacesRoot,
     snapshotProvider,
+  })
+  registerJobRoutes(app, {
+    supervisor: storyServiceSupervisor,
+    ensureStoryService,
+    api: codeBuddyApi,
   })
   registerAuditRoutes(app, {
     audit: auditLog,
@@ -666,300 +657,6 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         relativePath: `.docs/${storyId}/${fileName}`,
         absolutePath: destination,
       })
-    } catch (error) {
-      return codeBuddyError(request, reply, error)
-    }
-  })
-
-  app.get('/api/v1/stories/:storyId/jobs', async (request, reply) => {
-    const params = z.object({ storyId: storyIdSchema }).safeParse(request.params)
-    if (!params.success) return invalidParameters(reply)
-    try {
-      const service = await storyServiceSupervisor.inspect(params.data.storyId)
-      if (!service) return []
-      if (service.status !== 'running') {
-        return reply.code(503).send({
-          error: {
-            code: 'STORY_SERVICE_UNAVAILABLE',
-            message: service.error ?? 'Start or recover the Story service before listing jobs.',
-          },
-        })
-      }
-      const query = new URLSearchParams({ all: '1', cwd: service.cwd })
-      const result = await codeBuddyApi.request(service.port, `/api/v1/jobs?${query}`, 'GET')
-      const list = extractJobList(result)
-      // 上游的 status 是可选字段：只在部分状态下输出。缺省时按 state 推导，
-      // 否则整批实例会被判为「响应非法」，页面看不到任何实例。
-      const normalized = (list ?? []).map((item) => {
-        if (typeof item !== 'object' || item === null || Array.isArray(item)) return item
-        const record = item as Record<string, unknown>
-        return {
-          ...record,
-          status: record.status ?? (record.state === 'working' ? 'busy' : 'idle'),
-        }
-      })
-      const parsed = jobSchema.array().safeParse(normalized)
-      if (!parsed.success)
-        throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid jobs response.')
-      return parsed.data.map((job) => ({ ...job, storyId: params.data.storyId }))
-    } catch (error) {
-      return codeBuddyError(request, reply, error)
-    }
-  })
-
-  app.post('/api/v1/stories/:storyId/jobs', async (request, reply) => {
-    const params = z.object({ storyId: storyIdSchema }).safeParse(request.params)
-    const body = jobCreateRequestSchema.safeParse(request.body)
-    if (!params.success || !body.success) return invalidParameters(reply)
-    try {
-      const service = await ensureStoryService(params.data.storyId)
-      const result = await codeBuddyApi.request(service.port, '/api/v1/jobs', 'POST', {
-        ...body.data,
-        cwd: service.cwd,
-      })
-      return reply.code(201).send(result)
-    } catch (error) {
-      return codeBuddyError(request, reply, error)
-    }
-  })
-
-  // 实例详情：比列表多出当前活动、等待原因与建议回复，用于多实例并排管理时看清每一个在做什么
-  app.get('/api/v1/stories/:storyId/jobs/:jobId', async (request, reply) => {
-    const params = z
-      .object({ storyId: storyIdSchema, jobId: jobIdSchema })
-      .safeParse(request.params)
-    if (!params.success) return invalidParameters(reply)
-    try {
-      const service = await ensureStoryService(params.data.storyId)
-      const result = await codeBuddyApi.request(
-        service.port,
-        `/api/v1/jobs/${encodeURIComponent(params.data.jobId)}`,
-        'GET',
-      )
-      const job = extractJob(result)
-      const parsed = jobDetailSchema.safeParse({
-        ...job,
-        // 详情响应不带列表里的 status 字段，用 state 推导，保持与列表一致的 busy/idle 语义
-        status: job?.status ?? (job?.state === 'working' ? 'busy' : 'idle'),
-        storyId: params.data.storyId,
-      })
-      if (!parsed.success)
-        throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid job detail response.')
-      return parsed.data
-    } catch (error) {
-      return codeBuddyError(request, reply, error)
-    }
-  })
-
-  // 列表偏好（置顶/分组）由 CodeBuddy 自己持久化，本站不另存一份
-  app.get('/api/v1/stories/:storyId/jobs/prefs', async (request, reply) => {
-    const params = z.object({ storyId: storyIdSchema }).safeParse(request.params)
-    if (!params.success) return invalidParameters(reply)
-    try {
-      const service = await ensureStoryService(params.data.storyId)
-      const result = await codeBuddyApi.request(service.port, '/api/v1/jobs/prefs', 'GET')
-      const prefs = jobPrefsSchema.parse(extractJobPrefs(result))
-      return prefs
-    } catch (error) {
-      return codeBuddyError(request, reply, error)
-    }
-  })
-
-  app.put('/api/v1/stories/:storyId/jobs/prefs', async (request, reply) => {
-    const params = z.object({ storyId: storyIdSchema }).safeParse(request.params)
-    const body = z.object({ id: jobIdSchema, ...jobPinRequestSchema.shape }).safeParse(request.body)
-    if (!params.success || !body.success) return invalidParameters(reply)
-    try {
-      const service = await ensureStoryService(params.data.storyId)
-      const result = await codeBuddyApi.request(service.port, '/api/v1/jobs/prefs', 'PUT', [
-        { op: 'pin', id: body.data.id, pinned: body.data.pinned },
-      ])
-      return jobPrefsSchema.parse(extractJobPrefs(result))
-    } catch (error) {
-      return codeBuddyError(request, reply, error)
-    }
-  })
-
-  app.get('/api/v1/stories/:storyId/jobs/:jobId/transcript', async (request, reply) => {
-    const params = z
-      .object({ storyId: storyIdSchema, jobId: jobIdSchema })
-      .safeParse(request.params)
-    if (!params.success) return invalidParameters(reply)
-    try {
-      const service = await ensureStoryService(params.data.storyId)
-      return await codeBuddyApi.request(
-        service.port,
-        `/api/v1/jobs/${encodeURIComponent(params.data.jobId)}/transcript`,
-        'GET',
-      )
-    } catch (error) {
-      return codeBuddyError(request, reply, error)
-    }
-  })
-
-  app.get('/api/v1/stories/:storyId/jobs/:jobId/stream', async (request, reply) => {
-    const params = z
-      .object({ storyId: storyIdSchema, jobId: jobIdSchema })
-      .safeParse(request.params)
-    if (!params.success) return invalidParameters(reply)
-    const lastEventIdHeader = request.headers['last-event-id']
-    if (
-      Array.isArray(lastEventIdHeader) ||
-      (lastEventIdHeader !== undefined &&
-        (lastEventIdHeader.length > 500 || /[\r\n]/.test(lastEventIdHeader)))
-    )
-      return invalidParameters(reply)
-    const controller = new AbortController()
-    reply.raw.once('close', () => controller.abort())
-    try {
-      const service = await ensureStoryService(params.data.storyId)
-      const upstream = await codeBuddyApi.openStream(
-        service.port,
-        `/api/v1/jobs/${encodeURIComponent(params.data.jobId)}/stream`,
-        controller.signal,
-        lastEventIdHeader,
-      )
-      if (!upstream.body)
-        throw new CodeBuddyApiError(502, 'CodeBuddy returned an empty event stream.')
-      reply.hijack()
-      reply.raw.writeHead(200, {
-        'content-type': upstream.headers.get('content-type') ?? 'text/event-stream; charset=utf-8',
-        'cache-control': 'no-cache, no-transform',
-        connection: 'keep-alive',
-      })
-      await pipeline(Readable.from(upstream.body), reply.raw)
-    } catch (error) {
-      if (reply.sent) return
-      return codeBuddyError(request, reply, error)
-    }
-  })
-
-  app.post('/api/v1/stories/:storyId/jobs/:jobId/reply', async (request, reply) => {
-    const params = z
-      .object({ storyId: storyIdSchema, jobId: jobIdSchema })
-      .safeParse(request.params)
-    const body = jobReplyRequestSchema.safeParse(request.body)
-    if (!params.success || !body.success) return invalidParameters(reply)
-    try {
-      const service = await ensureStoryService(params.data.storyId)
-      return await codeBuddyApi.request(
-        service.port,
-        `/api/v1/jobs/${encodeURIComponent(params.data.jobId)}/reply`,
-        'POST',
-        body.data,
-      )
-    } catch (error) {
-      return codeBuddyError(request, reply, error)
-    }
-  })
-
-  app.post('/api/v1/stories/:storyId/jobs/:jobId/stop', async (request, reply) => {
-    return relayCodeBuddyJob(
-      request,
-      reply,
-      (params) => ({
-        serviceId: params.storyId,
-        path: `/api/v1/jobs/${encodeURIComponent(params.jobId)}/stop`,
-        method: 'POST',
-      }),
-      ensureStoryService,
-      codeBuddyApi,
-    )
-  })
-
-  app.post('/api/v1/stories/:storyId/jobs/:jobId/respawn', async (request, reply) => {
-    return relayCodeBuddyJob(
-      request,
-      reply,
-      (params) => ({
-        serviceId: params.storyId,
-        path: `/api/v1/jobs/${encodeURIComponent(params.jobId)}/respawn`,
-        method: 'POST',
-      }),
-      ensureStoryService,
-      codeBuddyApi,
-    )
-  })
-
-  app.delete('/api/v1/stories/:storyId/jobs/:jobId', async (request, reply) => {
-    return relayCodeBuddyJob(
-      request,
-      reply,
-      (params) => ({
-        serviceId: params.storyId,
-        path: `/api/v1/jobs/${encodeURIComponent(params.jobId)}`,
-        method: 'DELETE',
-      }),
-      ensureStoryService,
-      codeBuddyApi,
-    )
-  })
-
-  app.patch('/api/v1/stories/:storyId/jobs/:jobId/name', async (request, reply) => {
-    const params = z
-      .object({ storyId: storyIdSchema, jobId: jobIdSchema })
-      .safeParse(request.params)
-    const body = jobRenameRequestSchema.safeParse(request.body)
-    if (!params.success || !body.success) return invalidParameters(reply)
-    try {
-      const service = await ensureStoryService(params.data.storyId)
-      return await codeBuddyApi.request(
-        service.port,
-        `/api/v1/jobs/${encodeURIComponent(params.data.jobId)}/name`,
-        'PATCH',
-        body.data,
-      )
-    } catch (error) {
-      return codeBuddyError(request, reply, error)
-    }
-  })
-
-  app.get('/api/v1/stories/:storyId/jobs/resumable', async (request, reply) => {
-    const params = z.object({ storyId: storyIdSchema }).safeParse(request.params)
-    if (!params.success) return invalidParameters(reply)
-    try {
-      const service = await ensureStoryService(params.data.storyId)
-      const query = new URLSearchParams({ cwd: service.cwd })
-      const result = await codeBuddyApi.request(
-        service.port,
-        `/api/v1/jobs/resumable?${query}`,
-        'GET',
-      )
-      const parsed = resumableSessionSchema.array().safeParse(result)
-      if (!parsed.success)
-        throw new CodeBuddyApiError(
-          502,
-          'CodeBuddy returned an invalid resumable sessions response.',
-        )
-      return parsed.data
-    } catch (error) {
-      return codeBuddyError(request, reply, error)
-    }
-  })
-
-  app.post('/api/v1/stories/:storyId/jobs/resume', async (request, reply) => {
-    const params = z.object({ storyId: storyIdSchema }).safeParse(request.params)
-    const body = z.object({ sessionId: z.string().min(1).max(200) }).safeParse(request.body)
-    if (!params.success || !body.success) return invalidParameters(reply)
-    try {
-      const service = await ensureStoryService(params.data.storyId)
-      const query = new URLSearchParams({ cwd: service.cwd })
-      const resumable = await codeBuddyApi.request(
-        service.port,
-        `/api/v1/jobs/resumable?${query}`,
-        'GET',
-      )
-      if (!isResumableSession(resumable, body.data.sessionId)) {
-        return reply.code(409).send({
-          error: {
-            code: 'SESSION_NOT_RESUMABLE_FOR_STORY',
-            message: 'The requested session is not listed as resumable in this Story workspace.',
-          },
-        })
-      }
-      return reply
-        .code(201)
-        .send(await codeBuddyApi.request(service.port, '/api/v1/jobs/resume', 'POST', body.data))
     } catch (error) {
       return codeBuddyError(request, reply, error)
     }
@@ -1379,28 +1076,6 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   return app
 }
 
-async function relayCodeBuddyJob(
-  request: FastifyRequest,
-  reply: FastifyReply,
-  buildTarget: (params: { storyId: string; jobId: string }) => {
-    serviceId: string
-    path: string
-    method: 'POST' | 'DELETE'
-  },
-  ensureStoryService: (storyId: string) => Promise<StoryService>,
-  api: CodeBuddyApi,
-): Promise<unknown> {
-  const parsed = z.object({ storyId: storyIdSchema, jobId: jobIdSchema }).safeParse(request.params)
-  if (!parsed.success) return invalidParameters(reply)
-  try {
-    const target = buildTarget(parsed.data)
-    const service = await ensureStoryService(target.serviceId)
-    return await api.request(service.port, target.path, target.method)
-  } catch (error) {
-    return codeBuddyError(request, reply, error)
-  }
-}
-
 function codeBuddyError(
   request: FastifyRequest,
   reply: FastifyReply,
@@ -1427,20 +1102,6 @@ function codeBuddyError(
       message: error instanceof Error ? error.message : 'CodeBuddy API request failed.',
     },
   })
-}
-
-function isResumableSession(value: unknown, sessionId: string): boolean {
-  return (
-    Array.isArray(value) &&
-    value.some(
-      (entry) =>
-        typeof entry === 'object' &&
-        entry !== null &&
-        !Array.isArray(entry) &&
-        'sessionId' in entry &&
-        entry.sessionId === sessionId,
-    )
-  )
 }
 
 /**
