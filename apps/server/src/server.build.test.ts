@@ -30,12 +30,17 @@ function snapshotWithPhase(phase?: number) {
     bugs: [],
     harnessBugs: [],
     openQuestions: [],
-    harnessActive: phase === undefined ? [] : [{
-      storyId: 'STORY-1',
-      title: 'Story',
-      phase,
-      workspacePath: 'ws',
-    }],
+    harnessActive:
+      phase === undefined
+        ? []
+        : [
+            {
+              storyId: 'STORY-1',
+              title: 'Story',
+              phase,
+              workspacePath: 'ws',
+            },
+          ],
     inbox: [],
     jobs: [],
     crons: [],
@@ -45,13 +50,15 @@ function snapshotWithPhase(phase?: number) {
 /** 构造带钩子的 DevOpsAdapter 桩，记录 triggerBuild 的入参 */
 function devOpsStub() {
   const adapter = new DevOpsAdapter()
-  const triggerBuild = vi.fn(async (_input: {
-    group: string
-    app: string
-    branch: string
-    buildOther: string
-    env?: string
-  }) => ({ number: '9001' }))
+  const triggerBuild = vi.fn(
+    async (_input: {
+      group: string
+      app: string
+      branch: string
+      buildOther: string
+      env?: string
+    }) => ({ number: '9001' }),
+  )
   adapter.triggerBuild = triggerBuild
   return { adapter, triggerBuild }
 }
@@ -81,6 +88,33 @@ describe('trigger build API', () => {
     expect(triggerBuild).not.toHaveBeenCalled()
   })
 
+  it('rejects the build when the harness gate cannot be read', async () => {
+    dataDirectory = await mkdtemp(join(tmpdir(), 'devtask-build-gate-failed-'))
+    const { adapter, triggerBuild } = devOpsStub()
+    const app = buildServer({
+      token: accessToken,
+      logger: false,
+      devOpsAdapter: adapter,
+      auditLog: new AuditLog(dataDirectory),
+      snapshotProvider: async () => {
+        throw new Error('snapshot unavailable')
+      },
+    })
+    server = app
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/v1/devops/build',
+      headers: { 'x-devtask-token': accessToken },
+      payload: { group: 'JenkinsFrontweb', app: 'education', env: 'dev' },
+    })
+
+    // 无法确认阶段时宁可拒绝，也不冒与发布助手竞态的风险
+    expect(response.statusCode).toBe(502)
+    expect(response.json()).toMatchObject({ error: { code: 'GATE_CHECK_FAILED' } })
+    expect(triggerBuild).not.toHaveBeenCalled()
+  })
+
   it('uses fixed dev mapping and sends env only for dev', async () => {
     dataDirectory = await mkdtemp(join(tmpdir(), 'devtask-build-dev-'))
     const { adapter, triggerBuild } = devOpsStub()
@@ -102,7 +136,12 @@ describe('trigger build API', () => {
     })
 
     expect(response.statusCode).toBe(200)
-    expect(response.json()).toMatchObject({ env: 'dev', branch: 'origin/dev', buildOther: 'dev', number: '9001' })
+    expect(response.json()).toMatchObject({
+      env: 'dev',
+      branch: 'origin/dev',
+      buildOther: 'dev',
+      number: '9001',
+    })
     expect(triggerBuild).toHaveBeenCalledWith({
       group: 'JenkinsFrontweb',
       app: 'education',
@@ -133,7 +172,11 @@ describe('trigger build API', () => {
     })
 
     expect(response.statusCode).toBe(200)
-    expect(response.json()).toMatchObject({ env: 'prod', branch: 'origin/master', buildOther: 'build' })
+    expect(response.json()).toMatchObject({
+      env: 'prod',
+      branch: 'origin/master',
+      buildOther: 'build',
+    })
     expect(triggerBuild).toHaveBeenCalledWith({
       group: 'JenkinsFrontweb',
       app: 'education',

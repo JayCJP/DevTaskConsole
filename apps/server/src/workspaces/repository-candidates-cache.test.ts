@@ -100,6 +100,28 @@ describe('createCachedCandidateProvider', () => {
     expect(cache.read('D:\\repos')).toEqual([candidates[0]])
   })
 
+  it('serves the cache when force is explicitly false', async () => {
+    const cache = new RepositoryCandidatesCache(directory)
+    await cache.write('D:\\repos', candidates)
+    const scan = vi.fn(async () => [candidates[0]!])
+
+    const provider = createCachedCandidateProvider({ cache, scan })
+    await expect(provider('D:\\repos', false)).resolves.toEqual(candidates)
+    expect(scan).not.toHaveBeenCalled()
+  })
+
+  it('treats a cached empty array as a hit (same as the pre-refactor truthy check)', async () => {
+    const cache = new RepositoryCandidatesCache(directory)
+    // 生产写入被 shouldCache 拦住，不会产生空数组；但缓存文件里可能已存在（历史文件/手工写入）。
+    // 重构前 `if (hit) return hit` 中空数组为真值，也是命中，这里锁定等价语义。
+    await cache.write('D:\\repos', [])
+    const scan = vi.fn(async () => candidates)
+
+    const provider = createCachedCandidateProvider({ cache, scan })
+    await expect(provider('D:\\repos')).resolves.toEqual([])
+    expect(scan).not.toHaveBeenCalled()
+  })
+
   it('does not cache empty results so transient misses are not persisted', async () => {
     const cache = new RepositoryCandidatesCache(directory)
     const scan = vi.fn(async () => [])
