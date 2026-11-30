@@ -10,7 +10,7 @@ const GATED_PHASE_MAX = 6
  * 继承 RouteError 以复用统一的 409 映射；额外携带 phase，
  * 前端据此展示具体是哪个阶段在占用发布权。
  */
-export class HarnessGateError extends RouteError {
+class HarnessGateError extends RouteError {
   /**
    * @param phase 正在执行的受限阶段号
    * @param action 动作名，用于错误文案（"触发构建" / "批量发布"）
@@ -50,7 +50,7 @@ function findGatedPhase(snapshot: Snapshot): number | undefined {
  * @returns 无返回表示放行
  * @throws HarnessGateError 处于受限阶段
  */
-export function assertHarnessGate(snapshot: Snapshot, action: string): void {
+function assertHarnessGate(snapshot: Snapshot, action: string): void {
   const gatePhase = findGatedPhase(snapshot)
   if (gatePhase !== undefined) throw new HarnessGateError(gatePhase, action)
 }

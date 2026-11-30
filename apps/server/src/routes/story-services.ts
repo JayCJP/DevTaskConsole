@@ -7,6 +7,7 @@ import type { AuditLog } from '../services/audit-log.js'
 import type { CronDispatchStore } from '../services/cron-dispatch.js'
 import type { ScheduledTaskClient } from '../services/scheduled-tasks.js'
 import type { StoryService, StoryServiceSupervisor } from '../services/story-service-supervisor.js'
+import { storyIdSchema } from './schemas.js'
 import { RouteError, controlError, invalidParameters } from './support.js'
 
 /** Story 服务路由依赖 */
@@ -28,8 +29,6 @@ export interface StoryServiceRouteDeps {
   /** 快照获取函数；启动服务前用于确认 Story 已关联工作区 */
   snapshotProvider: (force?: boolean) => Promise<Snapshot>
 }
-
-const storyIdSchema = z.string().min(1).max(200)
 
 /**
  * 注册 Story 服务全生命周期路由：查询、启动、停止、删除与监督事件。

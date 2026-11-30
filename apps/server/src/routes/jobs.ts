@@ -316,7 +316,8 @@ async function relayJob(
     const service = await deps.ensureStoryService(params.data.storyId)
     return await deps.api.request(service.port, spec.buildPath(params.data), spec.method, body)
   } catch (error) {
-    return codeBuddyError(request, reply, error)
+    // 显式 await：若未来在转发外层再包一层异步，漏 await 会让 reject 逃逸出本函数的错误处理
+    return await codeBuddyError(request, reply, error)
   }
 }
 
