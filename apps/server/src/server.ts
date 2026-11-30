@@ -4,16 +4,7 @@ import multipart from '@fastify/multipart'
 import { existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import {
-  applicationMappingSchema,
-  consoleSettingsUpdateSchema,
-  defaultTapdOwner,
-  loginRequestSchema,
-  snapshotSchema,
-  type BoardResponse,
-  type Snapshot,
-} from '@devtask/shared'
-import { z } from 'zod'
+import { loginRequestSchema, type BoardResponse, type Snapshot } from '@devtask/shared'
 import {
   buildCronFacts,
   createCachedSnapshotProvider,
@@ -66,9 +57,12 @@ import { registerUploadRoutes } from './routes/uploads.js'
 import { registerDevOpsRoutes } from './routes/devops.js'
 import { registerGitLabRoutes } from './routes/gitlab.js'
 import { registerWorkspaceRoutes } from './routes/workspaces.js'
+import { registerSettingsRoutes } from './routes/settings.js'
+import { registerBoardRoutes } from './routes/board.js'
+import { registerApplicationMappingRoutes } from './routes/application-mappings.js'
+import { registerSnapshotRoutes } from './routes/snapshot.js'
 import { registerAuditRoutes } from './routes/audit.js'
 import { registerStoryRoutes } from './routes/stories.js'
-import { invalidParameters } from './routes/support.js'
 import { StoryWorkspaceUnavailableError } from './routes/errors.js'
 import { restoreCronOwners } from './services/cron-recovery.js'
 
@@ -305,6 +299,10 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     gitLab,
     applicationMappings,
   })
+  registerSettingsRoutes(app, { settings })
+  registerBoardRoutes(app, { boardProvider, settings })
+  registerApplicationMappingRoutes(app, { mappings: applicationMappings })
+  registerSnapshotRoutes(app, { snapshotProvider })
   // 空工作区从 0 到 1：创建最小 Story 骨架，供实例页启动 CodeBuddy 后用 /start 补全
   registerStoryRoutes(app, {
     workspacesRoot,
@@ -346,163 +344,6 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         .send({ error: { code: 'UNAUTHORIZED', message: 'The access token is invalid.' } })
     }
     return { authenticated: true }
-  })
-
-  app.get('/api/v1/health', async () => ({
-    status: 'ok',
-    service: 'devtask-console',
-    timestamp: new Date().toISOString(),
-  }))
-
-  // 控制台可编辑配置：GET 读取、PUT 合并更新。配置文件固定留在数据目录，
-  // 缓存目录等配置只影响下一次相关请求；cacheDirectory 变更需重启服务生效。
-  app.get('/api/v1/settings', async (_request, reply) => {
-    try {
-      return await settings.get()
-    } catch (error) {
-      _request.log.error(
-        { code: 'SETTINGS_READ_FAILED' },
-        `Unable to read console settings: ${error instanceof Error ? error.message : String(error)}`,
-      )
-      return reply.code(500).send({
-        error: { code: 'SETTINGS_READ_FAILED', message: 'Unable to read console settings.' },
-      })
-    }
-  })
-
-  app.put('/api/v1/settings', async (request, reply) => {
-    const parsed = consoleSettingsUpdateSchema.safeParse(request.body)
-    if (!parsed.success) return invalidParameters(reply)
-    try {
-      return await settings.update(parsed.data)
-    } catch (error) {
-      request.log.error(
-        { code: 'SETTINGS_WRITE_FAILED' },
-        `Unable to write console settings: ${error instanceof Error ? error.message : String(error)}`,
-      )
-      return reply.code(500).send({
-        error: { code: 'SETTINGS_WRITE_FAILED', message: 'Unable to write console settings.' },
-      })
-    }
-  })
-
-  app.get('/api/v1/board/stories', async (request, reply) => {
-    const query = z
-      .object({
-        owner: z.string().trim().min(1).max(100).optional(),
-        // 默认 0：排除“已发布”需求；传 1 才显示
-        includeReleased: z.enum(['0', '1']).optional(),
-        // refresh=1 时穿透文件缓存，强制回源重建
-        refresh: z.enum(['0', '1']).optional(),
-      })
-      .safeParse(request.query)
-    if (!query.success) return invalidParameters(reply)
-    const includeReleased = query.data.includeReleased === '1'
-    // 缺省处理人从配置读取，解析成非空值再传给 provider，避免缓存 key 分裂。
-    const configuredOwner = (await settings.get()).tapdOwner?.trim()
-    const effectiveOwner = query.data.owner || configuredOwner || defaultTapdOwner
-    const board = await boardProvider(effectiveOwner, includeReleased, query.data.refresh === '1')
-    return board
-  })
-
-  app.get('/api/v1/application-mappings', async (request, reply) => {
-    try {
-      return await applicationMappings.list()
-    } catch (error) {
-      request.log.error(
-        { code: 'APPLICATION_MAPPING_READ_FAILED' },
-        'Unable to read application mappings',
-      )
-      return reply.code(503).send({
-        error: {
-          code: 'APPLICATION_MAPPING_READ_FAILED',
-          message: error instanceof Error ? error.message : 'Unable to read application mappings.',
-        },
-      })
-    }
-  })
-
-  app.put('/api/v1/application-mappings', async (request, reply) => {
-    const parsed = applicationMappingSchema.safeParse(request.body)
-    if (!parsed.success) return invalidParameters(reply)
-    try {
-      return await applicationMappings.upsert(parsed.data)
-    } catch (error) {
-      request.log.error(
-        { code: 'APPLICATION_MAPPING_WRITE_FAILED' },
-        'Unable to save application mapping',
-      )
-      return reply.code(503).send({
-        error: {
-          code: 'APPLICATION_MAPPING_WRITE_FAILED',
-          message: error instanceof Error ? error.message : 'Unable to save application mapping.',
-        },
-      })
-    }
-  })
-
-  app.delete('/api/v1/application-mappings/:repoName', async (request, reply) => {
-    const params = z.object({ repoName: z.string().min(1).max(200) }).safeParse(request.params)
-    if (!params.success) return invalidParameters(reply)
-    try {
-      return await applicationMappings.remove(params.data.repoName)
-    } catch (error) {
-      request.log.error(
-        { code: 'APPLICATION_MAPPING_DELETE_FAILED' },
-        'Unable to remove application mapping',
-      )
-      return reply.code(503).send({
-        error: {
-          code: 'APPLICATION_MAPPING_DELETE_FAILED',
-          message: error instanceof Error ? error.message : 'Unable to remove application mapping.',
-        },
-      })
-    }
-  })
-
-  app.get('/api/v1/snapshot', async (request, reply) => {
-    // refresh=1：用户手动刷新，重建全部缓存段并刷新连通性。
-    // segments=local[,tapd]：按段定向失效，仅重建指定段、其余复用缓存；
-    // pipeline/inbox 的数据只依赖 local+runtime，刷新它们时传 segments=local 即可避开 TAPD 远端请求。
-    const query = z
-      .object({
-        refresh: z.enum(['0', '1', 'true', 'false']).optional(),
-        segments: z.string().trim().optional(),
-      })
-      .safeParse(request.query)
-    if (!query.success) return invalidParameters(reply)
-    // segments 白名单校验：仅接受 local/tapd，去重后传入 provider
-    const segments = query.data.segments
-      ? [...new Set(query.data.segments.split(',').map((s) => s.trim()))]
-      : undefined
-    if (segments && segments.some((s) => s !== 'local' && s !== 'tapd'))
-      return invalidParameters(reply)
-    const force = query.data.refresh === '1' || query.data.refresh === 'true'
-    // 仅在按段刷新时传第二参数，保持普通刷新调用形态不变（兼容注入的 provider 测试替身）
-    const snapshot = segments
-      ? await snapshotProvider(force, segments as SnapshotSegment[])
-      : await snapshotProvider(force)
-    const parsed = snapshotSchema.safeParse(snapshot)
-    if (!parsed.success) {
-      request.log.error({ issues: parsed.error.issues }, 'Snapshot validation failed')
-      // 只回传字段路径，便于定位上游格式问题，不回传任何字段值
-      const fieldPaths = [
-        ...new Set(
-          parsed.error.issues
-            .map((issue) => issue.path.join('.'))
-            .filter((path) => path.length > 0),
-        ),
-      ].slice(0, 8)
-      return reply.code(500).send({
-        error: {
-          code: 'INVALID_SNAPSHOT',
-          message: fieldPaths.length
-            ? `The data aggregator returned an invalid snapshot. Fields: ${fieldPaths.join(', ')}`
-            : 'The data aggregator returned an invalid snapshot.',
-        },
-      })
-    }
-    return parsed.data
   })
 
   if (existsSync(webDist)) {
