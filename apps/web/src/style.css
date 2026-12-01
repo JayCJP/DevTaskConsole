@@ -1474,10 +1474,11 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  max-height: 320px;
-  min-height: 90px;
+  height: clamp(220px, 32vh, 360px);
+  min-width: 0;
+  overflow-x: hidden;
   overflow-y: auto;
-  margin: 12px 0;
+  margin: 8px 0 12px;
   padding: 12px;
   border: 1px solid var(--line-subtle);
   border-radius: var(--radius-sm);
@@ -1486,6 +1487,25 @@
   font-size: var(--text-base);
   line-height: 1.6;
   overflow-wrap: anywhere;
+}
+/* 跟随状态槽位固定高度：提示出现/消失时输出区不上下跳动 */
+.job-output-follow-slot {
+  display: flex;
+  height: 24px;
+  align-items: center;
+  margin-top: 8px;
+}
+.job-output-follow {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+.job-output-follow .el-button {
+  height: auto;
+  padding: 0;
 }
 .job-output::selection,
 .job-output ::selection {
@@ -1585,6 +1605,7 @@
   font-size: var(--text-xs);
 }
 .job-output-text pre {
+  min-width: 0;
   margin: 8px 0;
   padding: 10px 12px;
   overflow-x: auto;
@@ -2901,6 +2922,61 @@
   align-items: center;
   gap: 6px;
 }
+/* 选中 Job 时上下文压成一行：标题可截断，Story ID 与状态仍可见 */
+.instance-context.is-compact {
+  flex-wrap: nowrap;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 7px 10px;
+}
+.instance-context.is-compact .instance-context-main {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.instance-context.is-compact .instance-context-main strong,
+.instance-context.is-compact .instance-context-main small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Job 标题与全部操作共用一行，状态只以一个带文字的 tag 表达 */
+.job-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-width: 0;
+  margin-bottom: 10px;
+}
+.job-heading-title {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+}
+.job-heading-title .tag {
+  flex: 0 0 auto;
+}
+.job-heading h2 {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.job-open-link {
+  color: var(--accent);
+  font-size: 12px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.job-open-link:hover {
+  text-decoration: underline;
+}
 
 /* 主会话与 Job 子任务组成一张层级卡，选中态只落在当前查看的那一层 */
 .instance-story {
@@ -3055,8 +3131,43 @@
 }
 
 @media (max-width: 900px) {
+  .split-layout {
+    grid-template-columns: 1fr;
+  }
   .instance-context-main {
     flex-basis: 100%;
+  }
+}
+
+@media (max-width: 640px) {
+  .instance-context.is-compact {
+    flex-wrap: wrap;
+  }
+  .instance-context.is-compact .instance-context-main {
+    flex: 1 1 100%;
+  }
+  .job-heading {
+    align-items: flex-start;
+  }
+  .job-actions {
+    width: 100%;
+    gap: 6px 8px;
+  }
+  .job-actions .el-button {
+    margin-left: 0;
+  }
+  .job-detail.is-compact .job-detail-block {
+    flex-wrap: wrap;
+  }
+  .job-detail.is-compact .job-detail-block p {
+    white-space: normal;
+  }
+  .job-output {
+    height: 220px;
+  }
+  .job-output,
+  .instance-reply {
+    min-width: 0;
   }
 }
 
@@ -3200,6 +3311,35 @@
 .job-detail-time {
   color: var(--faint);
   font-size: 11px;
+}
+/* 紧凑详情：正文各占一行，全文通过 title 保留；状态文案不截断 */
+.job-detail.is-compact {
+  gap: 8px;
+  margin: 10px 0;
+  padding: 10px 12px;
+}
+.job-detail.is-compact .job-detail-head h3 {
+  font-size: 12px;
+}
+.job-detail.is-compact .job-detail-block {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.job-detail.is-compact .job-detail-block > span {
+  flex: 0 0 auto;
+}
+.job-detail.is-compact .job-detail-block p {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.job-detail.is-compact .job-detail-block .el-button {
+  flex: 0 0 auto;
+  margin-left: auto;
 }
 
 /* 跳转到该 Story 的 CodeBuddy 实例 Web 页面 */

@@ -3,7 +3,8 @@
  * instances 页面视图。
  * 从 ConsolePage.vue 拆分而来，共享状态由 ConsoleShell 通过 provide 下发。
  */
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import type { UploadFile } from 'element-plus'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { parseJobOutput } from '../utils/job-output'
 import { renderMarkdown } from '../utils/markdown'
@@ -87,12 +88,18 @@ const {
 
 /** 实时输出区域的 DOM 引用，用于内容更新后滚动到底部 */
 const outputRef = ref<HTMLDivElement | null>(null)
+/** 回复区容器引用：通过它定位 Element Plus textarea，避免依赖组件实例类型 */
+const replyBoxRef = ref<HTMLDivElement | null>(null)
+/** 重命名输入框是否展开：默认收起，避免常驻一行占位 */
+const renaming = ref(false)
 
 /** 用户是否正在跟随实时输出底部：true 表示新内容到达时自动滚到底部 */
 const followOutput = ref(true)
 
-/** 实时输出容器的 ResizeObserver 实例，组件卸载时断开 */
+/** 实时输出容器的 ResizeObserver 实例，容器卸载时断开 */
 let outputResizeObserver: ResizeObserver | null = null
+/** 当前已绑定滚动监听的输出容器；选中 Job 之前它并不存在 */
+let observedOutput: HTMLDivElement | null = null
 
 /** 记录上一次观测到的内容高度，用于判断高度是否增长 */
 let lastObservedHeight = 0
@@ -139,10 +146,64 @@ function handleOutputScroll(): void {
   followOutput.value = distanceToBottom <= 40
 }
 
+/** 用户点「回到最新」时恢复跟随并立即滚到底部 */
+async function returnToLatest(): Promise<void> {
+  followOutput.value = true
+  await nextTick()
+  scrollOutputToBottom()
+}
+
+/** 把焦点放到回复框末尾，供建议填入与文件上传后直接编辑 */
+function focusReply(): void {
+  const textarea = replyBoxRef.value?.querySelector<HTMLTextAreaElement>('textarea')
+  if (!textarea) return
+  textarea.focus()
+  const end = textarea.value.length
+  textarea.setSelectionRange(end, end)
+}
+
+/** 填入建议回复后聚焦输入框末尾 */
+async function applySuggestion(text: string): Promise<void> {
+  useSuggestedReply(text)
+  await nextTick()
+  focusReply()
+}
+
+/** 上传引用插入完成后聚焦输入框末尾 */
+async function handleReplyUpload(uploadFile: UploadFile): Promise<void> {
+  await onReplyFileChange(uploadFile)
+  await nextTick()
+  focusReply()
+}
+
+/** Ctrl/Cmd + Enter 发送；单独 Enter 保留换行语义 */
+function submitReplyFromKeyboard(event: KeyboardEvent): void {
+  if (!(event.target instanceof HTMLTextAreaElement)) return
+  if (event.key !== 'Enter' || (!event.ctrlKey && !event.metaKey)) return
+  event.preventDefault()
+  if (jobActionLoading.value) return
+  void replyToJob()
+}
+
+function startRename(): void {
+  renaming.value = true
+}
+
+function cancelRename(): void {
+  renaming.value = false
+  renameDraft.value = selectedJob.value?.name ?? ''
+}
+
+async function submitRename(): Promise<void> {
+  if (jobActionLoading.value) return
+  await renameJob()
+}
+
 /**
  * 切换左侧实例时，右侧 job-output 是全新会话内容，强制恢复跟随并滚到底部。
  */
 watch(selectedJob, async () => {
+  renaming.value = false
   followOutput.value = true
   await nextTick()
   scrollOutputToBottom()
@@ -151,17 +212,25 @@ watch(selectedJob, async () => {
 /**
  * 实时输出内容变化时滚动到底部。
  * 注意：SSE 文本写入与 DOM patch 由 nextTick 覆盖，
- * 而图片加载 / 富文本导致的高度变化由 ResizeObserver 兜底（见 onMounted）。
+ * 而图片加载 / 富文本导致的高度变化由 ResizeObserver 兜底（见 outputRef 监听）。
  */
 watch(jobOutput, async () => {
   await nextTick()
   if (followOutput.value) scrollOutputToBottom()
 })
 
-/** 组件挂载后创建 ResizeObserver：内容高度增长且处于跟随状态时自动滚到底部 */
-onMounted(() => {
-  const el = outputRef.value
-  if (!el) return
+/** 断开当前输出容器的观察与滚动监听 */
+function detachOutputObserver(): void {
+  outputResizeObserver?.disconnect()
+  outputResizeObserver = null
+  observedOutput?.removeEventListener('scroll', handleOutputScroll)
+  observedOutput = null
+}
+
+/** 输出容器出现后创建 ResizeObserver：高度增长且处于跟随状态时自动滚到底部 */
+function attachOutputObserver(el: HTMLDivElement): void {
+  detachOutputObserver()
+  observedOutput = el
   lastObservedHeight = el.scrollHeight
   outputResizeObserver = new ResizeObserver(() => {
     const current = outputRef.value
@@ -173,14 +242,15 @@ onMounted(() => {
   })
   outputResizeObserver.observe(el)
   el.addEventListener('scroll', handleOutputScroll, { passive: true })
+}
+
+// 输出容器只在选中 Job 后渲染，必须在 ref 出现时再绑定，不能只在组件挂载时绑定一次
+watch(outputRef, (el) => (el ? attachOutputObserver(el) : detachOutputObserver()), {
+  flush: 'post',
 })
 
 /** 组件卸载时断开观察并移除监听，避免内存泄露 */
-onUnmounted(() => {
-  outputResizeObserver?.disconnect()
-  outputResizeObserver = null
-  outputRef.value?.removeEventListener('scroll', handleOutputScroll)
-})
+onUnmounted(detachOutputObserver)
 </script>
 
 <template>
@@ -292,16 +362,24 @@ onUnmounted(() => {
     </section>
     <section class="surface instance-workspace">
       <!-- 当前上下文：多个服务同时运行时，右侧始终标明「在看哪个 Story / 哪台服务」 -->
-      <div v-if="currentStory" class="instance-context" aria-label="当前 Story 上下文">
+      <div
+        v-if="currentStory"
+        class="instance-context"
+        :class="{ 'is-compact': selectedJob }"
+        aria-label="当前 Story 上下文"
+      >
         <span
           class="status-dot"
           :class="currentServiceDot"
           :aria-label="`服务状态：${currentServiceLabel}`"
         />
         <div class="instance-context-main">
-          <p class="eyebrow">CURRENT STORY</p>
+          <p v-if="!selectedJob" class="eyebrow">CURRENT STORY</p>
           <strong>{{ currentStory.title }}</strong>
-          <small
+          <small v-if="selectedJob"
+            ><code>{{ currentStory.storyId }}</code></small
+          >
+          <small v-else
             ><code>{{ currentStory.storyId }}</code> ·
             {{ currentStory.workspacePath || '未关联工作区' }}</small
           >
@@ -320,7 +398,7 @@ onUnmounted(() => {
         </a>
       </div>
       <!-- 服务与实例操作统一放在右侧：左侧列表只负责「选中哪个 Story」，避免卡片被按钮挤满 -->
-      <div v-if="currentStory" class="instance-toolbar">
+      <div v-if="currentStory && !selectedJob" class="instance-toolbar">
         <el-button
           v-if="currentService?.status !== 'running'"
           type="primary"
@@ -424,47 +502,76 @@ onUnmounted(() => {
         </div>
       </template>
       <template v-else-if="selectedJob">
-        <p class="eyebrow">SESSION OUTPUT</p>
-        <div class="section-heading">
-          <div>
+        <div
+          class="job-heading"
+          :title="`Job ID：${selectedJob.id} · sessionId：${currentJobSession}`"
+        >
+          <div class="job-heading-title">
             <h2>{{ selectedJob.name }}</h2>
-            <p>
-              <span class="tag" :class="currentJobClass">{{ currentJobLabel }}</span>
-              {{ selectedJob.state }} · {{ selectedJob.id }} · {{ currentJobSession }}
-            </p>
+            <span class="tag" :class="currentJobClass">{{ currentJobLabel }}</span>
           </div>
           <div class="job-actions">
             <el-button size="small" :loading="jobActionLoading" @click="controlJob('stop')"
               >暂停</el-button
-            ><el-button size="small" :loading="jobActionLoading" @click="controlJob('respawn')"
+            >
+            <el-button
+              size="small"
+              type="primary"
+              :loading="jobActionLoading"
+              @click="controlJob('respawn')"
               >重启</el-button
-            ><el-button
+            >
+            <el-button size="small" :loading="jobActionLoading" @click="startRename"
+              >重命名</el-button
+            >
+            <el-button size="small" :loading="jobPinSaving" @click="toggleSelectedJobPin">{{
+              selectedJobPinned ? '取消置顶' : '置顶'
+            }}</el-button>
+            <a
+              v-if="jobDetail?.webUrl"
+              class="job-open-link"
+              :href="jobDetail.webUrl"
+              target="_blank"
+              rel="noreferrer"
+              >打开原页面 ↗</a
+            >
+            <el-button
               size="small"
               type="danger"
+              plain
               :loading="jobActionLoading"
               @click="controlJob('delete')"
               >删除</el-button
             >
           </div>
         </div>
-        <div class="job-rename">
-          <el-input v-model="renameDraft" size="small" placeholder="实例名称" /><el-button
+        <div v-if="renaming" class="job-rename">
+          <el-input
+            v-model="renameDraft"
             size="small"
-            :loading="jobActionLoading"
-            @click="renameJob"
-            >重命名</el-button
+            aria-label="新的实例名称"
+            placeholder="实例名称"
+            @keydown.enter.prevent="submitRename"
+            @keydown.esc="cancelRename"
+          />
+          <el-button size="small" type="primary" :loading="jobActionLoading" @click="submitRename"
+            >保存</el-button
           >
+          <el-button size="small" @click="cancelRename">取消</el-button>
         </div>
         <JobDetailPanel
           :detail="jobDetail"
           :loading="jobDetailLoading"
           :error="jobDetailError"
-          :pinned="selectedJobPinned"
-          :pin-saving="jobPinSaving"
-          @toggle-pin="toggleSelectedJobPin"
-          @use-suggestion="useSuggestedReply"
+          @use-suggestion="applySuggestion"
         />
         <p v-if="jobPrefsError" class="mapping-error" role="alert">{{ jobPrefsError }}</p>
+        <div class="job-output-follow-slot">
+          <div v-if="!followOutput" class="job-output-follow" role="status">
+            <span>已暂停跟随，新输出不再自动滚动</span>
+            <el-button link size="small" @click="returnToLatest">回到最新</el-button>
+          </div>
+        </div>
         <div ref="outputRef" class="job-output">
           <p v-if="!parsedOutput.length" class="job-output-empty">等待实时输出…</p>
           <div
@@ -480,15 +587,19 @@ onUnmounted(() => {
             <div class="job-output-text" v-html="renderMarkdown(msg.text)"></div>
           </div>
         </div>
-        <div class="instance-reply">
-          <el-input
-            v-model="jobReply"
-            type="textarea"
-            :rows="3"
-            placeholder="回复实例（不执行 bash）"
-          />
+        <div ref="replyBoxRef" class="instance-reply" @keydown="submitReplyFromKeyboard">
+          <label class="instance-field">
+            <span>回复当前 Job（不执行 bash） · Ctrl/Cmd + Enter 发送，Enter 换行</span>
+            <el-input
+              v-model="jobReply"
+              type="textarea"
+              :rows="3"
+              aria-label="回复当前 Job（不执行 bash）"
+              placeholder="输入回复；Ctrl/Cmd + Enter 发送，Enter 换行"
+            />
+          </label>
           <div class="instance-upload">
-            <el-upload :auto-upload="false" :show-file-list="false" :on-change="onReplyFileChange">
+            <el-upload :auto-upload="false" :show-file-list="false" :on-change="handleReplyUpload">
               <el-button size="small" :loading="imageUploading">上传文件并插入回复</el-button>
             </el-upload>
             <span class="muted">文件写入 Story 项目的 .docs/&lt;storyId&gt;/ 目录</span>

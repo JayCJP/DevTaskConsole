@@ -68,6 +68,7 @@ import { buildMappingRows } from '../utils/application-mapping'
 import { CHANNEL_CATALOG } from '../utils/channels'
 import { copyToClipboard } from '../utils/clipboard'
 import { formatTime } from '../utils/format-time'
+import { clearReplyDraft, replyDraftKeyOf, swapReplyDraft } from '../utils/job-reply-drafts'
 import { mrStatusClass, mrStatusLabel } from '../utils/mr-status'
 
 export function useConsole() {
@@ -415,6 +416,16 @@ export function useConsole() {
   const renameDraft = ref('')
   const jobPrompt = ref('')
   const jobReply = ref('')
+  /** 按 Job 暂存的回复草稿；非响应式，只服务于当前可见输入框 */
+  const replyDrafts = new Map<string, string>()
+  // 所有改写 selectedJob 的路径都在这里收口：先存上一个 Job，再载入下一个 Job 的草稿。
+  watch(
+    selectedJob,
+    (next, previous) => {
+      jobReply.value = swapReplyDraft(replyDrafts, previous, next, jobReply.value)
+    },
+    { flush: 'sync' },
+  )
   /** 文件上传：供新建轮次与回复实例两个输入框共用 */
   const { uploading: imageUploading, error: uploadError, uploadImage } = useStoryUpload()
   const jobOutput = ref('')
@@ -1105,9 +1116,10 @@ export function useConsole() {
     if (uploadFile.raw) void handleStoryFileUpload(uploadFile.raw, 'prompt')
   }
 
-  /** el-upload 的 reply 输入框上传回调 */
-  function onReplyFileChange(uploadFile: UploadFile): void {
-    if (uploadFile.raw) void handleStoryFileUpload(uploadFile.raw, 'reply')
+  /** el-upload 的 reply 输入框上传回调；返回 Promise 便于调用方在插入后聚焦 */
+  function onReplyFileChange(uploadFile: UploadFile): Promise<void> {
+    if (!uploadFile.raw) return Promise.resolve()
+    return handleStoryFileUpload(uploadFile.raw, 'reply')
   }
 
   /** 实例页的「工作区 → 第一个项目 → Story」分组 */
@@ -2133,7 +2145,9 @@ export function useConsole() {
           body: JSON.stringify({ text: jobReply.value.trim(), bash: false }),
         },
       )
-      jobReply.value = ''
+      clearReplyDraft(replyDrafts, job)
+      // 请求在途时用户可能已切到别的 Job：只清当前可见草稿，避免误删新 Job 的输入
+      if (replyDraftKeyOf(selectedJob.value) === replyDraftKeyOf(job)) jobReply.value = ''
       actionToasts.notify(replyNoticeOf(result) ?? '回复已提交。', 'success')
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : '发送回复失败。'

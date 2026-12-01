@@ -10,15 +10,9 @@ const props = defineProps<{
   loading: boolean
   /** 详情读取失败原因 */
   error: string
-  /** 当前实例是否已置顶 */
-  pinned: boolean
-  /** 置顶写操作进行中 */
-  pinSaving: boolean
 }>()
 
 const emit = defineEmits<{
-  /** 切换置顶 */
-  'toggle-pin': []
   /** 把建议回复填入回复框 */
   'use-suggestion': [text: string]
 }>()
@@ -41,17 +35,12 @@ const timeSummary = computed(() => {
 </script>
 
 <template>
-  <section class="job-detail" aria-label="实例详情">
+  <section class="job-detail is-compact" aria-label="实例详情">
     <div class="job-detail-head">
       <h3>实例详情</h3>
-      <div class="job-detail-actions">
-        <el-button size="small" :loading="props.pinSaving" @click="emit('toggle-pin')">
-          {{ props.pinned ? '取消置顶' : '置顶该实例' }}
-        </el-button>
-        <a v-if="props.detail?.webUrl" :href="props.detail.webUrl" target="_blank" rel="noreferrer"
-          >打开原页面</a
-        >
-      </div>
+      <small v-if="hasContent && timeSummary" class="job-detail-time" :title="timeSummary">
+        {{ timeSummary }}<span v-if="props.detail?.settled"> · 已终结</span>
+      </small>
     </div>
 
     <p v-if="props.loading" class="muted">正在读取实例详情…</p>
@@ -60,22 +49,23 @@ const timeSummary = computed(() => {
     <template v-else>
       <div v-if="props.detail?.detail" class="job-detail-block">
         <span>当前活动</span>
-        <p>{{ props.detail.detail }}</p>
+        <p :title="props.detail.detail">{{ props.detail.detail }}</p>
       </div>
       <div v-if="props.detail?.needs" class="job-detail-block is-waiting">
         <span>等待输入</span>
-        <p>{{ props.detail.needs }}</p>
+        <p :title="props.detail.needs">{{ props.detail.needs }}</p>
       </div>
       <div v-if="props.detail?.suggestedReply" class="job-detail-block">
         <span>建议回复</span>
-        <p>{{ props.detail.suggestedReply }}</p>
-        <el-button size="small" @click="emit('use-suggestion', props.detail?.suggestedReply ?? '')">
+        <p :title="props.detail.suggestedReply">{{ props.detail.suggestedReply }}</p>
+        <el-button
+          size="small"
+          aria-label="把建议回复填入回复框"
+          @click="emit('use-suggestion', props.detail?.suggestedReply ?? '')"
+        >
           填入回复框
         </el-button>
       </div>
-      <small class="job-detail-time"
-        >{{ timeSummary }}<span v-if="props.detail?.settled"> · 已终结</span></small
-      >
     </template>
   </section>
 </template>
