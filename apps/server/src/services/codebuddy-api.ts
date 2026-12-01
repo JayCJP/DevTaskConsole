@@ -1,5 +1,8 @@
 export class CodeBuddyApiError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
     super(message)
     this.name = 'CodeBuddyApiError'
   }
@@ -41,11 +44,13 @@ export function extractJob(payload: unknown): Record<string, unknown> | undefine
   if (typeof data === 'object' && data !== null && !Array.isArray(data)) {
     const inner = data as Record<string, unknown>
     const job = inner.job
-    if (typeof job === 'object' && job !== null && !Array.isArray(job)) return job as Record<string, unknown>
+    if (typeof job === 'object' && job !== null && !Array.isArray(job))
+      return job as Record<string, unknown>
     return inner
   }
   const job = record.job
-  if (typeof job === 'object' && job !== null && !Array.isArray(job)) return job as Record<string, unknown>
+  if (typeof job === 'object' && job !== null && !Array.isArray(job))
+    return job as Record<string, unknown>
   return record
 }
 
@@ -65,6 +70,28 @@ export function extractJobPrefs(payload: unknown): unknown {
   }
   if (record.prefs) return record.prefs
   return payload
+}
+
+/**
+ * 解包可恢复会话列表响应。
+ * CodeBuddy `GET /api/v1/jobs/resumable` 实测返回 `{ data: { candidates: [...] } }`，
+ * 直接按裸数组校验会把正常响应当成「响应非法」，导致可恢复会话列表始终为空、
+ * 恢复会话接口误报 409。这里同时兼容 `{ data: [...] }` 与裸数组两种形态。
+ * @param payload 上游原始响应
+ * @returns 可恢复会话数组；无法识别包装结构时返回 undefined
+ */
+export function extractResumableSessions(payload: unknown): unknown[] | undefined {
+  if (Array.isArray(payload)) return payload
+  if (typeof payload !== 'object' || payload === null) return undefined
+  const record = payload as Record<string, unknown>
+  const data = record.data
+  if (Array.isArray(data)) return data
+  if (typeof data === 'object' && data !== null) {
+    const candidates = (data as Record<string, unknown>).candidates
+    if (Array.isArray(candidates)) return candidates
+  }
+  if (Array.isArray(record.candidates)) return record.candidates
+  return undefined
 }
 
 export class CodeBuddyApi {
@@ -101,13 +128,17 @@ export class CodeBuddyApi {
       redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     })
-    if (!response.ok) throw new CodeBuddyApiError(response.status, `CodeBuddy request failed with HTTP ${response.status}.`)
+    if (!response.ok)
+      throw new CodeBuddyApiError(
+        response.status,
+        `CodeBuddy request failed with HTTP ${response.status}.`,
+      )
     // 删除类接口（如 DELETE /scheduled-tasks/{id}）返回 204 且没有响应体
     if (response.status === 204) return undefined
     const contentType = response.headers.get('content-type') ?? ''
     if (contentType.includes('application/json')) {
       try {
-        return await response.json() as unknown
+        return (await response.json()) as unknown
       } catch {
         throw new CodeBuddyApiError(502, 'CodeBuddy returned invalid JSON.')
       }
@@ -116,7 +147,12 @@ export class CodeBuddyApi {
     return text.length > 0 ? text : undefined
   }
 
-  async openStream(port: number, path: string, signal: AbortSignal, lastEventId?: string): Promise<Response> {
+  async openStream(
+    port: number,
+    path: string,
+    signal: AbortSignal,
+    lastEventId?: string,
+  ): Promise<Response> {
     const response = await fetch(this.url(port, path), {
       headers: {
         accept: 'text/event-stream',
@@ -126,7 +162,11 @@ export class CodeBuddyApi {
       redirect: 'error',
       signal,
     })
-    if (!response.ok) throw new CodeBuddyApiError(response.status, `CodeBuddy stream failed with HTTP ${response.status}.`)
+    if (!response.ok)
+      throw new CodeBuddyApiError(
+        response.status,
+        `CodeBuddy stream failed with HTTP ${response.status}.`,
+      )
     return response
   }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { extractJob, extractJobList } from './codebuddy-api.js'
+import { extractJob, extractJobList, extractResumableSessions } from './codebuddy-api.js'
 
 describe('extractJobList', () => {
   it('unwraps the documented { data: { jobs } } envelope', () => {
@@ -23,11 +23,17 @@ describe('extractJobList', () => {
 
 describe('extractJob', () => {
   it('unwraps { data: AgentJob }', () => {
-    expect(extractJob({ data: { id: 'j1', state: 'working' } })).toEqual({ id: 'j1', state: 'working' })
+    expect(extractJob({ data: { id: 'j1', state: 'working' } })).toEqual({
+      id: 'j1',
+      state: 'working',
+    })
   })
 
   it('unwraps { data: { job: AgentJob } } used by the detail endpoint', () => {
-    expect(extractJob({ data: { job: { id: 'j1', state: 'done' } } })).toEqual({ id: 'j1', state: 'done' })
+    expect(extractJob({ data: { job: { id: 'j1', state: 'done' } } })).toEqual({
+      id: 'j1',
+      state: 'done',
+    })
   })
 
   it('falls back to the payload itself when there is no envelope', () => {
@@ -37,5 +43,27 @@ describe('extractJob', () => {
   it('rejects non-object payloads', () => {
     expect(extractJob([])).toBeUndefined()
     expect(extractJob('nope')).toBeUndefined()
+  })
+})
+
+describe('extractResumableSessions', () => {
+  it('unwraps { data: { candidates: [...] } } used by the resumable endpoint', () => {
+    const candidates = [{ sessionId: 's1', label: 'hello' }]
+    expect(extractResumableSessions({ data: { candidates } })).toEqual(candidates)
+  })
+
+  it('unwraps { data: [...] }', () => {
+    const candidates = [{ sessionId: 's1' }]
+    expect(extractResumableSessions({ data: candidates })).toEqual(candidates)
+  })
+
+  it('accepts a bare array', () => {
+    const candidates = [{ sessionId: 's1' }]
+    expect(extractResumableSessions(candidates)).toEqual(candidates)
+  })
+
+  it('returns undefined for unexpected shapes', () => {
+    expect(extractResumableSessions({ data: { unexpected: true } })).toBeUndefined()
+    expect(extractResumableSessions('nope')).toBeUndefined()
   })
 })

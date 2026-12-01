@@ -14,7 +14,7 @@ import { mergeCronFacts } from '../aggregator/cron-merge.js'
 import type { CronFacts } from '../aggregator/snapshot.js'
 import type { CronMappingStore } from '../aggregator/cron-data.js'
 import type { AuditLog } from '../services/audit-log.js'
-import type { CodeBuddyApi } from '../services/codebuddy-api.js'
+import { extractJob, type CodeBuddyApi } from '../services/codebuddy-api.js'
 import type { CronDispatchStore } from '../services/cron-dispatch.js'
 import type { CronExecutionReader } from '../services/cron-executions.js'
 import type { ScheduledTaskClient } from '../services/scheduled-tasks.js'
@@ -131,10 +131,20 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
     const facts = await deps.cronFacts()
     const cron = facts.crons.find((item) => item.id === taskId)
     if (!cron) {
-      throw new RouteError(404, 'CRON_TASK_NOT_FOUND', `定时任务 ${taskId} 不存在或不在任何已登记工作区中。`)
+      throw new RouteError(
+        404,
+        'CRON_TASK_NOT_FOUND',
+        `定时任务 ${taskId} 不存在或不在任何已登记工作区中。`,
+      )
     }
-    const directory = cron.workspacePath ? safeJoin(deps.workspacesRoot, cron.workspacePath) : undefined
-    return { cron, ...(directory ? { directory } : {}), ...(cron.storyId ? { storyId: cron.storyId } : {}) }
+    const directory = cron.workspacePath
+      ? safeJoin(deps.workspacesRoot, cron.workspacePath)
+      : undefined
+    return {
+      cron,
+      ...(directory ? { directory } : {}),
+      ...(cron.storyId ? { storyId: cron.storyId } : {}),
+    }
   }
 
   /**
@@ -144,13 +154,19 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
    */
   const requireStory = (located: LocatedCron): string => {
     if (!located.storyId) {
-      throw new RouteError(409, 'CRON_STORY_UNMAPPED', '该任务尚未显式归属 Story，请先保存 owner 映射。')
+      throw new RouteError(
+        409,
+        'CRON_STORY_UNMAPPED',
+        '该任务尚未显式归属 Story，请先保存 owner 映射。',
+      )
     }
     return located.storyId
   }
 
   app.get('/api/v1/crons', async (request, reply) => {
-    const query = z.object({ storyId: z.string().min(1).max(200).optional() }).safeParse(request.query)
+    const query = z
+      .object({ storyId: z.string().min(1).max(200).optional() })
+      .safeParse(request.query)
     if (!query.success) return invalidParameters(reply)
     try {
       // 任务列表只依赖本地文件与本地服务，不需要整份快照（也就不会顺带打 TAPD）
@@ -178,7 +194,9 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
         )
         const tasks = await deps.client.list(service.port, { sessionId })
         // 实时数据只提供运行期事实，归属与模式仍以本地文件/映射为准，否则前端会丢归属
-        const workspacePath = facts.requirements.find((item) => item.storyId === query.data.storyId)?.workspacePath
+        const workspacePath = facts.requirements.find(
+          (item) => item.storyId === query.data.storyId,
+        )?.workspacePath
         const merged = mergeCronFacts(
           localCrons,
           [
@@ -208,7 +226,9 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
     if (!body.success) return invalidParameters(reply)
     const validation = validateCronExpression(body.data.cron)
     if (!validation.ok) {
-      return reply.code(400).send({ error: { code: 'CRON_EXPRESSION_INVALID', message: validation.message } })
+      return reply
+        .code(400)
+        .send({ error: { code: 'CRON_EXPRESSION_INVALID', message: validation.message } })
     }
     try {
       const service = await requireService(body.data.storyId)
@@ -252,7 +272,9 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
     if (body.data.cron !== undefined) {
       const validation = validateCronExpression(body.data.cron)
       if (!validation.ok) {
-        return reply.code(400).send({ error: { code: 'CRON_EXPRESSION_INVALID', message: validation.message } })
+        return reply
+          .code(400)
+          .send({ error: { code: 'CRON_EXPRESSION_INVALID', message: validation.message } })
       }
     }
     try {
@@ -371,13 +393,14 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
       const located = await locate(params.data.taskId)
       const service = located.storyId ? await deps.supervisor.inspect(located.storyId) : undefined
       const port = service?.status === 'running' ? service.port : undefined
-      const sessionId = service?.status === 'running'
-        ? await deps.client.resolveSessionId(
-            service.port,
-            service.cwd,
-            query.data.sessionId ?? located.cron.ownerSessionId ?? located.cron.sessionId,
-          )
-        : undefined
+      const sessionId =
+        service?.status === 'running'
+          ? await deps.client.resolveSessionId(
+              service.port,
+              service.cwd,
+              query.data.sessionId ?? located.cron.ownerSessionId ?? located.cron.sessionId,
+            )
+          : undefined
       return await deps.executions.read({
         taskId: params.data.taskId,
         ...(port !== undefined ? { port } : {}),
@@ -422,12 +445,16 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
   })
 
   app.get('/api/v1/crons/dispatches', async (request, reply) => {
-    const query = z.object({ taskId: z.string().min(1).max(200).optional() }).safeParse(request.query)
+    const query = z
+      .object({ taskId: z.string().min(1).max(200).optional() })
+      .safeParse(request.query)
     if (!query.success) return invalidParameters(reply)
     try {
       const all = await deps.dispatches.list()
       return {
-        dispatches: query.data.taskId ? all.filter((dispatch) => dispatch.taskId === query.data.taskId) : all,
+        dispatches: query.data.taskId
+          ? all.filter((dispatch) => dispatch.taskId === query.data.taskId)
+          : all,
       }
     } catch (error) {
       return controlError(request, reply, error)
@@ -482,7 +509,9 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
   })
 
   app.post('/api/v1/crons/:taskId/dispatches/:roundId/archive', async (request, reply) => {
-    const params = z.object({ taskId: taskIdSchema, roundId: z.string().min(1).max(200) }).safeParse(request.params)
+    const params = z
+      .object({ taskId: taskIdSchema, roundId: z.string().min(1).max(200) })
+      .safeParse(request.params)
     const body = cronDispatchArchiveRequestSchema.safeParse(request.body)
     if (!params.success || !body.success) return invalidParameters(reply)
     try {
@@ -529,7 +558,9 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
       if (shouldVerify) {
         const service = await requireService(body.data.storyId)
         await verifyOwner(service, body.data.ownerSessionId)
-        await deps.client.update(service.port, params.data.taskId, { ownerSessionId: body.data.ownerSessionId })
+        await deps.client.update(service.port, params.data.taskId, {
+          ownerSessionId: body.data.ownerSessionId,
+        })
         verifiedAt = new Date().toISOString()
       }
       const previous = await deps.mappings.find(params.data.taskId)
@@ -539,16 +570,16 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
         ownerSessionId: body.data.ownerSessionId,
         mode: body.data.mode,
         ...(verifiedAt ? { ownerVerifiedAt: verifiedAt } : {}),
-        ...(previous?.pausedByServiceStop ? { pausedByServiceStop: previous.pausedByServiceStop } : {}),
+        ...(previous?.pausedByServiceStop
+          ? { pausedByServiceStop: previous.pausedByServiceStop }
+          : {}),
       }
       await deps.mappings.save(mapping)
       await deps.audit.record({
         action: 'cron.owner',
         target: params.data.taskId,
         storyId: body.data.storyId,
-        before: previous
-          ? { ownerSessionId: previous.ownerSessionId, mode: previous.mode }
-          : {},
+        before: previous ? { ownerSessionId: previous.ownerSessionId, mode: previous.mode } : {},
         after: { ownerSessionId: mapping.ownerSessionId, mode: mapping.mode },
       })
       return mapping
@@ -576,8 +607,9 @@ async function createJob(
     name: body.name,
     cwd: service.cwd,
   })
-  if (typeof result !== 'object' || result === null) return {}
-  const record = result as Record<string, unknown>
+  // 上游返回 `{ data: AgentJob }`，需先解包，否则 id/sessionId 永远取不到
+  const record = extractJob(result)
+  if (!record) return {}
   const id = typeof record.id === 'string' ? record.id : undefined
   const sessionId = typeof record.sessionId === 'string' ? record.sessionId : undefined
   return { ...(id ? { id } : {}), ...(sessionId ? { sessionId } : {}) }
@@ -593,7 +625,11 @@ function safeJoin(root: string, relativePath: string): string | undefined {
   const absolute = resolve(root, relativePath)
   if (!isAbsolute(absolute)) return undefined
   const fromRoot = relative(resolve(root), absolute)
-  if (fromRoot === '..' || fromRoot.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(fromRoot)) {
+  if (
+    fromRoot === '..' ||
+    fromRoot.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) ||
+    isAbsolute(fromRoot)
+  ) {
     return undefined
   }
   return absolute
@@ -610,7 +646,11 @@ function extractTaskId(payload: unknown): string | undefined {
   if (typeof record.id === 'string') return record.id
   if (typeof record.taskId === 'string') return record.taskId
   const task = record.task
-  if (typeof task === 'object' && task !== null && typeof (task as Record<string, unknown>).id === 'string') {
+  if (
+    typeof task === 'object' &&
+    task !== null &&
+    typeof (task as Record<string, unknown>).id === 'string'
+  ) {
     return (task as Record<string, unknown>).id as string
   }
   const data = record.data

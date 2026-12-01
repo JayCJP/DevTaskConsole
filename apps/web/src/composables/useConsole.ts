@@ -2189,18 +2189,25 @@ export function useConsole() {
         },
       )
       if (action === 'delete') {
+        // CodeBuddy 的删除接口把结果包在 `{ data: { deleted } }` 里，
+        // 老版本上游则直接返回 `{ deleted }`，两种形态都需要识别，
+        // 否则实例明明删掉了却被误判为「响应非法」。
+        const payload =
+          result && typeof result === 'object' && 'data' in result
+            ? (result as { data: unknown }).data
+            : result
         if (
-          typeof result !== 'object' ||
-          result === null ||
-          !('deleted' in result) ||
-          typeof result.deleted !== 'boolean'
+          typeof payload !== 'object' ||
+          payload === null ||
+          !('deleted' in payload) ||
+          typeof payload.deleted !== 'boolean'
         ) {
           throw new Error('CodeBuddy returned an invalid deletion response.')
         }
-        if (!result.deleted) {
+        if (!payload.deleted) {
           const reason =
-            'reason' in result && typeof result.reason === 'string'
-              ? result.reason
+            'reason' in payload && typeof payload.reason === 'string'
+              ? payload.reason
               : 'CodeBuddy did not delete the instance.'
           throw new Error(reason)
         }

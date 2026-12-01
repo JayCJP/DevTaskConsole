@@ -18,6 +18,7 @@ import {
   extractJob,
   extractJobList,
   extractJobPrefs,
+  extractResumableSessions,
 } from '../services/codebuddy-api.js'
 import type { StoryService, StoryServiceSupervisor } from '../services/story-service-supervisor.js'
 import { codeBuddyError } from './errors.js'
@@ -237,7 +238,9 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobRouteDeps): voi
       const service = await deps.ensureStoryService(params.data.storyId)
       const query = new URLSearchParams({ cwd: service.cwd })
       const result = await deps.api.request(service.port, `/api/v1/jobs/resumable?${query}`, 'GET')
-      const parsed = resumableSessionSchema.array().safeParse(result)
+      // 上游返回 `{ data: { candidates: [...] } }`，需先解包再按数组校验
+      const sessions = extractResumableSessions(result)
+      const parsed = resumableSessionSchema.array().safeParse(sessions)
       if (!parsed.success)
         throw new CodeBuddyApiError(
           502,
@@ -256,11 +259,12 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobRouteDeps): voi
     try {
       const service = await deps.ensureStoryService(params.data.storyId)
       const query = new URLSearchParams({ cwd: service.cwd })
-      const resumable = await deps.api.request(
+      const resumableResult = await deps.api.request(
         service.port,
         `/api/v1/jobs/resumable?${query}`,
         'GET',
       )
+      const resumable = extractResumableSessions(resumableResult)
       if (!isResumableSession(resumable, body.data.sessionId)) {
         return reply.code(409).send({
           error: {
