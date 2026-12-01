@@ -4,6 +4,7 @@
  * 从 ConsolePage.vue 拆分而来，共享状态由 ConsoleShell 通过 provide 下发。
  */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import type { InputInstance } from 'element-plus'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { parseJobOutput } from '../utils/job-output'
 import { renderMarkdown } from '../utils/markdown'
@@ -103,6 +104,9 @@ let programmaticScroll = false
 /** 从原始 SSE 输出中解析出用户/助手对话列表 */
 const parsedOutput = computed(() => parseJobOutput(jobOutput.value))
 
+/** 输出是否已暂停跟随底部，供状态条文案使用 */
+const followPaused = computed(() => !followOutput.value)
+
 /**
  * 把消息时间戳格式化为 HH:mm:ss；无时间戳时返回空串。
  * @param timestamp 毫秒时间戳，或 null
@@ -140,10 +144,73 @@ function handleOutputScroll(): void {
 }
 
 /**
+ * 从「已暂停」状态恢复跟随并立即滚到底部，供输出区状态条按钮调用。
+ */
+async function resumeFollow(): Promise<void> {
+  followOutput.value = true
+  await nextTick()
+  scrollOutputToBottom()
+}
+
+/**
+ * 回复输入框快捷键：⌘/Ctrl+Enter 发送，避免与默认换行冲突。
+ * @param event 键盘事件，命中快捷键时阻止默认换行并触发发送
+ */
+async function handleReplyKeydown(event: KeyboardEvent): Promise<void> {
+  if (!(event.metaKey || event.ctrlKey) || event.key !== 'Enter') return
+  event.preventDefault()
+  if (jobActionLoading.value) return
+  try {
+    await replyToJob()
+  } catch {
+    // 发送失败已由 replyToJob 内部写入 jobError 并提示，这里无需重复处理
+  }
+}
+
+/** 标题是否处于重命名编辑态；默认只读，点击标题才进入编辑 */
+const renaming = ref(false)
+
+/** 进入编辑态时的输入框引用，用于自动聚焦 */
+const renameInputRef = ref<InputInstance | null>(null)
+
+/**
+ * 进入重命名编辑态，并确保草稿与当前名称一致。
+ */
+async function startRename(): Promise<void> {
+  if (!selectedJob.value) return
+  renameDraft.value = selectedJob.value.name
+  renaming.value = true
+  await nextTick()
+  renameInputRef.value?.focus()
+}
+
+/**
+ * 取消重命名：草稿复原为当前名称并退出编辑态。
+ */
+function cancelRename(): void {
+  renameDraft.value = selectedJob.value?.name ?? ''
+  renaming.value = false
+}
+
+/**
+ * 保存重命名：成功后退出编辑态，失败由 renameJob 写入 jobError。
+ */
+async function saveRename(): Promise<void> {
+  try {
+    await renameJob()
+    // renameJob 失败时把原因写入 jobError（内部已 catch），此时保留编辑态让用户修正
+    if (!jobError.value) renaming.value = false
+  } catch {
+    // 兜底：renameJob 内部异常时同样保留编辑态
+  }
+}
+
+/**
  * 切换左侧实例时，右侧 job-output 是全新会话内容，强制恢复跟随并滚到底部。
  */
 watch(selectedJob, async () => {
   followOutput.value = true
+  renaming.value = false
   await nextTick()
   scrollOutputToBottom()
 })
@@ -244,39 +311,41 @@ onUnmounted(() => {
             <span>{{ emptyWorkspaceGuides[group.key] }}</span>
           </div>
           <template v-for="requirement in group.stories" :key="requirement.storyId">
-            <InstanceStoryCard
-              :story-id="requirement.storyId"
-              :title="requirement.title"
-              :workspace-path="requirement.workspacePath"
-              :service="storyServices[requirement.storyId]"
-              :job-count="jobsByStory(requirement.storyId).length"
-              :active="isMainSessionSelected(requirement.storyId)"
-              :contains-active="hasSelectedJob(requirement.storyId)"
-              :error="serviceErrorOf(requirement.storyId)"
-              @focus="focusStory(requirement.storyId)"
-            />
-            <div
-              v-if="jobsByStory(requirement.storyId).length"
-              class="instance-job-list"
-              :aria-label="`${requirement.title} 的定时 Job 子任务`"
-            >
-              <button
-                v-for="job in jobsByStory(requirement.storyId)"
-                :key="`${job.storyId}:${job.id}`"
-                class="simple-list-row instance-job-row"
-                :class="{ 'is-selected': isJobSelected(job) }"
-                type="button"
-                :aria-pressed="isJobSelected(job)"
-                :aria-label="`打开定时 Job 子任务：${job.name}`"
-                @click="openJob(job)"
+            <div class="story-group">
+              <InstanceStoryCard
+                :story-id="requirement.storyId"
+                :title="requirement.title"
+                :workspace-path="requirement.workspacePath"
+                :service="storyServices[requirement.storyId]"
+                :job-count="jobsByStory(requirement.storyId).length"
+                :active="isMainSessionSelected(requirement.storyId)"
+                :contains-active="hasSelectedJob(requirement.storyId)"
+                :error="serviceErrorOf(requirement.storyId)"
+                @focus="focusStory(requirement.storyId)"
+              />
+              <div
+                v-if="jobsByStory(requirement.storyId).length"
+                class="instance-job-list"
+                :aria-label="`${requirement.title} 的定时 Job 子任务`"
               >
-                <span class="status-dot" :class="jobDotClass(job)" />
-                <span class="instance-job-text">
-                  <strong>{{ job.name }}</strong>
-                  <small>定时 Job · {{ job.id }}</small>
-                </span>
-                <code class="instance-job-state">{{ jobStateLabel(job) }}</code>
-              </button>
+                <button
+                  v-for="job in jobsByStory(requirement.storyId)"
+                  :key="`${job.storyId}:${job.id}`"
+                  class="simple-list-row instance-job-row"
+                  :class="{ 'is-selected': isJobSelected(job) }"
+                  type="button"
+                  :aria-pressed="isJobSelected(job)"
+                  :aria-label="`打开定时 Job 子任务：${job.name}`"
+                  @click="openJob(job)"
+                >
+                  <span class="status-dot" :class="jobDotClass(job)" />
+                  <span class="instance-job-text">
+                    <strong>{{ job.name }}</strong>
+                    <small>{{ job.id }}</small>
+                  </span>
+                  <code class="instance-job-state">{{ jobStateLabel(job) }}</code>
+                </button>
+              </div>
             </div>
           </template>
         </article>
@@ -291,15 +360,18 @@ onUnmounted(() => {
       <p v-if="storyServiceError" class="mapping-error" role="alert">{{ storyServiceError }}</p>
     </section>
     <section class="surface instance-workspace">
-      <!-- 当前上下文：多个服务同时运行时，右侧始终标明「在看哪个 Story / 哪台服务」 -->
-      <div v-if="currentStory" class="instance-context" aria-label="当前 Story 上下文">
+      <!-- 当前上下文：未选中 Job 时单独展示；选中 Job 时信息已并入会话概览卡 -->
+      <div
+        v-if="currentStory && !selectedJob"
+        class="instance-context"
+        aria-label="当前 Story 上下文"
+      >
         <span
           class="status-dot"
           :class="currentServiceDot"
           :aria-label="`服务状态：${currentServiceLabel}`"
         />
         <div class="instance-context-main">
-          <p class="eyebrow">CURRENT STORY</p>
           <strong>{{ currentStory.title }}</strong>
           <small
             ><code>{{ currentStory.storyId }}</code> ·
@@ -319,8 +391,8 @@ onUnmounted(() => {
           打开服务页 ↗
         </a>
       </div>
-      <!-- 服务与实例操作统一放在右侧：左侧列表只负责「选中哪个 Story」，避免卡片被按钮挤满 -->
-      <div v-if="currentStory" class="instance-toolbar">
+      <!-- 服务操作：未选中 Job 的各分支沿用独立工具条；选中 Job 时并入会话概览卡 -->
+      <div v-if="currentStory && !selectedJob" class="instance-toolbar">
         <el-button
           v-if="currentService?.status !== 'running'"
           type="primary"
@@ -360,7 +432,6 @@ onUnmounted(() => {
         {{ serviceErrorOf(currentStory.storyId) }}
       </p>
       <template v-if="selectedStoryId && !selectedJob">
-        <p class="eyebrow">NEW STORY ROUND</p>
         <h2>新建执行轮次</h2>
         <p class="muted">
           服务已按 Story 复用，这里创建的是该服务内的一个执行轮次（独立
@@ -424,36 +495,111 @@ onUnmounted(() => {
         </div>
       </template>
       <template v-else-if="selectedJob">
-        <p class="eyebrow">SESSION OUTPUT</p>
-        <div class="section-heading">
-          <div>
-            <h2>{{ selectedJob.name }}</h2>
-            <p>
-              <span class="tag" :class="currentJobClass">{{ currentJobLabel }}</span>
-              {{ selectedJob.state }} · {{ selectedJob.id }} · {{ currentJobSession }}
-            </p>
+        <!-- 会话概览卡：Story 上下文、服务操作与当前 Job 信息合并为一张卡，减少纵向占用 -->
+        <div class="session-overview" aria-label="当前会话概览">
+          <div class="session-overview-head">
+            <h2 class="session-overview-title">
+              <template v-if="renaming">
+                <el-input
+                  ref="renameInputRef"
+                  v-model="renameDraft"
+                  size="small"
+                  class="session-overview-rename-input"
+                  placeholder="实例名称"
+                  @keydown.enter="saveRename"
+                  @keydown.esc="cancelRename"
+                />
+                <el-button size="small" :loading="jobActionLoading" @click="saveRename"
+                  >保存</el-button
+                >
+                <el-button size="small" text @click="cancelRename">取消</el-button>
+              </template>
+              <button v-else type="button" class="session-overview-title-btn" @click="startRename">
+                {{ selectedJob.name }}
+              </button>
+            </h2>
+            <div class="job-actions">
+              <el-button size="small" :loading="jobActionLoading" @click="controlJob('stop')"
+                >暂停</el-button
+              ><el-button size="small" :loading="jobActionLoading" @click="controlJob('respawn')"
+                >重启</el-button
+              ><el-button
+                size="small"
+                type="danger"
+                :loading="jobActionLoading"
+                @click="controlJob('delete')"
+                >删除</el-button
+              >
+            </div>
           </div>
-          <div class="job-actions">
-            <el-button size="small" :loading="jobActionLoading" @click="controlJob('stop')"
-              >暂停</el-button
-            ><el-button size="small" :loading="jobActionLoading" @click="controlJob('respawn')"
-              >重启</el-button
-            ><el-button
-              size="small"
-              type="danger"
-              :loading="jobActionLoading"
-              @click="controlJob('delete')"
-              >删除</el-button
+          <div class="session-overview-meta">
+            <span
+              class="status-dot"
+              :class="currentServiceDot"
+              :aria-label="`服务状态：${currentServiceLabel}`"
+            />
+            <strong>{{ currentStory?.title }}</strong>
+            <code v-if="currentStory">{{ currentStory.storyId }}</code>
+            <code v-if="currentStory?.workspacePath" class="session-overview-path">{{
+              currentStory.workspacePath
+            }}</code>
+            <span class="tag" :class="currentServiceClass">{{ currentServiceLabel }}</span>
+            <code class="service-port">{{ currentPortLabel }}</code>
+            <a
+              v-if="currentServiceUrl"
+              class="instance-open"
+              :href="currentServiceUrl"
+              target="_blank"
+              rel="noreferrer"
+              title="在新窗口打开该 Story 的 CodeBuddy 实例页面"
             >
+              打开服务页 ↗
+            </a>
           </div>
-        </div>
-        <div class="job-rename">
-          <el-input v-model="renameDraft" size="small" placeholder="实例名称" /><el-button
-            size="small"
-            :loading="jobActionLoading"
-            @click="renameJob"
-            >重命名</el-button
-          >
+          <p class="session-overview-state">
+            <span class="tag" :class="currentJobClass">{{ currentJobLabel }}</span>
+            <span>{{ selectedJob.state }}</span>
+            <code>{{ selectedJob.id }}</code>
+            <code>{{ currentJobSession }}</code>
+          </p>
+          <div class="session-overview-actions">
+            <el-button
+              v-if="currentService?.status !== 'running'"
+              type="primary"
+              :loading="startingStoryService === currentStory?.storyId"
+              @click="currentStory && startStoryService(currentStory)"
+            >
+              启动 / 接管
+            </el-button>
+            <template v-else-if="currentStory">
+              <el-button type="primary" @click="prepareJob(currentStory, 'run')"
+                >需求开发</el-button
+              >
+              <el-button type="warning" plain @click="prepareJob(currentStory, 'fixbugs')"
+                >Bug 修复</el-button
+              >
+              <el-button @click="loadResumableSessions(currentStory)">恢复会话</el-button>
+              <el-button
+                plain
+                :loading="startingStoryService === currentStory.storyId"
+                @click="stopStoryService(currentStory.storyId)"
+              >
+                停止服务
+              </el-button>
+            </template>
+            <span v-if="currentService?.status !== 'running'" class="muted"
+              >服务未运行，请先启动</span
+            >
+            <el-button
+              v-if="currentStory"
+              type="danger"
+              plain
+              :disabled="currentService?.status !== 'stopped'"
+              @click="removeStoryService(currentStory.storyId)"
+            >
+              删除映射
+            </el-button>
+          </div>
         </div>
         <JobDetailPanel
           :detail="jobDetail"
@@ -465,6 +611,10 @@ onUnmounted(() => {
           @use-suggestion="useSuggestedReply"
         />
         <p v-if="jobPrefsError" class="mapping-error" role="alert">{{ jobPrefsError }}</p>
+        <div class="output-follow-bar">
+          <span v-if="!followPaused" class="muted">自动跟随中 · 上滑可暂停</span>
+          <el-button v-else link size="small" @click="resumeFollow">已暂停 · 跳到底部</el-button>
+        </div>
         <div ref="outputRef" class="job-output">
           <p v-if="!parsedOutput.length" class="job-output-empty">等待实时输出…</p>
           <div
@@ -485,22 +635,29 @@ onUnmounted(() => {
             v-model="jobReply"
             type="textarea"
             :rows="3"
-            placeholder="回复实例（不执行 bash）"
+            placeholder="回复实例（不执行 bash），⌘/Ctrl+Enter 发送"
+            @keydown="handleReplyKeydown"
           />
-          <div class="instance-upload">
-            <el-upload :auto-upload="false" :show-file-list="false" :on-change="onReplyFileChange">
-              <el-button size="small" :loading="imageUploading">上传文件并插入回复</el-button>
-            </el-upload>
-            <span class="muted">文件写入 Story 项目的 .docs/&lt;storyId&gt;/ 目录</span>
-          </div>
-          <div class="instance-form-actions">
-            <el-button
-              type="primary"
-              :loading="jobActionLoading"
-              :disabled="!jobReply.trim()"
-              @click="replyToJob"
-              >发送</el-button
-            >
+          <div class="reply-actions-row">
+            <div class="instance-upload">
+              <el-upload
+                :auto-upload="false"
+                :show-file-list="false"
+                :on-change="onReplyFileChange"
+              >
+                <el-button size="small" :loading="imageUploading">上传文件并插入回复</el-button>
+              </el-upload>
+              <span class="muted">文件写入 Story 项目的 .docs/&lt;storyId&gt;/ 目录</span>
+            </div>
+            <div class="instance-form-actions">
+              <el-button
+                type="primary"
+                :loading="jobActionLoading"
+                :disabled="!jobReply.trim() || jobActionLoading"
+                @click="replyToJob"
+                >发送</el-button
+              >
+            </div>
           </div>
         </div>
       </template>

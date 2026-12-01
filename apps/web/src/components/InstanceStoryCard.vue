@@ -53,14 +53,16 @@ const statusClass = computed(() => {
   return 'tag-warning'
 })
 
-/** 副标题：端口与子任务数，长路径收进 title 悬停提示 */
+/** 副标题：端口与子任务数，窄屏下保持一行（超出省略），完整路径收进 title 悬停提示 */
 const subtitle = computed(() => {
   const port = props.service?.port ? `端口 ${props.service.port}` : '端口未分配'
-  return `${port} · ${props.jobCount} 个子任务`
+  return `${port} · ${props.jobCount} Job`
 })
 
 /** 悬停提示：完整 Story 与工作区路径 */
-const tooltip = computed(() => `${props.storyId}${props.workspacePath ? ` · ${props.workspacePath}` : ''}`)
+const tooltip = computed(
+  () => `${props.storyId}${props.workspacePath ? ` · ${props.workspacePath}` : ''}`,
+)
 </script>
 
 <template>
@@ -86,9 +88,9 @@ const tooltip = computed(() => `${props.storyId}${props.workspacePath ? ` · ${p
           <span class="session-kind">主会话</span>
           <strong>{{ props.title }}</strong>
         </span>
-        <small>{{ subtitle }}</small>
       </span>
       <span class="tag" :class="statusClass">{{ statusLabel }}</span>
+      <small class="instance-story-subtitle">{{ subtitle }}</small>
     </button>
     <p v-if="props.error" class="mapping-error" role="alert">{{ props.error }}</p>
   </article>

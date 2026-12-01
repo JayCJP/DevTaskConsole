@@ -26,7 +26,8 @@
   --text-strong: oklch(96% 0.008 250);
   --text: oklch(90% 0.012 250);
   --text-muted: oklch(70% 0.018 252);
-  --text-faint: oklch(56% 0.018 252);
+  /* 元信息小字需满足 WCAG AA 4.5:1：在 surface / raised / inset 三种底上实测 >=4.5 */
+  --text-faint: oklch(64% 0.018 252);
   --text-inverse: oklch(18% 0.02 252);
 
   /* 表面：page 是页面底，surface 是卡片，raised 是卡片内的次级块，hover 是交互反馈 */
@@ -94,7 +95,8 @@
   --text-strong: oklch(24% 0.02 255);
   --text: oklch(33% 0.018 255);
   --text-muted: oklch(50% 0.018 255);
-  --text-faint: oklch(62% 0.015 255);
+  /* 亮色下白底与 inset 对比更苛刻，faint 需压到 53% 才能满足 4.5:1 */
+  --text-faint: oklch(53% 0.015 255);
   --text-inverse: oklch(99% 0.005 255);
 
   --bg-page: oklch(97.5% 0.004 255);
@@ -1505,21 +1507,38 @@
   color: var(--text-faint);
   font-size: var(--text-xs);
 }
-/* 角色区分：1px 同色描边 + 浅底，不用彩色粗左边框；文字标签承担非颜色线索 */
+/* 角色区分：左右分栏 + 1px 描边 + 文字标签；不用彩色粗左边框，颜色只作辅助 */
 .job-output-msg {
+  max-width: 86%;
   padding: 10px 12px;
   border: 1px solid var(--line-subtle);
   border-radius: var(--radius-sm);
   background: var(--bg-surface);
 }
+/* 用户靠右：淡底 + 仪器蓝描边，与助手的左侧中性卡形成身份对照 */
 .job-output-msg.is-user {
+  align-self: flex-end;
+  min-width: 120px;
+  border-color: var(--brand-soft);
   background: var(--bg-raised);
+}
+.job-output-msg.is-assistant {
+  align-self: flex-start;
 }
 .job-output-msg-head {
   display: flex;
   gap: 8px;
   align-items: baseline;
   margin-bottom: 6px;
+}
+.is-user .job-output-msg-head {
+  justify-content: flex-end;
+}
+.is-user .job-output-msg-head .job-output-role {
+  order: 2;
+}
+.is-user .job-output-msg-head .job-output-time {
+  order: 1;
 }
 .job-output-role {
   font-size: var(--text-xs);
@@ -3929,4 +3948,325 @@
   border-radius: var(--radius-sm, var(--radius-md));
   white-space: pre-wrap;
   word-break: break-all;
+}
+
+/* ===== 实例页会话概览卡：Story 上下文 / 服务操作 / 当前 Job 合一 ===== */
+.session-overview {
+  display: grid;
+  gap: 10px;
+  padding: 20px;
+  margin-bottom: 14px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+.session-overview-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.session-overview-head h2 {
+  position: relative;
+  margin: 0;
+  color: var(--text-strong);
+  font-size: 15px;
+  font-weight: 620;
+  line-height: 1.4;
+}
+.session-overview-head h2::before {
+  display: inline-block;
+  width: 3px;
+  height: 12px;
+  margin-right: 8px;
+  border-radius: var(--radius-xs);
+  background: var(--brand);
+  vertical-align: -1px;
+  content: '';
+}
+.session-overview-title {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+/* 标题即重命名入口：默认与正文同色，悬停/聚焦才出现底线提示，不额外占用一行 */
+.session-overview-title-btn {
+  min-width: 0;
+  padding: 0 0 1px;
+  border: 0;
+  border-bottom: 1px dashed transparent;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+.session-overview-title-btn:hover,
+.session-overview-title-btn:focus-visible {
+  border-bottom-color: var(--line);
+}
+.session-overview-title-btn:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+.session-overview-rename-input {
+  width: 220px;
+  max-width: 100%;
+}
+.session-overview-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+.session-overview-meta strong {
+  color: var(--text);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.session-overview-meta code {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+}
+.session-overview-meta .session-overview-path {
+  overflow: hidden;
+  max-width: 100%;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-overview-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+.session-overview-state code {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+}
+.session-overview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.session-overview-actions .el-button {
+  margin-left: 0;
+}
+.session-overview-actions .muted {
+  font-size: var(--text-xs);
+}
+
+/* 实时输出跟随状态条：跟随中显示提示，暂停时提供跳到底部入口 */
+.output-follow-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-height: 22px;
+  margin: 12px 0 0;
+  font-size: var(--text-xs);
+}
+.output-follow-bar .el-button {
+  margin-left: 0;
+}
+
+/* 回复区：附件与发送同排 */
+.reply-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.reply-actions-row .instance-form-actions {
+  margin-top: 0;
+}
+
+/* 助手消息角色标签与用户消息同一字重，角色仍靠文字区分 */
+.job-output-msg.is-assistant .job-output-role {
+  font-weight: 600;
+}
+
+@media (max-width: 900px) {
+  .session-overview-head .job-actions {
+    flex-wrap: wrap;
+  }
+}
+@media (max-width: 640px) {
+  .session-overview-actions .el-button,
+  .reply-actions-row .el-button {
+    flex: 1 1 100%;
+  }
+}
+
+/* ===== 实例左栏层级重构：工作区 → 项目 → Story/Job 共用一张卡 ===== */
+/* 第一层：工作区名承担分组标题，路径降为次级信息 */
+.workspace-block-head .workspace-main > strong {
+  color: var(--text-strong);
+  font-size: 15px;
+  font-weight: 620;
+  letter-spacing: -0.01em;
+}
+.workspace-block-head .workspace-main > small code {
+  color: var(--text-faint);
+  font-size: 10.5px;
+}
+/* 第二层：项目作为次级分组行，弱化到 13px / 分支与计数为元信息 */
+.project-block {
+  margin-left: 6px;
+  padding-left: 14px;
+}
+.project-head {
+  padding: 2px 0 8px;
+  gap: 4px 10px;
+}
+.project-head strong {
+  color: var(--text-muted);
+  font-size: var(--text-base);
+  font-weight: 600;
+}
+.project-head code,
+.project-head .muted {
+  font-size: var(--text-2xs);
+}
+
+/* 第三、四层：Story 主会话与 Job 子任务合成一张卡，层级靠背景与连接线表达 */
+.story-group {
+  /* 选中只染当前行、且用极淡蓝，避免整卡实心蓝压平父子层级并让仪器蓝面积超标 */
+  --story-selected-bg: color-mix(in oklch, var(--brand) 12%, var(--bg-surface));
+  overflow: hidden;
+  margin-bottom: 10px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
+  transition: border-color 0.15s ease;
+}
+.story-group:has(.instance-job-row.is-selected),
+.story-group:has(.instance-story.is-current) {
+  border-color: var(--brand);
+}
+.story-group .instance-story {
+  margin: 0;
+}
+.story-group .instance-story-button {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.story-group .instance-story-button:hover {
+  background: var(--surface-hover);
+}
+/* 选中 Story：淡蓝底 + 2px 左侧指示条，而不是整卡填色 */
+.story-group .instance-story.is-current .instance-story-button {
+  background: var(--story-selected-bg);
+  box-shadow: inset 2px 0 0 var(--brand);
+}
+/* 子 Job 被查看时，父级只保留弱归属：淡底但无指示条，层级仍由底色区分 */
+.story-group .instance-story.has-current-child:not(.is-current) .instance-story-button {
+  background: var(--story-selected-bg);
+}
+/* Job 子区：嵌入同一张卡，底色与 Story 行不同，选中态不会抹平从属关系 */
+.story-group .instance-job-list {
+  margin: 0;
+  border: 0;
+  border-top: 1px solid var(--line-subtle);
+  border-radius: 0;
+  background: var(--bg-surface);
+}
+/* Job 列表左侧连接线仍由 .instance-job-row::before/::after 表达从属关系 */
+.story-group .instance-job-row {
+  padding-left: 30px;
+}
+.story-group .instance-job-row.is-selected {
+  background: var(--story-selected-bg);
+  box-shadow: inset 2px 0 0 var(--brand);
+}
+.story-group .instance-job-row::before {
+  left: 19px;
+}
+.story-group .instance-job-row::after {
+  left: 19px;
+}
+.story-group .instance-job-row.is-selected::before,
+.story-group .instance-job-row.is-selected::after {
+  background: var(--brand);
+}
+/* 选中行的状态胶囊保留中性底，避免蓝上加蓝导致文字难读 */
+.story-group .instance-job-row.is-selected .instance-job-state {
+  background: var(--surface-hover);
+  color: var(--text-muted);
+}
+
+/* ---------- 审计修复：触摸目标与窄屏元信息 ---------- */
+/* 标题重命名按钮与外链保持 24px 最小高度，满足 WCAG 2.5.8 最低目标尺寸 */
+.session-overview-title-btn,
+.instance-open {
+  min-height: 24px;
+}
+/* 900px 下左栏较窄，副标题不再折行：端口与子任务数合并为一行小字 */
+@media (max-width: 1100px) {
+  .instance-story-text small {
+    font-size: var(--text-2xs);
+  }
+}
+/* 副标题窄屏保持单行，超出省略，不折行挤压列表密度 */
+.instance-story-text small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Story 按钮改两行网格：标题行容纳状态徽标，副标题行通栏显示端口与 Job 数 */
+.story-group .instance-story-button {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    'dot title status'
+    'dot subtitle subtitle';
+  align-items: center;
+  column-gap: 10px;
+  row-gap: 3px;
+}
+.story-group .instance-story-button .status-dot {
+  grid-area: dot;
+}
+.story-group .instance-story-text {
+  grid-area: title;
+}
+.story-group .instance-story-button .tag {
+  grid-area: status;
+}
+.story-group .instance-story-subtitle {
+  grid-area: subtitle;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-faint);
+  font-size: var(--text-2xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* reduced-motion 下保留选中态的颜色/描边过渡（状态反馈不能一起抹掉），只关闭位移动画 */
+@media (prefers-reduced-motion: reduce) {
+  .instance-story-button,
+  .instance-job-row,
+  .story-group,
+  .session-overview-title-btn {
+    transition:
+      border-color 0.15s ease,
+      background-color 0.15s ease,
+      box-shadow 0.15s ease !important;
+  }
 }
