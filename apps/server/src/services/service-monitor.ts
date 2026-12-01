@@ -34,6 +34,8 @@ export class ServiceMonitor {
   private readonly events: ServiceEvent[] = []
   /** 每个 Story 连续重启失败的次数，恢复后清零 */
   private readonly failures = new Map<string, number>()
+  /** 用户已关闭提示的 Story 集合：同一故障周期内不再重复提示，服务恢复后清空 */
+  private readonly dismissedStories = new Set<string>()
   private timer: ReturnType<typeof setInterval> | undefined
   private ticking = false
   private stopped = true
@@ -88,6 +90,24 @@ export class ServiceMonitor {
   }
 
   /**
+   * 按 ID 移除一条监督事件。
+   * 用户在提示条点「关闭」时调用，事件从内存缓冲中真正删除，
+   * 后续轮询不会再次拉到，避免重复提示；不存在的 ID 视为幂等成功。
+   * @param id 事件 ID
+   * @returns 是否确实移除了事件
+   */
+  dismiss(id: string): boolean {
+    const index = this.events.findIndex((event) => event.id === id)
+    if (index < 0) return false
+    const [removed] = this.events.splice(index, 1)
+    // 仅关闭异常级别提示时抑制同一故障周期：关闭「已恢复」类 info 不应隐藏后续真实故障
+    if (removed && removed.storyId !== 'system' && removed.level !== 'info') {
+      this.dismissedStories.add(removed.storyId)
+    }
+    return true
+  }
+
+  /**
    * 执行一次巡检。
    * 各服务并行检查：单个服务的重启退避（5/15/30 秒）只占用它自己的等待时间，
    * 不会让其它 Story 在本轮巡检里排队。
@@ -106,6 +126,8 @@ export class ServiceMonitor {
           if (inspected.status === 'running') {
             if ((this.failures.get(service.storyId) ?? 0) > 0) {
               this.failures.delete(service.storyId)
+              // 服务恢复后重新开启提示，后续真实故障仍会通知用户
+              this.dismissedStories.delete(service.storyId)
               this.push(service.storyId, 'info', 'recovered', '服务已恢复健康。')
             }
             return
@@ -139,6 +161,8 @@ export class ServiceMonitor {
       try {
         const service = await this.supervisor.ensureRunning(storyId, cwd, this.workspacesRoot)
         this.failures.delete(storyId)
+        // 重启成功后重新开启提示，后续真实故障仍会通知用户
+        this.dismissedStories.delete(storyId)
         const restarted = previousPid !== undefined && service.pid !== previousPid
         this.push(
           storyId,
@@ -176,6 +200,8 @@ export class ServiceMonitor {
     kind: ServiceEvent['kind'],
     message: string,
   ): void {
+    // 用户已关闭该 Story 的提示时，同一故障周期内不再重复推送（system 级巡检失败不受抑制）
+    if (storyId !== 'system' && this.dismissedStories.has(storyId)) return
     this.events.push({
       id: randomUUID(),
       storyId,

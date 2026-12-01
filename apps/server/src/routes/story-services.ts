@@ -15,7 +15,7 @@ export interface StoryServiceRouteDeps {
   /** 服务登记表 */
   supervisor: StoryServiceSupervisor
   /** 运行期监督事件来源；未启用监督时缺省 */
-  monitor?: { list(limit?: number): ServiceEvent[] }
+  monitor?: { list(limit?: number): ServiceEvent[]; dismiss(id: string): boolean }
   /** 定时任务 owner/模式映射 */
   mappings: CronMappingStore
   /** CodeBuddy 定时任务客户端，用于停服前暂停任务 */
@@ -48,6 +48,27 @@ export function registerStoryServiceRoutes(
     if (!query.success) return invalidParameters(reply)
     try {
       return { events: deps.monitor?.list(query.data.limit) ?? [] }
+    } catch (error) {
+      return controlError(request, reply, error)
+    }
+  })
+
+  app.delete('/api/v1/services/events/:eventId', async (request, reply) => {
+    const params = z.object({ eventId: z.string().min(1) }).safeParse(request.params)
+    if (!params.success) return invalidParameters(reply)
+    if (!deps.monitor) {
+      return reply.code(404).send({
+        error: { code: 'SERVICE_MONITOR_DISABLED', message: 'Service event monitor is disabled.' },
+      })
+    }
+    try {
+      const removed = deps.monitor.dismiss(params.data.eventId)
+      if (!removed) {
+        return reply.code(404).send({
+          error: { code: 'SERVICE_EVENT_NOT_FOUND', message: 'Service event not found.' },
+        })
+      }
+      return { ok: true }
     } catch (error) {
       return controlError(request, reply, error)
     }

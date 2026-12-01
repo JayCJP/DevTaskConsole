@@ -45,8 +45,14 @@ function service(status: StoryService['status']): StoryService {
 
 describe('ServiceMonitor', () => {
   it('服务健康时不产生事件', async () => {
-    const { supervisor } = stubSupervisor([service('running')], service('running'), async () => service('running'))
-    const monitor = new ServiceMonitor({ supervisor, workspacesRoot: 'D:/workspaces', wait: async () => {} })
+    const { supervisor } = stubSupervisor([service('running')], service('running'), async () =>
+      service('running'),
+    )
+    const monitor = new ServiceMonitor({
+      supervisor,
+      workspacesRoot: 'D:/workspaces',
+      wait: async () => {},
+    })
     await monitor.tick()
     expect(monitor.list()).toEqual([])
   })
@@ -61,7 +67,9 @@ describe('ServiceMonitor', () => {
     const monitor = new ServiceMonitor({
       supervisor,
       workspacesRoot: 'D:/workspaces',
-      wait: async (milliseconds) => { waits.push(milliseconds) },
+      wait: async (milliseconds) => {
+        waits.push(milliseconds)
+      },
     })
     await monitor.tick()
     expect(ensureRunning).toHaveBeenCalledTimes(1)
@@ -78,13 +86,17 @@ describe('ServiceMonitor', () => {
     const { supervisor, ensureRunning } = stubSupervisor(
       [service('failed')],
       service('failed'),
-      async () => { throw new Error('launch failed') },
+      async () => {
+        throw new Error('launch failed')
+      },
     )
     const monitor = new ServiceMonitor({
       supervisor,
       workspacesRoot: 'D:/workspaces',
       retryDelays: [5_000, 15_000, 30_000],
-      wait: async (milliseconds) => { waits.push(milliseconds) },
+      wait: async (milliseconds) => {
+        waits.push(milliseconds)
+      },
     })
     await monitor.tick()
     expect(ensureRunning).toHaveBeenCalledTimes(4)
@@ -127,8 +139,16 @@ describe('ServiceMonitor', () => {
   })
 
   it('跳过主动停止的服务', async () => {
-    const { supervisor, inspect } = stubSupervisor([service('stopped')], service('stopped'), async () => service('running'))
-    const monitor = new ServiceMonitor({ supervisor, workspacesRoot: 'D:/workspaces', wait: async () => {} })
+    const { supervisor, inspect } = stubSupervisor(
+      [service('stopped')],
+      service('stopped'),
+      async () => service('running'),
+    )
+    const monitor = new ServiceMonitor({
+      supervisor,
+      workspacesRoot: 'D:/workspaces',
+      wait: async () => {},
+    })
     await monitor.tick()
     expect(inspect).not.toHaveBeenCalled()
   })
@@ -148,16 +168,77 @@ describe('ServiceMonitor', () => {
     expect(monitor.list(100)).toHaveLength(3)
   })
 
+  it('关闭事件后从数据源删除且不再返回', async () => {
+    const { supervisor } = stubSupervisor([service('failed')], service('failed'), async () => {
+      throw new Error('down')
+    })
+    const monitor = new ServiceMonitor({
+      supervisor,
+      workspacesRoot: 'D:/workspaces',
+      retryDelays: [],
+      wait: async () => {},
+    })
+    await monitor.tick()
+    const [event] = monitor.list()
+    expect(event).toBeDefined()
+    expect(monitor.dismiss(event!.id)).toBe(true)
+    expect(monitor.list().some((item) => item.id === event!.id)).toBe(false)
+    // 重复关闭为幂等操作
+    expect(monitor.dismiss(event!.id)).toBe(false)
+  })
+
+  it('关闭同类事件后持续故障不再重复提示，恢复后重新开启', async () => {
+    const inspect = vi.fn()
+    const supervisor = {
+      list: vi.fn().mockResolvedValue([service('failed')]),
+      inspect,
+      ensureRunning: vi.fn().mockRejectedValue(new Error('still down')),
+    } as unknown as StoryServiceSupervisor
+    const monitor = new ServiceMonitor({
+      supervisor,
+      workspacesRoot: 'D:/workspaces',
+      retryDelays: [],
+      wait: async () => {},
+    })
+
+    inspect.mockResolvedValueOnce(service('failed'))
+    await monitor.tick()
+    const failed = monitor.list().find((event) => event.kind === 'failed')
+    expect(failed).toBeDefined()
+    monitor.dismiss(failed!.id)
+
+    // 同一故障下一轮巡检仍失败，但同类事件被抑制
+    const afterDismiss = monitor.list().length
+    inspect.mockResolvedValueOnce(service('failed'))
+    await monitor.tick()
+    expect(monitor.list()).toHaveLength(afterDismiss)
+
+    // 服务恢复后重新开启提示
+    inspect.mockResolvedValueOnce(service('running'))
+    await monitor.tick()
+    expect(monitor.list()[0]?.kind).toBe('recovered')
+
+    inspect.mockResolvedValueOnce(service('failed'))
+    await monitor.tick()
+    expect(monitor.list().some((event) => event.kind === 'failed')).toBe(true)
+  })
+
   it('巡检并发时不会重入', async () => {
     let resolveInspect: (value: StoryService) => void = () => {}
-    const pending = new Promise<StoryService>((resolve) => { resolveInspect = resolve })
+    const pending = new Promise<StoryService>((resolve) => {
+      resolveInspect = resolve
+    })
     const inspect = vi.fn().mockReturnValue(pending)
     const supervisor = {
       list: vi.fn().mockResolvedValue([service('running')]),
       inspect,
       ensureRunning: vi.fn(),
     } as unknown as StoryServiceSupervisor
-    const monitor = new ServiceMonitor({ supervisor, workspacesRoot: 'D:/workspaces', wait: async () => {} })
+    const monitor = new ServiceMonitor({
+      supervisor,
+      workspacesRoot: 'D:/workspaces',
+      wait: async () => {},
+    })
     const first = monitor.tick()
     const second = monitor.tick()
     resolveInspect(service('running'))

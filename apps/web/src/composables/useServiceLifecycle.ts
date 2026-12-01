@@ -33,17 +33,21 @@ export function useServiceLifecycle(options: { onChange?: () => Promise<void> | 
   const error = ref('')
   /** 按 Story 记录的错误，便于就近显示在对应卡片上 */
   const errors = ref<Record<string, string>>({})
-  /** 监督事件 */
+  /** 监督事件（与服务端内存环形缓冲同步，关闭时从数据源删除） */
   const events = ref<ServiceEvent[]>([])
-  /** 已关闭的事件 ID */
-  const dismissed = ref<string[]>([])
+  /** 正在删除中的事件 ID：删除在途时轮询不得把该事件写回，避免「复活」 */
+  const pendingDismissIds = ref<string[]>([])
   let timer: ReturnType<typeof setInterval> | undefined
 
-  /** 用户尚未关闭的事件，最新的在最前 */
-  const activeEvents = computed(() => events.value.filter((event) => !dismissed.value.includes(event.id)))
+  /** 当前展示的事件：排除正在删除的，最新的在最前 */
+  const activeEvents = computed(() =>
+    events.value.filter((event) => !pendingDismissIds.value.includes(event.id)),
+  )
 
   /** 存在 error 级事件时用于顶部提醒条着色 */
-  const hasServiceFailure = computed(() => activeEvents.value.some((event) => event.level === 'error'))
+  const hasServiceFailure = computed(() =>
+    activeEvents.value.some((event) => event.level === 'error'),
+  )
 
   /**
    * 拉取全部服务状态。
@@ -65,9 +69,12 @@ export function useServiceLifecycle(options: { onChange?: () => Promise<void> | 
    */
   async function start(storyId: string): Promise<void> {
     await mutate(storyId, async () => {
-      const service = await apiRequest<StoryServiceInfo>(`/api/v1/stories/${encodeURIComponent(storyId)}/service`, {
-        method: 'POST',
-      })
+      const service = await apiRequest<StoryServiceInfo>(
+        `/api/v1/stories/${encodeURIComponent(storyId)}/service`,
+        {
+          method: 'POST',
+        },
+      )
       services.value = { ...services.value, [storyId]: service }
     })
   }
@@ -79,10 +86,11 @@ export function useServiceLifecycle(options: { onChange?: () => Promise<void> | 
    */
   async function stop(storyId: string): Promise<void> {
     await mutate(storyId, async () => {
-      const result = await apiRequest<{ status: string; pausedTasks: string[]; warnings: string[] }>(
-        `/api/v1/stories/${encodeURIComponent(storyId)}/service/stop`,
-        { method: 'POST' },
-      )
+      const result = await apiRequest<{
+        status: string
+        pausedTasks: string[]
+        warnings: string[]
+      }>(`/api/v1/stories/${encodeURIComponent(storyId)}/service/stop`, { method: 'POST' })
       if (result.warnings.length > 0) error.value = result.warnings.join('；')
     })
   }
@@ -94,7 +102,9 @@ export function useServiceLifecycle(options: { onChange?: () => Promise<void> | 
    */
   async function remove(storyId: string): Promise<void> {
     await mutate(storyId, async () => {
-      await apiRequest(`/api/v1/stories/${encodeURIComponent(storyId)}/service`, { method: 'DELETE' })
+      await apiRequest(`/api/v1/stories/${encodeURIComponent(storyId)}/service`, {
+        method: 'DELETE',
+      })
       const next = { ...services.value }
       delete next[storyId]
       services.value = next
@@ -108,18 +118,33 @@ export function useServiceLifecycle(options: { onChange?: () => Promise<void> | 
   async function refreshEvents(): Promise<void> {
     try {
       const result = await apiRequest<{ events: unknown[] }>('/api/v1/services/events?limit=50')
-      events.value = serviceEventSchema.array().parse(result.events)
+      const latest = serviceEventSchema.array().parse(result.events)
+      // 过滤掉删除在途的事件：服务端可能尚未完成删除，轮询不能把它们写回界面
+      events.value = latest.filter((event) => !pendingDismissIds.value.includes(event.id))
     } catch {
       // 监督事件属于增强提示，读取失败不覆盖主状态
     }
   }
 
   /**
-   * 关闭一条事件提醒。
+   * 关闭一条事件提醒：从服务端数据源删除该事件，避免刷新后重复提示。
+   * 本地先即时移除以保持界面响应；删除在途期间由 pendingDismissIds 阻止轮询写回，
+   * 若删除失败则回滚为服务端当前事件列表（回滚同样过滤在途 id，避免覆盖其它已关闭事件）。
    * @param id 事件 ID
    */
-  function dismissEvent(id: string): void {
-    dismissed.value = [...dismissed.value, id]
+  async function dismissEvent(id: string): Promise<void> {
+    const previous = events.value
+    events.value = previous.filter((event) => event.id !== id)
+    pendingDismissIds.value = [...pendingDismissIds.value, id]
+    try {
+      await apiRequest(`/api/v1/services/events/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    } catch {
+      // 删除失败：先解除在途标记，再按服务端真实状态回滚，让该事件重新显示
+      pendingDismissIds.value = pendingDismissIds.value.filter((pendingId) => pendingId !== id)
+      await refreshEvents()
+    } finally {
+      pendingDismissIds.value = pendingDismissIds.value.filter((pendingId) => pendingId !== id)
+    }
   }
 
   /**
@@ -129,7 +154,9 @@ export function useServiceLifecycle(options: { onChange?: () => Promise<void> | 
   function startEventPolling(): void {
     if (timer) return
     void refreshEvents()
-    timer = setInterval(() => { void refreshEvents() }, eventPollIntervalMs)
+    timer = setInterval(() => {
+      void refreshEvents()
+    }, eventPollIntervalMs)
   }
 
   /** 停止事件轮询。 */
