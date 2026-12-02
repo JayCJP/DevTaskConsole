@@ -1,17 +1,17 @@
 /**
  * Job 实时输出（SSE 原始流）解析工具。
- * 只保留「用户输入」「助手输出」「系统通知」三类消息，其余（工具调用/结果、
- * keepalive、session-meta、file-history-snapshot 等）全部过滤，避免噪音干扰。
- * 助手文本中嵌着的 <teammate-message> 标签块会被拆成独立的 system 消息。
+ * 只保留「用户输入」「助手输出」两类消息，其余（工具调用/结果、keepalive、
+ * session-meta、file-history-snapshot 等）全部过滤，避免噪音干扰。
+ * 助手文本中嵌着的 <teammate-message> 标签块会被拆成独立的助手消息（保留摘要）。
  */
 
 /** 一条可展示的对话消息 */
 export interface JobOutputMessage {
-  /** 消息角色：user=用户输入，assistant=助手输出，system=框架系统通知 */
-  role: 'user' | 'assistant' | 'system'
-  /** 消息正文（已拼接所有文本片段；system 消息为通知正文） */
+  /** 消息角色：user=用户输入，assistant=助手输出 */
+  role: 'user' | 'assistant'
+  /** 消息正文（已拼接所有文本片段；通知块为通知正文） */
   text: string
-  /** 系统通知摘要（来自 teammate-message 的 summary 属性），仅 system 角色有值 */
+  /** 通知摘要（来自 teammate-message 的 summary 属性），仅从通知块拆出的消息有值 */
   summary?: string
   /** 消息时间戳（毫秒），解析失败时为 null */
   timestamp: number | null
@@ -32,8 +32,8 @@ function readAttr(attrs: string, name: string): string {
 }
 
 /**
- * 把一段助手文本拆成「普通文本 + 系统通知」的按序消息列表。
- * - <teammate-message> 块 → system 消息（summary 取 summary 属性，text 取正文）
+ * 把一段助手文本拆成「普通文本 + 通知块」的按序消息列表。
+ * - <teammate-message> 块 → 助手消息（summary 取 summary 属性，text 取正文）
  * - 块外残留文本 → 原角色的普通消息
  * 无正文的通知块被忽略，不产出空消息。
  * @param text 原始助手文本
@@ -54,11 +54,11 @@ function splitTeammateMessages(
     // 块前残留的普通文本
     const before = text.slice(cursor, index).trim()
     if (before) messages.push({ role, text: before, timestamp })
-    // 通知块本身
+    // 通知块本身，统一归入助手消息
     const summary = readAttr(match[1], 'summary')
     const body = match[2].trim()
     if (body)
-      messages.push({ role: 'system', text: body, ...(summary ? { summary } : {}), timestamp })
+      messages.push({ role: 'assistant', text: body, ...(summary ? { summary } : {}), timestamp })
     cursor = index + match[0].length
   }
 
@@ -69,7 +69,7 @@ function splitTeammateMessages(
 }
 
 /**
- * 解析单条 SSE data 的 JSON，提取用户/助手/系统消息。
+ * 解析单条 SSE data 的 JSON，提取用户/助手消息。
  * @param raw data: 行之后的 JSON 字符串
  * @returns 解析出的消息数组；不是目标类型或解析失败时返回空数组
  */
@@ -108,7 +108,7 @@ function parseEvent(raw: string): JobOutputMessage[] {
  * 把 SSE 原始文本解析为可展示的对话列表。
  * 每个 SSE 事件以空行（\n\n）分隔，data 行以 "data: " 开头。
  * @param raw 原始 SSE 文本（jobOutput 的累加字符串）
- * @returns 按时间顺序排列的用户/助手/系统消息数组
+ * @returns 按时间顺序排列的用户/助手消息数组
  */
 export function parseJobOutput(raw: string): JobOutputMessage[] {
   if (!raw) return []

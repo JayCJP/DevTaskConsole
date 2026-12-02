@@ -53,7 +53,7 @@ describe('parseJobOutput', () => {
     expect(parseJobOutput(raw)).toEqual([])
   })
 
-  it('把助手文本中的 teammate-message 拆成独立的 system 消息', () => {
+  it('把助手文本中的 teammate-message 拆成独立的助手消息，保留摘要', () => {
     const raw = sse({
       type: 'message',
       role: 'assistant',
@@ -71,7 +71,7 @@ describe('parseJobOutput', () => {
     })
     expect(parseJobOutput(raw)).toEqual([
       {
-        role: 'system',
+        role: 'assistant',
         summary: '任务完成',
         text: '[Framework Auto-Notification]\nTeammate completed successfully.',
         timestamp: null,
@@ -100,14 +100,14 @@ describe('parseJobOutput', () => {
     expect(parseJobOutput(raw)).toEqual([
       { role: 'assistant', text: '前面说明', timestamp: 1795154963116 },
       {
-        role: 'system',
+        role: 'assistant',
         summary: 'A',
         text: '通知A正文',
         timestamp: 1795154963116,
       },
       { role: 'assistant', text: '中间文字', timestamp: 1795154963116 },
       {
-        role: 'system',
+        role: 'assistant',
         text: '通知B正文',
         timestamp: 1795154963116,
       },

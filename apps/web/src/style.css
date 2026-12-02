@@ -1525,14 +1525,7 @@
 .job-output-msg.is-assistant {
   align-self: flex-start;
 }
-/* 系统通知：居中、灰底、虚线描边，与用户/助手的对话气泡明确区分 */
-.job-output-msg.is-system {
-  align-self: center;
-  max-width: 92%;
-  border-style: dashed;
-  border-color: var(--line-subtle);
-  background: var(--bg-muted, var(--bg-surface));
-}
+/* 通知摘要徽标（来自 teammate-message 的 summary 属性） */
 .job-output-summary {
   font-size: var(--text-2xs);
   color: var(--text-faint);

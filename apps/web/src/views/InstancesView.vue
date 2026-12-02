@@ -101,29 +101,25 @@ let lastObservedHeight = 0
 /** 标记由代码触发的滚动，避免 scroll 事件误判为用户主动上滑 */
 let programmaticScroll = false
 
-/** 从原始 SSE 输出中解析出用户/助手/系统消息列表 */
+/** 从原始 SSE 输出中解析出用户/助手消息列表 */
 const parsedOutput = computed(() => parseJobOutput(jobOutput.value))
 
 /**
  * 根据消息角色返回对应的样式类名。
- * @param role 消息角色（user / assistant / system）
+ * @param role 消息角色（user / assistant）
  * @returns 角色对应的 class 字符串
  */
-function jobOutputRoleClass(role: 'user' | 'assistant' | 'system'): string {
-  if (role === 'user') return 'is-user'
-  if (role === 'system') return 'is-system'
-  return 'is-assistant'
+function jobOutputRoleClass(role: 'user' | 'assistant'): string {
+  return role === 'user' ? 'is-user' : 'is-assistant'
 }
 
 /**
  * 根据消息角色返回角色显示名。
- * @param role 消息角色（user / assistant / system）
+ * @param role 消息角色（user / assistant）
  * @returns 展示给用户的角色标签
  */
-function jobOutputRoleLabel(role: 'user' | 'assistant' | 'system'): string {
-  if (role === 'user') return '你'
-  if (role === 'system') return '系统'
-  return '助手'
+function jobOutputRoleLabel(role: 'user' | 'assistant'): string {
+  return role === 'user' ? '你' : '助手'
 }
 
 /** 输出是否已暂停跟随底部，供状态条文案使用 */
