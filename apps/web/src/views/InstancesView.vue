@@ -101,8 +101,30 @@ let lastObservedHeight = 0
 /** 标记由代码触发的滚动，避免 scroll 事件误判为用户主动上滑 */
 let programmaticScroll = false
 
-/** 从原始 SSE 输出中解析出用户/助手对话列表 */
+/** 从原始 SSE 输出中解析出用户/助手/系统消息列表 */
 const parsedOutput = computed(() => parseJobOutput(jobOutput.value))
+
+/**
+ * 根据消息角色返回对应的样式类名。
+ * @param role 消息角色（user / assistant / system）
+ * @returns 角色对应的 class 字符串
+ */
+function jobOutputRoleClass(role: 'user' | 'assistant' | 'system'): string {
+  if (role === 'user') return 'is-user'
+  if (role === 'system') return 'is-system'
+  return 'is-assistant'
+}
+
+/**
+ * 根据消息角色返回角色显示名。
+ * @param role 消息角色（user / assistant / system）
+ * @returns 展示给用户的角色标签
+ */
+function jobOutputRoleLabel(role: 'user' | 'assistant' | 'system'): string {
+  if (role === 'user') return '你'
+  if (role === 'system') return '系统'
+  return '助手'
+}
 
 /** 输出是否已暂停跟随底部，供状态条文案使用 */
 const followPaused = computed(() => !followOutput.value)
@@ -621,10 +643,11 @@ onUnmounted(() => {
             v-for="(msg, index) in parsedOutput"
             :key="index"
             class="job-output-msg"
-            :class="msg.role === 'user' ? 'is-user' : 'is-assistant'"
+            :class="jobOutputRoleClass(msg.role)"
           >
             <div class="job-output-msg-head">
-              <span class="job-output-role">{{ msg.role === 'user' ? '你' : '助手' }}</span>
+              <span class="job-output-role">{{ jobOutputRoleLabel(msg.role) }}</span>
+              <span v-if="msg.summary" class="job-output-summary">{{ msg.summary }}</span>
               <span class="job-output-time">{{ formatMessageTime(msg.timestamp) }}</span>
             </div>
             <div class="job-output-text" v-html="renderMarkdown(msg.text)"></div>

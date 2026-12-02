@@ -53,6 +53,85 @@ describe('parseJobOutput', () => {
     expect(parseJobOutput(raw)).toEqual([])
   })
 
+  it('把助手文本中的 teammate-message 拆成独立的 system 消息', () => {
+    const raw = sse({
+      type: 'message',
+      role: 'assistant',
+      content: [
+        {
+          type: 'output_text',
+          text: [
+            '<teammate-message teammate_id="system" summary="任务完成">',
+            '[Framework Auto-Notification]',
+            'Teammate completed successfully.',
+            '</teammate-message>',
+          ].join('\n'),
+        },
+      ],
+    })
+    expect(parseJobOutput(raw)).toEqual([
+      {
+        role: 'system',
+        summary: '任务完成',
+        text: '[Framework Auto-Notification]\nTeammate completed successfully.',
+        timestamp: null,
+      },
+    ])
+  })
+
+  it('保留通知块前后的普通文本，并按出现顺序排列', () => {
+    const raw = sse({
+      type: 'message',
+      role: 'assistant',
+      timestamp: 1795154963116,
+      content: [
+        {
+          type: 'output_text',
+          text: [
+            '前面说明',
+            '<teammate-message teammate_id="system" summary="A">通知A正文</teammate-message>',
+            '中间文字',
+            "<teammate-message teammate_id='task-planner'>通知B正文</teammate-message>",
+            '后面说明',
+          ].join('\n'),
+        },
+      ],
+    })
+    expect(parseJobOutput(raw)).toEqual([
+      { role: 'assistant', text: '前面说明', timestamp: 1795154963116 },
+      {
+        role: 'system',
+        summary: 'A',
+        text: '通知A正文',
+        timestamp: 1795154963116,
+      },
+      { role: 'assistant', text: '中间文字', timestamp: 1795154963116 },
+      {
+        role: 'system',
+        text: '通知B正文',
+        timestamp: 1795154963116,
+      },
+      { role: 'assistant', text: '后面说明', timestamp: 1795154963116 },
+    ])
+  })
+
+  it('忽略无正文的通知块，不产出空消息', () => {
+    const raw = sse({
+      type: 'message',
+      role: 'assistant',
+      content: [
+        {
+          type: 'output_text',
+          text: [
+            '保留',
+            '<teammate-message teammate_id="system" summary="空"></teammate-message>',
+          ].join('\n'),
+        },
+      ],
+    })
+    expect(parseJobOutput(raw)).toEqual([{ role: 'assistant', text: '保留', timestamp: null }])
+  })
+
   it('空输入返回空数组', () => {
     expect(parseJobOutput('')).toEqual([])
   })

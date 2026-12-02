@@ -138,7 +138,15 @@ async function refreshStoryState(): Promise<void> {
                 }}</span>
                 <div class="inbox-copy">
                   <div class="inbox-title-line">
-                    <strong>{{ item.title }}</strong>
+                    <button
+                      type="button"
+                      class="inbox-title-trigger"
+                      :aria-expanded="inboxExpandedId === item.id"
+                      :aria-label="`为「${item.title}」填写答复`"
+                      @click="toggleInboxAnswer(item.id)"
+                    >
+                      <strong>{{ item.title }}</strong>
+                    </button>
                   </div>
                   <div class="inbox-meta-line">
                     <code v-if="inboxQuestionIdOf(item)" class="inbox-question-id">{{
@@ -234,5 +242,32 @@ async function refreshStoryState(): Promise<void> {
   align-items: center;
   gap: 10px;
   flex-shrink: 0;
+}
+
+/**
+ * question 标题：与「答复」按钮共用 toggleInboxAnswer，点击展开/收起输入框。
+ * 用 button 承载以便键盘聚焦与回车触发，视觉上保持原文案样式。
+ */
+.inbox-title-trigger {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.inbox-title-trigger strong {
+  font-weight: 700;
+}
+.inbox-title-trigger:hover strong,
+.inbox-title-trigger:focus-visible strong {
+  color: var(--primary, #409eff);
+  text-decoration: underline;
+}
+.inbox-title-trigger:focus-visible {
+  outline: 2px solid var(--primary, #409eff);
+  outline-offset: 2px;
+  border-radius: 2px;
 }
 </style>
