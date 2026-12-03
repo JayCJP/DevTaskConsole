@@ -68,6 +68,7 @@ import { buildMappingRows } from '../utils/application-mapping'
 import { CHANNEL_CATALOG } from '../utils/channels'
 import { copyToClipboard } from '../utils/clipboard'
 import { formatTime } from '../utils/format-time'
+import { isJobReadyForReply, needsRespawnBeforeReply } from '../utils/job-respawn'
 import { mrStatusClass, mrStatusLabel } from '../utils/mr-status'
 
 export function useConsole() {
@@ -403,6 +404,16 @@ export function useConsole() {
   const jobPinSaving = jobExtras.pinSaving
   /** 偏好读取失败原因 */
   const jobPrefsError = jobExtras.prefsError
+  /**
+   * 已自动重启过的实例集合（key = `${storyId}:${jobId}`）。
+   * 历史实例详情刷新后仍满足判据，用一次性标记阻止 watch 反复触发重启。
+   */
+  const autoRespawnedJobs = ref<Set<string>>(new Set())
+  /** 当前选中实例是否由选中动作自动重启过（供界面展示标记） */
+  const currentJobAutoRespawned = computed(() => {
+    const job = selectedJob.value
+    return !!job?.storyId && autoRespawnedJobs.value.has(`${job.storyId}:${job.id}`)
+  })
   /** 实例状态筛选 */
   const jobStateFilter = ref<'all' | 'active' | 'done' | 'failed'>('all')
   const storyJobs = ref<Job[]>([])
@@ -1598,6 +1609,16 @@ export function useConsole() {
     { deep: true },
   )
 
+  // 选中历史实例（进程已退出）时自动重启，让后续回复即时投递而不是落盘为「下次启动再发」。
+  // 用 watch 详情而非在 openJob 里 await，避免阻塞实时输出流的首屏连接。
+  watch(jobDetail, (detail) => {
+    const job = selectedJob.value
+    if (!job?.storyId || !detail) return
+    if (!needsRespawnBeforeReply(detail, job)) return
+    if (autoRespawnedJobs.value.has(`${job.storyId}:${job.id}`)) return
+    void triggerAutoRespawn(job)
+  })
+
   onUnmounted(() => {
     cancelWorkspacePolling()
     if (jobsPollTimer) clearInterval(jobsPollTimer)
@@ -2123,14 +2144,37 @@ export function useConsole() {
     const job = selectedJob.value
     const storyId = job.storyId
     if (!storyId) return
+    // 回复文本先快照：自动重启会刷新选中实例与详情，避免输入被并发流程清掉
+    const text = jobReply.value.trim()
     jobActionLoading.value = true
     jobError.value = ''
     try {
+      // 历史实例进程已退出，直接回复会被上游落盘为「下次会话启动再发」；
+      // 若详情到达时还没来得及自动重启，在发送前补一次，保证消息即时投递。
+      if (
+        needsRespawnBeforeReply(jobDetail.value, job) &&
+        !autoRespawnedJobs.value.has(`${storyId}:${job.id}`)
+      ) {
+        const restarted = await triggerAutoRespawn(job)
+        // 重启失败或等待就绪超时时明确中止，不静默发送导致消息被落盘而用户不知情
+        if (!restarted) {
+          jobError.value = '实例自动重启后仍未就绪，请稍后重试或手动重启。'
+          actionToasts.notify(jobError.value, 'error')
+          return
+        }
+      }
+      // 重启后若用户已切换到别的实例，不能把为 A 快照的文本发到 B
+      const target = selectedJob.value
+      if (!target || target.id !== job.id || target.storyId !== storyId) {
+        jobError.value = '实例已切换，回复未发送。'
+        actionToasts.notify(jobError.value, 'error')
+        return
+      }
       const result = await apiRequest<unknown>(
-        `/api/v1/stories/${encodeURIComponent(storyId)}/jobs/${encodeURIComponent(job.id)}/reply`,
+        `/api/v1/stories/${encodeURIComponent(storyId)}/jobs/${encodeURIComponent(target.id)}/reply`,
         {
           method: 'POST',
-          body: JSON.stringify({ text: jobReply.value.trim(), bash: false }),
+          body: JSON.stringify({ text, bash: false }),
         },
       )
       jobReply.value = ''
@@ -2173,11 +2217,22 @@ export function useConsole() {
   /** 实例写操作的中文动作名，用于结果提示 */
   const jobActionLabels = { stop: '暂停', respawn: '重启', delete: '删除' } as const
 
-  async function controlJob(action: 'stop' | 'respawn' | 'delete'): Promise<void> {
+  /**
+   * 对当前选中实例执行暂停 / 重启 / 删除。
+   * 操作完成后刷新列表与详情，并重新选中同一实例（重启沿用同一 id）。
+   * @param action 操作类型
+   * @param noticeOverride 成功提示文案覆盖（自动重启时给出专门说明，避免与手动操作混淆）
+   * @returns 操作成功返回 true，取消或失败返回 false
+   */
+  async function controlJob(
+    action: 'stop' | 'respawn' | 'delete',
+    noticeOverride?: string,
+  ): Promise<boolean> {
     const job = selectedJob.value
-    if (!job?.storyId) return
+    if (!job?.storyId) return false
     const label = jobActionLabels[action]
-    if (action === 'delete' && !window.confirm(`删除实例「${job.name}」？此操作不能撤销。`)) return
+    if (action === 'delete' && !window.confirm(`删除实例「${job.name}」？此操作不能撤销。`))
+      return false
     jobActionLoading.value = true
     jobError.value = ''
     try {
@@ -2230,14 +2285,53 @@ export function useConsole() {
           jobExtras.clearDetail()
         }
       }
-      actionToasts.notify(`已${label}实例「${job.name}」`, 'success')
+      actionToasts.notify(noticeOverride ?? `已${label}实例「${job.name}」`, 'success')
+      return true
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : `${label}实例失败。`
       jobError.value = message
       actionToasts.notify(`${label}实例失败：${message}`, 'error')
+      return false
     } finally {
       jobActionLoading.value = false
     }
+  }
+
+  /**
+   * 轮询等待实例详情脱离历史终态，确保进程真正就绪后再回复。
+   * respawn 接口只返回 `{ accepted: true }`，不保证进程已切换完成；
+   * 直接回复仍可能被上游落盘为「下次启动再发」，因此短暂轮询详情。
+   * @param storyId Story 标识
+   * @param jobId 实例 ID
+   * @returns 详情已就绪返回 true，轮询超时返回 false
+   */
+  /** 重启就绪轮询：最多 6 次、间隔 400ms（约 2.4 秒），超时即中止发送 */
+  const JOB_READY_POLL_ATTEMPTS = 6
+  const JOB_READY_POLL_INTERVAL_MS = 400
+
+  async function waitForJobReady(storyId: string, jobId: string): Promise<boolean> {
+    for (let attempt = 0; attempt < JOB_READY_POLL_ATTEMPTS; attempt += 1) {
+      await jobExtras.loadDetail(storyId, jobId)
+      // 只依据目标 id 的详情判定，不依赖实时选中项，避免轮询期间切换实例造成误判
+      if (isJobReadyForReply(jobExtras.detail.value, storyId, jobId)) return true
+      await new Promise((resolve) => setTimeout(resolve, JOB_READY_POLL_INTERVAL_MS))
+    }
+    return false
+  }
+
+  /**
+   * 自动重启历史实例：仅在请求成功后写入一次性标记，并等待实例就绪。
+   * 标记在成功后再写，避免失败后无法重试；但需在等待前写入，防止详情刷新触发 watch 循环。
+   * @param job 待重启的历史实例
+   * @returns 重启成功且实例已就绪返回 true，请求失败或等待超时返回 false
+   */
+  async function triggerAutoRespawn(job: Job): Promise<boolean> {
+    if (!job.storyId) return false
+    const succeeded = await controlJob('respawn', '检测到历史实例，已自动重启，可直接发消息')
+    if (!succeeded) return false
+    autoRespawnedJobs.value = new Set(autoRespawnedJobs.value).add(`${job.storyId}:${job.id}`)
+    // respawn 是异步接受，轮询等待进程就绪；超时则返回 false 让调用方中止发送
+    return await waitForJobReady(job.storyId, job.id)
   }
 
   /**
@@ -3402,6 +3496,7 @@ export function useConsole() {
     jobDetail,
     jobDetailLoading,
     jobDetailError,
+    currentJobAutoRespawned,
     jobPinSaving,
     jobPrefsError,
     jobStateFilter,

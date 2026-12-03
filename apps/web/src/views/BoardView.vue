@@ -700,7 +700,7 @@ const phaseTicks = [0, 1, 2, 3, 4, 5, 6]
 
 /* 空/归档：淡底色保持低显著性，文字仍需达到正文对比（text-faint 仅约 3.9:1） */
 .bp-tone-idle .bp-mode {
-  background: color-mix(in oklch, var(--text-faint) 14%, transparent);
+  /* background: color-mix(in oklch, var(--text-faint) 14%, transparent); */
   color: var(--text-muted);
 }
 

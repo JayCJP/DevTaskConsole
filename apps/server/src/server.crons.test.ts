@@ -9,7 +9,10 @@ import { AuditLog } from './services/audit-log.js'
 import { CronDispatchStore } from './services/cron-dispatch.js'
 import { CronMappingStore } from './aggregator/cron-data.js'
 import { CodeBuddyApi, CodeBuddyApiError } from './services/codebuddy-api.js'
-import { StoryServiceRemoveError, StoryServiceSupervisor } from './services/story-service-supervisor.js'
+import {
+  StoryServiceRemoveError,
+  StoryServiceSupervisor,
+} from './services/story-service-supervisor.js'
 import type { CronExecutionReader } from './services/cron-executions.js'
 import type { ScheduledTaskClient } from './services/scheduled-tasks.js'
 
@@ -42,15 +45,17 @@ function snapshot(): Snapshot {
     harnessActive: [],
     inbox: [],
     jobs: [],
-    crons: [{
-      id: 'task-1',
-      storyId: 'STORY-1',
-      storyTitle: 'Requirement',
-      cron: '5,25,45 * * * *',
-      enabled: true,
-      workspacePath: 'work-one/repo-a',
-      ownerSessionId: 'session-a',
-    }],
+    crons: [
+      {
+        id: 'task-1',
+        storyId: 'STORY-1',
+        storyTitle: 'Requirement',
+        cron: '5,25,45 * * * *',
+        enabled: true,
+        workspacePath: 'work-one/repo-a',
+        ownerSessionId: 'session-a',
+      },
+    ],
   }
 }
 
@@ -59,37 +64,48 @@ function snapshot(): Snapshot {
  * @param overrides 覆盖 inspect/stop/remove 行为
  * @returns 桩对象与方法引用
  */
-function stubSupervisor(overrides: {
-  inspect?: () => Promise<unknown>
-  stop?: () => Promise<unknown>
-  remove?: () => Promise<unknown>
-} = {}): {
+function stubSupervisor(
+  overrides: {
+    inspect?: (storyId?: string) => Promise<unknown>
+    stop?: () => Promise<unknown>
+    remove?: () => Promise<unknown>
+  } = {},
+): {
   supervisor: StoryServiceSupervisor
   inspect: ReturnType<typeof vi.fn>
   stop: ReturnType<typeof vi.fn>
   remove: ReturnType<typeof vi.fn>
 } {
-  const inspect = vi.fn(overrides.inspect ?? (async () => ({
-    storyId: 'STORY-1',
-    port: servicePort,
-    cwd: 'C:/workspaces/work-one/repo-a',
-    status: 'running',
-    updatedAt: '2026-01-01T00:00:00.000Z',
-  })))
-  const stop = vi.fn(overrides.stop ?? (async () => ({
-    storyId: 'STORY-1',
-    port: servicePort,
-    cwd: 'C:/workspaces/work-one/repo-a',
-    status: 'stopped',
-    updatedAt: '2026-01-01T00:00:00.000Z',
-  })))
-  const remove = vi.fn(overrides.remove ?? (async () => ({
-    storyId: 'STORY-1',
-    port: servicePort,
-    cwd: 'C:/workspaces/work-one/repo-a',
-    status: 'stopped',
-    updatedAt: '2026-01-01T00:00:00.000Z',
-  })))
+  const inspect = vi.fn(
+    overrides.inspect ??
+      (async () => ({
+        storyId: 'STORY-1',
+        port: servicePort,
+        cwd: 'C:/workspaces/work-one/repo-a',
+        status: 'running',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      })),
+  )
+  const stop = vi.fn(
+    overrides.stop ??
+      (async () => ({
+        storyId: 'STORY-1',
+        port: servicePort,
+        cwd: 'C:/workspaces/work-one/repo-a',
+        status: 'stopped',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      })),
+  )
+  const remove = vi.fn(
+    overrides.remove ??
+      (async () => ({
+        storyId: 'STORY-1',
+        port: servicePort,
+        cwd: 'C:/workspaces/work-one/repo-a',
+        status: 'stopped',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      })),
+  )
   const supervisor = {
     inspect,
     stop,
@@ -124,7 +140,9 @@ function stubClient(overrides: Partial<Record<string, unknown>> = {}): {
   const renew = vi.fn().mockResolvedValue({ id: 'task-1', expiresAt: '2026-02-01T00:00:00.000Z' })
   const listExecutions = vi.fn().mockResolvedValue({ executions: [], hasMore: false })
   const listSessionIds = vi.fn().mockResolvedValue(['session-a'])
-  const resolveSessionId = vi.fn(async (_port: number, _cwd: string, preferred?: string) => preferred ?? 'session-a')
+  const resolveSessionId = vi.fn(
+    async (_port: number, _cwd: string, preferred?: string) => preferred ?? 'session-a',
+  )
   const deleteExecutions = vi.fn().mockResolvedValue({ deleted: ['exec-1'], missing: [] })
   const client = {
     list,
@@ -141,11 +159,21 @@ function stubClient(overrides: Partial<Record<string, unknown>> = {}): {
   Object.assign(client as unknown as Record<string, unknown>, overrides)
   return {
     client,
-    list: (client as unknown as Record<string, ReturnType<typeof vi.fn>>).list as ReturnType<typeof vi.fn>,
-    create: (client as unknown as Record<string, ReturnType<typeof vi.fn>>).create as ReturnType<typeof vi.fn>,
-    update: (client as unknown as Record<string, ReturnType<typeof vi.fn>>).update as ReturnType<typeof vi.fn>,
-    remove: (client as unknown as Record<string, ReturnType<typeof vi.fn>>).remove as ReturnType<typeof vi.fn>,
-    renew: (client as unknown as Record<string, ReturnType<typeof vi.fn>>).renew as ReturnType<typeof vi.fn>,
+    list: (client as unknown as Record<string, ReturnType<typeof vi.fn>>).list as ReturnType<
+      typeof vi.fn
+    >,
+    create: (client as unknown as Record<string, ReturnType<typeof vi.fn>>).create as ReturnType<
+      typeof vi.fn
+    >,
+    update: (client as unknown as Record<string, ReturnType<typeof vi.fn>>).update as ReturnType<
+      typeof vi.fn
+    >,
+    remove: (client as unknown as Record<string, ReturnType<typeof vi.fn>>).remove as ReturnType<
+      typeof vi.fn
+    >,
+    renew: (client as unknown as Record<string, ReturnType<typeof vi.fn>>).renew as ReturnType<
+      typeof vi.fn
+    >,
     listExecutions: (client as unknown as Record<string, ReturnType<typeof vi.fn>>)
       .listExecutions as ReturnType<typeof vi.fn>,
     listSessionIds: (client as unknown as Record<string, ReturnType<typeof vi.fn>>)
@@ -177,13 +205,22 @@ function toCronFacts(value: Snapshot): CronFacts {
  * @param options 覆盖项
  * @returns app 与桩引用
  */
-async function buildApp(options: {
-  supervisor?: ReturnType<typeof stubSupervisor>
-  client?: ReturnType<typeof stubClient>
-  executions?: CronExecutionReader
-  api?: CodeBuddyApi
-  snapshotProvider?: () => Promise<Snapshot>
-} = {}): Promise<{
+async function buildApp(
+  options: {
+    supervisor?: ReturnType<typeof stubSupervisor>
+    client?: ReturnType<typeof stubClient>
+    executions?: CronExecutionReader
+    api?: CodeBuddyApi
+    snapshotProvider?: () => Promise<Snapshot>
+    /** 快照兜底读取失败时的日志桩 */
+    logSnapshotError?: (message: string) => void
+    /**
+     * 覆盖 cron 路由的事实来源：默认与快照共用同一份桩；
+     * 显式传入可模拟「快照可见但实时重扫找不到」的数据漂移场景。
+     */
+    cronFactsProvider?: () => Promise<CronFacts>
+  } = {},
+): Promise<{
   app: ReturnType<typeof buildServer>
   supervisor: ReturnType<typeof stubSupervisor>
   client: ReturnType<typeof stubClient>
@@ -200,8 +237,11 @@ async function buildApp(options: {
     token: accessToken,
     logger: false,
     snapshotProvider,
-    // cron 路由只读本地事实：用同一份快照桩顶替真实工作区扫描
-    cronFactsProvider: async () => toCronFacts(await snapshotProvider()),
+    // cron 路由只读本地事实：默认用同一份快照桩顶替真实工作区扫描；
+    // 显式注入时可让事实层与快照不一致，复现页面可见但写入 404 的场景
+    cronFactsProvider:
+      options.cronFactsProvider ?? (async () => toCronFacts(await snapshotProvider())),
+    ...(options.logSnapshotError ? { cronLogSnapshotError: options.logSnapshotError } : {}),
     storyServiceSupervisor: supervisor.supervisor,
     scheduledTaskClient: client.client,
     cronMappingStore: mappings,
@@ -247,11 +287,18 @@ describe('cron control API', () => {
     })
     expect(response.statusCode).toBe(201)
     expect(response.json()).toMatchObject({ taskId: 'task-new' })
-    expect(client.resolveSessionId).toHaveBeenCalledWith(servicePort, 'C:/workspaces/work-one/repo-a', 'session-a')
-    expect(client.create).toHaveBeenCalledWith(servicePort, expect.objectContaining({
-      cron: '15,45 * * * *',
-      ownerSessionId: 'session-a',
-    }))
+    expect(client.resolveSessionId).toHaveBeenCalledWith(
+      servicePort,
+      'C:/workspaces/work-one/repo-a',
+      'session-a',
+    )
+    expect(client.create).toHaveBeenCalledWith(
+      servicePort,
+      expect.objectContaining({
+        cron: '15,45 * * * *',
+        ownerSessionId: 'session-a',
+      }),
+    )
     const entries = await audit.list()
     expect(entries[0]?.action).toBe('cron.create')
   })
@@ -268,8 +315,15 @@ describe('cron control API', () => {
       payload: { enabled: true },
     })
     expect(enabled.statusCode).toBe(200)
-    expect(client.resolveSessionId).toHaveBeenCalledWith(servicePort, 'C:/workspaces/work-one/repo-a', undefined)
-    expect(client.update).toHaveBeenCalledWith(servicePort, 'task-1', { enabled: true, ownerSessionId: 'session-a' })
+    expect(client.resolveSessionId).toHaveBeenCalledWith(
+      servicePort,
+      'C:/workspaces/work-one/repo-a',
+      undefined,
+    )
+    expect(client.update).toHaveBeenCalledWith(servicePort, 'task-1', {
+      enabled: true,
+      ownerSessionId: 'session-a',
+    })
 
     const edited = await app.inject({
       method: 'PATCH',
@@ -323,7 +377,10 @@ describe('cron control API', () => {
       payload: { enabled: false },
     })
     expect(toggled.statusCode).toBe(200)
-    expect(client.update).toHaveBeenCalledWith(servicePort, 'task-1', { enabled: false, ownerSessionId: 'session-a' })
+    expect(client.update).toHaveBeenCalledWith(servicePort, 'task-1', {
+      enabled: false,
+      ownerSessionId: 'session-a',
+    })
 
     const [entry] = await audit.list()
     expect(entry?.action).toBe('cron.toggle')
@@ -335,7 +392,10 @@ describe('cron control API', () => {
       headers,
     })
     expect(undo.statusCode).toBe(200)
-    expect(client.update).toHaveBeenLastCalledWith(servicePort, 'task-1', { enabled: true, ownerSessionId: 'session-a' })
+    expect(client.update).toHaveBeenLastCalledWith(servicePort, 'task-1', {
+      enabled: true,
+      ownerSessionId: 'session-a',
+    })
 
     const again = await app.inject({
       method: 'POST',
@@ -344,6 +404,161 @@ describe('cron control API', () => {
     })
     expect(again.statusCode).toBe(409)
     expect(again.json()).toMatchObject({ error: { code: 'AUDIT_ALREADY_UNDONE' } })
+  })
+
+  it('快照可见但事实层没有的任务仍可启停（消除展示可见写入 404）', async () => {
+    // 模拟快照来自缓存仍含上游实时任务，而实时重扫因服务瞬时不可用跳过了该任务
+    const emptyFacts: CronFacts = {
+      fetchedAt: '2026-01-01T00:00:00.000Z',
+      channel: { fetchedAt: '2026-01-01T00:00:00.000Z', ok: true, stale: false },
+      crons: [],
+      requirements: [],
+      workspaces: [],
+    }
+    const { app, client, audit } = await buildApp({
+      cronFactsProvider: async () => emptyFacts,
+      snapshotProvider: async () => snapshot(),
+    })
+
+    const response = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/crons/task-1',
+      headers,
+      payload: { enabled: false },
+    })
+    expect(response.statusCode).toBe(200)
+    expect(client.update).toHaveBeenCalledWith(servicePort, 'task-1', {
+      enabled: false,
+      ownerSessionId: 'session-a',
+    })
+    const [entry] = await audit.list()
+    expect(entry?.action).toBe('cron.toggle')
+  })
+
+  it('快照兜底任务归属的服务未登记时返回 409 且不调用上游', async () => {
+    const emptyFacts: CronFacts = {
+      fetchedAt: '2026-01-01T00:00:00.000Z',
+      channel: { fetchedAt: '2026-01-01T00:00:00.000Z', ok: true, stale: false },
+      crons: [],
+      requirements: [],
+      workspaces: [],
+    }
+    const { app, client } = await buildApp({
+      cronFactsProvider: async () => emptyFacts,
+      // 快照任务归属 STORY-2，注册表里只有 STORY-1
+      supervisor: stubSupervisor({
+        inspect: async (storyId?: string) =>
+          storyId === 'STORY-1'
+            ? {
+                storyId: 'STORY-1',
+                port: servicePort,
+                cwd: 'C:/workspaces/work-one/repo-a',
+                status: 'running',
+                updatedAt: '2026-01-01T00:00:00.000Z',
+              }
+            : undefined,
+      }),
+      snapshotProvider: async () => {
+        const value = snapshot()
+        value.crons = [{ ...value.crons[0]!, id: 'task-2', storyId: 'STORY-2' }]
+        return value
+      },
+    })
+
+    const response = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/crons/task-2',
+      headers,
+      payload: { enabled: true },
+    })
+    expect(response.statusCode).toBe(409)
+    expect(response.json()).toMatchObject({ error: { code: 'STORY_SERVICE_NOT_STARTED' } })
+    expect(client.update).not.toHaveBeenCalled()
+  })
+
+  it('事实层与快照都没有的任务仍返回 404', async () => {
+    const emptyFacts: CronFacts = {
+      fetchedAt: '2026-01-01T00:00:00.000Z',
+      channel: { fetchedAt: '2026-01-01T00:00:00.000Z', ok: true, stale: false },
+      crons: [],
+      requirements: [],
+      workspaces: [],
+    }
+    const { app, client } = await buildApp({ cronFactsProvider: async () => emptyFacts })
+
+    const response = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/crons/missing-task',
+      headers,
+      payload: { enabled: true },
+    })
+    expect(response.statusCode).toBe(404)
+    expect(response.json()).toMatchObject({ error: { code: 'CRON_TASK_NOT_FOUND' } })
+    expect(client.update).not.toHaveBeenCalled()
+  })
+
+  it('快照读取失败时记录日志并仍返回 404', async () => {
+    const emptyFacts: CronFacts = {
+      fetchedAt: '2026-01-01T00:00:00.000Z',
+      channel: { fetchedAt: '2026-01-01T00:00:00.000Z', ok: true, stale: false },
+      crons: [],
+      requirements: [],
+      workspaces: [],
+    }
+    const logSnapshotError = vi.fn()
+    const { app, client } = await buildApp({
+      cronFactsProvider: async () => emptyFacts,
+      snapshotProvider: async () => {
+        throw new Error('snapshot provider down')
+      },
+      logSnapshotError,
+    })
+
+    const response = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/crons/task-1',
+      headers,
+      payload: { enabled: true },
+    })
+    expect(response.statusCode).toBe(404)
+    expect(logSnapshotError).toHaveBeenCalledWith(expect.stringContaining('snapshot provider down'))
+    expect(client.update).not.toHaveBeenCalled()
+  })
+
+  it('快照任务缺少归属时用本地映射补齐 storyId', async () => {
+    const emptyFacts: CronFacts = {
+      fetchedAt: '2026-01-01T00:00:00.000Z',
+      channel: { fetchedAt: '2026-01-01T00:00:00.000Z', ok: true, stale: false },
+      crons: [],
+      requirements: [],
+      workspaces: [],
+    }
+    const { app, client, mappings } = await buildApp({
+      cronFactsProvider: async () => emptyFacts,
+      snapshotProvider: async () => {
+        const value = snapshot()
+        delete value.crons[0]?.storyId
+        return value
+      },
+    })
+    await mappings.save({
+      taskId: 'task-1',
+      storyId: 'STORY-1',
+      ownerSessionId: 'session-a',
+      mode: 'query_only',
+    })
+
+    const response = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/crons/task-1',
+      headers,
+      payload: { enabled: true },
+    })
+    expect(response.statusCode).toBe(200)
+    expect(client.update).toHaveBeenCalledWith(servicePort, 'task-1', {
+      enabled: true,
+      ownerSessionId: 'session-a',
+    })
   })
 
   it('删除任务时清理本地映射与轮次登记并标记不可撤销', async () => {
@@ -366,21 +581,27 @@ describe('cron control API', () => {
     expect(entry?.action).toBe('cron.delete')
     expect(entry?.reversible).toBe(false)
 
-    const undo = await app.inject({ method: 'POST', url: `/api/v1/audit/${entry?.id}/undo`, headers })
+    const undo = await app.inject({
+      method: 'POST',
+      url: `/api/v1/audit/${entry?.id}/undo`,
+      headers,
+    })
     expect(undo.statusCode).toBe(409)
     expect(undo.json()).toMatchObject({ error: { code: 'AUDIT_NOT_REVERSIBLE' } })
   })
 
   it('执行记录优先使用 API，并通过查询参数分页', async () => {
     const page: CronExecutionPage = {
-      executions: [{
-        id: 'exec-1',
-        taskId: 'task-1',
-        status: 'failed',
-        startedAt: '2026-01-01T00:00:00.000Z',
-        source: 'api',
-        error: '模型超时',
-      }],
+      executions: [
+        {
+          id: 'exec-1',
+          taskId: 'task-1',
+          status: 'failed',
+          startedAt: '2026-01-01T00:00:00.000Z',
+          source: 'api',
+          error: '模型超时',
+        },
+      ],
       hasMore: false,
       source: 'api',
     }
@@ -393,11 +614,13 @@ describe('cron control API', () => {
     })
     expect(response.statusCode).toBe(200)
     expect(response.json()).toMatchObject({ source: 'api', executions: [{ id: 'exec-1' }] })
-    expect(read).toHaveBeenCalledWith(expect.objectContaining({
-      taskId: 'task-1',
-      port: servicePort,
-      query: expect.objectContaining({ status: 'failed', limit: 10 }),
-    }))
+    expect(read).toHaveBeenCalledWith(
+      expect.objectContaining({
+        taskId: 'task-1',
+        port: servicePort,
+        query: expect.objectContaining({ status: 'failed', limit: 10 }),
+      }),
+    )
   })
 
   it('派发轮次会创建 Job 并阻断重复派发', async () => {
@@ -410,9 +633,14 @@ describe('cron control API', () => {
       payload: { label: '第一轮' },
     })
     expect(first.statusCode).toBe(201)
-    expect(request).toHaveBeenCalledWith(servicePort, '/api/v1/jobs', 'POST', expect.objectContaining({
-      prompt: '/start fixbugs STORY-1',
-    }))
+    expect(request).toHaveBeenCalledWith(
+      servicePort,
+      '/api/v1/jobs',
+      'POST',
+      expect.objectContaining({
+        prompt: '/start fixbugs STORY-1',
+      }),
+    )
     expect(first.json()).toMatchObject({ taskId: 'task-1', state: 'open', jobId: 'job-1' })
 
     const second = await app.inject({
@@ -441,12 +669,17 @@ describe('cron control API', () => {
     })
     expect(stopped.statusCode).toBe(200)
     expect(supervisor.stop).toHaveBeenCalledWith('STORY-1')
-    expect(client.update).toHaveBeenCalledWith(servicePort, 'task-1', { enabled: false, ownerSessionId: 'session-a' })
+    expect(client.update).toHaveBeenCalledWith(servicePort, 'task-1', {
+      enabled: false,
+      ownerSessionId: 'session-a',
+    })
     expect(stopped.json()).toMatchObject({ status: 'stopped', pausedTasks: ['task-1'] })
 
     const removing = await buildApp({
       supervisor: stubSupervisor({
-        remove: async () => { throw new StoryServiceRemoveError('Stop the Story service before removing its mapping.') },
+        remove: async () => {
+          throw new StoryServiceRemoveError('Stop the Story service before removing its mapping.')
+        },
       }),
     })
     const rejected = await removing.app.inject({
@@ -478,7 +711,9 @@ describe('cron control API', () => {
       payload: { outcome: 'succeeded' },
     })
     expect(wrongTask.statusCode).toBe(404)
-    expect((await audit.list()).some((entry) => entry.action === 'cron.dispatch.archive')).toBe(false)
+    expect((await audit.list()).some((entry) => entry.action === 'cron.dispatch.archive')).toBe(
+      false,
+    )
 
     const archived = await app.inject({
       method: 'POST',
@@ -531,7 +766,11 @@ describe('cron control API', () => {
 
   it('已手动暂停的任务在停服时不会被标记为由停服暂停', async () => {
     const { app, mappings } = await buildApp({
-      client: stubClient({ list: vi.fn().mockResolvedValue([{ id: 'task-1', cron: '5,25,45 * * * *', enabled: false }]) }),
+      client: stubClient({
+        list: vi
+          .fn()
+          .mockResolvedValue([{ id: 'task-1', cron: '5,25,45 * * * *', enabled: false }]),
+      }),
     })
     await mappings.save({
       taskId: 'task-1',
@@ -552,7 +791,9 @@ describe('cron control API', () => {
   it('停服失败时把刚暂停的任务恢复回去', async () => {
     const { app, client, mappings } = await buildApp({
       supervisor: stubSupervisor({
-        stop: async () => { throw new Error('process tree still alive') },
+        stop: async () => {
+          throw new Error('process tree still alive')
+        },
       }),
     })
     await mappings.save({
@@ -568,13 +809,18 @@ describe('cron control API', () => {
     })
     expect(response.statusCode).toBe(409)
     expect(response.json()).toMatchObject({ error: { code: 'STORY_SERVICE_STOP_FAILED' } })
-    expect(client.update).toHaveBeenLastCalledWith(servicePort, 'task-1', { enabled: true, ownerSessionId: 'session-a' })
+    expect(client.update).toHaveBeenLastCalledWith(servicePort, 'task-1', {
+      enabled: true,
+      ownerSessionId: 'session-a',
+    })
     expect((await mappings.find('task-1'))?.pausedByServiceStop).toBe(false)
   })
 
   it('上游限流与鉴权失败给出可区分的错误码', async () => {
     const rateLimited = await buildApp({
-      client: stubClient({ update: vi.fn().mockRejectedValue(new CodeBuddyApiError(429, 'Too many requests.')) }),
+      client: stubClient({
+        update: vi.fn().mockRejectedValue(new CodeBuddyApiError(429, 'Too many requests.')),
+      }),
     })
     const throttled = await rateLimited.app.inject({
       method: 'PATCH',
@@ -586,7 +832,9 @@ describe('cron control API', () => {
     expect(throttled.json()).toMatchObject({ error: { code: 'CODEBUDDY_RATE_LIMITED' } })
 
     const unauthorized = await buildApp({
-      client: stubClient({ update: vi.fn().mockRejectedValue(new CodeBuddyApiError(401, 'Unauthorized.')) }),
+      client: stubClient({
+        update: vi.fn().mockRejectedValue(new CodeBuddyApiError(401, 'Unauthorized.')),
+      }),
     })
     const rejected = await unauthorized.app.inject({
       method: 'PATCH',

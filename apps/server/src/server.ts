@@ -83,6 +83,8 @@ export interface ServerOptions {
   boardCache?: BoardCacheStore
   /** 只读定时任务事实的构建器，测试时可注入替身 */
   cronFactsProvider?: () => Promise<CronFacts>
+  /** 定时任务 locate 快照兜底失败时的日志回调，测试可注入替身 */
+  cronLogSnapshotError?: (message: string) => void
   devOpsAdapter?: DevOpsAdapter
   gitLabAdapter?: GitLabAdapter
   tapdAdapter?: Pick<TapdAdapter, 'listOwnedStories' | 'resolveParentStoryId'>
@@ -255,6 +257,11 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   // 定时任务、服务生命周期与审计三组路由共享同一套端口解析与审计流水
   registerCronRoutes(app, {
     cronFacts: cronFactsProvider,
+    // locate 在事实层找不到任务时回退到用户可见快照（例如上游实时任务）
+    snapshotProvider,
+    logSnapshotError:
+      options.cronLogSnapshotError ??
+      ((message) => app.log.warn({ code: 'CRON_LOCATE_SNAPSHOT_FAILED' }, message)),
     workspacesRoot,
     supervisor: storyServiceSupervisor,
     client: scheduledTasks,

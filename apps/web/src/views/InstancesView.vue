@@ -73,6 +73,7 @@ const {
   jobDetail,
   jobDetailLoading,
   jobDetailError,
+  currentJobAutoRespawned,
   selectedJobPinned,
   jobPinSaving,
   toggleSelectedJobPin,
@@ -576,6 +577,7 @@ onUnmounted(() => {
           </div>
           <p class="session-overview-state">
             <span class="tag" :class="currentJobClass">{{ currentJobLabel }}</span>
+            <span v-if="currentJobAutoRespawned" class="tag tag-success">已自动重启</span>
             <span>{{ selectedJob.state }}</span>
             <code>{{ selectedJob.id }}</code>
             <code>{{ currentJobSession }}</code>

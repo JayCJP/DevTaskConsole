@@ -9,9 +9,10 @@ import {
   cronUpdateRequestSchema,
   validateCronExpression,
   type Cron,
+  type Snapshot,
 } from '@devtask/shared'
 import { mergeCronFacts } from '../aggregator/cron-merge.js'
-import type { CronFacts } from '../aggregator/snapshot.js'
+import type { CronFacts, SnapshotSegment } from '../aggregator/snapshot.js'
 import type { CronMappingStore } from '../aggregator/cron-data.js'
 import type { AuditLog } from '../services/audit-log.js'
 import { extractJob, type CodeBuddyApi } from '../services/codebuddy-api.js'
@@ -25,6 +26,13 @@ import { RouteError, controlError, invalidParameters } from './support.js'
 export interface CronRouteDeps {
   /** 只读定时任务事实：不触发 TAPD/GitLab/DevOps 聚合 */
   cronFacts: () => Promise<CronFacts>
+  /**
+   * 用户可见快照的 provider，仅供 locate 在事实层找不到任务时兜底。
+   * 快照可能来自磁盘缓存，仍含实时重扫时已消失的上游任务；调用方显式传 false 复用缓存，不触发 TAPD 聚合。
+   */
+  snapshotProvider?: (force?: boolean, segments?: SnapshotSegment[]) => Promise<Snapshot>
+  /** 快照兜底读取失败时的日志回调，避免把上游故障静默伪装成 404 */
+  logSnapshotError?: (message: string) => void
   /** 工作区根目录 */
   workspacesRoot: string
   /** Story 服务注册表：端口一律由它解析，不做全局回退 */
@@ -122,14 +130,33 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
   }
 
   /**
-   * 在快照中定位任务，并解析其工作区目录。
+   * 在事实层与用户可见快照中定位任务，并解析其工作区目录。
+   *
+   * 优先查只读事实（不触发 TAPD/GitLab/DevOps 聚合）；事实层用的是实时重扫，
+   * 当服务此刻非 running 或 cwd 与归属不匹配时会跳过上游实时任务，导致
+   * 页面上能看到的任务在写操作时找不到。此时回退到用户实际看到的快照，
+   * 消除「展示可见、写入 404」的数据漂移。快照读取失败不影响原有 404 语义。
+   *
    * @param taskId 任务 ID
-   * @returns 定位结果
+   * @returns 定位结果；找不到时抛 404
    */
   const locate = async (taskId: string): Promise<LocatedCron> => {
-    // 只读本地定时任务事实：任务归属与工作区定位与 TAPD 无关
     const facts = await deps.cronFacts()
-    const cron = facts.crons.find((item) => item.id === taskId)
+    let cron = facts.crons.find((item) => item.id === taskId)
+    let fromSnapshot = false
+    if (!cron && deps.snapshotProvider) {
+      try {
+        // 显式传 false：与快照接口共用缓存，不 force 重扫、不触 TAPD
+        const snapshot = await deps.snapshotProvider(false)
+        cron = snapshot.crons.find((item) => item.id === taskId)
+        fromSnapshot = Boolean(cron)
+      } catch (cause) {
+        // 快照读取失败不应静默：记录结构化原因，但保持原有 404 语义避免暴露上游故障细节
+        deps.logSnapshotError?.(
+          `读取快照定位任务 ${taskId} 失败：${cause instanceof Error ? cause.message : String(cause)}`,
+        )
+      }
+    }
     if (!cron) {
       throw new RouteError(
         404,
@@ -140,10 +167,13 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
     const directory = cron.workspacePath
       ? safeJoin(deps.workspacesRoot, cron.workspacePath)
       : undefined
+    // 快照里的纯实时任务可能缺少本地归属，用已保存的映射补齐；无归属仍交给 requireStory 抛 409
+    const storyId =
+      cron.storyId ?? (fromSnapshot ? (await deps.mappings.find(taskId))?.storyId : undefined)
     return {
       cron,
       ...(directory ? { directory } : {}),
-      ...(cron.storyId ? { storyId: cron.storyId } : {}),
+      ...(storyId ? { storyId } : {}),
     }
   }
 

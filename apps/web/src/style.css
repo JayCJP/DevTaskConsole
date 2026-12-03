@@ -4154,8 +4154,6 @@
 
 /* 第三、四层：Story 主会话与 Job 子任务合成一张卡，层级靠背景与连接线表达 */
 .story-group {
-  /* 选中只染当前行、且用极淡蓝，避免整卡实心蓝压平父子层级并让仪器蓝面积超标 */
-  --story-selected-bg: color-mix(in oklch, var(--brand) 12%, var(--bg-surface));
   overflow: hidden;
   margin-bottom: 10px;
   border: 1px solid var(--line-subtle);
