@@ -14,6 +14,8 @@ const props = defineProps<{
   pinned: boolean
   /** 置顶写操作进行中 */
   pinSaving: boolean
+  /** 紧凑模式：合并进会话概览卡，压缩为单行条目展示 */
+  compact?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -41,7 +43,41 @@ const timeSummary = computed(() => {
 </script>
 
 <template>
-  <section class="job-detail" aria-label="实例详情">
+  <!-- 紧凑模式：无卡片外框，活动/等待输入/时间压在一行内，建议回复仅内联按钮 -->
+  <div v-if="props.compact" class="job-detail job-detail-compact" aria-label="实例详情">
+    <p v-if="props.loading" class="muted">正在读取实例详情…</p>
+    <p v-else-if="props.error" class="mapping-error" role="alert">{{ props.error }}</p>
+    <p v-else-if="!hasContent" class="muted">上游没有提供更多详情。</p>
+    <div v-else class="job-detail-inline">
+      <span v-if="props.detail?.detail" class="job-detail-inline-item">
+        <span class="job-detail-inline-label">当前活动</span>
+        <span class="job-detail-inline-text" :title="props.detail.detail">{{
+          props.detail.detail
+        }}</span>
+      </span>
+      <span v-if="props.detail?.needs" class="job-detail-inline-item is-waiting">
+        <span class="job-detail-inline-label">等待输入</span>
+        <span class="job-detail-inline-text" :title="props.detail.needs">{{
+          props.detail.needs
+        }}</span>
+      </span>
+      <el-button
+        v-if="props.detail?.suggestedReply"
+        size="small"
+        text
+        class="job-detail-inline-suggest"
+        @click="emit('use-suggestion', props.detail?.suggestedReply ?? '')"
+      >
+        填入建议回复
+      </el-button>
+      <small class="job-detail-inline-time">
+        {{ timeSummary }}<span v-if="props.detail?.settled"> · 已终结</span>
+      </small>
+    </div>
+  </div>
+
+  <!-- 默认模式：独立卡片，逐块展示详情 -->
+  <section v-else class="job-detail" aria-label="实例详情">
     <div class="job-detail-head">
       <h3>实例详情</h3>
       <div class="job-detail-actions">

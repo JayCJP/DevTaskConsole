@@ -73,7 +73,6 @@ const {
   jobDetail,
   jobDetailLoading,
   jobDetailError,
-  currentJobAutoRespawned,
   selectedJobPinned,
   jobPinSaving,
   toggleSelectedJobPin,
@@ -221,6 +220,22 @@ async function saveRename(): Promise<void> {
     if (!jobError.value) renaming.value = false
   } catch {
     // 兜底：renameJob 内部异常时同样保留编辑态
+  }
+}
+
+/**
+ * 处理实例操作下拉菜单的指令。
+ * @param command 菜单项指令：pin 切换置顶、stop 暂停、respawn 重启、delete 删除
+ */
+async function handleJobCommand(command: string): Promise<void> {
+  try {
+    if (command === 'pin') {
+      await toggleSelectedJobPin()
+    } else if (command === 'stop' || command === 'respawn' || command === 'delete') {
+      await controlJob(command)
+    }
+  } catch {
+    // 各操作内部已写入 jobError / jobPrefsError，这里仅兜底避免未捕获异常
   }
 }
 
@@ -533,23 +548,36 @@ onUnmounted(() => {
                 >
                 <el-button size="small" text @click="cancelRename">取消</el-button>
               </template>
-              <button v-else type="button" class="session-overview-title-btn" @click="startRename">
+              <button
+                v-else
+                type="button"
+                class="session-overview-title-btn"
+                :title="selectedJob.name"
+                @click="startRename"
+              >
                 {{ selectedJob.name }}
               </button>
             </h2>
-            <div class="job-actions">
-              <el-button size="small" :loading="jobActionLoading" @click="controlJob('stop')"
-                >暂停</el-button
-              ><el-button size="small" :loading="jobActionLoading" @click="controlJob('respawn')"
-                >重启</el-button
-              ><el-button
-                size="small"
-                type="danger"
-                :loading="jobActionLoading"
-                @click="controlJob('delete')"
-                >删除</el-button
-              >
-            </div>
+            <!-- 操作收敛到一个下拉菜单，避免标题行按钮过多 -->
+            <el-dropdown class="job-actions" trigger="click" @command="handleJobCommand">
+              <el-button size="small" text aria-label="实例操作">···</el-button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="pin" :disabled="jobPinSaving">
+                    {{ selectedJobPinned ? '取消置顶' : '置顶' }}
+                  </el-dropdown-item>
+                  <el-dropdown-item command="stop" :disabled="jobActionLoading"
+                    >暂停</el-dropdown-item
+                  >
+                  <el-dropdown-item command="respawn" :disabled="jobActionLoading"
+                    >重启</el-dropdown-item
+                  >
+                  <el-dropdown-item command="delete" :disabled="jobActionLoading" divided>
+                    删除
+                  </el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
           </div>
           <div class="session-overview-meta">
             <span
@@ -557,11 +585,14 @@ onUnmounted(() => {
               :class="currentServiceDot"
               :aria-label="`服务状态：${currentServiceLabel}`"
             />
-            <strong>{{ currentStory?.title }}</strong>
-            <code v-if="currentStory">{{ currentStory.storyId }}</code>
-            <code v-if="currentStory?.workspacePath" class="session-overview-path">{{
-              currentStory.workspacePath
-            }}</code>
+            <strong
+              :title="
+                currentStory
+                  ? `${currentStory.storyId} · ${currentStory.workspacePath || '未关联工作区'}`
+                  : undefined
+              "
+              >{{ currentStory?.title }}</strong
+            >
             <span class="tag" :class="currentServiceClass">{{ currentServiceLabel }}</span>
             <code class="service-port">{{ currentPortLabel }}</code>
             <a
@@ -577,59 +608,22 @@ onUnmounted(() => {
           </div>
           <p class="session-overview-state">
             <span class="tag" :class="currentJobClass">{{ currentJobLabel }}</span>
-            <span v-if="currentJobAutoRespawned" class="tag tag-success">已自动重启</span>
-            <span>{{ selectedJob.state }}</span>
-            <code>{{ selectedJob.id }}</code>
-            <code>{{ currentJobSession }}</code>
+            <code v-if="currentJobSession" :title="`Job ${selectedJob.id}`">{{
+              currentJobSession
+            }}</code>
           </p>
-          <div class="session-overview-actions">
-            <el-button
-              v-if="currentService?.status !== 'running'"
-              type="primary"
-              :loading="startingStoryService === currentStory?.storyId"
-              @click="currentStory && startStoryService(currentStory)"
-            >
-              启动 / 接管
-            </el-button>
-            <template v-else-if="currentStory">
-              <el-button type="primary" @click="prepareJob(currentStory, 'run')"
-                >需求开发</el-button
-              >
-              <el-button type="warning" plain @click="prepareJob(currentStory, 'fixbugs')"
-                >Bug 修复</el-button
-              >
-              <el-button @click="loadResumableSessions(currentStory)">恢复会话</el-button>
-              <el-button
-                plain
-                :loading="startingStoryService === currentStory.storyId"
-                @click="stopStoryService(currentStory.storyId)"
-              >
-                停止服务
-              </el-button>
-            </template>
-            <span v-if="currentService?.status !== 'running'" class="muted"
-              >服务未运行，请先启动</span
-            >
-            <el-button
-              v-if="currentStory"
-              type="danger"
-              plain
-              :disabled="currentService?.status !== 'stopped'"
-              @click="removeStoryService(currentStory.storyId)"
-            >
-              删除映射
-            </el-button>
-          </div>
+          <!-- 实例详情压缩为单行条目，占用原服务操作按钮区的位置 -->
+          <JobDetailPanel
+            compact
+            :detail="jobDetail"
+            :loading="jobDetailLoading"
+            :error="jobDetailError"
+            :pinned="selectedJobPinned"
+            :pin-saving="jobPinSaving"
+            @toggle-pin="toggleSelectedJobPin"
+            @use-suggestion="useSuggestedReply"
+          />
         </div>
-        <JobDetailPanel
-          :detail="jobDetail"
-          :loading="jobDetailLoading"
-          :error="jobDetailError"
-          :pinned="selectedJobPinned"
-          :pin-saving="jobPinSaving"
-          @toggle-pin="toggleSelectedJobPin"
-          @use-suggestion="useSuggestedReply"
-        />
         <p v-if="jobPrefsError" class="mapping-error" role="alert">{{ jobPrefsError }}</p>
         <div class="output-follow-bar">
           <span v-if="!followPaused" class="muted">自动跟随中 · 上滑可暂停</span>

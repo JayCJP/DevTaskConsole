@@ -1417,12 +1417,13 @@
  * 高度基准 100dvh 减去：顶栏 64 + 页面标题区约 96 + 页面上下 padding 94 + 安全余量 24。
  */
 .split-list {
-  --instance-list-chrome: 278px;
+  --instance-list-chrome: 170px;
   min-height: 420px;
   max-height: calc(100dvh - var(--instance-list-chrome));
   overflow-y: auto;
   overscroll-behavior-y: contain;
   align-self: start;
+  width: 350px;
 }
 .instance-workspace {
   min-height: 420px;
@@ -3229,6 +3230,60 @@
   font-size: 11px;
 }
 
+/* 紧凑实例详情：合并进会话概览卡时压成一行，避免多占卡片与纵向空间 */
+.job-detail-compact {
+  display: block;
+  margin: 0;
+  padding: 10px 0 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+}
+.job-detail-compact > .muted,
+.job-detail-compact > .mapping-error {
+  margin: 0;
+  font-size: var(--text-xs);
+}
+.job-detail-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  font-size: var(--text-xs);
+}
+.job-detail-inline-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.job-detail-inline-label {
+  color: var(--faint);
+  white-space: nowrap;
+}
+.job-detail-inline-text {
+  overflow: hidden;
+  color: var(--text);
+  max-width: 320px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.job-detail-inline-item.is-waiting .job-detail-inline-text {
+  color: var(--amber);
+}
+.job-detail-inline-suggest {
+  margin: 0;
+  padding: 0;
+  height: auto;
+}
+.job-detail-inline-time {
+  margin-left: auto;
+  color: var(--faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
 /* 跳转到该 Story 的 CodeBuddy 实例 Web 页面 */
 .instance-open {
   color: var(--accent);
@@ -4035,20 +4090,18 @@
   font-size: var(--text-xs);
 }
 .session-overview-meta strong {
+  overflow: hidden;
+  max-width: min(420px, 46vw);
   color: var(--text);
   font-size: var(--text-sm);
   font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .session-overview-meta code {
   color: var(--muted);
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
-}
-.session-overview-meta .session-overview-path {
-  overflow: hidden;
-  max-width: 100%;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .session-overview-state {
   display: flex;
@@ -4064,21 +4117,6 @@
   font-size: var(--text-2xs);
   font-variant-numeric: tabular-nums;
 }
-.session-overview-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  padding-top: 12px;
-  border-top: 1px solid var(--line);
-}
-.session-overview-actions .el-button {
-  margin-left: 0;
-}
-.session-overview-actions .muted {
-  font-size: var(--text-xs);
-}
-
 /* 实时输出跟随状态条：跟随中显示提示，暂停时提供跳到底部入口 */
 .output-follow-bar {
   display: flex;
@@ -4115,7 +4153,6 @@
   }
 }
 @media (max-width: 640px) {
-  .session-overview-actions .el-button,
   .reply-actions-row .el-button {
     flex: 1 1 100%;
   }
@@ -4132,6 +4169,16 @@
 .workspace-block-head .workspace-main > small code {
   color: var(--text-faint);
   font-size: 10.5px;
+}
+/* 定时页：Story 服务未启动时，在工作区标题右侧提示并禁用该组任务操作 */
+.cron-service-warning {
+  margin-left: auto;
+  padding: 3px 8px;
+  border: 1px solid var(--warning);
+  border-radius: var(--radius-sm);
+  color: var(--amber);
+  font-size: 11px;
+  line-height: 1.5;
 }
 /* 第二层：项目作为次级分组行，弱化到 13px / 分支与计数为元信息 */
 .project-block {

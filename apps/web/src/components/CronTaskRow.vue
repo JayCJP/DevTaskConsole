@@ -12,6 +12,8 @@ const props = defineProps<{
   expanded?: boolean
   /** 当前未归档的派发轮次；存在时只能归档后才能再次派发 */
   openRound?: { roundId: string; createdAt: string; label?: string }
+  /** 该 Story 的服务是否已启动；未启动时禁止一切写操作，仅保留只读的执行记录 */
+  serviceReady?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -73,6 +75,9 @@ const bindingLabel = computed(() => {
 
 /** 是否由用户显式确认过启用状态（状态未知时不能假设为运行中） */
 const isEnabled = computed(() => props.cron.enabled === true)
+
+/** 写操作是否禁用：忙碌中或服务未启动时都不允许改动任务 */
+const actionsDisabled = computed(() => props.busy || props.serviceReady === false)
 
 /** 启停按钮文案：状态未知时按钮应表达「启用」，与实际请求一致 */
 const toggleLabel = computed(() => (props.cron.enabled === true ? '暂停任务' : '启用任务'))
@@ -206,15 +211,17 @@ function confirmArchive(outcome: 'succeeded' | 'failed' | 'stopped'): void {
           :type="isEnabled ? undefined : 'primary'"
           :plain="!isEnabled"
           :loading="props.busy"
-          :disabled="props.busy"
+          :disabled="actionsDisabled"
           @click="emit('toggle', !isEnabled)"
         >
           {{ toggleLabel }}
         </el-button>
-        <el-button size="small" :disabled="props.busy" @click="emit('edit')">编辑调度</el-button>
+        <el-button size="small" :disabled="actionsDisabled" @click="emit('edit')"
+          >编辑调度</el-button
+        >
       </div>
-      <el-dropdown trigger="click" :disabled="props.busy" @command="handleMoreCommand">
-        <el-button size="small" :disabled="props.busy">
+      <el-dropdown trigger="click" :disabled="actionsDisabled" @command="handleMoreCommand">
+        <el-button size="small" :disabled="actionsDisabled">
           更多<el-icon class="el-icon--right"><ArrowDown /></el-icon>
         </el-button>
         <template #dropdown>

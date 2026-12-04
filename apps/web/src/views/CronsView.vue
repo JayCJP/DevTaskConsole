@@ -41,6 +41,7 @@ const {
   copyText,
   openCronCreator,
   cronGroupsEmpty,
+  isCronGroupServiceReady,
   cronEditorOpen,
   editingCron,
   editorRequirement,
@@ -105,11 +106,13 @@ const {
     >
       <div class="workspace-block-head">
         <div class="workspace-main">
-          <strong>{{ group.name }}</strong
-          ><small
+          <strong>{{ group.name }}</strong><small
             ><code>{{ group.path }}</code></small
           >
         </div>
+        <span v-if="!isCronGroupServiceReady(group)" class="cron-service-warning" role="status">
+          服务未启动，任务操作已禁用 · 请在实例页启动该 Story 的服务
+        </span>
       </div>
       <article class="project-block">
         <div class="project-head">
@@ -160,6 +163,7 @@ const {
               size="small"
               type="primary"
               plain
+              :disabled="!isCronGroupServiceReady(group)"
               @click="openCronCreator(story.requirement.storyId)"
             >
               新建任务
@@ -175,6 +179,7 @@ const {
             :busy="cronBusyTaskId === cron.id"
             :expanded="expandedCronId === cron.id"
             :open-round="openDispatchOf(cron.id)"
+            :service-ready="isCronGroupServiceReady(group)"
             @toggle="toggleCron(cron, $event)"
             @edit="openCronEditor(cron)"
             @executions="toggleCronExecutions(cron)"

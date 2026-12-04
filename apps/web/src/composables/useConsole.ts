@@ -153,7 +153,9 @@ export function useConsole() {
       return
     }
     if (current === 'crons') {
-      await cronDispatches.refresh()
+      // 自动修复模板要用 Story 服务的 cwd 拼 plans 绝对路径；
+      // 该状态原先只在实例页加载，直接深链进定时页时为空，这里按同口径补拉。
+      await Promise.all([cronDispatches.refresh(), refreshStoryServices()])
       return
     }
     if (current === 'releases') {
@@ -1446,6 +1448,20 @@ export function useConsole() {
     return sessionId.length > 12 ? `session …${sessionId.slice(-8)}` : `session ${sessionId}`
   })
 
+  /**
+   * 判断定时页某个工作区的 Story 服务是否已启动。
+   * 定时任务的全部写操作都经该 Story 的服务执行，服务未启动时必须禁用；
+   * 没有 Story 的分组（仅未归属任务）无从判断服务，按可操作处理，避免误锁只读任务。
+   * @param group 定时页工作区分组
+   * @returns 服务就绪返回 true
+   */
+  function isCronGroupServiceReady(group: CronGroup): boolean {
+    if (!group.stories.length) return true
+    return group.stories.some(
+      (story) => storyServices.value[story.requirement.storyId]?.status === 'running',
+    )
+  }
+
   /** 定时页是否一条任务都没有（用于空态提示） */
   const cronGroupsEmpty = computed(() => crons.value.length === 0)
   /** 运行中的任务数量 */
@@ -1554,6 +1570,8 @@ export function useConsole() {
         void refreshWorkspacesAndBoard()
       }
       if (value === 'instances') void refreshStoryServices()
+      // 定时页新建弹层的自动修复模板依赖 Story 服务 cwd 推导 plans 目录
+      if (value === 'crons') void refreshStoryServices()
       // 发布页按工作区列出项目，并按需拉取每个项目的 DevOps 只读数据
       if (value === 'releases') void prepareReleasePage()
     },
@@ -1680,18 +1698,20 @@ export function useConsole() {
     editorStoryId.value = storyId
     cronEditorError.value = ''
     cronEditorOpen.value = true
+    // 新建弹层需要 Story 服务 cwd 才能拼出自动修复模板的 plans 目录。
+    // 这里补拉一次，覆盖服务在其它页面启动、当前页状态尚未同步的情况。
+    void refreshStoryServices()
   }
 
-  /** 新建弹层对应的 Story 与 TAPD 上下文；缺失处理人时使用看板当前处理人 */
+  /** 新建弹层对应的 Story 与 TAPD 上下文；处理人统一取当前项目配置，与巡检口径一致 */
   const editorRequirement = computed(() => {
     const requirement = store.snapshot?.requirements.find(
       (item) => item.storyId === editorStoryId.value,
     )
     if (!requirement) return null
-    const boardStory = board.stories.find((story) => story.storyId === requirement.tapdStoryId)
     return {
       ...requirement,
-      owner: requirement.owner || boardStory?.owner || board.owner,
+      owner: consoleSettings.settings.value.tapdOwner?.trim() || defaultTapdOwner,
       tapdWorkspaceId: requirement.tapdWorkspaceId ?? defaultTapdWorkspaceId,
     }
   })
@@ -3616,6 +3636,7 @@ export function useConsole() {
     currentJobLabel,
     currentJobSession,
     cronGroupsEmpty,
+    isCronGroupServiceReady,
     activeCronCount,
     pausedCronCount,
     cronNeedsAttention,
