@@ -28,7 +28,11 @@ export const useConsoleStore = defineStore('console', () => {
    * @param key inflight 去重键
    * @returns Promise<void>，失败信息写入 error 并保留上一次成功的快照
    */
-  async function fetchSnapshot(force: boolean, segments: SnapshotSegment[] | undefined, key: string): Promise<void> {
+  async function fetchSnapshot(
+    force: boolean,
+    segments: SnapshotSegment[] | undefined,
+    key: string,
+  ): Promise<void> {
     const existing = inflight.get(key)
     if (existing) return existing
     const task = (async () => {
@@ -91,5 +95,29 @@ export const useConsoleStore = defineStore('console', () => {
     await refresh()
   }
 
-  return { snapshot, loading, error, refreshedAt, loaded, refresh, refreshSegments, ensureLoaded }
+  /**
+   * 退出登录时清空本地快照与请求状态。
+   * 防止下一个登录者从内存态残留中看到上一个令牌拉取的数据。
+   */
+  function reset(): void {
+    snapshot.value = null
+    loading.value = false
+    error.value = ''
+    refreshedAt.value = ''
+    loaded.value = false
+    inflight.clear()
+    appliedSnapshotAt = ''
+  }
+
+  return {
+    snapshot,
+    loading,
+    error,
+    refreshedAt,
+    loaded,
+    refresh,
+    refreshSegments,
+    ensureLoaded,
+    reset,
+  }
 })

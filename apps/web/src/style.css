@@ -48,6 +48,11 @@
   --brand-strong: oklch(58% 0.17 258);
   --brand-soft: oklch(30% 0.06 255);
   --brand-contrast: oklch(98% 0.01 255);
+  /* 品牌渐变：取自参考图高空蓝色谱（#64C5FC→#59BEFD→#4B9EF4→#3A86EB），
+     仅用于登录页等展示型区域的点缀，不进入表格/正文，避免破坏多语义状态色。 */
+  --brand-gradient-from: oklch(80% 0.11 245);
+  --brand-gradient-via: oklch(75% 0.13 250);
+  --brand-gradient-to: oklch(60% 0.16 258);
 
   --success: oklch(76% 0.13 160);
   --success-soft: oklch(28% 0.05 160);
@@ -114,6 +119,10 @@
   --brand-strong: oklch(43% 0.17 258);
   --brand-soft: oklch(94% 0.03 258);
   --brand-contrast: oklch(99% 0.005 258);
+  /* 亮色主题渐变：底色浅，渐变需更饱和才能在白底上形成可见的蓝色光晕 */
+  --brand-gradient-from: oklch(88% 0.06 245);
+  --brand-gradient-via: oklch(78% 0.1 250);
+  --brand-gradient-to: oklch(58% 0.16 258);
 
   --success: oklch(48% 0.12 160);
   --success-soft: oklch(95% 0.03 160);
@@ -2081,14 +2090,29 @@
 .detail-grid strong {
   font-weight: 550;
 }
+/* 登录页：借鉴参考图的高空蓝色谱，用低饱和渐变做背景光晕。
+   暗色主题下光晕叠在深色底上、亮色主题下叠在浅色底上，均不破坏正文对比度。 */
 .login-screen {
+  position: relative;
   display: grid;
   min-height: 100vh;
   place-items: center;
   padding: 24px;
-  background: var(--bg-page);
+  background:
+    radial-gradient(
+      120% 90% at 50% 0%,
+      color-mix(in oklch, var(--brand-gradient-via) 22%, transparent) 0%,
+      transparent 60%
+    ),
+    radial-gradient(
+      100% 80% at 50% 100%,
+      color-mix(in oklch, var(--brand-gradient-to) 18%, transparent) 0%,
+      transparent 55%
+    ),
+    var(--bg-page);
 }
 .login-card {
+  position: relative;
   display: grid;
   width: min(390px, 100%);
   gap: 18px;
@@ -2097,13 +2121,34 @@
   border-radius: var(--radius-xl);
   background: var(--surface);
   box-shadow: var(--shadow);
+  /* 顶部渐变条：呼应参考图「刻度色标」意象，作为品牌点缀 */
+  overflow: hidden;
+}
+.login-card::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  height: 3px;
+  background: linear-gradient(
+    90deg,
+    var(--brand-gradient-from),
+    var(--brand-gradient-via),
+    var(--brand-gradient-to)
+  );
 }
 .login-card .brand-mark {
   width: 42px;
   height: 42px;
 }
+/* 标题节奏：大号主标题 + 拉距小号副标题，呼应参考图 KPI + 元信息的排版 */
 .login-card h1 {
-  font-size: 22px;
+  font-size: 26px;
+  letter-spacing: -0.02em;
+}
+.login-card .muted {
+  margin-top: 6px;
+  font-size: 11px;
+  letter-spacing: 0.04em;
 }
 .login-button {
   width: 100%;
@@ -4333,4 +4378,132 @@
       background-color 0.15s ease,
       box-shadow 0.15s ease !important;
   }
+}
+
+/* ============================================================================
+ * 9. 参考图视觉增强层（高空蓝谱 / 仪表读数节奏）
+ * ----------------------------------------------------------------------------
+ * 借鉴参考图的三个可迁移点，统一升级既有 class，不改模板、不改布局尺寸：
+ *   1. KPI 大数字 + 拉距小标签的排版节奏；
+ *   2. 细刻度色标意象（卡片顶部渐变细条、分节标题竖线）；
+ *   3. 低饱和蓝色光晕（空状态），营造「高空」氛围但不压低正文对比度。
+ * 状态色（success/warning/danger/info）一律不在此层改动，可访问性保持不变。
+ * ========================================================================== */
+
+/* 9.1 页面主标题：参考图「11 km」的大号 KPI 感，收紧字距、加强字重 */
+.page-heading-row h1 {
+  font-size: 28px;
+  font-weight: 680;
+  letter-spacing: -0.04em;
+  line-height: 1.15;
+}
+/* 标题下方说明：拉距小字，呼应参考图「-56 °C / 0.22 atm」的元信息读数 */
+.page-subtitle,
+.page-heading-row .muted {
+  font-size: 12px;
+  letter-spacing: 0.03em;
+}
+
+/* 9.2 KPI 卡片：顶部渐变细条 = 参考图左侧刻度上的色标 */
+.stat-card {
+  overflow: hidden;
+}
+.stat-card::after {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 2px;
+  background: linear-gradient(
+    90deg,
+    var(--brand-gradient-from),
+    var(--brand-gradient-via),
+    var(--brand-gradient-to)
+  );
+  content: '';
+  opacity: 0.85;
+}
+/* 大数字：进一步放大并统一等宽数字，避免数值跳动 */
+.stat-card strong {
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: -0.04em;
+}
+/* 字段名：拉距小字，参考图「FROM / VIA / TO」的标签感 */
+.stat-card span {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+/* 9.3 分节标题竖线：由纯色改为品牌渐变，呼应刻度色标 */
+.section-heading h2::before {
+  background: linear-gradient(180deg, var(--brand-gradient-via), var(--brand-gradient-to));
+}
+
+/* 9.4 空状态：淡蓝渐变光晕 + 渐变图标环，避免空白页单调 */
+.empty-state {
+  position: relative;
+  border-radius: var(--radius-lg);
+  background:
+    radial-gradient(
+      80% 60% at 50% 0%,
+      color-mix(in oklch, var(--brand-gradient-via) 14%, transparent) 0%,
+      transparent 70%
+    ),
+    transparent;
+}
+.empty-icon {
+  border: 0;
+  background:
+    linear-gradient(var(--surface), var(--surface)) padding-box,
+    linear-gradient(135deg, var(--brand-gradient-from), var(--brand-gradient-to)) border-box;
+  border: 1px solid transparent;
+  color: var(--brand);
+}
+/* 空态主标题沿用大号 KPI 节奏 */
+.empty-state strong {
+  font-size: 17px;
+  letter-spacing: -0.01em;
+}
+
+/* 9.5 可复用工具类：供局部 KPI / 元信息使用（语义色不受影响） */
+.stat-number {
+  color: var(--text-strong);
+  font-size: 26px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  letter-spacing: -0.03em;
+}
+.meta-label {
+  color: var(--text-faint);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+/* 9.6 顶栏登出按钮：hover 用危险色提示这是离开操作，不影响默认中性外观 */
+.logout-button:hover {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+/* 9.7 左侧菜单选中态：由纯色改为高空蓝渐变，呼应刻度色标意象。
+   文字与图标保持 var(--brand) 以确保在渐变底上的对比度；未选中项不受影响。 */
+.nav-link.router-link-active,
+.tool-link.active {
+  border-color: transparent;
+  background: linear-gradient(
+    90deg,
+    color-mix(in oklch, var(--brand-gradient-via) 22%, var(--bg-surface)),
+    color-mix(in oklch, var(--brand-gradient-to) 10%, var(--bg-surface))
+  );
+}
+/* 左侧指示条改为竖向渐变，与卡片刻度条同源 */
+.nav-active-mark {
+  background: linear-gradient(180deg, var(--brand-gradient-from), var(--brand-gradient-to));
+  border-radius: var(--radius-xs);
+  box-shadow: 0 0 8px color-mix(in oklch, var(--brand-gradient-via) 45%, transparent);
 }

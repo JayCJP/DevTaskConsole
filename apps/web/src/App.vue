@@ -10,6 +10,7 @@ import {
   Search,
   Setting,
   Sunny,
+  SwitchButton,
   Timer,
 } from '@element-plus/icons-vue'
 import {
@@ -141,6 +142,20 @@ function toggleTheme(): void {
   darkMode.value = !darkMode.value
   localStorage.setItem('devtask-theme', darkMode.value ? 'dark' : 'light')
   applyTheme(darkMode.value)
+}
+
+/**
+ * 退出登录：清除本地令牌与内存中的快照，回到登录界面。
+ * 令牌为本机控制台访问凭据，校验在服务端完成，因此前端清理即可生效；
+ * 同步重置 store 防止残留数据被下一个登录者看到。
+ */
+function logout(): void {
+  clearConsoleToken()
+  store.reset()
+  token.value = ''
+  loginError.value = ''
+  authenticated.value = false
+  commandOpen.value = false
 }
 
 function onKeydown(event: KeyboardEvent): void {
@@ -286,6 +301,16 @@ onBeforeUnmount(() => {
               connectionLabel
             }}
           </RouterLink>
+          <el-tooltip content="退出登录" placement="bottom">
+            <button
+              class="icon-button logout-button"
+              type="button"
+              aria-label="退出登录"
+              @click="logout"
+            >
+              <el-icon><SwitchButton /></el-icon>
+            </button>
+          </el-tooltip>
         </div>
       </header>
 
