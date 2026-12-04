@@ -532,7 +532,7 @@
 .page-content {
   width: 95%;
   margin: 0 auto;
-  padding: 34px 32px 60px;
+  padding: 14px 32px 0;
 }
 .page-heading-row {
   display: flex;
@@ -1188,8 +1188,7 @@
   color: var(--warning);
 }
 .board-children {
-  padding: 0 10px 4px 30px;
-  background: var(--bg-raised);
+  padding: 0 10px 4px 60px;
 }
 .board-child-row {
   grid-template-columns: minmax(0, 1fr) 280px auto;
@@ -1357,11 +1356,6 @@
 .workspace-block-head .workspace-main {
   flex: 1 1 240px;
 }
-.project-block {
-  margin: 8px 0 0 12px;
-  padding-left: 12px;
-  border-left: 1px solid var(--line);
-}
 .project-head {
   display: flex;
   flex-wrap: wrap;
@@ -1403,30 +1397,30 @@
   color: var(--faint);
   font-size: 10px;
 }
+/* 实例页为左右分栏：左栏固定 350px，右栏占满剩余宽度，两栏间距 20px；两栏等高并各自独立滚动 */
 .split-layout {
+  --instance-list-chrome: 140px;
   display: grid;
-  grid-template-columns: minmax(280px, 0.85fr) minmax(0, 1.6fr);
+  grid-template-columns: 350px minmax(0, 1fr);
   gap: 20px;
-  align-items: start;
+  height: calc(100dvh - var(--instance-list-chrome));
+  min-height: 420px;
 }
 /*
- * 实例页左栏独立滚动：
- * 列表最高只占满视口剩余高度，超出时自身出现纵向滚动条。
- * overscroll-behavior: contain 阻止滚到底后把滚动传递给外层 .page-scroll，
- * 因此滚动左侧列表不会带动右侧详情内容。
+ * 实例页左右栏等高：由 .split-layout 统一给定行高，两栏 min-height: 0 以允许
+ * 在 grid 项内产生滚动条；overscroll-behavior: contain 阻止滚到底后把滚动
+ * 传递给外层 .page-scroll，因此单独滚动一侧不会带动另一侧。
  * 高度基准 100dvh 减去：顶栏 64 + 页面标题区约 96 + 页面上下 padding 94 + 安全余量 24。
  */
 .split-list {
-  --instance-list-chrome: 170px;
-  min-height: 420px;
-  max-height: calc(100dvh - var(--instance-list-chrome));
+  min-height: 0;
   overflow-y: auto;
   overscroll-behavior-y: contain;
-  align-self: start;
-  width: 350px;
 }
 .instance-workspace {
-  min-height: 420px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
 }
 .simple-list-row {
   display: flex;
@@ -1472,12 +1466,22 @@
 .instance-workspace {
   position: relative;
 }
+/* 选中 Job 时右栏改为 flex 列：概览与回复区固定高度，输出区吃掉剩余高度 */
+.instance-workspace.is-job-selected {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.instance-workspace.is-job-selected .session-overview,
+.instance-workspace.is-job-selected .instance-reply {
+  flex: 0 0 auto;
+}
 /* 实时输出：Data Inset 签名组件——更深的凹陷底 + 1px 发丝描边 + 内部滚动 */
 .job-output {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
   gap: 10px;
-  max-height: 320px;
   min-height: 90px;
   overflow-y: auto;
   margin: 12px 0;
@@ -2417,7 +2421,11 @@
   .row-arrow {
     display: none;
   }
-  .split-layout,
+  .split-layout {
+    grid-template-columns: 1fr;
+    height: auto;
+    min-height: 0;
+  }
   .tool-grid {
     grid-template-columns: 1fr;
   }
@@ -2444,13 +2452,22 @@
   }
   .split-list {
     min-height: 200px;
-    /* 单列布局下恢复自然高度，由整页统一滚动 */
-    max-height: none;
+  }
+  /* 单列布局下两栏恢复自然高度，由整页统一滚动 */
+  .split-list,
+  .instance-workspace {
     overflow-y: visible;
     overscroll-behavior-y: auto;
   }
   .instance-workspace {
     min-height: 270px;
+  }
+  /* 单列下取消 flex 撑满，输出区回到内容自然高度 */
+  .instance-workspace.is-job-selected {
+    overflow: visible;
+  }
+  .job-output {
+    flex: 0 0 auto;
   }
   .cron-row,
   .release-row,
@@ -3053,7 +3070,7 @@
 }
 .instance-job-row.is-selected {
   background: var(--brand-soft);
-  box-shadow: inset 0 0 0 1px var(--brand);
+  /* box-shadow: inset 0 0 0 1px var(--brand); */
 }
 .instance-job-row.is-selected::before,
 .instance-job-row.is-selected::after {
@@ -3482,7 +3499,7 @@
 
 /* 页面标题区：h1 自己承担层级，不再叠 kicker，标题与说明之间留一段呼吸 */
 .page-heading-row {
-  margin-bottom: 22px;
+  margin-bottom: 8px;
 }
 .page-heading-row h1 {
   font-size: 22px;
@@ -4081,11 +4098,20 @@
   width: 220px;
   max-width: 100%;
 }
+/* Story 上下文与 Job 状态同处一行，左右两端对齐 */
+.session-overview-info-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
 .session-overview-meta {
   display: flex;
+  flex: 1 1 auto;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 10px;
+  min-width: 0;
   color: var(--text-muted);
   font-size: var(--text-xs);
 }
@@ -4105,31 +4131,20 @@
 }
 .session-overview-state {
   display: flex;
-  flex-wrap: wrap;
+  flex: 0 0 auto;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px 8px;
   margin: 0;
   color: var(--muted);
   font-size: var(--text-xs);
+  white-space: nowrap;
 }
 .session-overview-state code {
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
   font-variant-numeric: tabular-nums;
 }
-/* 实时输出跟随状态条：跟随中显示提示，暂停时提供跳到底部入口 */
-.output-follow-bar {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  min-height: 22px;
-  margin: 12px 0 0;
-  font-size: var(--text-xs);
-}
-.output-follow-bar .el-button {
-  margin-left: 0;
-}
-
 /* 回复区：附件与发送同排 */
 .reply-actions-row {
   display: flex;
@@ -4180,11 +4195,7 @@
   font-size: 11px;
   line-height: 1.5;
 }
-/* 第二层：项目作为次级分组行，弱化到 13px / 分支与计数为元信息 */
-.project-block {
-  margin-left: 6px;
-  padding-left: 14px;
-}
+
 .project-head {
   padding: 2px 0 8px;
   gap: 4px 10px;
@@ -4226,7 +4237,7 @@
 /* 选中 Story：淡蓝底 + 2px 左侧指示条，而不是整卡填色 */
 .story-group .instance-story.is-current .instance-story-button {
   background: var(--story-selected-bg);
-  box-shadow: inset 2px 0 0 var(--brand);
+  /* box-shadow: inset 2px 0 0 var(--brand); */
 }
 /* 子 Job 被查看时，父级只保留弱归属：淡底但无指示条，层级仍由底色区分 */
 .story-group .instance-story.has-current-child:not(.is-current) .instance-story-button {
@@ -4246,7 +4257,7 @@
 }
 .story-group .instance-job-row.is-selected {
   background: var(--story-selected-bg);
-  box-shadow: inset 2px 0 0 var(--brand);
+  /* box-shadow: inset 2px 0 0 var(--brand); */
 }
 .story-group .instance-job-row::before {
   left: 19px;

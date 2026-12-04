@@ -469,9 +469,25 @@ export const jobRenameRequestSchema = z.object({
   name: z.string().min(1).max(200),
 })
 
+/**
+ * 可恢复归档会话的候选条目。
+ * 字段与 CodeBuddy `GET /api/v1/jobs/resumable` 的 AgentJobResumeCandidate 对齐；
+ * label/updatedAt 为必填，firstUserMessage/lastUserMessage/pinned 为可选增强信息。
+ */
 export const resumableSessionSchema = z.object({
   sessionId: z.string().min(1),
+  /** CodeBuddy 原生标题；旧版本可能只返回 name，二者至少有一个 */
+  label: z.string().optional(),
+  /** 兼容旧上游字段名 */
   name: z.string().optional(),
+  /** 最后更新时间，Unix 毫秒（上游可能带小数） */
+  updatedAt: z.number().optional(),
+  /** 首条用户提问，最长 200 字符 */
+  firstUserMessage: z.string().optional(),
+  /** 最末一条用户提问，最长 200 字符 */
+  lastUserMessage: z.string().optional(),
+  /** 是否被置顶 */
+  pinned: z.boolean().optional(),
 })
 
 /** 定时任务单次执行的状态，取值与 CodeBuddy scheduled-tasks API 一致 */

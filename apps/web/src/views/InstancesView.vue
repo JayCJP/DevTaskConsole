@@ -3,7 +3,7 @@
  * instances 页面视图。
  * 从 ConsolePage.vue 拆分而来，共享状态由 ConsoleShell 通过 provide 下发。
  */
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import type { InputInstance } from 'element-plus'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { parseJobOutput } from '../utils/job-output'
@@ -52,6 +52,7 @@ const {
   startStoryService,
   prepareJob,
   loadResumableSessions,
+  clearResumableSessions,
   stopStoryService,
   removeStoryService,
   selectedStoryId,
@@ -64,7 +65,7 @@ const {
   createJob,
   selectedResumableSession,
   resumableLoading,
-  resumableSessions,
+  resumableSessionOptions,
   resumeSession,
   currentJobClass,
   controlJob,
@@ -89,18 +90,6 @@ const {
 /** 实时输出区域的 DOM 引用，用于内容更新后滚动到底部 */
 const outputRef = ref<HTMLDivElement | null>(null)
 
-/** 用户是否正在跟随实时输出底部：true 表示新内容到达时自动滚到底部 */
-const followOutput = ref(true)
-
-/** 实时输出容器的 ResizeObserver 实例，组件卸载时断开 */
-let outputResizeObserver: ResizeObserver | null = null
-
-/** 记录上一次观测到的内容高度，用于判断高度是否增长 */
-let lastObservedHeight = 0
-
-/** 标记由代码触发的滚动，避免 scroll 事件误判为用户主动上滑 */
-let programmaticScroll = false
-
 /** 从原始 SSE 输出中解析出用户/助手消息列表 */
 const parsedOutput = computed(() => parseJobOutput(jobOutput.value))
 
@@ -122,9 +111,6 @@ function jobOutputRoleLabel(role: 'user' | 'assistant'): string {
   return role === 'user' ? '你' : '助手'
 }
 
-/** 输出是否已暂停跟随底部，供状态条文案使用 */
-const followPaused = computed(() => !followOutput.value)
-
 /**
  * 把消息时间戳格式化为 HH:mm:ss；无时间戳时返回空串。
  * @param timestamp 毫秒时间戳，或 null
@@ -136,38 +122,12 @@ function formatMessageTime(timestamp: number | null): string {
 }
 
 /**
- * 把实时输出滚动到底部，并标记为代码触发以免被 scroll 事件误判为用户上滑。
+ * 把实时输出滚动到底部。
  */
 function scrollOutputToBottom(): void {
   const el = outputRef.value
   if (!el) return
-  programmaticScroll = true
   el.scrollTop = el.scrollHeight
-  // rAF 后解除标记：此时 scroll 事件已随赋值同步派发完毕
-  requestAnimationFrame(() => {
-    programmaticScroll = false
-  })
-}
-
-/**
- * 监听用户滚动意图：仅当用户主动向上滚动离开底部时才暂停跟随，
- * 滚回底部附近（40px 内）则自动恢复跟随。
- */
-function handleOutputScroll(): void {
-  if (programmaticScroll) return
-  const el = outputRef.value
-  if (!el) return
-  const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight
-  followOutput.value = distanceToBottom <= 40
-}
-
-/**
- * 从「已暂停」状态恢复跟随并立即滚到底部，供输出区状态条按钮调用。
- */
-async function resumeFollow(): Promise<void> {
-  followOutput.value = true
-  await nextTick()
-  scrollOutputToBottom()
 }
 
 /**
@@ -240,10 +200,9 @@ async function handleJobCommand(command: string): Promise<void> {
 }
 
 /**
- * 切换左侧实例时，右侧 job-output 是全新会话内容，强制恢复跟随并滚到底部。
+ * 切换左侧实例时，右侧 job-output 是全新会话内容，滚到底部。
  */
 watch(selectedJob, async () => {
-  followOutput.value = true
   renaming.value = false
   await nextTick()
   scrollOutputToBottom()
@@ -251,37 +210,26 @@ watch(selectedJob, async () => {
 
 /**
  * 实时输出内容变化时滚动到底部。
- * 注意：SSE 文本写入与 DOM patch 由 nextTick 覆盖，
- * 而图片加载 / 富文本导致的高度变化由 ResizeObserver 兜底（见 onMounted）。
  */
 watch(jobOutput, async () => {
   await nextTick()
-  if (followOutput.value) scrollOutputToBottom()
+  scrollOutputToBottom()
 })
 
-/** 组件挂载后创建 ResizeObserver：内容高度增长且处于跟随状态时自动滚到底部 */
-onMounted(() => {
-  const el = outputRef.value
-  if (!el) return
-  lastObservedHeight = el.scrollHeight
-  outputResizeObserver = new ResizeObserver(() => {
-    const current = outputRef.value
-    if (!current) return
-    const height = current.scrollHeight
-    const grew = height > lastObservedHeight
-    lastObservedHeight = height
-    if (grew && followOutput.value) scrollOutputToBottom()
-  })
-  outputResizeObserver.observe(el)
-  el.addEventListener('scroll', handleOutputScroll, { passive: true })
-})
-
-/** 组件卸载时断开观察并移除监听，避免内存泄露 */
-onUnmounted(() => {
-  outputResizeObserver?.disconnect()
-  outputResizeObserver = null
-  outputRef.value?.removeEventListener('scroll', handleOutputScroll)
-})
+/**
+ * 左侧切换实例（Story）时刷新「恢复已有会话」列表。
+ * 原逻辑只在点「恢复会话」按钮时加载，导致切换后仍显示上一个实例的会话。
+ * 这里监听当前 Story 变化：先清空旧列表避免串数据，再按该 Story 重新拉取（仅服务在运行时）。
+ */
+watch(
+  () => currentStory.value?.storyId,
+  async (storyId) => {
+    // 先清掉上一个实例的会话，避免服务未运行时残留旧数据造成串数据
+    clearResumableSessions()
+    if (!storyId || !currentStory.value || !currentServiceRunning.value) return
+    await loadResumableSessions(currentStory.value)
+  },
+)
 </script>
 
 <template>
@@ -393,7 +341,7 @@ onUnmounted(() => {
       </div>
       <p v-if="storyServiceError" class="mapping-error" role="alert">{{ storyServiceError }}</p>
     </section>
-    <section class="surface instance-workspace">
+    <section class="surface instance-workspace" :class="{ 'is-job-selected': !!selectedJob }">
       <!-- 当前上下文：未选中 Job 时单独展示；选中 Job 时信息已并入会话概览卡 -->
       <div
         v-if="currentStory && !selectedJob"
@@ -514,10 +462,11 @@ onUnmounted(() => {
               placeholder="选择可恢复会话"
             >
               <el-option
-                v-for="session in resumableSessions"
+                v-for="session in resumableSessionOptions"
                 :key="session.sessionId"
-                :label="session.name || session.sessionId"
+                :label="session.label"
                 :value="session.sessionId"
+                :title="session.summary"
               /> </el-select
             ><el-button
               :loading="jobActionLoading"
@@ -579,39 +528,40 @@ onUnmounted(() => {
               </template>
             </el-dropdown>
           </div>
-          <div class="session-overview-meta">
-            <span
-              class="status-dot"
-              :class="currentServiceDot"
-              :aria-label="`服务状态：${currentServiceLabel}`"
-            />
-            <strong
-              :title="
-                currentStory
-                  ? `${currentStory.storyId} · ${currentStory.workspacePath || '未关联工作区'}`
-                  : undefined
-              "
-              >{{ currentStory?.title }}</strong
-            >
-            <span class="tag" :class="currentServiceClass">{{ currentServiceLabel }}</span>
-            <code class="service-port">{{ currentPortLabel }}</code>
-            <a
-              v-if="currentServiceUrl"
-              class="instance-open"
-              :href="currentServiceUrl"
-              target="_blank"
-              rel="noreferrer"
-              title="在新窗口打开该 Story 的 CodeBuddy 实例页面"
-            >
-              打开服务页 ↗
-            </a>
+          <div class="session-overview-info-row">
+            <div class="session-overview-meta">
+              <span
+                class="status-dot"
+                :class="currentServiceDot"
+                :aria-label="`服务状态：${currentServiceLabel}`"
+              />
+              <strong
+                :title="
+                  currentStory
+                    ? `${currentStory.storyId} · ${currentStory.workspacePath || '未关联工作区'}`
+                    : undefined
+                "
+                >{{ currentStory?.title }}</strong
+              >
+              <code class="service-port">{{ currentPortLabel }}</code>
+              <a
+                v-if="currentServiceUrl"
+                class="instance-open"
+                :href="currentServiceUrl"
+                target="_blank"
+                rel="noreferrer"
+                title="在新窗口打开该 Story 的 CodeBuddy 实例页面"
+              >
+                打开服务页 ↗
+              </a>
+            </div>
+            <div class="session-overview-state">
+              <span class="tag" :class="currentJobClass">{{ currentJobLabel }}</span>
+              <code v-if="currentJobSession" :title="`Job ${selectedJob.id}`">{{
+                currentJobSession
+              }}</code>
+            </div>
           </div>
-          <p class="session-overview-state">
-            <span class="tag" :class="currentJobClass">{{ currentJobLabel }}</span>
-            <code v-if="currentJobSession" :title="`Job ${selectedJob.id}`">{{
-              currentJobSession
-            }}</code>
-          </p>
           <!-- 实例详情压缩为单行条目，占用原服务操作按钮区的位置 -->
           <JobDetailPanel
             compact
@@ -625,10 +575,6 @@ onUnmounted(() => {
           />
         </div>
         <p v-if="jobPrefsError" class="mapping-error" role="alert">{{ jobPrefsError }}</p>
-        <div class="output-follow-bar">
-          <span v-if="!followPaused" class="muted">自动跟随中 · 上滑可暂停</span>
-          <el-button v-else link size="small" @click="resumeFollow">已暂停 · 跳到底部</el-button>
-        </div>
         <div ref="outputRef" class="job-output">
           <p v-if="!parsedOutput.length" class="job-output-empty">等待实时输出…</p>
           <div

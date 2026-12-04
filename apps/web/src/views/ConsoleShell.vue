@@ -15,7 +15,6 @@ const ctx = useConsole()
 provideConsoleContext(ctx)
 
 const {
-  page,
   pageHeading,
   store,
   refreshCurrentPage,
@@ -45,11 +44,6 @@ const {
     <div class="page-heading-row">
       <div>
         <h1>{{ pageHeading }}</h1>
-        <!-- 只在收件箱与发布页保留副标题：其余页面的说明由各分区标题自带，H1 不再叠加同义句 -->
-        <p v-if="page === 'inbox'" class="page-subtitle">先处理真正需要你决策的事项。</p>
-        <p v-else-if="page === 'releases'" class="page-subtitle">
-          按工作区构建项目 · 状态来自 DevOps 与本机快照，不伪装成实时
-        </p>
       </div>
       <div class="heading-actions">
         <span v-if="store.snapshot" class="freshness"

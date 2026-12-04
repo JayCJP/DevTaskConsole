@@ -67,7 +67,7 @@ import { useConsoleStore } from '../stores/console'
 import { buildMappingRows } from '../utils/application-mapping'
 import { CHANNEL_CATALOG } from '../utils/channels'
 import { copyToClipboard } from '../utils/clipboard'
-import { formatTime } from '../utils/format-time'
+import { formatRelativeTime, formatTime } from '../utils/format-time'
 import { isJobReadyForReply, needsRespawnBeforeReply } from '../utils/job-respawn'
 import { mrStatusClass, mrStatusLabel } from '../utils/mr-status'
 
@@ -421,9 +421,26 @@ export function useConsole() {
   const storyJobs = ref<Job[]>([])
   const selectedJob = ref<Job | null>(null)
   const selectedStoryId = ref('')
-  const resumableSessions = ref<Array<{ sessionId: string; name?: string }>>([])
+  /** 可恢复的历史会话候选（字段与 CodeBuddy AgentJobResumeCandidate 对齐） */
+  const resumableSessions = ref<z.infer<typeof resumableSessionSchema>[]>([])
   const selectedResumableSession = ref('')
   const resumableLoading = ref(false)
+  /**
+   * 下拉框展示用的会话选项：把 label（或旧 name、sessionId）与相对更新时间拼成一行。
+   * @returns 与 resumableSessions 同序的选项数组，每项含 sessionId、展示文案与摘要
+   */
+  const resumableSessionOptions = computed(() =>
+    resumableSessions.value.map((session) => ({
+      sessionId: session.sessionId,
+      label: [
+        session.label || session.name || session.sessionId,
+        formatRelativeTime(session.updatedAt),
+      ]
+        .filter(Boolean)
+        .join(' · '),
+      summary: session.firstUserMessage || session.lastUserMessage || '',
+    })),
+  )
   const jobName = ref('')
   const renameDraft = ref('')
   const jobPrompt = ref('')
@@ -1951,10 +1968,18 @@ export function useConsole() {
       `处理人${consoleSettings.settings.value.tapdOwner?.trim() || defaultTapdOwner}，缺陷状态待解决和重新打开，根据结果使用查询+修复按流程修复bug`,
   )
 
-  function prepareJob(requirement: Requirement, mode: 'run' | 'fixbugs'): void {
-    selectedStoryId.value = requirement.storyId
+  /**
+   * 清空可恢复会话列表与选中项，用于切换实例或准备新建轮次时避免串数据。
+   * @returns 无返回值
+   */
+  function clearResumableSessions(): void {
     resumableSessions.value = []
     selectedResumableSession.value = ''
+  }
+
+  function prepareJob(requirement: Requirement, mode: 'run' | 'fixbugs'): void {
+    selectedStoryId.value = requirement.storyId
+    clearResumableSessions()
     jobName.value = `${requirement.title} · ${mode === 'run' ? '需求开发' : 'Bug 修复'}`
     // 修复模式在 start skill 入口文案之后追加本次缺陷口径，避免把无关缺陷纳入本轮
     jobPrompt.value =
@@ -3524,6 +3549,7 @@ export function useConsole() {
     selectedJob,
     selectedStoryId,
     resumableSessions,
+    resumableSessionOptions,
     selectedResumableSession,
     resumableLoading,
     jobName,
@@ -3672,6 +3698,7 @@ export function useConsole() {
     loadStoryJobs,
     prepareJob,
     loadResumableSessions,
+    clearResumableSessions,
     resumeSession,
     createdJobOf,
     createJob,
