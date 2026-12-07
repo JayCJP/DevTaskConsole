@@ -37,6 +37,8 @@ async function createWorkspaceFixture(): Promise<void> {
 beforeEach(async () => {
   workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-stories-root-'))
   dataDirectory = await mkdtemp(join(tmpdir(), 'devtask-stories-data-'))
+  // 绑定表默认落在 getDataDirectory()，测试指向临时目录避免碰到本机真实绑定
+  process.env.DEVTASK_DATA_DIR = dataDirectory
   await createWorkspaceFixture()
   auditLog = new AuditLog(dataDirectory)
   server = buildServer({
@@ -49,6 +51,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await server.close()
+  delete process.env.DEVTASK_DATA_DIR
   await rm(workspacesRoot, { recursive: true, force: true })
   await rm(dataDirectory, { recursive: true, force: true })
 })
@@ -69,7 +72,11 @@ function createStory(body: Record<string, unknown>) {
 
 describe('story creation API', () => {
   it('成功创建完整身份卡并落盘 story-info.json', async () => {
-    const response = await createStory({ storyId: 'manual-e2e-smoke', title: '手工验证 Story', workspaceName })
+    const response = await createStory({
+      storyId: 'manual-e2e-smoke',
+      title: '手工验证 Story',
+      workspaceName,
+    })
 
     expect(response.statusCode).toBe(201)
     expect(response.json()).toMatchObject({
@@ -78,7 +85,10 @@ describe('story creation API', () => {
       workspaceName,
       created: true,
     })
-    const written = await readFile(join(projectRoot, '.codebuddy', 'plans', 'manual-e2e-smoke', 'story-info.json'), 'utf8')
+    const written = await readFile(
+      join(projectRoot, '.codebuddy', 'plans', 'manual-e2e-smoke', 'story-info.json'),
+      'utf8',
+    )
     const data = JSON.parse(written)
     expect(data).toMatchObject({
       version: 1,
@@ -108,7 +118,10 @@ describe('story creation API', () => {
     })
 
     expect(response.statusCode).toBe(201)
-    const written = await readFile(join(projectRoot, '.codebuddy', 'plans', 'with-options', 'story-info.json'), 'utf8')
+    const written = await readFile(
+      join(projectRoot, '.codebuddy', 'plans', 'with-options', 'story-info.json'),
+      'utf8',
+    )
     const data = JSON.parse(written)
     expect(data.mode).toBe('run')
     expect(data.initialPhase).toBe(0)
@@ -127,7 +140,10 @@ describe('story creation API', () => {
     })
 
     expect(response.statusCode).toBe(201)
-    const written = await readFile(join(projectRoot, '.codebuddy', 'plans', 'with-tapd', 'story-info.json'), 'utf8')
+    const written = await readFile(
+      join(projectRoot, '.codebuddy', 'plans', 'with-tapd', 'story-info.json'),
+      'utf8',
+    )
     const data = JSON.parse(written)
     expect(data.sources).toMatchObject({
       storyIdInTapd: '1138260062001031567',
@@ -138,6 +154,79 @@ describe('story creation API', () => {
     })
   })
 
+  it('未带 sources 时按工作区绑定表反查并补全 TAPD 关联', async () => {
+    // 绑定表写入本机数据目录，走真实的 WorkspaceBindingStore
+    await writeFile(
+      join(dataDirectory, 'workspace-bindings.json'),
+      JSON.stringify([
+        {
+          tapdStoryId: '1138260062001032062',
+          workspaceName,
+          storyTitle: '营销优化合集',
+          tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/1138260062001032062',
+          updatedAt: '2026-11-27T08:13:30.119Z',
+        },
+      ]),
+      'utf8',
+    )
+
+    const response = await createStory({
+      storyId: 'from-binding',
+      title: '反查绑定',
+      workspaceName,
+    })
+
+    expect(response.statusCode).toBe(201)
+    const written = await readFile(
+      join(projectRoot, '.codebuddy', 'plans', 'from-binding', 'story-info.json'),
+      'utf8',
+    )
+    expect(JSON.parse(written).sources).toMatchObject({
+      storyIdInTapd: '1138260062001032062',
+      tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/1138260062001032062',
+      workspaceId: '38260062',
+    })
+  })
+
+  it('工作区未绑定时不写 TAPD 关联，创建照常成功', async () => {
+    const response = await createStory({ storyId: 'no-binding', title: '无绑定', workspaceName })
+
+    expect(response.statusCode).toBe(201)
+    const written = await readFile(
+      join(projectRoot, '.codebuddy', 'plans', 'no-binding', 'story-info.json'),
+      'utf8',
+    )
+    expect(JSON.parse(written).sources).not.toHaveProperty('storyIdInTapd')
+  })
+
+  it('请求自带 sources 时优先使用入参，不被绑定表覆盖', async () => {
+    await writeFile(
+      join(dataDirectory, 'workspace-bindings.json'),
+      JSON.stringify([
+        {
+          tapdStoryId: '222',
+          workspaceName,
+          updatedAt: '2026-11-27T08:13:30.119Z',
+        },
+      ]),
+      'utf8',
+    )
+
+    const response = await createStory({
+      storyId: 'declared-wins',
+      title: '入参优先',
+      workspaceName,
+      sources: { storyIdInTapd: '111' },
+    })
+
+    expect(response.statusCode).toBe(201)
+    const written = await readFile(
+      join(projectRoot, '.codebuddy', 'plans', 'declared-wins', 'story-info.json'),
+      'utf8',
+    )
+    expect(JSON.parse(written).sources.storyIdInTapd).toBe('111')
+  })
+
   it('重复创建同一 storyId 返回 409 且不覆盖原文件', async () => {
     const first = await createStory({ storyId: 'dup-story', title: '原始标题', workspaceName })
     expect(first.statusCode).toBe(201)
@@ -145,14 +234,20 @@ describe('story creation API', () => {
 
     expect(second.statusCode).toBe(409)
     expect(second.json().error.code).toBe('STORY_ALREADY_EXISTS')
-    const written = await readFile(join(projectRoot, '.codebuddy', 'plans', 'dup-story', 'story-info.json'), 'utf8')
+    const written = await readFile(
+      join(projectRoot, '.codebuddy', 'plans', 'dup-story', 'story-info.json'),
+      'utf8',
+    )
     expect(JSON.parse(written).title).toBe('原始标题')
   })
 
-  it.each(['../evil', 'a/b', '..', '.', '中文', ''])('非法 storyId %j 返回 400', async (storyId) => {
-    const response = await createStory({ storyId, title: '标题', workspaceName })
-    expect(response.statusCode).toBe(400)
-  })
+  it.each(['../evil', 'a/b', '..', '.', '中文', ''])(
+    '非法 storyId %j 返回 400',
+    async (storyId) => {
+      const response = await createStory({ storyId, title: '标题', workspaceName })
+      expect(response.statusCode).toBe(400)
+    },
+  )
 
   it('工作区不存在返回 404', async () => {
     const response = await createStory({ storyId: 's1', title: '标题', workspaceName: 'nope' })
@@ -169,7 +264,10 @@ describe('story creation API', () => {
     const entries = await auditLog.list()
     const storyEntries = entries.filter((entry) => entry.action === 'story.create')
     expect(storyEntries).toHaveLength(1)
-    expect(storyEntries[0]).toMatchObject({ result: 'succeeded', target: `${workspaceName}/audit-ok` })
+    expect(storyEntries[0]).toMatchObject({
+      result: 'succeeded',
+      target: `${workspaceName}/audit-ok`,
+    })
     expect(storyEntries[0]?.storyId).toBe('audit-ok')
   })
 })

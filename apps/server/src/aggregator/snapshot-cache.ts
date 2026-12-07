@@ -12,8 +12,11 @@ import {
 import { JsonFileCache } from '../cache/json-file-cache.js'
 import { resolveCacheDirectory } from '../settings/cache-directory.js'
 
-/** 缓存文件格式版本；结构变更时递增，读取时版本不匹配即丢弃重建 */
-export const SNAPSHOT_CACHE_VERSION = 1
+/**
+ * 缓存文件格式版本；结构变更时递增，读取时版本不匹配即丢弃重建。
+ * v2：本地段新增绑定表兜底的 tapdStoryId，递增版本让旧缓存强制重建。
+ */
+export const SNAPSHOT_CACHE_VERSION = 2
 
 /**
  * 缓存文件的 zod schema。

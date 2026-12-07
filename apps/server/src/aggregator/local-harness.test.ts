@@ -17,7 +17,10 @@ afterEach(async () => {
  * @param files 文件名到内容的映射（内容会被 JSON 序列化）
  * @returns Promise<void>
  */
-async function writeStoryFiles(storyDirectory: string, files: Record<string, unknown>): Promise<void> {
+async function writeStoryFiles(
+  storyDirectory: string,
+  files: Record<string, unknown>,
+): Promise<void> {
   await mkdir(storyDirectory, { recursive: true })
   for (const [name, content] of Object.entries(files)) {
     await writeFile(join(storyDirectory, name), JSON.stringify(content), 'utf8')
@@ -44,13 +47,15 @@ describe('local harness story discovery', () => {
     const result = await readLocalHarness(root)
 
     expect(result.errors).toEqual([])
-    expect(result.requirements).toEqual([expect.objectContaining({
-      storyId: 'STORY-1',
-      title: '门店群聊支持批量创建代理群',
-      phase: 3,
-      workspacePath: 'feature-x/repo-a',
-      tapdStoryId: '1138260062001031479',
-    })])
+    expect(result.requirements).toEqual([
+      expect.objectContaining({
+        storyId: 'STORY-1',
+        title: '门店群聊支持批量创建代理群',
+        phase: 3,
+        workspacePath: 'feature-x/repo-a',
+        tapdStoryId: '1138260062001031479',
+      }),
+    ])
     // 没有 e2e-state.json 就没有运行期状态
     expect(result.requirements[0]?.status).toBeUndefined()
   })
@@ -75,7 +80,11 @@ describe('local harness story discovery', () => {
     const result = await readLocalHarness(root)
 
     expect(result.errors).toEqual([])
-    expect(result.requirements[0]).toMatchObject({ storyId: 'STORY-2', status: 'running', phase: 4 })
+    expect(result.requirements[0]).toMatchObject({
+      storyId: 'STORY-2',
+      status: 'running',
+      phase: 4,
+    })
   })
 
   it('still discovers legacy stories that only have e2e-state.json', async () => {
@@ -130,5 +139,85 @@ describe('local harness story discovery', () => {
 
     expect(result.errors).toEqual([])
     expect(result.requirements[0]?.workspacePath).toBe('feature-x/repo-a')
+  })
+})
+
+describe('local harness TAPD fallback', () => {
+  it('keeps the story-info declaration even when the binding differs', async () => {
+    root = await mkdtemp(join(tmpdir(), 'devtask-harness-'))
+    const storyDirectory = join(root, 'feature-x', 'repo-a', '.codebuddy', 'plans', 'STORY-6')
+    await writeStoryFiles(storyDirectory, {
+      'story-info.json': {
+        storyId: 'STORY-6',
+        title: 'Story Six',
+        sources: { storyIdInTapd: '111' },
+      },
+    })
+
+    const result = await readLocalHarness(root, new Map([['feature-x', '222']]))
+
+    expect(result.requirements[0]?.tapdStoryId).toBe('111')
+    // 冲突只做提示，不能进 errors——errors 会把本地通道判成不健康
+    expect(result.errors).toEqual([])
+    expect(result.notices.join(' ')).toContain('111')
+  })
+
+  it('prefers story-input.json over the workspace binding', async () => {
+    root = await mkdtemp(join(tmpdir(), 'devtask-harness-'))
+    const storyDirectory = join(root, 'feature-x', 'repo-a', '.codebuddy', 'plans', 'STORY-7')
+    await writeStoryFiles(storyDirectory, {
+      'story-info.json': { storyId: 'STORY-7', title: 'Story Seven' },
+      'story-input.json': { sources: { storyIdInTapd: '333' } },
+    })
+
+    const result = await readLocalHarness(root, new Map([['feature-x', '222']]))
+
+    expect(result.requirements[0]?.tapdStoryId).toBe('333')
+  })
+
+  it('falls back to the workspace binding for run stories', async () => {
+    root = await mkdtemp(join(tmpdir(), 'devtask-harness-'))
+    const storyDirectory = join(root, 'yx-opt', 'education', '.codebuddy', 'plans', 'yx-opt')
+    await writeStoryFiles(storyDirectory, {
+      'story-info.json': { storyId: 'yx-opt', title: '营销优化合集', mode: 'run' },
+    })
+
+    const result = await readLocalHarness(root, new Map([['yx-opt', '1138260062001032062']]))
+
+    expect(result.errors).toEqual([])
+    expect(result.requirements[0]?.tapdStoryId).toBe('1138260062001032062')
+  })
+
+  it('does not fall back to the workspace binding for fixbugs stories', async () => {
+    root = await mkdtemp(join(tmpdir(), 'devtask-harness-'))
+    const storyDirectory = join(
+      root,
+      'agent-group',
+      'repo',
+      '.codebuddy',
+      'plans',
+      'STORY-20261029-01',
+    )
+    await writeStoryFiles(storyDirectory, {
+      'story-info.json': { storyId: 'STORY-20261029-01', title: 'Bug 修复', mode: 'fixbugs' },
+    })
+
+    const result = await readLocalHarness(root, new Map([['agent-group', '222']]))
+
+    expect(result.requirements[0]?.tapdStoryId).toBeUndefined()
+  })
+
+  it('treats a workspace named with a leading ".." as a normal folder', async () => {
+    // `..foo` 是合法子目录名，不能被越界判断误伤，否则兜底会静默失效
+    root = await mkdtemp(join(tmpdir(), 'devtask-harness-'))
+    const storyDirectory = join(root, '..weird', 'repo', '.codebuddy', 'plans', 'STORY-8')
+    await writeStoryFiles(storyDirectory, {
+      'story-info.json': { storyId: 'STORY-8', title: 'Story Eight' },
+    })
+
+    const result = await readLocalHarness(root, new Map([['..weird', '444']]))
+
+    expect(result.requirements[0]?.tapdStoryId).toBe('444')
+    expect(result.requirements[0]?.workspacePath).toBe('..weird/repo')
   })
 })

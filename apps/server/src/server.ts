@@ -113,6 +113,28 @@ export interface ServerOptions {
 }
 
 /**
+ * 把工作区绑定表读成「工作区名 → TAPD 需求 ID」映射，供 Story 缺 TAPD ID 时兜底。
+ * 读取失败返回空 Map：兜底是增强能力，不能让绑定文件异常拖垮快照与定时任务。
+ * @param store 工作区绑定 store
+ * @param logError 错误日志回调
+ * @returns 工作区名 → TAPD 需求 ID
+ */
+async function readWorkspaceTapdIds(
+  store: WorkspaceBindingStore,
+  logError: (message: string) => void,
+): Promise<Map<string, string>> {
+  try {
+    const bindings = await store.list()
+    return new Map(bindings.map((binding) => [binding.workspaceName, binding.tapdStoryId]))
+  } catch (error) {
+    logError(
+      `读取工作区绑定表失败，跳过 TAPD 兜底：${error instanceof Error ? error.message : String(error)}`,
+    )
+    return new Map()
+  }
+}
+
+/**
  * 构造 Story 服务监督器。
  * 默认由 herdr-app 起终端、hc 查停：服务显示在桌面 tab 上，窗口关闭也不会带走服务。
  * - `DEVTASK_STORY_LAUNCHER=herdr`：回退到老的 herdr 常驻 pane 实现。
@@ -199,12 +221,20 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       createCachedSnapshotProvider({
         workspacesRoot,
         cache: options.snapshotCache ?? new SnapshotCache(cacheDirectory),
+        // 复用同一份绑定 store：Story 未声明 TAPD ID 时用它兜底（仅 run 模式）
+        workspaceTapdIds: () =>
+          readWorkspaceTapdIds(workspaceBindings, (message) => app.log.warn(message)),
         logError: (message) => app.log.error({ code: 'SNAPSHOT_CACHE_WRITE_FAILED' }, message),
       }),
   )
   // 定时任务只读事实：并发去重，且完全不触达上游系统
   const cronFactsProvider = createSingleFlight(
-    options.cronFactsProvider ?? (() => buildCronFacts(workspacesRoot)),
+    options.cronFactsProvider ??
+      (async () =>
+        buildCronFacts(
+          workspacesRoot,
+          await readWorkspaceTapdIds(workspaceBindings, (message) => app.log.warn(message)),
+        )),
   )
   // 看板 provider：普通请求命中文件缓存直返（零 MCP），force 穿透；并发同 key 单飞去重。
   // 注入的 provider 直接单飞；默认 provider 先读写文件缓存再单飞，force/non-force 按参数分 key。
@@ -314,6 +344,17 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   registerStoryRoutes(app, {
     workspacesRoot,
     audit: auditLog,
+    // 请求未带 TAPD 来源时按工作区绑定表反查，保证骨架一创建就带上需求 ID
+    resolveWorkspaceBinding: async (workspaceName) => {
+      const bindings = await workspaceBindings.list()
+      const binding = bindings.find((item) => item.workspaceName === workspaceName)
+      if (!binding) return undefined
+      return {
+        tapdStoryId: binding.tapdStoryId,
+        ...(binding.tapdUrl ? { tapdUrl: binding.tapdUrl } : {}),
+        ...(binding.storyTitle ? { storyTitle: binding.storyTitle } : {}),
+      }
+    },
   })
 
   // 允许本站被工作台等本地页面以 iframe 嵌入：

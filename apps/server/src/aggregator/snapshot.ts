@@ -113,6 +113,12 @@ export interface SnapshotBuildOptions {
   cachedLocal?: LocalSegment
   /** 命中的 TAPD 段缓存；注入后跳过整个 TAPD 请求（含 checkConnection） */
   cachedTapd?: TapdSegment
+  /**
+   * 工作区名 → TAPD 需求 ID 的绑定表快照。
+   * Story 自身未声明 TAPD ID 时用它对 run 模式 Story 兜底。
+   * 支持传函数：只有真正重建本地段时才会调用，命中 cachedLocal 时零额外 I/O。
+   */
+  workspaceTapdIds?: Map<string, string> | (() => Promise<Map<string, string> | undefined>)
 }
 
 /** 快照构建结果：快照本体 + 本次实际使用的段，供调用方写回磁盘缓存 */
@@ -128,11 +134,16 @@ export interface SnapshotBuildResult {
  * 磁盘递归较慢但变更不频繁，是可缓存的慢段之一。
  * @param fetchedAt 快照时间
  * @param workspacesRoot 工作区根目录
+ * @param workspaceTapdIds 工作区名 → TAPD 需求 ID 的绑定表快照，用于兜底未声明 TAPD ID 的 Story
  * @returns 本地段
  */
-async function loadLocalSegment(fetchedAt: string, workspacesRoot: string): Promise<LocalSegment> {
+async function loadLocalSegment(
+  fetchedAt: string,
+  workspacesRoot: string,
+  workspaceTapdIds?: Map<string, string>,
+): Promise<LocalSegment> {
   const [localResult, localRootAvailable, workspaceScan] = await Promise.all([
-    readLocalHarness(workspacesRoot),
+    readLocalHarness(workspacesRoot, workspaceTapdIds),
     directoryExists(workspacesRoot),
     loadWorkspaceScan(workspacesRoot),
   ])
@@ -364,7 +375,11 @@ export async function buildSnapshotResult(
     // 缓存命中：如实标记 stale，fetchedAt 保留原抓取时间
     local = markStale(options.cachedLocal, true)
   } else {
-    local = await loadLocalSegment(snapshotAt, workspacesRoot)
+    local = await loadLocalSegment(
+      snapshotAt,
+      workspacesRoot,
+      await resolveWorkspaceTapdIds(options.workspaceTapdIds),
+    )
     localRebuilt = true
   }
 
@@ -425,12 +440,32 @@ export interface SnapshotCacheStore {
 }
 
 /**
+ * 解析绑定表参数：直接传入的 Map 原样返回，函数形式则调用并吞掉异常。
+ * 只在重建本地段时被调用，命中 cachedLocal 时不会产生额外 I/O。
+ * @param source 绑定表或读取器
+ * @returns 工作区名 → TAPD 需求 ID 的映射；读取失败时为 undefined
+ */
+async function resolveWorkspaceTapdIds(
+  source?: SnapshotBuildOptions['workspaceTapdIds'],
+): Promise<Map<string, string> | undefined> {
+  if (!source) return undefined
+  if (source instanceof Map) return source
+  try {
+    return await source()
+  } catch {
+    // 绑定表读取失败视为「无兜底」，不影响本地段其余内容
+    return undefined
+  }
+}
+
+/**
  * 构造带磁盘缓存的快照 provider：普通请求命中 local+tapd 缓存直返，force 强制重建并写盘。
  * runtime 与连通性不经过此缓存——它们由 `buildSnapshotResult` 每次实时/走内存缓存。
  *
  * @param options.workspacesRoot 工作区根目录
  * @param options.cache 缓存存储（默认由调用方注入 SnapshotCache）
  * @param options.build 快照构建器，测试可注入替身
+ * @param options.workspaceTapdIds 绑定表懒加载读取器，用于兜底 Story 缺失的 TAPD ID
  * @param options.logError 写盘失败时的日志回调
  * @returns 带缓存的 provider，接收 force 与 segments 参数
  */
@@ -438,6 +473,11 @@ export function createCachedSnapshotProvider(options: {
   workspacesRoot: string
   cache: SnapshotCacheStore
   build?: (root: string, buildOptions: SnapshotBuildOptions) => Promise<SnapshotBuildResult>
+  /**
+   * 工作区名 → TAPD 需求 ID 绑定表的懒加载读取器。
+   * 仅在重建本地段时调用；命中 cachedLocal 时不会触发。抛错时视为无兜底，不阻断快照。
+   */
+  workspaceTapdIds?: () => Promise<Map<string, string>>
   logError?: (message: string) => void
 }): (force?: boolean, segments?: SnapshotSegment[]) => Promise<Snapshot> {
   const build = options.build ?? buildSnapshotResult
@@ -449,6 +489,8 @@ export function createCachedSnapshotProvider(options: {
       segments,
       cachedLocal: cached?.segments.local,
       cachedTapd: cached?.segments.tapd,
+      // 命中缓存的本地段不会重建，绑定表读了也用不上，因此传懒加载函数而非提前读取
+      workspaceTapdIds: options.workspaceTapdIds,
     })
     if (force || !cached || result.rebuilt.local || result.rebuilt.tapd) {
       try {
@@ -491,12 +533,16 @@ export interface CronFacts {
  * TAPD（2~4 个请求），既慢又容易触发上游限流。
  *
  * @param workspacesRoot 工作区根目录
+ * @param workspaceTapdIds 工作区名 → TAPD 需求 ID 的绑定表快照，用于兜底未声明 TAPD ID 的 Story
  * @returns 定时任务事实（含通道状态）
  */
-export async function buildCronFacts(workspacesRoot = getWorkspacesRoot()): Promise<CronFacts> {
+export async function buildCronFacts(
+  workspacesRoot = getWorkspacesRoot(),
+  workspaceTapdIds?: Map<string, string>,
+): Promise<CronFacts> {
   const fetchedAt = new Date().toISOString()
   const [localResult, workspaceScan] = await Promise.all([
-    readLocalHarness(workspacesRoot),
+    readLocalHarness(workspacesRoot, workspaceTapdIds),
     loadWorkspaceScan(workspacesRoot),
   ])
   const cronResult = await loadCronSnapshot(

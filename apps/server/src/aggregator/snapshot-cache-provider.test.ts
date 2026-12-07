@@ -2,7 +2,12 @@ import { describe, expect, it, vi } from 'vitest'
 import type { Snapshot } from '@devtask/shared'
 import { type LocalSegment, type SnapshotCacheFile, type TapdSegment } from './snapshot-cache.js'
 import { FIXTURE_ROOT as root, makeCacheEntry as makeEntry } from './snapshot-cache.fixture.js'
-import { createCachedSnapshotProvider, type SnapshotBuildOptions, type SnapshotBuildResult, type SnapshotCacheStore } from './snapshot.js'
+import {
+  createCachedSnapshotProvider,
+  type SnapshotBuildOptions,
+  type SnapshotBuildResult,
+  type SnapshotCacheStore,
+} from './snapshot.js'
 
 /** 最小合法快照 */
 function emptySnapshot(at = '2026-11-16T00:00:00.000Z'): Snapshot {
@@ -25,12 +30,17 @@ function makeSegments(): { local: LocalSegment; tapd: TapdSegment } {
 }
 
 /** 内存缓存替身 */
-function memoryCache(initial?: SnapshotCacheFile): SnapshotCacheStore & { data?: SnapshotCacheFile; writes: SnapshotCacheFile[] } {
+function memoryCache(
+  initial?: SnapshotCacheFile,
+): SnapshotCacheStore & { data?: SnapshotCacheFile; writes: SnapshotCacheFile[] } {
   const store: SnapshotCacheStore & { data?: SnapshotCacheFile; writes: SnapshotCacheFile[] } = {
     data: initial,
     writes: [],
     read: () => store.data,
-    write: async (entry) => { store.data = entry; store.writes.push(entry) },
+    write: async (entry) => {
+      store.data = entry
+      store.writes.push(entry)
+    },
   }
   return store
 }
@@ -40,7 +50,10 @@ function fakeBuild(result: SnapshotBuildResult) {
   return vi.fn(async (_root: string, _options: SnapshotBuildOptions) => result)
 }
 
-function buildResult(at: string, overrides: Partial<SnapshotBuildResult> = {}): SnapshotBuildResult {
+function buildResult(
+  at: string,
+  overrides: Partial<SnapshotBuildResult> = {},
+): SnapshotBuildResult {
   const segments = makeSegments()
   return {
     snapshot: emptySnapshot(at),
@@ -69,9 +82,11 @@ describe('createCachedSnapshotProvider', () => {
 
   it('forces a rebuild and writes the cache on manual refresh', async () => {
     const cache = memoryCache(makeEntry())
-    const build = fakeBuild(buildResult('2026-11-16T00:02:00.000Z', {
-      rebuilt: { local: true, tapd: true },
-    }))
+    const build = fakeBuild(
+      buildResult('2026-11-16T00:02:00.000Z', {
+        rebuilt: { local: true, tapd: true },
+      }),
+    )
 
     const provider = createCachedSnapshotProvider({ workspacesRoot: root, cache, build })
     await provider(true)
@@ -83,11 +98,31 @@ describe('createCachedSnapshotProvider', () => {
     expect(cache.data?.segments.local.channel.stale).toBe(false)
   })
 
+  it('does not read workspace bindings when the cached local segment is reused', async () => {
+    const cache = memoryCache(makeEntry())
+    const build = fakeBuild(buildResult('2026-11-16T00:04:00.000Z'))
+    const readBindings = vi.fn(async () => new Map([['feature-x', '111']]))
+
+    const provider = createCachedSnapshotProvider({
+      workspacesRoot: root,
+      cache,
+      build,
+      workspaceTapdIds: readBindings,
+    })
+    await provider(false)
+
+    // 绑定表只在重建本地段时才需要，命中缓存不该产生额外 I/O
+    expect(readBindings).not.toHaveBeenCalled()
+    expect(build.mock.calls[0][1].workspaceTapdIds).toBe(readBindings)
+  })
+
   it('writes the cache when there is no cache yet (cold start)', async () => {
     const cache = memoryCache()
-    const build = fakeBuild(buildResult('2026-11-16T00:03:00.000Z', {
-      rebuilt: { local: true, tapd: true },
-    }))
+    const build = fakeBuild(
+      buildResult('2026-11-16T00:03:00.000Z', {
+        rebuilt: { local: true, tapd: true },
+      }),
+    )
 
     const provider = createCachedSnapshotProvider({ workspacesRoot: root, cache, build })
     await provider(false)
@@ -101,10 +136,12 @@ describe('createCachedSnapshotProvider', () => {
     const cache = memoryCache(cached)
     // 模拟 buildSnapshotResult 在 TAPD 失败时回退旧段：返回的 segments.tapd 就是缓存里的旧段
     const fallbackSegments = makeSegments()
-    const build = fakeBuild(buildResult('2026-11-16T00:04:00.000Z', {
-      segments: fallbackSegments,
-      rebuilt: { local: true, tapd: false },
-    }))
+    const build = fakeBuild(
+      buildResult('2026-11-16T00:04:00.000Z', {
+        segments: fallbackSegments,
+        rebuilt: { local: true, tapd: false },
+      }),
+    )
 
     const provider = createCachedSnapshotProvider({ workspacesRoot: root, cache, build })
     await provider(true)
@@ -120,9 +157,11 @@ describe('createCachedSnapshotProvider', () => {
     const cached = makeEntry()
     const cache = memoryCache(cached)
     // 只重建 local：rebuilt.local=true、rebuilt.tapd=false
-    const build = fakeBuild(buildResult('2026-11-16T00:06:00.000Z', {
-      rebuilt: { local: true, tapd: false },
-    }))
+    const build = fakeBuild(
+      buildResult('2026-11-16T00:06:00.000Z', {
+        rebuilt: { local: true, tapd: false },
+      }),
+    )
 
     const provider = createCachedSnapshotProvider({ workspacesRoot: root, cache, build })
     await provider(false, ['local'])
@@ -141,12 +180,16 @@ describe('createCachedSnapshotProvider', () => {
   it('does not throw when the cache write fails', async () => {
     const cache: SnapshotCacheStore = {
       read: () => undefined,
-      write: async () => { throw new Error('disk full') },
+      write: async () => {
+        throw new Error('disk full')
+      },
     }
     const logError = vi.fn()
-    const build = fakeBuild(buildResult('2026-11-16T00:05:00.000Z', {
-      rebuilt: { local: true, tapd: true },
-    }))
+    const build = fakeBuild(
+      buildResult('2026-11-16T00:05:00.000Z', {
+        rebuilt: { local: true, tapd: true },
+      }),
+    )
 
     const provider = createCachedSnapshotProvider({ workspacesRoot: root, cache, build, logError })
     const snapshot = await provider(false)
