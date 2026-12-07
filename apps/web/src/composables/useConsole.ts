@@ -417,7 +417,7 @@ export function useConsole() {
     return !!job?.storyId && autoRespawnedJobs.value.has(`${job.storyId}:${job.id}`)
   })
   /** 实例状态筛选 */
-  const jobStateFilter = ref<'all' | 'active' | 'done' | 'failed'>('all')
+  const jobStateFilter = ref<'all' | 'running' | 'other'>('all')
   const storyJobs = ref<Job[]>([])
   const selectedJob = ref<Job | null>(null)
   const selectedStoryId = ref('')
@@ -1002,7 +1002,6 @@ export function useConsole() {
     return (
       jobs.value
         .filter((job) => job.storyId === storyId)
-        .filter((job) => jobMatchesFilter(job))
         // 置顶的实例排在前面，多个实例时不用翻找正在关注的那个
         .sort((left, right) => Number(pinned.has(right.id)) - Number(pinned.has(left.id)))
     )
@@ -1062,16 +1061,18 @@ export function useConsole() {
   }
 
   /**
-   * 实例是否命中当前状态筛选。
-   * @param job 实例
+   * Story 的服务实例是否命中当前状态筛选。
+   * 筛选作用于 CodeBuddy 实例卡片上的服务状态（主会话徽标）：
+   * 运行中 = status 为 running；其他 = 启动中/已停止/异常/未启动等一切非运行状态。
+   * @param storyId Harness Story ID
    * @returns 命中返回 true
    */
-  function jobMatchesFilter(job: Job): boolean {
+  function storyServiceMatchesFilter(storyId: string): boolean {
     const filter = jobStateFilter.value
     if (filter === 'all') return true
-    if (filter === 'active') return job.status === 'busy' || job.state === 'working'
-    if (filter === 'done') return job.state === 'done' || job.state === 'stopped'
-    return job.state === 'failed'
+    // 与实例卡片 statusLabel 的「运行中」判定保持一致，避免筛选与徽标显示矛盾
+    const running = storyServices.value[storyId]?.status === 'running'
+    return filter === 'running' ? running : !running
   }
 
   /** 当前选中实例是否已置顶 */
@@ -1175,20 +1176,29 @@ export function useConsole() {
    * @returns 实例页分组数组
    */
   const instanceGroups = computed<InstanceGroup[]>(() =>
-    workspacePipelines.value.map((pipeline) => ({
-      key: `instance:${pipeline.path}`,
-      name: pipeline.name,
-      path: pipeline.path,
-      ...(pipeline.primaryProject
-        ? {
-            project: {
-              name: pipeline.primaryProject.name,
-              ...(pipeline.primaryProject.branch ? { branch: pipeline.primaryProject.branch } : {}),
-            },
-          }
-        : {}),
-      stories: pipeline.story ? [pipeline.story.requirement] : [],
-    })),
+    workspacePipelines.value
+      .filter(
+        (pipeline) =>
+          // 「全部」时保留空工作区以展示「新建 Story」引导；按状态筛选时只留命中的工作区
+          jobStateFilter.value === 'all' ||
+          (pipeline.story && storyServiceMatchesFilter(pipeline.story.requirement.storyId)),
+      )
+      .map((pipeline) => ({
+        key: `instance:${pipeline.path}`,
+        name: pipeline.name,
+        path: pipeline.path,
+        ...(pipeline.primaryProject
+          ? {
+              project: {
+                name: pipeline.primaryProject.name,
+                ...(pipeline.primaryProject.branch
+                  ? { branch: pipeline.primaryProject.branch }
+                  : {}),
+              },
+            }
+          : {}),
+        stories: pipeline.story ? [pipeline.story.requirement] : [],
+      })),
   )
 
   /**
@@ -3630,7 +3640,6 @@ export function useConsole() {
     isJobSelected,
     jobDotClass,
     jobStateLabel,
-    jobMatchesFilter,
     selectedJobPinned,
     toggleSelectedJobPin,
     useSuggestedReply,

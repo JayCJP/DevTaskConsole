@@ -344,9 +344,18 @@
   /* 菜单项超出视口高度时仅侧栏自身滚动，不影响页面滚动 */
   overflow-y: auto;
   overscroll-behavior: contain;
+  /* 收起/展开时宽度与内边距一起过渡，避免菜单文字被挤压换行 */
+  transition:
+    width 0.18s ease,
+    flex-basis 0.18s ease,
+    padding 0.18s ease;
+}
+/* 顶部品牌标识 */
+.rail-head {
+  padding: 0 0 22px;
 }
 .brand-lockup {
-  padding: 0 8px 22px;
+  padding: 0 8px;
   border: 0;
   background: transparent;
   text-align: left;
@@ -376,13 +385,15 @@
   gap: 12px;
   min-height: 38px;
   padding: 0 11px;
-  border: 1px solid transparent;
   border-radius: var(--radius-sm);
   color: var(--muted);
   text-decoration: none;
   transition:
     background 0.15s,
     color 0.15s;
+}
+.tool-link {
+  border: 1px solid transparent;
 }
 .nav-link:hover,
 .tool-link:hover {
@@ -429,6 +440,38 @@
   color: var(--faint);
   font-size: 10px;
   letter-spacing: 0.12em;
+}
+/*
+ * 收起态：侧栏收成 66px 图标模式，只留品牌标识、图标菜单与底部工具区。
+ * 菜单文字隐藏；顶部保持纵向排布，底部设置为图标 + 收起按钮并排。
+ * 具体数值与右侧窄屏媒体查询（<=900px）保持一致，避免两种「窄侧栏」观感不同。
+ */
+.nav-rail.is-collapsed {
+  width: 66px;
+  flex-basis: 66px;
+  align-items: center;
+  padding-inline: 8px;
+}
+.nav-rail.is-collapsed .brand-lockup {
+  padding: 0;
+}
+.nav-rail.is-collapsed .nav-link {
+  width: 44px;
+  justify-content: center;
+  padding: 0;
+}
+.nav-rail.is-collapsed .nav-label {
+  display: none;
+}
+.nav-rail.is-collapsed .nav-active-mark {
+  left: -8px;
+}
+/* 收起态：侧栏只剩 66px，设置与收起按钮改为纵向排列，避免并排挤压溢出 */
+.nav-rail.is-collapsed .rail-bottom {
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+  padding-inline: 0;
 }
 .workspace-shell {
   display: flex;
@@ -539,9 +582,9 @@
   overflow: auto;
 }
 .page-content {
-  width: 95%;
+  width: 100%;
   margin: 0 auto;
-  padding: 14px 32px 0;
+  padding: 14px 20px 0;
 }
 .page-heading-row {
   display: flex;
@@ -2321,6 +2364,13 @@
   .nav-link span:not(.nav-active-mark) {
     display: none;
   }
+  /* 窄屏侧栏已是图标模式，收起按钮无意义，隐藏后底部只留设置入口 */
+  .rail-toggle {
+    display: none;
+  }
+  .rail-head {
+    padding-bottom: 0;
+  }
   .nav-active-mark {
     left: -8px;
   }
@@ -2349,6 +2399,7 @@
     box-shadow: var(--shadow);
   }
   .brand-lockup,
+  .rail-head,
   .rail-bottom {
     display: none;
   }

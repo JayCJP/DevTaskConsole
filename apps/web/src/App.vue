@@ -2,6 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
+  DArrowLeft,
+  DArrowRight,
   Grid,
   MessageBox,
   Monitor,
@@ -41,6 +43,8 @@ const commandOpen = ref(false)
 const commandQuery = ref('')
 const commandInput = ref<HTMLInputElement | null>(null)
 const darkMode = ref(localStorage.getItem('devtask-theme') !== 'light')
+/** 左侧菜单是否收起（图标模式）；本地持久化，刷新与重开页面保持一致 */
+const navCollapsed = ref(localStorage.getItem('devtask-nav-collapsed') === '1')
 const pendingG = ref(false)
 let pendingGTimeout: ReturnType<typeof setTimeout> | undefined
 
@@ -145,6 +149,15 @@ function toggleTheme(): void {
 }
 
 /**
+ * 切换左侧菜单的收起/展开状态，并写入 localStorage。
+ * @returns 无返回值
+ */
+function toggleNav(): void {
+  navCollapsed.value = !navCollapsed.value
+  localStorage.setItem('devtask-nav-collapsed', navCollapsed.value ? '1' : '0')
+}
+
+/**
  * 退出登录：清除本地令牌与内存中的快照，回到登录界面。
  * 令牌为本机控制台访问凭据，校验在服务端完成，因此前端清理即可生效；
  * 同步重置 store 防止残留数据被下一个登录者看到。
@@ -237,27 +250,33 @@ onBeforeUnmount(() => {
   </div>
 
   <div v-else class="app-shell" :class="{ 'light-theme': !darkMode }">
-    <aside class="nav-rail">
-      <button
-        class="brand-lockup"
-        type="button"
-        aria-label="DevTask Console 首页"
-        @click="navigateTo('/inbox')"
-      >
-        <span class="brand-mark">DT</span>
-      </button>
+    <aside class="nav-rail" :class="{ 'is-collapsed': navCollapsed }">
+      <div class="rail-head">
+        <el-tooltip content="DevTask Console 首页" placement="right" :disabled="!navCollapsed">
+          <button
+            class="brand-lockup"
+            type="button"
+            aria-label="DevTask Console 首页"
+            @click="navigateTo('/inbox')"
+          >
+            <span class="brand-mark">DT</span>
+          </button>
+        </el-tooltip>
+      </div>
       <nav class="primary-nav" aria-label="主导航">
-        <RouterLink
+        <el-tooltip
           v-for="item in navItems"
           :key="item.path"
-          :to="item.path"
-          class="nav-link"
-          :title="`${item.title} · ${item.shortcut}`"
+          :content="`${item.title} · ${item.shortcut}`"
+          placement="right"
+          :disabled="!navCollapsed"
         >
-          <el-icon><component :is="icons[item.icon]" /></el-icon>
-          <span>{{ item.title }}</span>
-          <span v-if="route.path === item.path" class="nav-active-mark" />
-        </RouterLink>
+          <RouterLink :to="item.path" class="nav-link" :title="`${item.title} · ${item.shortcut}`">
+            <el-icon><component :is="icons[item.icon]" /></el-icon>
+            <span class="nav-label">{{ item.title }}</span>
+            <span v-if="route.path === item.path" class="nav-active-mark" />
+          </RouterLink>
+        </el-tooltip>
       </nav>
       <div class="rail-bottom">
         <el-tooltip content="连接与配置" placement="right">
@@ -270,7 +289,17 @@ onBeforeUnmount(() => {
             <el-icon><Setting /></el-icon>
           </RouterLink>
         </el-tooltip>
-        <span class="version-mark">LOCAL</span>
+        <el-tooltip :content="navCollapsed ? '展开菜单' : '收起菜单'" placement="right">
+          <button
+            class="icon-button rail-toggle"
+            type="button"
+            :aria-label="navCollapsed ? '展开菜单' : '收起菜单'"
+            :aria-expanded="!navCollapsed"
+            @click="toggleNav"
+          >
+            <el-icon><component :is="navCollapsed ? DArrowRight : DArrowLeft" /></el-icon>
+          </button>
+        </el-tooltip>
       </div>
     </aside>
 

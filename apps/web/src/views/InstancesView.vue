@@ -266,11 +266,10 @@ watch(
         <span class="count-pill">{{ jobs.length }}</span>
       </div>
       <div class="instance-filter">
-        <el-select v-model="jobStateFilter" size="small" aria-label="筛选子任务状态">
-          <el-option label="全部子任务" value="all" />
-          <el-option label="进行中" value="active" />
-          <el-option label="已结束" value="done" />
-          <el-option label="异常" value="failed" />
+        <el-select v-model="jobStateFilter" size="small" aria-label="筛选 CodeBuddy 实例状态">
+          <el-option label="全部" value="all" />
+          <el-option label="运行中" value="running" />
+          <el-option label="非运行中" value="other" />
         </el-select>
         <span class="muted">每 3 分钟自动刷新</span>
       </div>
