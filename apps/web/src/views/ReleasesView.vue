@@ -4,8 +4,9 @@
  * 合并了原工作区页的全部能力：工作区管理、详情抽屉、源系统映射、新建/删除工作区。
  * 共享状态由 ConsoleShell 通过 provide 下发。
  */
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useConsoleContext } from '../composables/useConsoleContext'
+import { copyToClipboard } from '../utils/clipboard'
 
 const {
   // 发布门控与环境
@@ -127,6 +128,8 @@ const {
   confirmDeleteWorkspace,
   deleteError,
   deleteResult,
+  // 全局操作提示
+  actionToasts,
 } = useConsoleContext()
 
 /**
@@ -153,6 +156,57 @@ const deployHint = computed(() => {
  */
 async function refreshAll(): Promise<void> {
   await Promise.all([refreshWorkspacesAndBoard(), refreshRepositoryCandidates()])
+}
+
+/** 汇总项目弹窗是否打开 */
+const summarizeDialogOpen = ref(false)
+/** 弹窗中选中的工作区名称列表 */
+const selectedWorkspaceNames = ref<string[]>([])
+
+/**
+ * 打开汇总项目弹窗：清空上一次的选择，由用户自行勾选工作区。
+ */
+function openSummarizeDialog(): void {
+  selectedWorkspaceNames.value = []
+  summarizeDialogOpen.value = true
+}
+
+/**
+ * 根据选中的工作区汇总其项目名，去重后按名称排序。
+ * 仅统计 projects 数组中的项目名，不包含缺失目录项目。
+ * @returns 去重排序后的项目名数组
+ */
+const summarizedProjects = computed<string[]>(() => {
+  const names = new Set<string>()
+  const selected = new Set(selectedWorkspaceNames.value)
+  for (const workspace of workspaces.value) {
+    if (!selected.has(workspace.name)) continue
+    for (const project of workspace.projects) {
+      if (project.name) names.add(project.name)
+    }
+  }
+  return Array.from(names).sort((a, b) => a.localeCompare(b))
+})
+
+/**
+ * 把选中工作区汇总的项目（一行一个）复制到剪贴板，成功/失败均给出 toast 提示。
+ * @returns Promise<void>
+ */
+async function copySummarizedProjects(): Promise<void> {
+  if (!summarizedProjects.value.length) {
+    actionToasts.notify('所选工作区没有可汇总的项目。', 'error')
+    return
+  }
+  try {
+    const ok = await copyToClipboard(summarizedProjects.value.join('\n'))
+    if (ok) {
+      actionToasts.notify('已成功复制汇总项目', 'success')
+    } else {
+      actionToasts.notify('复制失败，请手动复制。', 'error')
+    }
+  } catch {
+    actionToasts.notify('复制失败，请手动复制。', 'error')
+  }
 }
 </script>
 
@@ -291,6 +345,7 @@ async function refreshAll(): Promise<void> {
       </div>
       <div class="workspace-actions">
         <el-button :loading="workspacesLoading" @click="refreshAll()">刷新</el-button>
+        <el-button :disabled="!workspaces.length" @click="openSummarizeDialog">汇总项目</el-button>
         <el-button type="primary" @click="openCreateDialog">新建工作区</el-button>
       </div>
     </div>
@@ -930,6 +985,39 @@ async function refreshAll(): Promise<void> {
     </div>
     <template #footer>
       <el-button type="primary" @click="releaseMrDialogOpen = false">关闭</el-button>
+    </template>
+  </el-dialog>
+
+  <!-- 汇总项目：选择工作区后汇总其项目并复制 -->
+  <el-dialog
+    v-model="summarizeDialogOpen"
+    title="汇总项目"
+    width="min(560px, 94vw)"
+    :close-on-click-modal="false"
+  >
+    <div class="summarize-dialog-body">
+      <p class="muted">选择要汇总的工作区，项目会去重后按名称排序，一行一个复制。</p>
+      <el-checkbox-group v-model="selectedWorkspaceNames" class="summarize-workspace-list">
+        <el-checkbox v-for="workspace in workspaces" :key="workspace.name" :value="workspace.name"
+          >{{ workspace.name }}（{{ workspace.projects.length }} 个项目）</el-checkbox
+        >
+      </el-checkbox-group>
+      <div class="summarize-result">
+        <strong>汇总结果（{{ summarizedProjects.length }} 个项目）</strong>
+        <ul v-if="summarizedProjects.length" class="summarize-project-list">
+          <li v-for="name in summarizedProjects" :key="name">{{ name }}</li>
+        </ul>
+        <p v-else class="muted">所选工作区没有可汇总的项目。</p>
+      </div>
+    </div>
+    <template #footer>
+      <el-button @click="summarizeDialogOpen = false">取消</el-button>
+      <el-button
+        type="primary"
+        :disabled="!summarizedProjects.length"
+        @click="copySummarizedProjects"
+        >复制汇总项目</el-button
+      >
     </template>
   </el-dialog>
 </template>

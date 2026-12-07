@@ -1871,6 +1871,36 @@
   gap: 8px;
   margin: 16px 0;
 }
+/* 汇总项目弹窗：工作区多选列表 + 去重后的项目预览 */
+.summarize-dialog-body > .muted {
+  margin: 0 0 12px;
+}
+.summarize-workspace-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.summarize-result {
+  margin-top: 16px;
+}
+.summarize-project-list {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  columns: 2;
+  column-gap: 24px;
+  font-size: 13px;
+  line-height: 1.8;
+}
+.summarize-project-list li {
+  break-inside: avoid;
+  word-break: break-all;
+}
 .workspace-form > .workspace-form-wide {
   grid-column: 1 / -1;
 }
