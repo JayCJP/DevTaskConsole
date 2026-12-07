@@ -209,9 +209,17 @@ watch(selectedJob, async () => {
 })
 
 /**
- * 实时输出内容变化时滚动到底部。
+ * 实时输出有新增消息时滚动到底部。
+ * 不能监听原始 jobOutput：keepalive 等被过滤的事件仍会追加字节，导致无内容时也强制滚动，
+ * 用户无法上翻查看历史。改为监听解析后的消息列表，只在消息条数增加时滚动。
  */
-watch(jobOutput, async () => {
+watch(parsedOutput, async (messages, previous) => {
+  const last = messages[messages.length - 1]
+  const previousLast = previous[previous.length - 1]
+  // 仅当消息条数增加、或最后一条消息内容有更新时才滚动；keepalive 等被过滤事件不改变解析结果
+  const hasNewContent =
+    messages.length > previous.length || (last !== undefined && last.text !== previousLast?.text)
+  if (!hasNewContent) return
   await nextTick()
   scrollOutputToBottom()
 })
@@ -264,7 +272,7 @@ watch(
           <el-option label="已结束" value="done" />
           <el-option label="异常" value="failed" />
         </el-select>
-        <span class="muted">每 20 秒自动刷新</span>
+        <span class="muted">每 3 分钟自动刷新</span>
       </div>
       <div v-for="group in instanceGroups" :key="group.key" class="workspace-block">
         <div class="workspace-block-head">

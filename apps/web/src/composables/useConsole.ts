@@ -1623,11 +1623,11 @@ export function useConsole() {
     void cronDispatches.refresh()
     // 运行期监督事件由后端巡检产生，页面按固定间隔拉取
     lifecycle.startEventPolling()
-    // 多个实例并行时状态会变化，实例页按 20 秒轮询刷新；后台标签页不发起请求
+    // 多个实例并行时状态会变化，实例页按 3 分钟轮询刷新；后台标签页不发起请求
     jobsPollTimer = setInterval(() => {
       if (page.value !== 'instances' || document.visibilityState !== 'visible') return
       void refreshStoryServices()
-    }, 20_000)
+    }, 180_000)
   })
 
   watch([page, () => route.query.storyId], ([value, storyId]) => {
