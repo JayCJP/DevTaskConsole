@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { buildServer } from './server.js'
 import { DevOpsAdapter } from './integrations/devops.js'
 import { AuditLog } from './services/audit-log.js'
+import { resetDatabaseForTests } from './storage/database.js'
 
 const accessToken = 'b'.repeat(64)
 let server: ReturnType<typeof buildServer> | undefined
@@ -13,6 +14,7 @@ let dataDirectory: string | undefined
 afterEach(async () => {
   await server?.close()
   server = undefined
+  resetDatabaseForTests()
   if (dataDirectory) await rm(dataDirectory, { recursive: true, force: true })
   dataDirectory = undefined
 })

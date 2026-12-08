@@ -1,12 +1,14 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { getDatabase, resetDatabaseForTests } from '../storage/database.js'
 import { AuditLog, isReversibleAction } from './audit-log.js'
 
 let dataDirectory: string | undefined
 
 afterEach(async () => {
+  resetDatabaseForTests()
   if (dataDirectory) await rm(dataDirectory, { recursive: true, force: true })
   dataDirectory = undefined
 })
@@ -24,7 +26,12 @@ describe('AuditLog', () => {
   it('按写入顺序保存条目并可倒序读取', async () => {
     const directory = await createDirectory()
     const log = new AuditLog(directory)
-    await log.record({ action: 'cron.update', target: 'task-1', storyId: 'STORY-1', before: { cron: '1 * * * *' } })
+    await log.record({
+      action: 'cron.update',
+      target: 'task-1',
+      storyId: 'STORY-1',
+      before: { cron: '1 * * * *' },
+    })
     await log.record({ action: 'cron.delete', target: 'task-1', reversible: false })
 
     const entries = await log.list()
@@ -57,7 +64,16 @@ describe('AuditLog', () => {
     expect(results.filter((result) => result === null)).toHaveLength(1)
   })
 
-  it('释放占用后可再次撤销，并记录失败原因', async () => {
+  it('撤销占用在事务内检查谓词，谓词为假时不占用', async () => {
+    const directory = await createDirectory()
+    const log = new AuditLog(directory)
+    const entry = await log.record({ action: 'cron.update', target: 'task-1' })
+    const claimed = await log.claimUndo(entry.id, () => false)
+    expect(claimed).toBeNull()
+    expect((await log.find(entry.id))?.undone).toBe(false)
+  })
+
+  it('释放占用后可再次撤销，并记录失败原因，不返回 undoneAt', async () => {
     const directory = await createDirectory()
     const log = new AuditLog(directory)
     const entry = await log.record({ action: 'cron.update', target: 'task-1' })
@@ -65,41 +81,48 @@ describe('AuditLog', () => {
     const released = await log.releaseUndo(entry.id, '上游超时')
     expect(released).toMatchObject({ undone: false, error: '上游超时' })
     expect(released?.undoneAt).toBeUndefined()
+    expect(Object.prototype.hasOwnProperty.call(released ?? {}, 'undoneAt')).toBe(false)
     await expect(log.claimUndo(entry.id)).resolves.toMatchObject({ undone: true })
+    expect(await log.releaseUndo('missing', 'x')).toBeUndefined()
   })
 
-  it('条数超过上限时丢弃最旧记录', async () => {
+  it('条数超过上限时按插入顺序丢弃最旧记录（同 createdAt 不误删）', async () => {
     const directory = await createDirectory()
     const log = new AuditLog(directory, 20)
+    const createdAt = '2026-01-01T00:00:00.000Z'
     for (let index = 0; index < 25; index += 1) {
-      await log.record({ action: 'cron.renew', target: `task-${index}` })
+      const entry = await log.record({ action: 'cron.renew', target: `task-${index}` })
+      // 所有条目具有相同的 createdAt，裁剪必须按插入顺序（rowid）进行
+      getDatabase(directory)
+        .prepare('UPDATE audit_entries SET created_at = ? WHERE id = ?')
+        .run(createdAt, entry.id)
     }
     const entries = await log.list(100)
     expect(entries).toHaveLength(20)
     expect(entries[0]?.target).toBe('task-24')
     expect(entries.at(-1)?.target).toBe('task-5')
-    // 上限同时约束落盘内容，避免文件无限增长
-    const persisted = JSON.parse(await readFile(join(directory, 'audit-log.json'), 'utf8')) as unknown[]
-    expect(persisted).toHaveLength(20)
+    expect(new Set(entries.map((entry) => entry.createdAt))).toEqual(new Set([createdAt]))
+    // 上限同时约束落盘内容，避免数据库无限增长
+    const count = getDatabase(directory)
+      .prepare('SELECT COUNT(*) AS count FROM audit_entries')
+      .get() as { count: number }
+    expect(count.count).toBe(20)
   })
 
-  it('丢弃结构非法的历史记录而不是整体失败', async () => {
+  it('条目落在 audit_entries 表并可跨实例读取', async () => {
     const directory = await createDirectory()
-    await writeFile(
-      join(directory, 'audit-log.json'),
-      JSON.stringify([
-        { id: 'a', action: 'unknown.action', target: 'task-1', reversible: true, undone: false, result: 'succeeded', createdAt: '2026-01-01T00:00:00.000Z' },
-        { id: 'b', action: 'cron.update', target: 'task-2', reversible: true, undone: false, result: 'succeeded', createdAt: '2026-01-01T00:00:00.000Z' },
-      ]),
-    )
-    const log = new AuditLog(directory)
-    expect((await log.list()).map((entry) => entry.id)).toEqual(['b'])
-  })
-
-  it('非法 JSON 直接报错，避免静默丢审计', async () => {
-    const directory = await createDirectory()
-    await writeFile(join(directory, 'audit-log.json'), '{')
-    await expect(new AuditLog(directory).list()).rejects.toThrow('invalid JSON')
+    const first = new AuditLog(directory)
+    const entry = await first.record({
+      action: 'cron.update',
+      target: 'task-1',
+      storyId: 'STORY-1',
+      before: { cron: '1 * * * *' },
+      after: { cron: '2 * * * *' },
+      result: 'failed',
+      error: '上游异常',
+    })
+    const second = new AuditLog(directory)
+    expect(await second.find(entry.id)).toEqual(entry)
   })
 
   it('可撤销白名单只包含映射与启停类动作', () => {

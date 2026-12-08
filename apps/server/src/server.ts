@@ -288,7 +288,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   const scheduledTasks = options.scheduledTaskClient ?? new ScheduledTaskClient(codeBuddyApi)
   const cronExecutions =
     options.cronExecutionReader ?? new CronExecutionReader(workspacesRoot, scheduledTasks)
-  const auditLog = options.auditLog ?? new AuditLog()
+  const auditLog = options.auditLog ?? new AuditLog(dataDirectory)
   const cronDispatches = options.cronDispatchStore ?? new CronDispatchStore(dataDirectory)
 
   // 定时任务、服务生命周期与审计三组路由共享同一套端口解析与审计流水
@@ -449,7 +449,7 @@ export async function startServer(): Promise<void> {
   const storyServiceSupervisor = createStoryServiceSupervisor(workspacesRoot)
   const cronMappings = new CronMappingStore(getDataDirectory())
   const scheduledTasks = new ScheduledTaskClient()
-  const auditLog = new AuditLog()
+  const auditLog = new AuditLog(getDataDirectory())
   const serviceMonitor = new ServiceMonitor({ supervisor: storyServiceSupervisor, workspacesRoot })
   const app = buildServer({
     token,
