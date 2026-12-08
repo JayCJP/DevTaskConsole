@@ -624,6 +624,9 @@ const phaseTicks = [0, 1, 2, 3, 4, 5, 6]
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  /* 状态条固定 560px；窄屏下退到父容器宽度，避免撑破网格 */
+  width: 560px;
+  max-width: 100%;
   gap: 4px 10px;
   padding: 5px 9px;
   border: 1px solid var(--line);

@@ -1174,7 +1174,7 @@
 .board-row {
   display: grid;
   /* 工作区列固定 280px 并靠右：标题列吃掉剩余空间，动作列保持自适应贴边 */
-  grid-template-columns: minmax(0, 1fr) 280px auto;
+  grid-template-columns: minmax(0, 1fr) 370px auto;
   align-items: start;
   gap: 8px 20px;
   padding: 16px 10px;
