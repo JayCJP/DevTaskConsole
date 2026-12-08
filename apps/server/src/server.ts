@@ -65,6 +65,7 @@ import { registerAuditRoutes } from './routes/audit.js'
 import { registerStoryRoutes } from './routes/stories.js'
 import { StoryWorkspaceUnavailableError } from './routes/errors.js'
 import { restoreCronOwners } from './services/cron-recovery.js'
+import { getDatabase } from './storage/database.js'
 
 export interface ServerOptions {
   token: string
@@ -437,6 +438,9 @@ function createSingleFlight<TArgs extends unknown[], TResult>(
 
 export async function startServer(): Promise<void> {
   const token = await loadOrCreateToken()
+  // 启动顺序：settings 文件 → 数据目录 → 数据库文件。底座阶段只建库，不切换任何 store；
+  // 旧 JSON 的备份留档由切换阶段调用 backupLegacyJsonFiles 完成（见 storage/database.ts）。
+  getDatabase()
   const workspacesRoot = getWorkspacesRoot()
   const storyServiceSupervisor = createStoryServiceSupervisor(workspacesRoot)
   const cronMappings = new CronMappingStore()
