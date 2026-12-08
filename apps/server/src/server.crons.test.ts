@@ -22,9 +22,10 @@ let server: ReturnType<typeof buildServer> | undefined
 let dataDirectory: string | undefined
 
 afterEach(async () => {
-  // 关闭 SQLite 单例后再删除临时目录，避免 Windows 上 db-wal/shm 文件被占用
-  resetDatabaseForTests()
+  // 先关闭 server 让其 onClose 队列冲刷完毕，再关闭 SQLite 单例并删除临时目录；
+  // 反序会让后台写入落在已关闭的连接上，制造间歇性的状态错位
   await server?.close()
+  resetDatabaseForTests()
   server = undefined
   if (dataDirectory) await rm(dataDirectory, { recursive: true, force: true })
   dataDirectory = undefined
@@ -230,6 +231,11 @@ async function buildApp(
   mappings: CronMappingStore
   audit: AuditLog
 }> {
+  // 同一用例内二次 buildApp 时先关闭上一个 app，避免其 onClose 队列与连接悬空
+  if (server) {
+    await server.close()
+    server = undefined
+  }
   dataDirectory = await mkdtemp(join(tmpdir(), 'devtask-cron-routes-'))
   const supervisor = options.supervisor ?? stubSupervisor()
   const client = options.client ?? stubClient()
@@ -239,6 +245,9 @@ async function buildApp(
   const app = buildServer({
     token: accessToken,
     logger: false,
+    // 让 server 内部的 initializer / 缓存等默认 store 也使用本用例的临时目录，
+    // 避免并行 worker 争用共享的默认数据目录（database is locked）
+    dataDirectory,
     snapshotProvider,
     // cron 路由只读本地事实：默认用同一份快照桩顶替真实工作区扫描；
     // 显式注入时可让事实层与快照不一致，复现页面可见但写入 404 的场景

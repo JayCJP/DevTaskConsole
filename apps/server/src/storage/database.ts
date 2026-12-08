@@ -186,8 +186,10 @@ export function getDatabase(dataDirectory = getDataDirectory()): DatabaseSync {
   mkdirSync(dataDirectory, { recursive: true })
   const database = new DatabaseSync(join(dataDirectory, DATABASE_FILENAME))
   try {
-    database.exec('PRAGMA journal_mode = WAL')
+    // busy_timeout 必须先于 WAL 切换设置：多个测试 worker 可能同时打开同一个
+    // 默认数据目录的数据库，WAL 切换需独占锁；先设超时让并发打开方等待而非直接失败
     database.exec('PRAGMA busy_timeout = 5000')
+    database.exec('PRAGMA journal_mode = WAL')
     for (const statement of SCHEMA_STATEMENTS) database.exec(statement)
   } catch (error) {
     database.close()

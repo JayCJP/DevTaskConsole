@@ -94,6 +94,11 @@ export interface ServerOptions {
   workspaceInitializer?: WorkspaceInitializer
   storyServiceSupervisor?: StoryServiceSupervisor
   workspacesRoot?: string
+  /**
+   * 共享数据库所在的数据目录；测试注入临时目录以避免并行 worker 争用默认目录。
+   * 未注入时沿用 getDataDirectory()，生产行为不变。
+   */
+  dataDirectory?: string
   /** CodeBuddy 定时任务客户端；测试可注入桩 */
   scheduledTaskClient?: ScheduledTaskClient
   /** 站点派发轮次登记；测试可注入临时目录 */
@@ -205,7 +210,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   const gitLab = options.gitLabAdapter ?? new GitLabAdapter()
   // 两个映射 store 改由共享 SQLite 承载，实例在启动时固定数据目录；
   // 测试仍可通过 options 注入自己的 store 覆盖。
-  const dataDirectory = getDataDirectory()
+  const dataDirectory = options.dataDirectory ?? getDataDirectory()
   const applicationMappings =
     options.applicationMappingStore ?? new ApplicationMappingStore(dataDirectory)
   const cronMappings = options.cronMappingStore ?? new CronMappingStore(dataDirectory)
@@ -232,7 +237,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     options.snapshotProvider ??
       createCachedSnapshotProvider({
         workspacesRoot,
-        cache: options.snapshotCache ?? new SnapshotCache(getDataDirectory()),
+        cache: options.snapshotCache ?? new SnapshotCache(dataDirectory),
         // 复用同一份绑定 store：Story 未声明 TAPD ID 时用它兜底（仅 run 模式）
         workspaceTapdIds: () =>
           readWorkspaceTapdIds(workspaceBindings, (message) => app.log.warn(message)),
@@ -249,7 +254,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         )),
   )
   // 看板缓存实例在此固定，供 provider 读写与绑定路由失效共用同一份文件
-  const boardCache = options.boardCache ?? new BoardCache(getDataDirectory())
+  const boardCache = options.boardCache ?? new BoardCache(dataDirectory)
   // 看板 provider：普通请求命中文件缓存直返（零 MCP），force 穿透；并发同 key 单飞去重。
   // 注入的 provider 直接单飞；默认 provider 先读写文件缓存再单飞，force/non-force 按参数分 key。
   const boardProvider = createSingleFlight(
@@ -272,7 +277,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   // 工作区候选项目 provider：普通请求命中文件缓存直返（零 readdir），force 穿透；并发同 root 单飞去重。
   const candidateProvider = createSingleFlight(
     createCachedCandidateProvider({
-      cache: options.candidateCache ?? new RepositoryCandidatesCache(getDataDirectory()),
+      cache: options.candidateCache ?? new RepositoryCandidatesCache(dataDirectory),
       scan: (sourceRoot) => listRepositoryCandidates(sourceRoot),
       logError: (message) =>
         app.log.error({ code: 'REPOSITORY_CANDIDATES_CACHE_WRITE_FAILED' }, message),

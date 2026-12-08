@@ -249,7 +249,14 @@ describe('workspace initialization job persistence', () => {
 
 describe('workspace creation outcome independent of background initialization', () => {
   it('treats a non-zero exit as success when the workspace was actually created', async () => {
-    dataDirectory = await mkdtemp(join(tmpdir(), 'devtask-initializer-'))
+    // resolveNonZeroExit 最终走 persistJob 追加日志；日志表对 workspace_jobs 有物理外键，
+    // 必须先在库里建好父任务行，否则会稳定打印 FOREIGN KEY constraint failed 噪音
+    await seedJob({
+      id: '3243f7b8-5cc0-444e-9ca0-708dc19324b2',
+      workspaceName: 'feature-x',
+      status: 'succeeded',
+      stage: 'complete',
+    })
     const initializer = new WorkspaceInitializer({
       dataDirectory,
       listWorkspacesForVerification: async () => [{ name: 'feature-x' }],
@@ -280,7 +287,13 @@ describe('workspace creation outcome independent of background initialization', 
   })
 
   it('keeps a non-zero exit as failure when the workspace is absent', async () => {
-    dataDirectory = await mkdtemp(join(tmpdir(), 'devtask-initializer-'))
+    // 同上：为日志写入准备父任务行，避免外键约束失败
+    await seedJob({
+      id: '4243f7b8-5cc0-444e-9ca0-708dc19324b2',
+      workspaceName: 'missing-workspace',
+      status: 'succeeded',
+      stage: 'complete',
+    })
     const initializer = new WorkspaceInitializer({
       dataDirectory,
       listWorkspacesForVerification: async () => [],

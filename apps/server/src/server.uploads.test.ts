@@ -4,16 +4,21 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Snapshot } from '@devtask/shared'
 import { buildServer } from './server.js'
+import { resetDatabaseForTests } from './storage/database.js'
 import type { StoryServiceSupervisor } from './services/story-service-supervisor.js'
 
 const accessToken = 'z'.repeat(64)
 let server: ReturnType<typeof buildServer> | undefined
 let workspacesRoot: string | undefined
 let projectRoot: string | undefined
+let dataDirectory: string | undefined
 
 afterEach(async () => {
   await server?.close()
+  resetDatabaseForTests()
   server = undefined
+  if (dataDirectory) await rm(dataDirectory, { recursive: true, force: true })
+  dataDirectory = undefined
   if (workspacesRoot) await rm(workspacesRoot, { recursive: true, force: true })
   workspacesRoot = undefined
   projectRoot = undefined
@@ -45,6 +50,8 @@ function snapshot(): Snapshot {
 async function buildUploadApp(): Promise<ReturnType<typeof buildServer>> {
   workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-uploads-'))
   projectRoot = join(workspacesRoot, 'work-one', 'repo-a')
+  // 独立数据目录：避免并行测试 worker 争用共享默认 DB 导致 database is locked
+  dataDirectory = await mkdtemp(join(tmpdir(), 'devtask-uploads-data-'))
   const supervisor = {
     ensureRunning: vi.fn(async (storyId: string, cwd: string) => ({
       storyId,
@@ -57,6 +64,7 @@ async function buildUploadApp(): Promise<ReturnType<typeof buildServer>> {
   const app = buildServer({
     token: accessToken,
     logger: false,
+    dataDirectory,
     workspacesRoot,
     snapshotProvider: async () => snapshot(),
     storyServiceSupervisor: supervisor,
@@ -125,14 +133,20 @@ describe('story file uploads', () => {
     expect(body.relativePath).toBe('.docs/STORY-1/notes.txt')
     const files = await readdir(join(projectRoot!, '.docs', 'STORY-1'))
     expect(files).toEqual(['notes.txt'])
-    expect((await readFile(join(projectRoot!, '.docs', 'STORY-1', files[0]!))).toString()).toBe('hello doc')
+    expect((await readFile(join(projectRoot!, '.docs', 'STORY-1', files[0]!))).toString()).toBe(
+      'hello doc',
+    )
   })
 
   it('剥掉原始文件名中的路径部分，保留其余源文件名（含空格）', async () => {
     const app = await buildUploadApp()
     const form = new FormData()
     // 原始名含路径分隔符；Fastify multipart 会剥掉路径，文件名其余部分原样保留
-    form.append('file', new Blob(['x'], { type: 'application/octet-stream' }), '../../evil name.tar.gz')
+    form.append(
+      'file',
+      new Blob(['x'], { type: 'application/octet-stream' }),
+      '../../evil name.tar.gz',
+    )
 
     const response = await app.inject({
       method: 'POST',
@@ -172,7 +186,12 @@ describe('story file uploads', () => {
     const app = await buildUploadApp()
     const first = new FormData()
     first.append('file', new Blob(['first'], { type: 'text/plain' }), 'notes.txt')
-    await app.inject({ method: 'POST', url: '/api/v1/stories/STORY-1/uploads', headers, payload: first })
+    await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/uploads',
+      headers,
+      payload: first,
+    })
 
     const second = new FormData()
     second.append('file', new Blob(['second'], { type: 'text/plain' }), 'notes.txt')
@@ -186,7 +205,9 @@ describe('story file uploads', () => {
     expect(response.statusCode).toBe(201)
     const files = await readdir(join(projectRoot!, '.docs', 'STORY-1'))
     expect(files).toEqual(['notes.txt'])
-    expect((await readFile(join(projectRoot!, '.docs', 'STORY-1', 'notes.txt'))).toString()).toBe('second')
+    expect((await readFile(join(projectRoot!, '.docs', 'STORY-1', 'notes.txt'))).toString()).toBe(
+      'second',
+    )
   })
 
   it('拒绝没有安全扩展名的文件名', async () => {
