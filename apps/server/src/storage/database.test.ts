@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   backupLegacyJsonFiles,
   getDatabase,
+  initializeStorage,
   resetDatabaseForTests,
   withTransaction,
 } from './database.js'
@@ -124,5 +125,32 @@ describe('database adapter', () => {
     const result = backupLegacyJsonFiles(directory)
     expect(result.files).toEqual([])
     expect(await readdir(directory)).toEqual([])
+  })
+
+  it('initializeStorage backs up legacy files before opening the database, idempotently', async () => {
+    const directory = await createDataDirectory()
+    await writeFile(join(directory, 'audit-log.json'), '[{"id":"a1"}]', 'utf8')
+    await writeFile(join(directory, 'board-cache.json'), '{"version":"v1"}', 'utf8')
+    await writeFile(join(directory, 'console-settings.json'), '{}', 'utf8')
+
+    const first = initializeStorage(directory)
+
+    expect(first.backup.files).toEqual(
+      expect.arrayContaining(['audit-log.json', 'board-cache.json']),
+    )
+    expect(first.backup.files).not.toContain('console-settings.json')
+    expect(await readFile(join(first.backup.backupDirectory, 'audit-log.json'), 'utf8')).toBe(
+      '[{"id":"a1"}]',
+    )
+    expect(existsSync(join(directory, 'audit-log.json.switched'))).toBe(true)
+    expect(existsSync(join(directory, 'devtask.db'))).toBe(true)
+    expect(await readdir(directory)).toContain('devtask.db')
+    expect(() => first.database.prepare('SELECT 1 FROM cache_entries LIMIT 1').get()).not.toThrow()
+
+    // 重复启动不重复备份：旧文件已改名，第二次没有任何文件进入备份
+    const second = initializeStorage(directory)
+    expect(second.backup.files).toEqual([])
+    expect(second.database).toBe(first.database)
+    expect(await readdir(join(directory, 'backup'))).toHaveLength(1)
   })
 })

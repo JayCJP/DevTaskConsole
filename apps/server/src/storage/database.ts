@@ -228,6 +228,25 @@ export function resetDatabaseForTests(): void {
 }
 
 /**
+ * 存储层自举：先把旧 JSON 状态文件备份改名，再打开 SQLite 数据库并建表。
+ *
+ * 启动顺序固定为 settings 文件 → 数据目录 → 数据库文件；本函数负责最后两步中的
+ * 备份与建库，必须在任何 store 实例化之前调用。重复调用是幂等的：旧 JSON 已被改名，
+ * 后续启动不会再产生备份目录，数据库单例也会被复用。
+ * @param dataDirectory 数据目录；缺省使用 `getDataDirectory()`
+ * @returns 备份结果与已建表的数据库实例，供启动日志记录
+ */
+export function initializeStorage(dataDirectory = getDataDirectory()): {
+  backup: LegacyBackupResult
+  database: DatabaseSync
+} {
+  // 必须在 getDatabase 之前备份：一旦库文件生成，旧 JSON 就不再是运行时的数据来源
+  const backup = backupLegacyJsonFiles(dataDirectory)
+  const database = getDatabase(dataDirectory)
+  return { backup, database }
+}
+
+/**
  * 把旧 JSON 状态文件复制到带时间戳的备份目录，并把原文件改名留档。
  *
  * 只复制、不导入任何数据；`console-settings.json` 与 `control-panel-token` 不参与。

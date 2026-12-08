@@ -64,7 +64,7 @@ import { registerAuditRoutes } from './routes/audit.js'
 import { registerStoryRoutes } from './routes/stories.js'
 import { StoryWorkspaceUnavailableError } from './routes/errors.js'
 import { restoreCronOwners } from './services/cron-recovery.js'
-import { getDatabase } from './storage/database.js'
+import { initializeStorage } from './storage/database.js'
 
 export interface ServerOptions {
   token: string
@@ -448,9 +448,9 @@ function createSingleFlight<TArgs extends unknown[], TResult>(
 
 export async function startServer(): Promise<void> {
   const token = await loadOrCreateToken()
-  // 启动顺序：settings 文件 → 数据目录 → 数据库文件。底座阶段只建库，不切换任何 store；
-  // 旧 JSON 的备份留档由切换阶段调用 backupLegacyJsonFiles 完成（见 storage/database.ts）。
-  getDatabase()
+  // 启动顺序：settings 文件 → 数据目录 → 数据库文件。所有 store 已迁到 SQLite，
+  // 这里先把旧 JSON 备份改名、再建库；重复启动不会重复备份（见 initializeStorage）。
+  const { backup } = initializeStorage()
   const workspacesRoot = getWorkspacesRoot()
   const storyServiceSupervisor = createStoryServiceSupervisor(workspacesRoot, getDataDirectory())
   const cronMappings = new CronMappingStore(getDataDirectory())
@@ -479,6 +479,7 @@ export async function startServer(): Promise<void> {
       host,
       port,
       dataDirectory: getDataDirectory(),
+      backedUpLegacyFiles: backup.files,
       storyServiceLauncher: resolveStoryServiceLauncher(),
     },
     'DevTask Console server started',
