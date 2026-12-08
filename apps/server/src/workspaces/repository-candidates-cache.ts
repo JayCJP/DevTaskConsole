@@ -3,7 +3,8 @@ import {
   repositoryCandidatesCacheSchema,
   type RepositoryCandidate,
 } from '@devtask/shared'
-import { defaultCacheDataDirectory, readCacheEntry, writeCacheEntry } from '../cache/db-cache.js'
+import { readCacheEntry, writeCacheEntry } from '../cache/db-cache.js'
+import { getDataDirectory } from '../security/token-store.js'
 import { createCachedProvider } from '../cache/cached-provider.js'
 
 /**
@@ -67,7 +68,7 @@ export class RepositoryCandidatesCache implements CandidateCacheStore {
   /**
    * @param dataDirectory 数据目录；默认使用固定数据目录，测试可注入临时目录
    */
-  constructor(dataDirectory: string = defaultCacheDataDirectory()) {
+  constructor(dataDirectory: string = getDataDirectory()) {
     this.dataDirectory = dataDirectory
   }
 

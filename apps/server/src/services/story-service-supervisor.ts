@@ -4,7 +4,7 @@ import { createServer } from 'node:net'
 import { isAbsolute, relative, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { getDataDirectory } from '../security/token-store.js'
-import { getDatabase, withTransaction } from '../storage/database.js'
+import { getDatabase, isUniqueConstraintError, withTransaction } from '../storage/database.js'
 
 /**
  * Story 服务状态。
@@ -434,7 +434,7 @@ export class StoryServiceSupervisor {
           )
       }, this.dataDirectory)
     } catch (error) {
-      if (isPortUniqueConstraintError(error)) {
+      if (isUniqueConstraintError(error)) {
         const conflict = new StoryServicePortConflictError(
           `Port ${service.port} is already used by another Story service.`,
         )
@@ -589,19 +589,6 @@ function rowToStoryService(row: StoryServiceRow): StoryService {
     updatedAt: row.updated_at,
     ...(row.error === null ? {} : { error: row.error }),
   }
-}
-
-/**
- * 判断错误是否为 story_services.port 的唯一约束冲突。
- * @param error 捕获到的错误
- * @returns 是否为端口唯一约束冲突
- */
-function isPortUniqueConstraintError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false
-  return (
-    ('errcode' in error && error.errcode === 2067) ||
-    error.message.includes('UNIQUE constraint failed: story_services.port')
-  )
 }
 
 /**

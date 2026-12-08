@@ -8,6 +8,7 @@ import {
   backupLegacyJsonFiles,
   getDatabase,
   initializeStorage,
+  isUniqueConstraintError,
   resetDatabaseForTests,
   withTransaction,
 } from './database.js'
@@ -152,5 +153,42 @@ describe('database adapter', () => {
     expect(second.backup.files).toEqual([])
     expect(second.database).toBe(first.database)
     expect(await readdir(join(directory, 'backup'))).toHaveLength(1)
+  })
+})
+
+describe('isUniqueConstraintError', () => {
+  /**
+   * 构造一个带 errcode 的 SQLite 风格错误。
+   * @param message 错误消息
+   * @param errcode SQLite 错误码，缺省 2067
+   * @returns 错误对象
+   */
+  function sqliteError(message: string, errcode = 2067): Error & { errcode?: number } {
+    return Object.assign(new Error(message), { errcode })
+  }
+
+  it('recognizes the shared errcode and every table-specific message shape', () => {
+    expect(isUniqueConstraintError(sqliteError('any message'))).toBe(true)
+    expect(
+      isUniqueConstraintError(
+        new Error('UNIQUE constraint failed: workspace_bindings.workspace_name'),
+      ),
+    ).toBe(true)
+    expect(
+      isUniqueConstraintError(new Error('UNIQUE constraint failed: cron_dispatches.round_id')),
+    ).toBe(true)
+    expect(
+      isUniqueConstraintError(new Error('UNIQUE constraint failed: story_services.port')),
+    ).toBe(true)
+    expect(
+      isUniqueConstraintError(new Error('UNIQUE constraint failed: workspace_jobs.workspace_name')),
+    ).toBe(true)
+    expect(isUniqueConstraintError(new Error('constraint failed: uq_ws_active'))).toBe(true)
+  })
+
+  it('rejects non-unique errors and non-Error values', () => {
+    expect(isUniqueConstraintError(new Error('some other failure'))).toBe(false)
+    expect(isUniqueConstraintError(sqliteError('other constraint', 19))).toBe(false)
+    expect(isUniqueConstraintError('UNIQUE constraint failed: story_services.port')).toBe(false)
   })
 })

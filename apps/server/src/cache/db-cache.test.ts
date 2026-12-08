@@ -3,12 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { getDatabase, resetDatabaseForTests } from '../storage/database.js'
-import {
-  deleteCacheNamespace,
-  readCacheEntry,
-  writeCacheEntry,
-  type CacheEntryRow,
-} from './db-cache.js'
+import { readCacheEntry, writeCacheEntry, type CacheEntryRow } from './db-cache.js'
 
 const dataDirectories: string[] = []
 
@@ -64,19 +59,6 @@ describe('database-backed cache entries', () => {
 
     expect(readCacheEntry(directory, 'board', 'a')?.generation).toBe('3')
     expect(readCacheEntry(directory, 'board', 'b')?.generation).toBe('2')
-  })
-
-  it('deletes a whole namespace in one operation without touching others', async () => {
-    const directory = await createDataDirectory()
-    await writeCacheEntry(directory, 'board', 'a', makeRow())
-    await writeCacheEntry(directory, 'board', 'b', makeRow())
-    await writeCacheEntry(directory, 'candidates', 'a', makeRow())
-
-    deleteCacheNamespace(directory, 'board')
-
-    expect(readCacheEntry(directory, 'board', 'a')).toBeUndefined()
-    expect(readCacheEntry(directory, 'board', 'b')).toBeUndefined()
-    expect(readCacheEntry(directory, 'candidates', 'a')).toEqual(makeRow())
   })
 
   it('stores rows in the cache_entries table of the shared database', async () => {

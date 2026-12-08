@@ -4,7 +4,6 @@ import { access } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Readable } from 'node:stream'
-import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import {
   workspaceInitializationRequestSchema,
@@ -17,7 +16,12 @@ import { listRepositoryCandidates, resolveSourceRoot } from './repository-candid
 import { getWorkspacesRoot } from '../aggregator/snapshot.js'
 import { listWorkspaces } from './registry.js'
 import { getDataDirectory } from '../security/token-store.js'
-import { getDatabase, withTransaction } from '../storage/database.js'
+import {
+  getDatabase,
+  isUniqueConstraintError,
+  withTransaction,
+  type DatabaseSync,
+} from '../storage/database.js'
 import type { SettingsStore } from '../settings/settings-store.js'
 
 /**
@@ -168,7 +172,7 @@ export class WorkspaceInitializer {
         }, this.dataDirectory)
       })
     } catch (error) {
-      if (isActiveWorkspaceConflict(error)) {
+      if (isUniqueConstraintError(error)) {
         throw new WorkspaceConflictError(
           `Workspace ${request.workspaceName} already has an active initialization job.`,
           { cause: error },
@@ -261,7 +265,7 @@ export class WorkspaceInitializer {
         }, this.dataDirectory)
       })
     } catch (error) {
-      if (isActiveWorkspaceConflict(error)) {
+      if (isUniqueConstraintError(error)) {
         throw new WorkspaceConflictError(
           `Workspace ${job.workspaceName} already has an active initialization job.`,
           { cause: error },
@@ -818,20 +822,6 @@ function rowToJob(row: WorkspaceJobRow): WorkspaceInitializationJob {
     ...(row.resume_count ? { resumeCount: row.resume_count } : {}),
     ...(row.request_json === null ? {} : { request: JSON.parse(row.request_json) as unknown }),
   })
-}
-
-/**
- * 判断错误是否为同名工作区 running 任务冲突（部分唯一索引 uq_ws_active）。
- * @param error 捕获到的错误
- * @returns 是否为唯一约束冲突
- */
-function isActiveWorkspaceConflict(error: unknown): boolean {
-  if (!(error instanceof Error)) return false
-  return (
-    ('errcode' in error && error.errcode === 2067) ||
-    error.message.startsWith('UNIQUE constraint failed: workspace_jobs.workspace_name') ||
-    error.message.includes('uq_ws_active')
-  )
 }
 
 /**

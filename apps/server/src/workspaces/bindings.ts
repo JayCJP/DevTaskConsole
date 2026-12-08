@@ -1,6 +1,6 @@
 import { workspaceBindingSchema, type WorkspaceBinding } from '@devtask/shared'
 import { getDataDirectory } from '../security/token-store.js'
-import { getDatabase, withTransaction } from '../storage/database.js'
+import { getDatabase, isUniqueConstraintError, withTransaction } from '../storage/database.js'
 
 /** 目标工作区已被其他 TAPD 需求占用 */
 export class WorkspaceBindingConflictError extends Error {}
@@ -47,19 +47,6 @@ function rowToBinding(row: WorkspaceBindingRow): WorkspaceBinding {
     ...(row.tapd_url === null ? {} : { tapdUrl: row.tapd_url }),
     updatedAt: row.updated_at,
   }
-}
-
-/**
- * 判断错误是否为 SQLite 唯一约束冲突（工作区名或需求 ID 重复）。
- * @param error 捕获到的错误
- * @returns 是否为 UNIQUE 约束冲突
- */
-function isUniqueConstraintError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false
-  return (
-    ('errcode' in error && error.errcode === 2067) ||
-    error.message.startsWith('UNIQUE constraint failed: workspace_bindings.')
-  )
 }
 
 /**

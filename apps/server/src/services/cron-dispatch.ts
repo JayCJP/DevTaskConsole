@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { cronDispatchSchema, type CronDispatch } from '@devtask/shared'
 import { getDataDirectory } from '../security/token-store.js'
-import { getDatabase, withTransaction } from '../storage/database.js'
+import { getDatabase, isUniqueConstraintError, withTransaction } from '../storage/database.js'
 
 /** 同一任务已存在未归档轮次时抛出，用于阻断重复派发 */
 export class CronDispatchConflictError extends Error {
@@ -79,19 +79,6 @@ function parseDispatch(value: unknown): CronDispatch {
   if (!result.success)
     throw new Error('Cron dispatch registry has an invalid shape.', { cause: result.error })
   return result.data
-}
-
-/**
- * 判断错误是否为 SQLite 唯一约束冲突（同一任务的 open 轮次已被占用）。
- * @param error 捕获到的错误
- * @returns 是否为 UNIQUE 约束冲突
- */
-function isUniqueConstraintError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false
-  return (
-    ('errcode' in error && error.errcode === 2067) ||
-    error.message.startsWith('UNIQUE constraint failed: cron_dispatches.')
-  )
 }
 
 /**

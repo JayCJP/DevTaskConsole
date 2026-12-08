@@ -141,6 +141,7 @@ async function readWorkspaceTapdIds(
  * - `DEVTASK_STORY_LAUNCHER=spawn`：回退到内置的 detached 实现。
  * 三种实现共用同一套端口分配、健康检查、退避重启与注册表逻辑。
  * @param appSpaceFolder herdr-app+hc 实现里固定 space 的工作目录
+ * @param dataDirectory 注入监督器的 DB 数据目录，服务注册表落在该目录的共享数据库中
  * @returns 已装配启动/停止实现的监督器
  */
 function createStoryServiceSupervisor(

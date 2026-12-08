@@ -1,5 +1,4 @@
 import { getDatabase } from '../storage/database.js'
-import { getDataDirectory } from '../security/token-store.js'
 
 /**
  * 一条缓存记录的仓储形态。
@@ -93,56 +92,4 @@ export function writeCacheEntry(
       entry.generation ?? null,
       new Date().toISOString(),
     )
-}
-
-/**
- * 同步清空一个命名空间的全部缓存记录（单条 DELETE）。
- *
- * 缓存是派生数据，清空后下次请求自动重建。
- * @param dataDirectory 数据目录；缺省使用固定数据目录，测试可注入临时目录
- * @param namespace 要清空的命名空间
- */
-export function deleteCacheNamespace(dataDirectory: string, namespace: string): void {
-  getDatabase(dataDirectory).prepare('DELETE FROM cache_entries WHERE namespace = ?').run(namespace)
-}
-
-/**
- * 读取某个命名空间下所有缓存行，供需要跨条目汇总的缓存（如看板代数）使用。
- * @param dataDirectory 数据目录
- * @param namespace 命名空间
- * @returns 该命名空间下的全部缓存行
- */
-export function readCacheNamespace(dataDirectory: string, namespace: string): CacheEntryRow[] {
-  const rows = getDatabase(dataDirectory)
-    .prepare(
-      'SELECT value_json, version, workspace_root, generation FROM cache_entries WHERE namespace = ?',
-    )
-    .all(namespace) as Array<{
-    value_json: string
-    version: string | null
-    workspace_root: string | null
-    generation: string | null
-  }>
-  return rows.flatMap((row) => {
-    try {
-      return [
-        {
-          value: JSON.parse(row.value_json) as unknown,
-          ...(row.version === null ? {} : { version: row.version }),
-          ...(row.workspace_root === null ? {} : { workspaceRoot: row.workspace_root }),
-          ...(row.generation === null ? {} : { generation: row.generation }),
-        },
-      ]
-    } catch {
-      return []
-    }
-  })
-}
-
-/**
- * 返回默认数据目录，供缓存类在不显式注入目录时使用。
- * @returns 固定数据目录绝对路径
- */
-export function defaultCacheDataDirectory(): string {
-  return getDataDirectory()
 }

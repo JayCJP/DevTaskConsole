@@ -3,6 +3,12 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { getDataDirectory } from '../security/token-store.js'
 
+/**
+ * 底层数据库驱动类型，供适配层之外的模块引用。
+ * 这样 `node:sqlite` 的 import 只保留在本适配层，替换驱动时调用方无需改动。
+ */
+export type { DatabaseSync }
+
 /** 数据库文件名，固定位于数据目录（与 settings/token 同一自举目录） */
 const DATABASE_FILENAME = 'devtask.db'
 /** 备份根目录名（位于数据目录下） */
@@ -276,4 +282,22 @@ export function backupLegacyJsonFiles(dataDirectory = getDataDirectory()): Legac
   }
 
   return { backupDirectory, files }
+}
+
+/**
+ * 判断错误是否为 SQLite UNIQUE 约束冲突。
+ *
+ * 各 store 的冲突映射都以此为准：优先看驱动统一错误码 2067，
+ * 再兼容不同 node 版本下形如 `UNIQUE constraint failed: <table>.<column>` 的消息，
+ * 以及部分唯一索引名（如 `uq_ws_active`）出现在消息里的情况。
+ * @param error 捕获到的未知错误
+ * @returns 是否为唯一约束冲突
+ */
+export function isUniqueConstraintError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  return (
+    ('errcode' in error && error.errcode === 2067) ||
+    error.message.includes('UNIQUE constraint failed:') ||
+    error.message.includes('uq_ws_active')
+  )
 }
