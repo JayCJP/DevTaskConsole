@@ -1,7 +1,8 @@
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { resetDatabaseForTests } from '../storage/database.js'
 import { SnapshotCache, type SnapshotCacheFile } from './snapshot-cache.js'
 import { FIXTURE_ROOT as root, makeCacheEntry as makeEntry } from './snapshot-cache.fixture.js'
 
@@ -12,11 +13,12 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  resetDatabaseForTests()
   await rm(directory, { recursive: true, force: true })
 })
 
-describe('SnapshotCache', () => {
-  it('returns undefined when the cache file does not exist', () => {
+describe('SnapshotCache (database-backed)', () => {
+  it('returns undefined when nothing has been cached', () => {
     const cache = new SnapshotCache(directory)
     expect(cache.read(root)).toBeUndefined()
   })
@@ -30,10 +32,9 @@ describe('SnapshotCache', () => {
     expect(cache.read('D:\\somewhere-else')).toBeUndefined()
   })
 
-  it('discards corrupt JSON', async () => {
-    await writeFile(join(directory, 'snapshot-cache.json'), '{ not json', 'utf8')
-    const cache = new SnapshotCache(directory)
-    expect(cache.read(root)).toBeUndefined()
+  it('persists across cache instances sharing the data directory', async () => {
+    await new SnapshotCache(directory).write(makeEntry())
+    expect(new SnapshotCache(directory).read(root)).toEqual(makeEntry())
   })
 
   it('discards entries with a mismatched version', async () => {
@@ -45,19 +46,22 @@ describe('SnapshotCache', () => {
   it('discards entries that fail schema validation', async () => {
     const cache = new SnapshotCache(directory)
     const broken = makeEntry()
-    // 直接写一份 requirements 形状非法的原始 JSON，规避类型系统的合法约束
+    // 绕过类型系统写入一份 requirements 形状非法的缓存值
     const invalid = {
       ...broken,
-      segments: { ...broken.segments, local: { ...broken.segments.local, requirements: [{ bad: true }] } },
+      segments: {
+        ...broken.segments,
+        local: { ...broken.segments.local, requirements: [{ bad: true }] },
+      },
     }
-    await writeFile(join(directory, 'snapshot-cache.json'), JSON.stringify(invalid), 'utf8')
+    await cache.write(invalid as unknown as SnapshotCacheFile)
     expect(cache.read(root)).toBeUndefined()
   })
 
-  it('writes atomically: no temp files remain after a successful write', async () => {
+  it('does not leave a cache JSON file in the data directory', async () => {
     const cache = new SnapshotCache(directory)
     await cache.write(makeEntry())
-    const files = await readdir(directory)
-    expect(files).toEqual(['snapshot-cache.json'])
+
+    expect(await readdir(directory)).not.toContain('snapshot-cache.json')
   })
 })

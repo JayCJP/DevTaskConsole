@@ -1,8 +1,9 @@
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { REPOSITORY_CANDIDATES_CACHE_VERSION, type RepositoryCandidate } from '@devtask/shared'
+import { resetDatabaseForTests, getDatabase } from '../storage/database.js'
 import {
   candidateCacheKey,
   createCachedCandidateProvider,
@@ -20,6 +21,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  resetDatabaseForTests()
   await rm(directory, { recursive: true, force: true })
 })
 
@@ -30,8 +32,8 @@ describe('candidateCacheKey', () => {
   })
 })
 
-describe('RepositoryCandidatesCache', () => {
-  it('returns undefined for a missing cache file', () => {
+describe('RepositoryCandidatesCache (database-backed)', () => {
+  it('returns undefined when nothing has been cached', () => {
     expect(new RepositoryCandidatesCache(directory).read('D:\\repos')).toBeUndefined()
   })
 
@@ -45,26 +47,56 @@ describe('RepositoryCandidatesCache', () => {
     expect(cache.read('D:\\missing')).toBeUndefined()
   })
 
-  it('discards corrupt JSON', async () => {
-    await writeFile(join(directory, 'repository-candidates-cache.json'), '{ not json', 'utf8')
+  it('persists across cache instances sharing the data directory', async () => {
+    await new RepositoryCandidatesCache(directory).write('D:\\repos', candidates)
+    expect(new RepositoryCandidatesCache(directory).read('D:\\repos')).toEqual(candidates)
+  })
+
+  it('discards a malformed stored value', () => {
+    getDatabase(directory)
+      .prepare(
+        `INSERT INTO cache_entries (namespace, key, value_json, version, updated_at)
+         VALUES ('candidates', ?, '{ not json', ?, ?)`,
+      )
+      .run('D:\\repos', String(REPOSITORY_CANDIDATES_CACHE_VERSION), new Date().toISOString())
     expect(new RepositoryCandidatesCache(directory).read('D:\\repos')).toBeUndefined()
   })
 
-  it('discards entries with a mismatched version', async () => {
-    await writeFile(
-      join(directory, 'repository-candidates-cache.json'),
-      JSON.stringify({ version: REPOSITORY_CANDIDATES_CACHE_VERSION + 1, entries: {} }),
-      'utf8',
-    )
+  it('discards entries with a mismatched version', () => {
+    getDatabase(directory)
+      .prepare(
+        `INSERT INTO cache_entries (namespace, key, value_json, version, updated_at)
+         VALUES ('candidates', ?, ?, ?, ?)`,
+      )
+      .run(
+        'D:\\repos',
+        JSON.stringify({ candidates }),
+        String(REPOSITORY_CANDIDATES_CACHE_VERSION + 1),
+        new Date().toISOString(),
+      )
     expect(new RepositoryCandidatesCache(directory).read('D:\\repos')).toBeUndefined()
   })
 
-  it('writes atomically without leaving temp files', async () => {
+  it('discards values that fail schema validation', () => {
+    getDatabase(directory)
+      .prepare(
+        `INSERT INTO cache_entries (namespace, key, value_json, version, updated_at)
+         VALUES ('candidates', ?, ?, ?, ?)`,
+      )
+      .run(
+        'D:\\repos',
+        JSON.stringify({ candidates: [{ bad: true }] }),
+        String(REPOSITORY_CANDIDATES_CACHE_VERSION),
+        new Date().toISOString(),
+      )
+    expect(new RepositoryCandidatesCache(directory).read('D:\\repos')).toBeUndefined()
+  })
+
+  it('does not leave a cache JSON file behind after a write', async () => {
     const cache = new RepositoryCandidatesCache(directory)
     await cache.write('D:\\repos', candidates)
 
-    const files = await readdir(directory)
-    expect(files).toEqual(['repository-candidates-cache.json'])
+    expect(await readdir(directory)).not.toContain('repository-candidates-cache.json')
   })
 })
 

@@ -9,6 +9,7 @@ import { ApplicationMappingStore } from './integrations/application-mappings.js'
 import { StoryServiceSupervisor } from './services/story-service-supervisor.js'
 import { WorkspaceBindingStore } from './workspaces/bindings.js'
 import { WorkspaceInitializer } from './workspaces/initializer.js'
+import { resetDatabaseForTests } from './storage/database.js'
 
 const token = 'e'.repeat(64)
 const headers = { 'x-devtask-token': token }
@@ -88,6 +89,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await server.close()
+  resetDatabaseForTests()
   await rm(workspacesRoot, { recursive: true, force: true })
   await rm(dataDirectory, { recursive: true, force: true })
 })

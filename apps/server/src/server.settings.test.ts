@@ -159,7 +159,7 @@ describe('console settings API', () => {
     }
   })
 
-  it('writes cache files into the configured cache directory after restart', async () => {
+  it('keeps the cache directory setting without writing cache JSON files after restart', async () => {
     const customCacheDir = join(dataDirectory, 'custom-cache')
     // 先保存配置（含自定义缓存目录与源根目录）
     const writer = createServer()
@@ -175,8 +175,8 @@ describe('console settings API', () => {
       await writer.close()
     }
 
-    // 不注入 candidateCache：让 server 用真实缓存实例，验证目录取自配置
-    const restarted = buildServer({ token, logger: false, settingsStore })
+    // 缓存改由共享 SQLite 承载，cacheDirectory 设置仅保留兼容；注入替身避免触及真实数据目录
+    const restarted = buildServer({ token, logger: false, settingsStore, candidateCache })
     try {
       const response = await restarted.inject({
         method: 'GET',
@@ -184,7 +184,7 @@ describe('console settings API', () => {
         headers: { 'x-devtask-token': token },
       })
       expect(response.statusCode).toBe(200)
-      expect(existsSync(join(customCacheDir, 'repository-candidates-cache.json'))).toBe(true)
+      expect(existsSync(join(customCacheDir, 'repository-candidates-cache.json'))).toBe(false)
     } finally {
       await restarted.close()
     }

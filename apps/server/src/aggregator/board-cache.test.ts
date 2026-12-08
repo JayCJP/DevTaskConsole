@@ -1,11 +1,13 @@
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BOARD_CACHE_VERSION } from '@devtask/shared'
+import { resetDatabaseForTests, getDatabase } from '../storage/database.js'
 import { BoardCache, createCachedBoardProvider } from './board-cache.js'
 import { FIXTURE_AT, FIXTURE_KEY, makeBoardResponse } from './board-cache.fixture.js'
 
+/** 测试用的数据目录（缓存数据写入同目录的共享 DB） */
 let directory: string
 
 beforeEach(async () => {
@@ -13,11 +15,27 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  resetDatabaseForTests()
   await rm(directory, { recursive: true, force: true })
 })
 
-describe('BoardCache', () => {
-  it('returns undefined when the cache file does not exist', () => {
+/**
+ * 直接向 cache_entries 插入原始行，用于构造版本/校验不合法的存储数据。
+ * @param value 缓存值
+ * @param version 版本号字符串
+ */
+function insertRawEntry(value: unknown, version: string | null): void {
+  getDatabase(directory)
+    .prepare(
+      `INSERT INTO cache_entries (namespace, key, value_json, version, generation, updated_at)
+       VALUES ('board', ?, ?, ?, '0', ?)
+       ON CONFLICT(namespace, key) DO UPDATE SET value_json = excluded.value_json, version = excluded.version`,
+    )
+    .run(FIXTURE_KEY, JSON.stringify(value), version, new Date().toISOString())
+}
+
+describe('BoardCache (database-backed)', () => {
+  it('returns undefined when nothing has been cached', () => {
     const cache = new BoardCache(directory)
     expect(cache.read(FIXTURE_KEY)).toBeUndefined()
   })
@@ -46,39 +64,37 @@ describe('BoardCache', () => {
     )
   })
 
-  it('discards corrupt JSON', async () => {
-    await writeFile(join(directory, 'board-cache.json'), '{ not json', 'utf8')
+  it('discards a malformed stored value', () => {
+    getDatabase(directory)
+      .prepare(
+        `INSERT INTO cache_entries (namespace, key, value_json, version, generation, updated_at)
+         VALUES ('board', ?, '{ not json', ?, '0', ?)`,
+      )
+      .run(FIXTURE_KEY, String(BOARD_CACHE_VERSION), new Date().toISOString())
     const cache = new BoardCache(directory)
     expect(cache.read(FIXTURE_KEY)).toBeUndefined()
   })
 
-  it('discards entries with a mismatched version', async () => {
+  it('discards entries with a mismatched version', () => {
     const cache = new BoardCache(directory)
-    const cacheFile = {
-      version: 999,
-      generation: 0,
-      entries: {
-        [FIXTURE_KEY]: { fetchedAt: FIXTURE_AT, generation: 0, response: makeBoardResponse() },
-      },
-    }
-    await writeFile(join(directory, 'board-cache.json'), JSON.stringify(cacheFile), 'utf8')
+    insertRawEntry(
+      { version: 999, fetchedAt: FIXTURE_AT, generation: 0, response: makeBoardResponse() },
+      '999',
+    )
     expect(cache.read(FIXTURE_KEY)).toBeUndefined()
   })
 
-  it('discards entries that fail schema validation', async () => {
+  it('discards entries that fail schema validation', () => {
     const cache = new BoardCache(directory)
-    const cacheFile = {
-      version: BOARD_CACHE_VERSION,
-      generation: 0,
-      entries: {
-        [FIXTURE_KEY]: {
-          fetchedAt: FIXTURE_AT,
-          generation: 0,
-          response: { ...makeBoardResponse(), hiddenReleased: -1 },
-        },
+    insertRawEntry(
+      {
+        version: BOARD_CACHE_VERSION,
+        fetchedAt: FIXTURE_AT,
+        generation: 0,
+        response: { ...makeBoardResponse(), hiddenReleased: -1 },
       },
-    }
-    await writeFile(join(directory, 'board-cache.json'), JSON.stringify(cacheFile), 'utf8')
+      String(BOARD_CACHE_VERSION),
+    )
     expect(cache.read(FIXTURE_KEY)).toBeUndefined()
   })
 
@@ -93,14 +109,14 @@ describe('BoardCache', () => {
     expect(cache.read('蔡杰鹏|1')?.response).toEqual(second)
   })
 
-  it('writes atomically: no temp files remain after a successful write', async () => {
+  it('does not leave a cache JSON file behind after a write', async () => {
     const cache = new BoardCache(directory)
     await cache.write(FIXTURE_KEY, makeBoardResponse(), cache.currentGeneration())
-    const files = await readdir(directory)
-    expect(files).toEqual(['board-cache.json'])
+
+    expect(await readdir(directory)).not.toContain('board-cache.json')
   })
 
-  it('invalidates all old entries without deleting the file', async () => {
+  it('invalidates all old entries without deleting the stored rows', async () => {
     const cache = new BoardCache(directory)
     await cache.write(
       FIXTURE_KEY,
@@ -111,23 +127,27 @@ describe('BoardCache', () => {
 
     await cache.invalidate()
 
-    // 两个 key 都过期；文件本身仍存在（不删条目，避免无谓全量重建）
+    // 两个 key 都过期；条目保留（不删 namespace，避免无谓全量重建）
     expect(cache.read(FIXTURE_KEY)).toBeUndefined()
     expect(cache.read('其他人|0')).toBeUndefined()
-    expect(await readdir(directory)).toEqual(['board-cache.json'])
+    // 两条原始条目仍在（失效只推进代数标记，不删条目）
+    expect(
+      getDatabase(directory)
+        .prepare(
+          "SELECT COUNT(*) AS total FROM cache_entries WHERE namespace = 'board' AND key != '__generation__'",
+        )
+        .get(),
+    ).toEqual({ total: 2 })
   })
 
-  it('keeps memory generation ahead when invalidation cannot be persisted', async () => {
-    const cache = new BoardCache(directory)
-    await cache.write(FIXTURE_KEY, makeBoardResponse(), cache.currentGeneration())
-    const before = cache.currentGeneration()
+  it('persists an invalidation across cache instances', async () => {
+    const first = new BoardCache(directory)
+    await first.write(FIXTURE_KEY, makeBoardResponse(), first.currentGeneration())
+    await first.invalidate()
 
-    // 文件损坏导致 invalidate 的读文件拿不到旧结构，只能靠内存代数兜底
-    await writeFile(join(directory, 'board-cache.json'), '{ broken', 'utf8')
-    await expect(cache.invalidate()).resolves.toBeUndefined()
-
-    expect(cache.currentGeneration()).toBeGreaterThan(before)
-    expect(cache.read(FIXTURE_KEY)).toBeUndefined()
+    const second = new BoardCache(directory)
+    expect(second.read(FIXTURE_KEY)).toBeUndefined()
+    expect(second.currentGeneration()).toBe(first.currentGeneration())
   })
 
   it('rejects a write whose generation changed during the build', async () => {

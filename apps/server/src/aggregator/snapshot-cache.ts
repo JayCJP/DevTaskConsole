@@ -1,4 +1,3 @@
-import { join } from 'node:path'
 import { z } from 'zod'
 import {
   bugSchema,
@@ -9,8 +8,7 @@ import {
   requirementSchema,
   workspaceSummarySchema,
 } from '@devtask/shared'
-import { JsonFileCache } from '../cache/json-file-cache.js'
-import { resolveCacheDirectory } from '../settings/cache-directory.js'
+import { defaultCacheDataDirectory, readCacheEntry, writeCacheEntry } from '../cache/db-cache.js'
 
 /**
  * 缓存文件格式版本；结构变更时递增，读取时版本不匹配即丢弃重建。
@@ -70,45 +68,54 @@ export type LocalSegment = SnapshotCacheFile['segments']['local']
 export type TapdSegment = SnapshotCacheFile['segments']['tapd']
 
 /**
- * 快照磁盘缓存。
+ * 快照数据库缓存。
  *
  * 只缓存「慢且稳定」的 local 扫描段与 TAPD 段；runtime、连通性与 viewer 不入缓存。
- * 读取走同步 I/O（调用方在单飞的临界区内使用，简单直接），写入的串行化与原子替换
- * 由 JsonFileCache 负责。
+ * 读写都走 `cache_entries` 表的同步 API（调用方在单飞临界区内使用）；整份快照值按
+ * `(namespace, key)` 单行存取，版本与工作区根目录随条目保存，读取时参与校验。
  */
-export class SnapshotCache extends JsonFileCache {
-  protected readonly filePath: string
+export class SnapshotCache {
+  /** snapshot 缓存命名空间 */
+  private static readonly NAMESPACE = 'snapshot'
+  /** 整份快照缓存在命名空间内的固定键 */
+  private static readonly KEY = 'latest'
+  /** 数据目录；DatabaseSync 由该目录定位共享数据库文件 */
+  private readonly dataDirectory: string
 
   /**
-   * @param directory 缓存文件所在目录；默认回落数据目录（与其它缓存口径一致），测试可注入临时目录
+   * @param dataDirectory 数据目录；默认使用固定数据目录，测试可注入临时目录
    */
-  constructor(directory: string = resolveCacheDirectory()) {
-    super()
-    this.filePath = join(directory, 'snapshot-cache.json')
+  constructor(dataDirectory: string = defaultCacheDataDirectory()) {
+    this.dataDirectory = dataDirectory
   }
 
   /**
-   * 读取并校验缓存。文件不存在、JSON 损坏、schema 校验失败或工作区根目录不匹配时返回 undefined。
+   * 读取并校验缓存。条目不存在、值 JSON 损坏、schema 校验失败、版本不符或
+   * 工作区根目录不匹配时返回 undefined。
    * 任何异常都视为缓存未命中——缓存是加速手段，绝不能让坏缓存阻断快照。
    *
    * @param workspacesRoot 当前工作区根目录，用于防止缓存串味
    * @returns 合法缓存条目，或 undefined
    */
   read(workspacesRoot: string): SnapshotCacheFile | undefined {
-    const raw = this.readFileRaw()
-    if (raw === undefined) return undefined
-    const parsed = snapshotCacheSchema.safeParse(raw)
+    const row = readCacheEntry(this.dataDirectory, SnapshotCache.NAMESPACE, SnapshotCache.KEY)
+    if (!row || row.version !== String(SNAPSHOT_CACHE_VERSION)) return undefined
+    const parsed = snapshotCacheSchema.safeParse(row.value)
     if (!parsed.success) return undefined
     if (parsed.data.workspacesRoot !== workspacesRoot) return undefined
     return parsed.data
   }
 
   /**
-   * 原子写入整份缓存文件。
+   * 写入整份快照缓存：值写 value_json，版本与工作区根目录写独立列。
    * @param entry 待写入的缓存条目
    * @returns Promise<void>
    */
   async write(entry: SnapshotCacheFile): Promise<void> {
-    await this.writeFileAtomic(entry)
+    writeCacheEntry(this.dataDirectory, SnapshotCache.NAMESPACE, SnapshotCache.KEY, {
+      value: entry,
+      version: String(entry.version),
+      workspaceRoot: entry.workspacesRoot,
+    })
   }
 }

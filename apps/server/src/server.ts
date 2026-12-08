@@ -28,7 +28,6 @@ import { CronMappingStore } from './aggregator/cron-data.js'
 import { mcpClientRegistry } from './integrations/mcp-client.js'
 import { getDataDirectory, loadOrCreateToken, tokenMatches } from './security/token-store.js'
 import { SettingsStore } from './settings/settings-store.js'
-import { resolveCacheDirectory } from './settings/cache-directory.js'
 import {
   createCachedCandidateProvider,
   RepositoryCandidatesCache,
@@ -202,8 +201,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   const cronMappings = options.cronMappingStore ?? new CronMappingStore()
   const workspaceBindings = options.workspaceBindingStore ?? new WorkspaceBindingStore()
   const settings = options.settingsStore ?? new SettingsStore()
-  // 缓存实例在启动时固定目录：改 cacheDirectory 后需重启才生效
-  const cacheDirectory = resolveCacheDirectory(settings.getSync())
+  // 缓存数据改由共享 SQLite 承载，实例在启动时固定数据目录；
+  // cacheDirectory 设置保留兼容，不再决定缓存存储位置。
   const tapd = options.tapdAdapter ?? new TapdAdapter()
   const workspaceInitializer =
     options.workspaceInitializer ?? new WorkspaceInitializer({ settingsStore: settings })
@@ -221,7 +220,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     options.snapshotProvider ??
       createCachedSnapshotProvider({
         workspacesRoot,
-        cache: options.snapshotCache ?? new SnapshotCache(cacheDirectory),
+        cache: options.snapshotCache ?? new SnapshotCache(getDataDirectory()),
         // 复用同一份绑定 store：Story 未声明 TAPD ID 时用它兜底（仅 run 模式）
         workspaceTapdIds: () =>
           readWorkspaceTapdIds(workspaceBindings, (message) => app.log.warn(message)),
@@ -238,7 +237,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         )),
   )
   // 看板缓存实例在此固定，供 provider 读写与绑定路由失效共用同一份文件
-  const boardCache = options.boardCache ?? new BoardCache(cacheDirectory)
+  const boardCache = options.boardCache ?? new BoardCache(getDataDirectory())
   // 看板 provider：普通请求命中文件缓存直返（零 MCP），force 穿透；并发同 key 单飞去重。
   // 注入的 provider 直接单飞；默认 provider 先读写文件缓存再单飞，force/non-force 按参数分 key。
   const boardProvider = createSingleFlight(
@@ -261,7 +260,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   // 工作区候选项目 provider：普通请求命中文件缓存直返（零 readdir），force 穿透；并发同 root 单飞去重。
   const candidateProvider = createSingleFlight(
     createCachedCandidateProvider({
-      cache: options.candidateCache ?? new RepositoryCandidatesCache(cacheDirectory),
+      cache: options.candidateCache ?? new RepositoryCandidatesCache(getDataDirectory()),
       scan: (sourceRoot) => listRepositoryCandidates(sourceRoot),
       logError: (message) =>
         app.log.error({ code: 'REPOSITORY_CANDIDATES_CACHE_WRITE_FAILED' }, message),

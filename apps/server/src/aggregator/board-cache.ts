@@ -1,16 +1,6 @@
-import { join } from 'node:path'
-import {
-  BOARD_CACHE_VERSION,
-  boardCacheSchema,
-  type BoardCacheFile,
-  type BoardResponse,
-} from '@devtask/shared'
-import { JsonFileCache } from '../cache/json-file-cache.js'
-import { resolveCacheDirectory } from '../settings/cache-directory.js'
+import { BOARD_CACHE_VERSION, boardResponseSchema, type BoardResponse } from '@devtask/shared'
+import { defaultCacheDataDirectory, readCacheEntry, writeCacheEntry } from '../cache/db-cache.js'
 import { defaultBoardOwner } from './board.js'
-
-/** 看板缓存文件默认文件名（位于缓存目录下） */
-const BOARD_CACHE_FILENAME = 'board-cache.json'
 
 /**
  * 计算看板缓存键：`归一化owner|includeReleased`。
@@ -47,7 +37,7 @@ export interface BoardCacheStore {
 
 /**
  * 看板缓存失效接口：绑定等写操作完成后递增代数，
- * 使所有旧 entry 在下次读取时自动过期，无需删除文件。
+ * 使所有旧 entry 在下次读取时自动过期，无需删除条目。
  */
 export interface BoardCacheInvalidator {
   invalidate(): Promise<void>
@@ -57,8 +47,8 @@ export interface BoardCacheInvalidator {
 export type BoardCacheLike = BoardCacheStore & BoardCacheInvalidator
 
 /**
- * 构造带文件缓存的看板 provider：普通请求命中缓存直接返回（零 MCP），未命中/force 回源并写盘。
- * 缓存不设 TTL——只要缓存文件存在且合法就一直命中；数据更新完全靠 force（手动刷新/写操作）
+ * 构造带缓存的看板 provider：普通请求命中缓存直接返回（零 MCP），未命中/force 回源并写缓存。
+ * 缓存不设 TTL——只要缓存条目存在且合法就一直命中；数据更新完全靠 force（手动刷新/写操作）
  * 穿透重建。TAPD 失败（ok=false）的结果不写缓存，避免把故障固化，旧缓存保留。
  *
  * 代数协议：回源前取一次 generation，写回时带上它；若期间发生绑定失效导致代数递增，
@@ -97,60 +87,74 @@ export function createCachedBoardProvider(options: {
 }
 
 /**
- * 看板文件缓存。
+ * 看板数据库缓存。
  *
- * 以「文件缓存」替代内存缓存：整个 BoardResponse 按 cacheKey（owner|includeReleased）
- * 缓存在单个 JSON 文件中，命中时零 MCP 调用。读取走同步 I/O（调用方在单飞临界区内
- * 使用，简单直接），写入的串行化与原子替换由 JsonFileCache 负责。
+ * 整个 BoardResponse 按 cacheKey（owner|includeReleased）作为一行存入 `cache_entries` 的
+ * `board` 命名空间；命中时零 MCP 调用。读写走同步 API（调用方在单飞临界区内使用）。
  *
  * 代数（generation）语义：
- * - 文件级 generation 表示当前数据代数；entry 记录写入时的代数。
- * - read 只接受代数匹配的 entry；invalidate 递增代数使所有旧 entry 过期，不删文件，
- *   其它 key 的条目保留，避免无谓的全量重建。
- * - invalidate 先递增内存代数再落盘：即使写盘失败，本进程内旧缓存也不会再命中（失败补偿）。
+ * - 每条目记录写入时的数据代数；invalidate 只递增命名空间代数标记，使旧 entry 过期且不删条目。
+ * - 内存代数兜底：取数据库值与本值的较大者，保证失效写库失败时仍能阻止旧缓存命中。
  * - write 校验传入代数：构建期间若发生失效则拒绝写入（竞态防护）。
  *
  * 任何缓存异常都视为未命中，绝不让坏缓存阻断看板接口。
  */
-export class BoardCache extends JsonFileCache implements BoardCacheLike {
-  protected readonly filePath: string
-  /** 内存代数兜底：取文件值与本值的较大者，保证失效写盘失败时仍能阻止旧缓存命中 */
+export class BoardCache implements BoardCacheLike {
+  /** 看板缓存命名空间 */
+  private static readonly NAMESPACE = 'board'
+  /** 命名空间内保存当前代数的固定键；invalidate 只更新这一行，不触碰各条目 */
+  private static readonly GENERATION_KEY = '__generation__'
+  /** 内存代数兜底：取数据库值与本值的较大者，保证失效写库失败时仍能阻止旧缓存命中 */
   private memoryGeneration = 0
+  /** 数据目录；DatabaseSync 由该目录定位共享数据库文件 */
+  private readonly dataDirectory: string
 
   /**
-   * @param directory 缓存文件所在目录；默认回落数据目录（与其它缓存口径一致），测试可注入临时目录
+   * @param dataDirectory 数据目录；默认使用固定数据目录，测试可注入临时目录
    */
-  constructor(directory: string = resolveCacheDirectory()) {
-    super()
-    this.filePath = join(directory, BOARD_CACHE_FILENAME)
+  constructor(dataDirectory: string = defaultCacheDataDirectory()) {
+    this.dataDirectory = dataDirectory
   }
 
   /**
-   * 返回当前数据代数：取文件值与内存值的较大者。
-   * 文件损坏或缺失时以内存值为准，保证失效后本进程内不再命中旧缓存。
+   * 返回当前数据代数：取命名空间中最大代数与内存代数的较大者。
    * @returns 当前代数
    */
   currentGeneration(): number {
-    return Math.max(this.readAll()?.generation ?? 0, this.memoryGeneration)
+    let stored = 0
+    try {
+      const row = readCacheEntry(
+        this.dataDirectory,
+        BoardCache.NAMESPACE,
+        BoardCache.GENERATION_KEY,
+      )
+      const value = Number(row?.value)
+      if (Number.isFinite(value)) stored = value
+    } catch {
+      // 读取失败时以内存值为准，保证失效后本进程内不再命中旧缓存
+    }
+    return Math.max(stored, this.memoryGeneration)
   }
 
   /**
    * 读取并校验指定 key 的缓存；entry 代数与当前代数不一致时视为未命中。
-   * 文件缺失、损坏、版本不符或 schema 非法时同样返回 undefined（触发回源重建）。
+   * 条目缺失、值损坏、版本不符或 schema 非法时同样返回 undefined（触发回源重建）。
    * @param key 缓存键（`${normalizedOwner}|${includeReleased ? '1' : '0'}`）
    * @returns 带代数的命中结果，或 undefined
    */
   read(key: string): BoardCacheEntry | undefined {
-    const file = this.readAll()
-    if (!file) return undefined
-    const generation = Math.max(file.generation, this.memoryGeneration)
-    const entry = file.entries[key]
-    if (!entry || entry.generation !== generation) return undefined
-    return { response: entry.response, generation }
+    const row = readCacheEntry(this.dataDirectory, BoardCache.NAMESPACE, key)
+    if (!row || row.version !== String(BOARD_CACHE_VERSION)) return undefined
+    const generation = this.currentGeneration()
+    if (Number(row.generation ?? 0) !== generation) return undefined
+    const stored = row.value as { response?: unknown }
+    const normalized = boardResponseSchema.safeParse(stored.response)
+    if (!normalized.success) return undefined
+    return { response: normalized.data, generation }
   }
 
   /**
-   * 写入（覆盖）指定 key 的缓存，保留文件中其它 key 与当前 generation。
+   * 写入（覆盖）指定 key 的缓存。
    * 若传入代数已不等于当前代数（构建期间发生失效），拒绝写入，避免旧绑定数据被固化。
    * 写失败时原错误由调用方记日志降级；缓存是加速手段，不是真相源。
    * @param key 缓存键
@@ -160,58 +164,32 @@ export class BoardCache extends JsonFileCache implements BoardCacheLike {
    */
   async write(key: string, response: BoardResponse, generation: number): Promise<void> {
     if (generation !== this.currentGeneration()) return
-    const fetchedAt = response.fetchedAt ?? new Date().toISOString()
-    // 传函数让读-改-写在串行临界区内完成，避免与 invalidate 交错导致 generation 回退
-    await this.writeFileAtomic((raw: unknown) => {
-      const current = this.parseFile(raw)
-      const updated: BoardCacheFile = {
+    writeCacheEntry(this.dataDirectory, BoardCache.NAMESPACE, key, {
+      value: {
         version: BOARD_CACHE_VERSION,
+        fetchedAt: response.fetchedAt ?? new Date().toISOString(),
         generation,
-        entries: {
-          ...current?.entries,
-          [key]: { fetchedAt, generation, response },
-        },
-      }
-      return updated
+        response,
+      },
+      version: String(BOARD_CACHE_VERSION),
+      generation: String(generation),
     })
   }
 
   /**
    * 递增数据代数，使所有旧 entry 在下次读取时过期。
-   * 先递增内存代数（失败补偿），再尝试持久化到文件；跨进程场景下依赖文件代数生效。
-   * 不删条目：其它 key 的条目保留，只有被实际请求时才回源一次。
+   * 先递增内存代数（失败补偿），再把命名空间内所有条目的代数更新到新值；
+   * 不删条目，其它 key 的条目保留，只有被实际请求时才回源一次。
    * @returns Promise<void>
-   * @throws 文件写盘失败时抛出，由调用方记日志；内存代数仍已递增
+   * @throws 数据库写入失败时抛出，由调用方记日志；内存代数仍已递增
    */
   async invalidate(): Promise<void> {
     const next = this.currentGeneration() + 1
     this.memoryGeneration = next
-    const current = this.readAll()
-    if (!current) return
-    await this.writeFileAtomic((raw: unknown) => {
-      const file = this.parseFile(raw)
-      return file
-        ? { ...file, generation: next }
-        : { version: BOARD_CACHE_VERSION, generation: next, entries: {} }
+    writeCacheEntry(this.dataDirectory, BoardCache.NAMESPACE, BoardCache.GENERATION_KEY, {
+      value: next,
+      version: String(BOARD_CACHE_VERSION),
+      generation: String(next),
     })
-  }
-
-  /**
-   * 解析并校验完整缓存文件；文件不存在或损坏时返回 undefined。
-   * @param raw readFileRaw 的原始结果
-   * @returns 校验通过的缓存文件结构，或 undefined
-   */
-  private parseFile(raw: unknown): BoardCacheFile | undefined {
-    if (raw === undefined) return undefined
-    const parsed = boardCacheSchema.safeParse(raw)
-    return parsed.success ? parsed.data : undefined
-  }
-
-  /**
-   * 读取完整缓存文件（不做 TTL 判定）。
-   * @returns 完整缓存文件结构，或 undefined
-   */
-  private readAll(): BoardCacheFile | undefined {
-    return this.parseFile(this.readFileRaw())
   }
 }
