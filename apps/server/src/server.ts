@@ -197,9 +197,14 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   })
   const devOps = options.devOpsAdapter ?? new DevOpsAdapter()
   const gitLab = options.gitLabAdapter ?? new GitLabAdapter()
-  const applicationMappings = options.applicationMappingStore ?? new ApplicationMappingStore()
+  // 两个映射 store 改由共享 SQLite 承载，实例在启动时固定数据目录；
+  // 测试仍可通过 options 注入自己的 store 覆盖。
+  const dataDirectory = getDataDirectory()
+  const applicationMappings =
+    options.applicationMappingStore ?? new ApplicationMappingStore(dataDirectory)
   const cronMappings = options.cronMappingStore ?? new CronMappingStore()
-  const workspaceBindings = options.workspaceBindingStore ?? new WorkspaceBindingStore()
+  const workspaceBindings =
+    options.workspaceBindingStore ?? new WorkspaceBindingStore(dataDirectory)
   const settings = options.settingsStore ?? new SettingsStore()
   // 缓存数据改由共享 SQLite 承载，实例在启动时固定数据目录；
   // cacheDirectory 设置保留兼容，不再决定缓存存储位置。

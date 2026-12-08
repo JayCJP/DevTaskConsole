@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { buildServer } from './server.js'
+import { resetDatabaseForTests } from './storage/database.js'
+import { WorkspaceBindingStore } from './workspaces/bindings.js'
 import { AuditLog } from './services/audit-log.js'
 
 const accessToken = 's'.repeat(64)
@@ -51,6 +53,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await server.close()
+  // 关闭默认 store 持有的 SQLite 连接，否则临时目录 rm 会因文件句柄未释放报 EBUSY
+  resetDatabaseForTests()
   delete process.env.DEVTASK_DATA_DIR
   await rm(workspacesRoot, { recursive: true, force: true })
   await rm(dataDirectory, { recursive: true, force: true })
@@ -155,20 +159,14 @@ describe('story creation API', () => {
   })
 
   it('未带 sources 时按工作区绑定表反查并补全 TAPD 关联', async () => {
-    // 绑定表写入本机数据目录，走真实的 WorkspaceBindingStore
-    await writeFile(
-      join(dataDirectory, 'workspace-bindings.json'),
-      JSON.stringify([
-        {
-          tapdStoryId: '1138260062001032062',
-          workspaceName,
-          storyTitle: '营销优化合集',
-          tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/1138260062001032062',
-          updatedAt: '2026-11-27T08:13:30.119Z',
-        },
-      ]),
-      'utf8',
-    )
+    // 绑定表写入本机数据目录，走真实的 WorkspaceBindingStore（现由 SQLite 承载）
+    await new WorkspaceBindingStore(dataDirectory).upsert({
+      tapdStoryId: '1138260062001032062',
+      workspaceName,
+      storyTitle: '营销优化合集',
+      tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/1138260062001032062',
+      updatedAt: '2026-11-27T08:13:30.119Z',
+    })
 
     const response = await createStory({
       storyId: 'from-binding',
