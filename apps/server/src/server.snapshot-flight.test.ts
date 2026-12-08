@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Snapshot } from '@devtask/shared'
 import { buildServer } from './server.js'
+import { resetDatabaseForTests } from './storage/database.js'
 import { StoryServiceSupervisor } from './services/story-service-supervisor.js'
 import { WorkspaceInitializer } from './workspaces/initializer.js'
 
@@ -33,6 +34,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await server?.close()
+  // 先关闭 DB 单例再删临时目录，否则 Windows 上 WAL 文件仍被占用会导致 EBUSY
+  resetDatabaseForTests()
   await rm(dataDirectory, { recursive: true, force: true })
 })
 
@@ -127,7 +130,11 @@ describe('snapshot single flight', () => {
       storyServiceSupervisor: new StoryServiceSupervisor({ dataDirectory }),
     })
 
-    const response = await server.inject({ method: 'GET', url: '/api/v1/snapshot?segments=tapd,unknown', headers })
+    const response = await server.inject({
+      method: 'GET',
+      url: '/api/v1/snapshot?segments=tapd,unknown',
+      headers,
+    })
 
     expect(response.statusCode).toBe(400)
     expect(provider).not.toHaveBeenCalled()
@@ -144,7 +151,11 @@ describe('snapshot single flight', () => {
     })
 
     // force 与 segments 同时出现：force 优先（buildSnapshotResult 里 forceLocal/forceTapd 均为 true）
-    await server.inject({ method: 'GET', url: '/api/v1/snapshot?refresh=1&segments=local', headers })
+    await server.inject({
+      method: 'GET',
+      url: '/api/v1/snapshot?refresh=1&segments=local',
+      headers,
+    })
 
     expect(provider).toHaveBeenCalledWith(true, ['local'])
   })
@@ -159,7 +170,11 @@ describe('snapshot single flight', () => {
       storyServiceSupervisor: new StoryServiceSupervisor({ dataDirectory }),
     })
 
-    const response = await server.inject({ method: 'GET', url: '/api/v1/snapshot?segments=', headers })
+    const response = await server.inject({
+      method: 'GET',
+      url: '/api/v1/snapshot?segments=',
+      headers,
+    })
 
     expect(response.statusCode).toBe(200)
     // 空字符串被当作无 segments，只传 force，保持旧调用形态

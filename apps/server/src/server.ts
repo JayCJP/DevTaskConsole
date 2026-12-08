@@ -215,7 +215,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   // cacheDirectory 设置保留兼容，不再决定缓存存储位置。
   const tapd = options.tapdAdapter ?? new TapdAdapter()
   const workspaceInitializer =
-    options.workspaceInitializer ?? new WorkspaceInitializer({ settingsStore: settings })
+    options.workspaceInitializer ??
+    new WorkspaceInitializer({ settingsStore: settings, dataDirectory })
   const workspacesRoot = options.workspacesRoot ?? getWorkspacesRoot()
   const storyServiceSupervisor =
     options.storyServiceSupervisor ?? createStoryServiceSupervisor(workspacesRoot, dataDirectory)
