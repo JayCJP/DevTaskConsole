@@ -143,9 +143,12 @@ async function readWorkspaceTapdIds(
  * @param appSpaceFolder herdr-app+hc 实现里固定 space 的工作目录
  * @returns 已装配启动/停止实现的监督器
  */
-function createStoryServiceSupervisor(appSpaceFolder: string): StoryServiceSupervisor {
+function createStoryServiceSupervisor(
+  appSpaceFolder: string,
+  dataDirectory: string = getDataDirectory(),
+): StoryServiceSupervisor {
   const launcher = resolveStoryServiceLauncher()
-  if (launcher === 'spawn') return new StoryServiceSupervisor()
+  if (launcher === 'spawn') return new StoryServiceSupervisor({ dataDirectory })
   if (launcher === 'app-hc') {
     const lifecycle = createAppHcLifecycle(
       createCliRunner('herdr-app'),
@@ -153,12 +156,14 @@ function createStoryServiceSupervisor(appSpaceFolder: string): StoryServiceSuper
       appSpaceFolder,
     )
     return new StoryServiceSupervisor({
+      dataDirectory,
       launch: lifecycle.launch,
       killProcessTree: lifecycle.stop,
     })
   }
   const lifecycle = createHerdrLifecycle(createHerdrRunner())
   return new StoryServiceSupervisor({
+    dataDirectory,
     launch: lifecycle.launch,
     killProcessTree: lifecycle.stop,
   })
@@ -213,7 +218,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     options.workspaceInitializer ?? new WorkspaceInitializer({ settingsStore: settings })
   const workspacesRoot = options.workspacesRoot ?? getWorkspacesRoot()
   const storyServiceSupervisor =
-    options.storyServiceSupervisor ?? createStoryServiceSupervisor(workspacesRoot)
+    options.storyServiceSupervisor ?? createStoryServiceSupervisor(workspacesRoot, dataDirectory)
   const codeBuddyApi = options.codeBuddyApi ?? new CodeBuddyApi()
   app.addHook('onClose', async () => {
     await workspaceInitializer.flush()
@@ -446,7 +451,7 @@ export async function startServer(): Promise<void> {
   // 旧 JSON 的备份留档由切换阶段调用 backupLegacyJsonFiles 完成（见 storage/database.ts）。
   getDatabase()
   const workspacesRoot = getWorkspacesRoot()
-  const storyServiceSupervisor = createStoryServiceSupervisor(workspacesRoot)
+  const storyServiceSupervisor = createStoryServiceSupervisor(workspacesRoot, getDataDirectory())
   const cronMappings = new CronMappingStore(getDataDirectory())
   const scheduledTasks = new ScheduledTaskClient()
   const auditLog = new AuditLog(getDataDirectory())

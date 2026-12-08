@@ -2,13 +2,21 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { StoryServiceSupervisor } from './story-service-supervisor.js'
+import { getDatabase, resetDatabaseForTests } from '../storage/database.js'
+import {
+  StoryServicePortConflictError,
+  StoryServiceSupervisor,
+} from './story-service-supervisor.js'
 
 let dataDirectory: string | undefined
 let workspacesRoot: string | undefined
 
 afterEach(async () => {
-  if (dataDirectory) await rm(dataDirectory, { recursive: true, force: true })
+  if (dataDirectory) {
+    // 关闭 SQLite 单例再删目录，避免 Windows 上删除被 WAL 文件占用的目录
+    resetDatabaseForTests()
+    await rm(dataDirectory, { recursive: true, force: true })
+  }
   if (workspacesRoot) await rm(workspacesRoot, { recursive: true, force: true })
   dataDirectory = undefined
   workspacesRoot = undefined
@@ -230,5 +238,136 @@ describe('StoryServiceSupervisor', () => {
       port: 60270,
       pid: 4321,
     })
+  })
+})
+
+describe('StoryServiceSupervisor 数据库注册表', () => {
+  /**
+   * 构造使用临时目录的监督器；launch 返回的句柄写入注册表，isHealthy 始终为 true。
+   * @param handle launch 返回的进程标识（数字 PID 或 hc address）
+   * @returns 监督器实例与临时工作区根目录
+   */
+  async function createSupervisor(
+    handle: number | string,
+  ): Promise<{
+    supervisor: StoryServiceSupervisor
+    workspace: string
+    options: Record<string, unknown>
+  }> {
+    dataDirectory = await mkdtemp(join(tmpdir(), 'devtask-story-db-'))
+    workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-workspaces-'))
+    const options = {
+      dataDirectory,
+      portStart: 60400,
+      portEnd: 60410,
+      launch: async () => handle,
+      isPortAvailable: async () => true,
+      isHealthy: async () => true,
+      wait: async () => {},
+      startupTimeoutMs: 100,
+    }
+    return { supervisor: new StoryServiceSupervisor(options), workspace: workspacesRoot, options }
+  }
+
+  it('字符串进程标识（hc address）跨实例无损还原', async () => {
+    const { supervisor, workspace, options } = await createSupervisor('t1w')
+    await supervisor.ensureRunning('STORY-STR', workspace, workspace)
+
+    // 持久化必须落在共享 SQLite 的 story_services 表，并按 kind 分列保存
+    const rows = getDatabase(dataDirectory!)
+      .prepare(
+        'SELECT port, pid_kind, pid_number, pid_string, status FROM story_services WHERE story_id = ?',
+      )
+      .all('STORY-STR') as unknown as Array<Record<string, unknown>>
+    expect(rows).toEqual([
+      {
+        port: 60400,
+        pid_kind: 'string',
+        pid_number: null,
+        pid_string: 't1w',
+        status: 'running',
+      },
+    ])
+
+    const restored = new StoryServiceSupervisor(options)
+    await expect(restored.get('STORY-STR')).resolves.toMatchObject({
+      storyId: 'STORY-STR',
+      port: 60400,
+      pid: 't1w',
+      status: 'running',
+    })
+  })
+
+  it('数字进程标识跨实例无损还原', async () => {
+    const { supervisor, workspace, options } = await createSupervisor(4321)
+    await supervisor.ensureRunning('STORY-NUM', workspace, workspace)
+
+    const rows = getDatabase(dataDirectory!)
+      .prepare('SELECT pid_kind, pid_number, pid_string FROM story_services WHERE story_id = ?')
+      .all('STORY-NUM') as unknown as Array<Record<string, unknown>>
+    expect(rows).toEqual([{ pid_kind: 'number', pid_number: 4321, pid_string: null }])
+
+    const restored = new StoryServiceSupervisor(options)
+    await expect(restored.get('STORY-NUM')).resolves.toMatchObject({
+      pid: 4321,
+      status: 'running',
+    })
+  })
+
+  it('stop 后仍保留进程标识且写入 stopped 状态', async () => {
+    const { supervisor, workspace } = await createSupervisor('t2x')
+    await supervisor.ensureRunning('STORY-STOP', workspace, workspace)
+    await expect(supervisor.stop('STORY-STOP')).resolves.toMatchObject({
+      status: 'stopped',
+      pid: 't2x',
+    })
+
+    const rows = getDatabase(dataDirectory!)
+      .prepare('SELECT pid_kind, pid_string, status FROM story_services WHERE story_id = ?')
+      .all('STORY-STOP') as unknown as Array<Record<string, unknown>>
+    expect(rows).toEqual([{ pid_kind: 'string', pid_string: 't2x', status: 'stopped' }])
+  })
+
+  it('两个实例争用同一端口时映射为领域错误而非 SQLite 错误', async () => {
+    dataDirectory = await mkdtemp(join(tmpdir(), 'devtask-story-db-'))
+    workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-workspaces-'))
+    // 闸门让两个实例都读到空注册表并选出同一端口后，再同时写入，触发数据库唯一约束
+    let openGate!: () => void
+    const gate = new Promise<void>((resolve) => {
+      openGate = resolve
+    })
+    let gateHits = 0
+    const options = {
+      dataDirectory,
+      portStart: 60420,
+      portEnd: 60420,
+      launch: async () => 1111,
+      isPortAvailable: async () => {
+        gateHits += 1
+        await gate
+        return true
+      },
+      isHealthy: async () => true,
+      wait: async () => {},
+      startupTimeoutMs: 100,
+    }
+    const first = new StoryServiceSupervisor(options)
+    const second = new StoryServiceSupervisor(options)
+
+    const resultsPromise = Promise.allSettled([
+      first.ensureRunning('STORY-A', workspacesRoot, workspacesRoot),
+      second.ensureRunning('STORY-B', workspacesRoot, workspacesRoot),
+    ])
+    // 等到两个实例都到达闸门后再放行
+    await vi.waitFor(() => expect(gateHits).toBeGreaterThanOrEqual(2))
+    openGate()
+    const results = await resultsPromise
+
+    const rejected = results.filter(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    )
+    expect(rejected).toHaveLength(1)
+    expect(rejected[0].reason).toBeInstanceOf(StoryServicePortConflictError)
+    expect(String(rejected[0].reason.message)).toContain('Port 60420')
   })
 })
