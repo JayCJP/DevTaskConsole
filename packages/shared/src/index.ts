@@ -42,16 +42,49 @@ export const applicationMappingSchema = z
     'DevOps app and group must be configured together.',
   )
 
+/** 是否含 ASCII 控制字符（用码点判断，避免在正则字面量里出现控制字符） */
+function hasControlCharacter(value: string): boolean {
+  return Array.from(value).some((character) => {
+    const code = character.codePointAt(0) ?? 0
+    return code < 0x20 || code === 0x7f
+  })
+}
+
+/**
+ * 工作区名校验：允许中文及其它 Unicode 字符，但排除 Windows 目录名非法字符、
+ * 控制字符、相对路径段与首尾空格（工作区名同时是目录名与 .code-workspace 文件名）。
+ */
+function isValidWorkspaceName(name: string): boolean {
+  return (
+    name !== '.' &&
+    name !== '..' &&
+    !name.endsWith('.') &&
+    name === name.trim() &&
+    !hasControlCharacter(name) &&
+    !/[\\/:*?"<>|]/.test(name)
+  )
+}
+
+/** git 分支名校验：允许中文及其它 Unicode 字符，但遵守 git check-ref-format 的禁用规则 */
+function isValidBranchName(branch: string): boolean {
+  return (
+    !hasControlCharacter(branch) &&
+    !/[\\ ~^:?*[\]]/.test(branch) &&
+    !branch.includes('..') &&
+    !branch.includes('@{') &&
+    !branch.includes('//') &&
+    !branch.endsWith('/') &&
+    !branch.endsWith('.') &&
+    !branch.endsWith('.lock')
+  )
+}
+
 export const workspaceInitializationRequestSchema = z.object({
   workspaceName: z
     .string()
     .min(1)
     .max(80)
-    .regex(/^[A-Za-z0-9._-]+$/)
-    .refine(
-      (name) => name !== '.' && name !== '..' && !name.endsWith('.'),
-      'Workspace name cannot be a relative path segment or end with a period.',
-    ),
+    .refine(isValidWorkspaceName, '工作区名含非法字符或为相对路径段。'),
   repositoryNames: z
     .array(
       z
@@ -67,13 +100,13 @@ export const workspaceInitializationRequestSchema = z.object({
     .string()
     .min(1)
     .max(250)
-    .regex(/^[A-Za-z0-9._/-]+$/)
+    .refine(isValidBranchName, '分支名不符合 git 命名规则。')
     .optional(),
   baseBranch: z
     .string()
     .min(1)
     .max(250)
-    .regex(/^[A-Za-z0-9._/-]+$/)
+    .refine(isValidBranchName, '基线分支名不符合 git 命名规则。')
     .optional(),
   skipInstall: z.boolean().default(false),
   skipGraphify: z.boolean().default(false),
@@ -1045,20 +1078,28 @@ export const boardResponseSchema = z.object({
 export const releasedStoryStatusLabels = ['已发布']
 
 /** 看板文件缓存格式版本；结构变更时递增，读取时版本不匹配即丢弃重建 */
-export const BOARD_CACHE_VERSION = 1
+export const BOARD_CACHE_VERSION = 2
 
 /**
  * 看板文件缓存的 zod schema。
- * 独立校验缓存文件（外层是 version + entries），内部 response 复用 boardResponseSchema，
+ * 独立校验缓存文件（外层是 version + generation + entries），内部 response 复用 boardResponseSchema，
  * 避免重列字段导致与接口响应结构漂移。
+ *
+ * generation 是绑定等写操作递增的代数：文件级 generation 表示当前数据代数，
+ * 每个 entry 记录自己写入时的代数；read 只接受代数匹配的 entry，
+ * write 也只接受代数未变的写入——两者共同阻止失效前后的旧数据被命中或重新固化。
  */
 export const boardCacheSchema = z.object({
   version: z.literal(BOARD_CACHE_VERSION),
+  /** 当前数据代数；绑定写入后递增，使所有旧 entry 自动过期 */
+  generation: z.number().int().nonnegative(),
   entries: z.record(
     z.string(),
     z.object({
       /** 数据抓取时间（ISO），用于 TTL 判定与陈旧提示 */
       fetchedAt: z.string().datetime(),
+      /** 写入该 entry 时的数据代数；与文件 generation 不一致即视为过期 */
+      generation: z.number().int().nonnegative().default(0),
       response: boardResponseSchema,
     }),
   ),

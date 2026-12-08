@@ -159,6 +159,69 @@ describe('board API', () => {
     })
   })
 
+  it('invalidates the board cache on binding so a plain refresh sees the new binding', async () => {
+    // 先拉取一次建立看板缓存（此时无绑定）
+    const before = await server.inject({
+      method: 'GET',
+      url: '/api/v1/board/stories',
+      headers,
+    })
+    expect(before.json().stories[0]).toMatchObject({ storyId: firstStoryId })
+    expect(before.json().stories[0].workspaceName).toBeUndefined()
+
+    // 保存绑定；路由应在写盘后让看板缓存失效
+    const saved = await server.inject({
+      method: 'PUT',
+      url: '/api/v1/workspace-bindings',
+      headers,
+      payload: { tapdStoryId: firstStoryId, workspaceName: 'feature-x' },
+    })
+    expect(saved.statusCode).toBe(200)
+
+    // 普通刷新（不带 refresh=1）也应拿到新绑定，而非旧缓存
+    const after = await server.inject({
+      method: 'GET',
+      url: '/api/v1/board/stories',
+      headers,
+    })
+    expect(after.json().stories[0]).toMatchObject({
+      storyId: firstStoryId,
+      workspaceName: 'feature-x',
+      workspacePath: join(workspacesRoot, 'feature-x'),
+    })
+  })
+
+  it('invalidates the board cache on unbinding so a plain refresh drops the binding', async () => {
+    await server.inject({
+      method: 'PUT',
+      url: '/api/v1/workspace-bindings',
+      headers,
+      payload: { tapdStoryId: firstStoryId, workspaceName: 'feature-x' },
+    })
+    // 建立含绑定的缓存
+    const before = await server.inject({
+      method: 'GET',
+      url: '/api/v1/board/stories',
+      headers,
+    })
+    expect(before.json().stories[0]).toMatchObject({ workspaceName: 'feature-x' })
+
+    const removed = await server.inject({
+      method: 'DELETE',
+      url: `/api/v1/workspace-bindings/${firstStoryId}`,
+      headers,
+    })
+    expect(removed.statusCode).toBe(200)
+
+    // 普通刷新不应再从旧缓存里看到已解绑的工作区
+    const after = await server.inject({
+      method: 'GET',
+      url: '/api/v1/board/stories',
+      headers,
+    })
+    expect(after.json().stories[0].workspaceName).toBeUndefined()
+  })
+
   it('resolves a child story link to its parent when manually binding a workspace', async () => {
     const childUrl = `https://www.tapd.cn/38260062/prong/stories/view/${childStoryId}`
     const saved = await server.inject({

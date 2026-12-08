@@ -18,7 +18,7 @@ import { buildBoard } from './aggregator/board.js'
 import {
   BoardCache,
   createCachedBoardProvider,
-  type BoardCacheStore,
+  type BoardCacheLike,
 } from './aggregator/board-cache.js'
 import { DevOpsAdapter } from './integrations/devops.js'
 import { GitLabAdapter } from './integrations/gitlab.js'
@@ -79,8 +79,8 @@ export interface ServerOptions {
     includeReleased: boolean,
     force?: boolean,
   ) => Promise<BoardResponse>
-  /** 看板文件缓存；测试可注入内存替身 */
-  boardCache?: BoardCacheStore
+  /** 看板文件缓存；测试可注入内存替身（需支持读写与失效） */
+  boardCache?: BoardCacheLike
   /** 只读定时任务事实的构建器，测试时可注入替身 */
   cronFactsProvider?: () => Promise<CronFacts>
   /** 定时任务 locate 快照兜底失败时的日志回调，测试可注入替身 */
@@ -236,12 +236,14 @@ export function buildServer(options: ServerOptions): FastifyInstance {
           await readWorkspaceTapdIds(workspaceBindings, (message) => app.log.warn(message)),
         )),
   )
+  // 看板缓存实例在此固定，供 provider 读写与绑定路由失效共用同一份文件
+  const boardCache = options.boardCache ?? new BoardCache(cacheDirectory)
   // 看板 provider：普通请求命中文件缓存直返（零 MCP），force 穿透；并发同 key 单飞去重。
   // 注入的 provider 直接单飞；默认 provider 先读写文件缓存再单飞，force/non-force 按参数分 key。
   const boardProvider = createSingleFlight(
     options.boardProvider ??
       createCachedBoardProvider({
-        cache: options.boardCache ?? new BoardCache(cacheDirectory),
+        cache: boardCache,
         build: (owner, includeReleased) =>
           buildBoard(
             owner,
@@ -335,6 +337,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     initializer: workspaceInitializer,
     gitLab,
     applicationMappings,
+    boardCache,
   })
   registerSettingsRoutes(app, { settings })
   registerBoardRoutes(app, { boardProvider, settings })

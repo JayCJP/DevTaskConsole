@@ -574,9 +574,11 @@ $Repos = @($Repos |
     Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
     Select-Object -Unique)
 
-if ($Workspace -notmatch '^[A-Za-z0-9._-]+$') {
-    Write-Err "工作区名不合法：$Workspace（仅允许字母、数字、点、下划线、连字符）"
-    Write-Warn '中文名不可用：VS Code 工作区文件路径、git 分支名、npm 均对非 ASCII 不友好。请改用英文/拼音名，例：代理群 -> agent-group'
+# 工作区名允许中文及其它 Unicode 字符，但排除 Windows 目录名非法字符、控制字符与相对路径段
+if ($Workspace -eq '.' -or $Workspace -eq '..' -or $Workspace.EndsWith('.') -or
+    $Workspace -ne $Workspace.Trim() -or $Workspace -match '[\\/:*?"<>|]' -or
+    $Workspace -match '[\u0000-\u001f\u007f]') {
+    Write-Err "工作区名不合法：$Workspace（不能是 . 或 ..、不能以点结尾或含首尾空格，且不能包含 \ / : * ? `" < > | 等字符）"
     exit 1
 }
 
@@ -1099,7 +1101,10 @@ if (-not $DryRun) {
 }
 
 $failed = @($results | Where-Object { $_.Worktree -eq 'fail' -or $_.Install -like 'fail*' -or $_.Graphify -like 'fail*' })
-if (-not $DryRun) {
+# Async 模式下 $verify 为 $null（install / graphify 尚在后台，复核必然失败），
+# 对其迭代取 .Pass 会抛「找不到属性 Pass」并以 exit 1 终止脚本——
+# 这正是此前工作区已创建却被判失败的真正原因。只有同步模式才做结果复核。
+if (-not $DryRun -and -not $Async) {
     $failedVerify = @($verify | Where-Object { $_.Pass -eq 'fail' })
     $failed = @($failed + $failedVerify | Sort-Object Repo -Unique)
 }
@@ -1107,5 +1112,11 @@ if ($failed.Count -gt 0) {
     Write-Err "存在失败项：$($failed.Repo -join ', ')"
     exit 1
 }
+
+# Async 模式下 npm install / graphify 已在后台执行，其成败不属于「工作区创建」结果：
+# 创建阶段（worktree + 工作区文件）已全部成功就必须返回 0，否则脚本末尾的
+# $LASTEXITCODE 会被后台启动/日志命令的非零码污染，导致前端误判创建失败、
+# 进而跳过工作区创建成功后的 TAPD 自动绑定。
+exit 0
 
 #endregion

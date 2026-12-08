@@ -47,6 +47,8 @@ interface WorkspaceInitializerOptions {
   dataDirectory?: string
   /** 控制台配置存储；用于解析源仓库根目录，未注入时使用环境变量/默认值 */
   settingsStore?: SettingsStore
+  /** 脚本非零退出时复核工作区是否已创建；默认扫描真实工作区根目录，测试可注入替身 */
+  listWorkspacesForVerification?: () => Promise<Array<{ name: string }>>
 }
 
 export interface WorkspacePreview {
@@ -69,6 +71,7 @@ export class WorkspaceInitializer {
   private readonly jobs = new Map<string, WorkspaceInitializationJob>()
   private readonly jobsFilePath: string
   private readonly settings?: SettingsStore
+  private readonly listWorkspacesForVerification?: () => Promise<Array<{ name: string }>>
   private readonly ready: Promise<void>
   private persistenceQueue: Promise<void> = Promise.resolve()
   private persistenceTimer: ReturnType<typeof setTimeout> | undefined
@@ -79,6 +82,7 @@ export class WorkspaceInitializer {
       'workspace-initialization-jobs.json',
     )
     this.settings = options.settingsStore
+    this.listWorkspacesForVerification = options.listWorkspacesForVerification
     this.ready = this.loadPersistedJobs()
   }
 
@@ -431,9 +435,46 @@ export class WorkspaceInitializer {
         job.stage = 'complete'
         this.finish(job, 'succeeded', code)
       } else {
-        this.finish(job, 'failed', code, `PowerShell exited with code ${code ?? 'unknown'}.`)
+        // 脚本非零退出不等于工作区创建失败：npm install / graphify 是创建完成后的
+        // 异步初始化步骤，其退出码不应污染创建状态。以「工作区是否已真实存在」为准
+        // 做二次判定，避免前端因此跳过创建成功后的 TAPD 自动绑定。
+        void this.resolveNonZeroExit(job, code)
       }
     })
+  }
+
+  /**
+   * 脚本非零退出时的二次判定：若目标工作区已真实创建（Create/Add 模式），
+   * 仍按 succeeded 处理，但如实记录脚本退出码与提示；否则维持 failed。
+   * @param job 初始化任务
+   * @param exitCode 脚本退出码
+   * @returns Promise<void>
+   */
+  private async resolveNonZeroExit(
+    job: WorkspaceInitializationJob,
+    exitCode: number | null,
+  ): Promise<void> {
+    const notice = `PowerShell exited with code ${exitCode ?? 'unknown'}.`
+    try {
+      const mode = job.request?.mode ?? 'Create'
+      if (mode !== 'Remove') {
+        const workspaces = this.listWorkspacesForVerification
+          ? await this.listWorkspacesForVerification()
+          : await listWorkspaces(getWorkspacesRoot())
+        if (workspaces.some((workspace) => workspace.name === job.workspaceName)) {
+          addLog(job, `${notice} 工作区已创建成功，按 succeeded 处理（后台初始化不影响创建结果）。`)
+          job.stage = 'complete'
+          this.finish(job, 'succeeded', exitCode)
+          return
+        }
+      }
+    } catch (error) {
+      addLog(
+        job,
+        `无法复核工作区创建状态：${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+    this.finish(job, 'failed', exitCode, notice)
   }
 
   private finish(

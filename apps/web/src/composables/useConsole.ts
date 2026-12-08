@@ -2657,26 +2657,32 @@ export function useConsole() {
    *
    * @returns Promise<void>，永不 reject；常规失败信息由各函数自身的 error ref 呈现
    */
-  async function refreshAfterWorkspaceChange(): Promise<void> {
-    // 工作区已真实存在：若本轮填写了 TAPD 链接，写入「工作区 ↔ TAPD 需求」绑定。
-    // 绑定失败不回滚已创建的工作区，仅提示，用户仍可在看板补绑。
+  /**
+   * 工作区创建成功后，把提交时填写的 TAPD 需求写入「工作区 ↔ TAPD 需求」绑定。
+   * 独立于其它刷新：工作区已真实存在即应绑定，不受快照/映射刷新成败影响。
+   * 绑定失败不回滚已创建的工作区，仅提示，用户仍可在看板补绑。
+   * @returns Promise<void>，永不 reject
+   */
+  async function applyPendingWorkspaceBinding(): Promise<void> {
     const binding = pendingWorkspaceBinding
     pendingWorkspaceBinding = null
-    if (binding) {
-      try {
-        await apiRequest('/api/v1/workspace-bindings', {
-          method: 'PUT',
-          body: JSON.stringify({
-            tapdStoryId: binding.tapdStoryId,
-            workspaceName: binding.workspaceName,
-            ...(binding.storyTitle ? { storyTitle: binding.storyTitle } : {}),
-          }),
-        })
-      } catch (cause) {
-        const message = cause instanceof Error ? cause.message : '未知错误'
-        actionToasts.notify(`工作区已创建，但绑定 TAPD 需求失败：${message}`, 'error')
-      }
+    if (!binding) return
+    try {
+      await apiRequest('/api/v1/workspace-bindings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          tapdStoryId: binding.tapdStoryId,
+          workspaceName: binding.workspaceName,
+          ...(binding.storyTitle ? { storyTitle: binding.storyTitle } : {}),
+        }),
+      })
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : '未知错误'
+      actionToasts.notify(`工作区已创建，但绑定 TAPD 需求失败：${message}`, 'error')
     }
+  }
+
+  async function refreshAfterWorkspaceChange(): Promise<void> {
     // 绑定改动只影响看板数据源，始终强制穿透文件缓存重新拉取，让新绑定即时可见。
     // board.load() 内部已 try/catch，失败仅写 board.error 由界面自证，不阻断其它刷新。
     await board.load(true)
@@ -2721,6 +2727,9 @@ export function useConsole() {
           // 递归沿用同一令牌
           pollWorkspaceJob(jobId, generation)
         } else if (next.status === 'succeeded') {
+          // 工作区创建成功即绑定提交时填写的 TAPD 需求；先于其它刷新独立执行，
+          // 避免快照/映射刷新异常波及绑定写入。
+          await applyPendingWorkspaceBinding()
           // 工作区初始化改了本地扫描结果，统一刷新快照、工作区列表与发布页映射
           await refreshAfterWorkspaceChange()
         }

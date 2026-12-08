@@ -25,7 +25,7 @@ afterEach(async () => {
 describe('cache classes honor the configured directory', () => {
   it('BoardCache writes into the configured directory', async () => {
     const cache = new BoardCache(cacheDirectory)
-    await cache.write('蔡杰鹏|0', makeBoardResponse())
+    await cache.write('蔡杰鹏|0', makeBoardResponse(), cache.currentGeneration())
 
     expect(existsSync(join(cacheDirectory, 'board-cache.json'))).toBe(true)
   })

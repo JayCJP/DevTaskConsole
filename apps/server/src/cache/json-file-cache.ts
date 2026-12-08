@@ -36,14 +36,20 @@ export abstract class JsonFileCache {
   /**
    * 串行原子写入整份 JSON 文件（带尾随换行，权限 0600）。
    * 调用会按到达顺序排队执行；写失败时原错误抛出，由调用方决定是否降级。
-   * @param data 要序列化的对象
+   * 传入函数时在临界区内以最新文件内容求值，避免「先读后写」队列外读到旧值、
+   * 排队期间被其它写入更新后把旧值写回（如 generation 回退）。
+   * @param data 要序列化的对象，或基于当前文件内容生成新对象的函数
    * @returns Promise<void>
    */
-  protected writeFileAtomic(data: unknown): Promise<void> {
+  protected writeFileAtomic(data: unknown | ((current: unknown) => unknown)): Promise<void> {
     return this.serialize(async () => {
+      const resolved =
+        typeof data === 'function'
+          ? (data as (current: unknown) => unknown)(this.readFileRaw())
+          : data
       await mkdir(dirname(this.filePath), { recursive: true })
       const temporaryPath = `${this.filePath}.${randomUUID()}.tmp`
-      await writeFile(temporaryPath, `${JSON.stringify(data, null, 2)}\n`, {
+      await writeFile(temporaryPath, `${JSON.stringify(resolved, null, 2)}\n`, {
         encoding: 'utf8',
         mode: 0o600,
       })

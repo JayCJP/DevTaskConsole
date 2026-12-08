@@ -590,7 +590,7 @@ async function copySummarizedProjects(): Promise<void> {
         >工作区名<el-input
           v-model="workspaceName"
           :disabled="Boolean(addModeTarget)"
-          placeholder="ASCII 字母、数字、点、下划线或连字符"
+          placeholder="支持中文；不能以点结尾或含 \ / : * ? 等字符"
       /></label>
       <label
         >分支名<el-input

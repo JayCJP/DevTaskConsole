@@ -9,6 +9,7 @@ import {
   workspaceProjectRemoveRequestSchema,
   type RepositoryCandidate,
 } from '@devtask/shared'
+import type { BoardCacheLike } from '../aggregator/board-cache.js'
 import type { TapdAdapter } from '../integrations/tapd.js'
 import type { ApplicationMappingStore } from '../integrations/application-mappings.js'
 import type { GitLabAdapter } from '../integrations/gitlab.js'
@@ -54,6 +55,29 @@ export interface WorkspaceRouteDeps {
   gitLab: GitLabAdapter
   /** 应用映射；创建合并请求时解析项目 */
   applicationMappings: ApplicationMappingStore
+  /** 看板缓存；绑定增删后递增代数，使普通刷新不再命中旧绑定数据 */
+  boardCache: BoardCacheLike
+}
+
+/**
+ * 绑定变更后让看板缓存失效。
+ * 缓存失只是加速手段，失败时只记日志、不影响已成功的绑定写入。
+ * @param boardCache 看板缓存失效器
+ * @param request Fastify 请求，用于写错误日志
+ * @returns Promise<void>
+ */
+async function invalidateBoardCache(
+  boardCache: BoardCacheLike,
+  request: FastifyRequest,
+): Promise<void> {
+  try {
+    await boardCache.invalidate()
+  } catch (error) {
+    request.log.error(
+      { code: 'BOARD_CACHE_INVALIDATE_FAILED', error },
+      'Unable to invalidate board cache after workspace binding change',
+    )
+  }
 }
 
 /** 工作区名参数 */
@@ -203,12 +227,16 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
           },
         })
       }
-      return await deps.bindings.upsert({
+      const bindings = await deps.bindings.upsert({
         tapdStoryId,
         workspaceName: target.name,
         ...(body.data.storyTitle ? { storyTitle: body.data.storyTitle } : {}),
         ...(tapdUrl ? { tapdUrl } : {}),
       })
+      // 绑定关系已落盘，让看板缓存失效：下一次普通刷新即可拿到新绑定，
+      // 不依赖前端 force 或就地更新，避免其它标签页仍看到旧数据。
+      await invalidateBoardCache(deps.boardCache, request)
+      return bindings
     } catch (error) {
       if (error instanceof WorkspaceBindingConflictError) {
         return reply.code(409).send({
@@ -242,7 +270,10 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
     const params = z.object({ tapdStoryId: z.string().min(1).max(200) }).safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
     try {
-      return await deps.bindings.remove(params.data.tapdStoryId)
+      const bindings = await deps.bindings.remove(params.data.tapdStoryId)
+      // 解绑同样改变看板派生数据，失效缓存保证普通刷新不再显示旧绑定
+      await invalidateBoardCache(deps.boardCache, request)
+      return bindings
     } catch (error) {
       request.log.error(
         { code: 'WORKSPACE_BINDING_DELETE_FAILED' },
