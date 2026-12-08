@@ -8,6 +8,7 @@ import { buildServer } from './server.js'
 import { AuditLog } from './services/audit-log.js'
 import { CronDispatchStore } from './services/cron-dispatch.js'
 import { CronMappingStore } from './aggregator/cron-data.js'
+import { resetDatabaseForTests } from './storage/database.js'
 import { CodeBuddyApi, CodeBuddyApiError } from './services/codebuddy-api.js'
 import {
   StoryServiceRemoveError,
@@ -21,6 +22,8 @@ let server: ReturnType<typeof buildServer> | undefined
 let dataDirectory: string | undefined
 
 afterEach(async () => {
+  // 关闭 SQLite 单例后再删除临时目录，避免 Windows 上 db-wal/shm 文件被占用
+  resetDatabaseForTests()
   await server?.close()
   server = undefined
   if (dataDirectory) await rm(dataDirectory, { recursive: true, force: true })

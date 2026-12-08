@@ -202,7 +202,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   const dataDirectory = getDataDirectory()
   const applicationMappings =
     options.applicationMappingStore ?? new ApplicationMappingStore(dataDirectory)
-  const cronMappings = options.cronMappingStore ?? new CronMappingStore()
+  const cronMappings = options.cronMappingStore ?? new CronMappingStore(dataDirectory)
   const workspaceBindings =
     options.workspaceBindingStore ?? new WorkspaceBindingStore(dataDirectory)
   const settings = options.settingsStore ?? new SettingsStore()
@@ -289,7 +289,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   const cronExecutions =
     options.cronExecutionReader ?? new CronExecutionReader(workspacesRoot, scheduledTasks)
   const auditLog = options.auditLog ?? new AuditLog()
-  const cronDispatches = options.cronDispatchStore ?? new CronDispatchStore()
+  const cronDispatches = options.cronDispatchStore ?? new CronDispatchStore(dataDirectory)
 
   // 定时任务、服务生命周期与审计三组路由共享同一套端口解析与审计流水
   registerCronRoutes(app, {
@@ -447,7 +447,7 @@ export async function startServer(): Promise<void> {
   getDatabase()
   const workspacesRoot = getWorkspacesRoot()
   const storyServiceSupervisor = createStoryServiceSupervisor(workspacesRoot)
-  const cronMappings = new CronMappingStore()
+  const cronMappings = new CronMappingStore(getDataDirectory())
   const scheduledTasks = new ScheduledTaskClient()
   const auditLog = new AuditLog()
   const serviceMonitor = new ServiceMonitor({ supervisor: storyServiceSupervisor, workspacesRoot })

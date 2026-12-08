@@ -111,6 +111,7 @@ vi.mock('../services/scheduled-tasks.js', async (importOriginal) => {
 
 import { buildSnapshotResult } from './snapshot.js'
 import { makeCacheEntry } from './snapshot-cache.fixture.js'
+import { resetDatabaseForTests } from '../storage/database.js'
 
 let workspacesRoot: string
 let dataDirectory: string
@@ -149,6 +150,8 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  // 关闭 SQLite 单例后再删除临时目录，避免 Windows 上 db-wal/shm 文件被占用
+  resetDatabaseForTests()
   vi.useRealTimers()
   vi.restoreAllMocks()
   await rm(workspacesRoot, { recursive: true, force: true })

@@ -100,7 +100,9 @@ const SCHEMA_STATEMENTS = [
     owner_session_id TEXT NOT NULL,
     mode TEXT NOT NULL CHECK (mode IN ('query_only','query_fix')),
     owner_verified_at TEXT,
-    paused_by_service_stop INTEGER NOT NULL DEFAULT 0 CHECK (paused_by_service_stop IN (0,1))
+    -- NULL 表示该字段从未显式设置（读出时省略），0/1 表示显式 false/true，
+    -- 用于保留「停服失败补偿后 pausedByServiceStop 为 false」的 public 返回形状
+    paused_by_service_stop INTEGER CHECK (paused_by_service_stop IN (0,1))
   )`,
 
   // 派发轮次：同一任务只允许一个 open 轮次（部分唯一索引）

@@ -1,9 +1,9 @@
-import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { readFile, realpath } from 'node:fs/promises'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import type { Cron, Requirement, WorkspaceSummary } from '@devtask/shared'
 import { z } from 'zod'
 import { getDataDirectory } from '../security/token-store.js'
+import { getDatabase } from '../storage/database.js'
 
 const dateTimeSchema = z.string().datetime()
 
@@ -18,45 +18,92 @@ export interface CronTaskMapping {
   pausedByServiceStop?: boolean
 }
 
+/** cron_mappings 表的一行（列名 snake_case，读出时还原为应用领域字段） */
+interface CronMappingRow {
+  task_id: string
+  story_id: string
+  owner_session_id: string
+  mode: 'query_only' | 'query_fix'
+  owner_verified_at: string | null
+  /** NULL=未显式设置；0/1=显式 false/true */
+  paused_by_service_stop: number | null
+}
+
+/**
+ * 把数据库行还原为应用领域映射对象；空列映射为 undefined，保持 public 返回值形状。
+ * @param row 数据库行
+ * @returns 应用领域映射对象
+ */
+function rowToMapping(row: CronMappingRow): CronTaskMapping {
+  return {
+    taskId: row.task_id,
+    storyId: row.story_id,
+    ownerSessionId: row.owner_session_id,
+    mode: row.mode,
+    ...(row.owner_verified_at === null ? {} : { ownerVerifiedAt: row.owner_verified_at }),
+    ...(row.paused_by_service_stop === null
+      ? {}
+      : { pausedByServiceStop: row.paused_by_service_stop === 1 }),
+  }
+}
+
+/**
+ * 定时任务 ↔ Story / owner session 映射的本地持久化，记录落在共享 SQLite 的 cron_mappings 表。
+ * public 方法签名保持与文件版一致；test 可注入数据目录隔离。
+ */
 export class CronMappingStore {
-  private readonly filePath: string
-  private queue: Promise<void> = Promise.resolve()
+  private readonly dataDirectory: string
 
+  /**
+   * @param dataDirectory 本地数据目录，默认使用控制台的私有数据目录
+   */
   constructor(dataDirectory = getDataDirectory()) {
-    this.filePath = join(dataDirectory, 'cron-mappings.json')
+    this.dataDirectory = dataDirectory
   }
 
+  /**
+   * 读取全部映射（按 taskId 排序，与文件版一致）。
+   * @returns 映射数组；表为空时返回空数组
+   * @throws Error 数据行结构不符合约定
+   */
   async list(): Promise<CronTaskMapping[]> {
-    let content: string
-    try {
-      content = await readFile(this.filePath, 'utf8')
-    } catch (error) {
-      if (isMissing(error)) return []
-      throw error
-    }
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(content) as unknown
-    } catch (error) {
-      throw new Error('Cron mapping file contains invalid JSON.', { cause: error })
-    }
-    if (!Array.isArray(parsed) || !parsed.every(isCronTaskMapping)) {
+    const rows = getDatabase(this.dataDirectory)
+      .prepare(
+        `SELECT task_id, story_id, owner_session_id, mode, owner_verified_at, paused_by_service_stop
+         FROM cron_mappings ORDER BY task_id`,
+      )
+      .all() as unknown as CronMappingRow[]
+    const mappings = rows.map(rowToMapping)
+    if (!mappings.every(isCronTaskMapping))
       throw new Error('Cron mapping file has an invalid shape.')
-    }
-    if (new Set(parsed.map((item) => item.taskId)).size !== parsed.length) {
-      throw new Error('Cron mapping file contains duplicate task IDs.')
-    }
-    return parsed
+    return mappings
   }
 
+  /**
+   * 新增或覆盖一个任务的映射（同 taskId 视为编辑）。
+   * @param mapping 映射内容
+   * @returns Promise<void>
+   */
   async save(mapping: CronTaskMapping): Promise<void> {
-    await this.serialize(async () => {
-      const mappings = await this.list()
-      const next = [...mappings.filter((item) => item.taskId !== mapping.taskId), mapping].sort(
-        (left, right) => left.taskId.localeCompare(right.taskId),
+    getDatabase(this.dataDirectory)
+      .prepare(
+        `INSERT INTO cron_mappings (task_id, story_id, owner_session_id, mode, owner_verified_at, paused_by_service_stop)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(task_id) DO UPDATE SET
+           story_id = excluded.story_id,
+           owner_session_id = excluded.owner_session_id,
+           mode = excluded.mode,
+           owner_verified_at = excluded.owner_verified_at,
+           paused_by_service_stop = excluded.paused_by_service_stop`,
       )
-      await this.writeAll(next)
-    })
+      .run(
+        mapping.taskId,
+        mapping.storyId,
+        mapping.ownerSessionId,
+        mapping.mode,
+        mapping.ownerVerifiedAt ?? null,
+        mapping.pausedByServiceStop === undefined ? null : mapping.pausedByServiceStop ? 1 : 0,
+      )
   }
 
   /**
@@ -65,11 +112,22 @@ export class CronMappingStore {
    * @returns 映射记录；不存在时返回 undefined
    */
   async find(taskId: string): Promise<CronTaskMapping | undefined> {
-    return (await this.list()).find((mapping) => mapping.taskId === taskId)
+    const row = getDatabase(this.dataDirectory)
+      .prepare(
+        `SELECT task_id, story_id, owner_session_id, mode, owner_verified_at, paused_by_service_stop
+         FROM cron_mappings WHERE task_id = ?`,
+      )
+      .get(taskId) as unknown as CronMappingRow | undefined
+    if (!row) return undefined
+    const mapping = rowToMapping(row)
+    if (!isCronTaskMapping(mapping)) throw new Error('Cron mapping file has an invalid shape.')
+    return mapping
   }
 
   /**
    * 局部更新映射（例如写入 owner 校验时间、标记因停服而暂停）。
+   * 仅允许白名单字段（ownerSessionId/mode/ownerVerifiedAt/pausedByServiceStop），
+   * 其余字段（含 taskId/storyId）即使传入也忽略，防止身份字段被意外改写。
    * @param taskId 定时任务 ID
    * @param patch 待合并字段
    * @returns 更新后的映射；任务不存在时返回 undefined
@@ -78,17 +136,21 @@ export class CronMappingStore {
     taskId: string,
     patch: Partial<Omit<CronTaskMapping, 'taskId'>>,
   ): Promise<CronTaskMapping | undefined> {
-    return this.serialize(async () => {
-      const mappings = await this.list()
-      const current = mappings.find((mapping) => mapping.taskId === taskId)
-      if (!current) return undefined
-      const updated: CronTaskMapping = { ...current, ...patch, taskId }
-      const next = mappings
-        .map((mapping) => (mapping.taskId === taskId ? updated : mapping))
-        .sort((left, right) => left.taskId.localeCompare(right.taskId))
-      await this.writeAll(next)
-      return updated
-    })
+    const current = await this.find(taskId)
+    if (!current) return undefined
+    // 固定字段白名单：只显式合并下列四个字段，身份字段 taskId / storyId 永不改写
+    const updated: CronTaskMapping = {
+      ...current,
+      taskId,
+      ...(patch.ownerSessionId !== undefined ? { ownerSessionId: patch.ownerSessionId } : {}),
+      ...(patch.mode !== undefined ? { mode: patch.mode } : {}),
+      ...(patch.ownerVerifiedAt !== undefined ? { ownerVerifiedAt: patch.ownerVerifiedAt } : {}),
+      ...(patch.pausedByServiceStop !== undefined
+        ? { pausedByServiceStop: patch.pausedByServiceStop }
+        : {}),
+    }
+    await this.save(updated)
+    return updated
   }
 
   /**
@@ -97,42 +159,10 @@ export class CronMappingStore {
    * @returns 是否确实删除了记录
    */
   async remove(taskId: string): Promise<boolean> {
-    return this.serialize(async () => {
-      const mappings = await this.list()
-      const next = mappings.filter((mapping) => mapping.taskId !== taskId)
-      if (next.length === mappings.length) return false
-      await this.writeAll(next)
-      return true
-    })
-  }
-
-  /**
-   * 原子写入整份映射文件。
-   * @param mappings 完整映射列表
-   * @returns Promise<void>
-   */
-  private async writeAll(mappings: CronTaskMapping[]): Promise<void> {
-    await mkdir(dirname(this.filePath), { recursive: true })
-    const temporaryPath = `${this.filePath}.${randomUUID()}.tmp`
-    await writeFile(temporaryPath, `${JSON.stringify(mappings, null, 2)}\n`, {
-      encoding: 'utf8',
-      mode: 0o600,
-    })
-    await rename(temporaryPath, this.filePath)
-  }
-
-  private async serialize<T>(operation: () => Promise<T>): Promise<T> {
-    const previous = this.queue
-    let release: () => void = () => {}
-    this.queue = new Promise((resolveQueue) => {
-      release = resolveQueue
-    })
-    await previous
-    try {
-      return await operation()
-    } finally {
-      release()
-    }
+    const result = getDatabase(this.dataDirectory)
+      .prepare('DELETE FROM cron_mappings WHERE task_id = ?')
+      .run(taskId)
+    return result.changes > 0
   }
 }
 

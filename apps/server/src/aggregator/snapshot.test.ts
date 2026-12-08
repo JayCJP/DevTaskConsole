@@ -6,6 +6,7 @@ import { snapshotSchema } from '@devtask/shared'
 import { buildSnapshot, buildSnapshotResult } from './snapshot.js'
 import { makeCacheEntry } from './snapshot-cache.fixture.js'
 import { CronMappingStore } from './cron-data.js'
+import { resetDatabaseForTests } from '../storage/database.js'
 
 // 必须在被测模块加载前隔离数据目录：
 // snapshot.ts 里的 StoryServiceSupervisor 是模块级单例，构造时就读取 DEVTASK_DATA_DIR，
@@ -21,6 +22,8 @@ const previousConfigPath = process.env.DEVTASK_MCP_CONFIG
 const previousDataDirectory = process.env.DEVTASK_DATA_DIR
 
 afterEach(async () => {
+  // 关闭 SQLite 单例后再删除临时目录，避免 Windows 上 db-wal/shm 文件被占用
+  resetDatabaseForTests()
   if (workspacesRoot) await rm(workspacesRoot, { recursive: true, force: true })
   if (dataDirectory) await rm(dataDirectory, { recursive: true, force: true })
   if (previousConfigPath === undefined) delete process.env.DEVTASK_MCP_CONFIG

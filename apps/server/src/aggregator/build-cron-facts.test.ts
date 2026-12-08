@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { CronFacts } from './snapshot.js'
+import { resetDatabaseForTests } from '../storage/database.js'
 
 let workspacesRoot: string
 let dataDirectory: string
@@ -24,15 +25,23 @@ beforeAll(async () => {
   await writeFile(join(projectPath, '.git', 'HEAD'), 'ref: refs/heads/feat/feature-x\n', 'utf8')
   const plansPath = join(projectPath, '.codebuddy', 'plans', 'STORY-1')
   await mkdir(plansPath, { recursive: true })
-  await writeFile(join(plansPath, 'e2e-state.json'), JSON.stringify({
-    storyId: 'STORY-1',
-    title: '本地需求标题',
-    phase: 1,
-    status: 'running',
-  }), 'utf8')
-  await writeFile(join(projectPath, '.codebuddy', 'scheduled_tasks.json'), JSON.stringify({
-    tasks: [{ id: 'task-1', cron: '13 * * * *', prompt: 'Check the TAPD bugs.' }],
-  }), 'utf8')
+  await writeFile(
+    join(plansPath, 'e2e-state.json'),
+    JSON.stringify({
+      storyId: 'STORY-1',
+      title: '本地需求标题',
+      phase: 1,
+      status: 'running',
+    }),
+    'utf8',
+  )
+  await writeFile(
+    join(projectPath, '.codebuddy', 'scheduled_tasks.json'),
+    JSON.stringify({
+      tasks: [{ id: 'task-1', cron: '13 * * * *', prompt: 'Check the TAPD bugs.' }],
+    }),
+    'utf8',
+  )
   await writeFile(
     join(workspacesRoot, 'feature-x', 'feature-x.code-workspace'),
     JSON.stringify({ folders: [{ path: 'repo-a' }], settings: {} }),
@@ -45,6 +54,8 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
+  // 关闭 SQLite 单例后再删除临时目录，避免 Windows 上 db-wal/shm 文件被占用
+  resetDatabaseForTests()
   await rm(workspacesRoot, { recursive: true, force: true })
   await rm(dataDirectory, { recursive: true, force: true })
   restoreEnv('DEVTASK_DATA_DIR', previousEnv.dataDirectory)
