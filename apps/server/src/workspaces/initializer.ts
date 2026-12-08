@@ -1,29 +1,47 @@
 import { spawn, type ChildProcessByStdio } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { access, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { Readable } from 'node:stream'
+import { z } from 'zod'
 import {
   workspaceInitializationRequestSchema,
   workspaceInitializationJobSchema,
+  workspaceProjectRemoveRequestSchema,
   type WorkspaceInitializationJob,
   type WorkspaceInitializationRequest,
 } from '@devtask/shared'
 import { listRepositoryCandidates, resolveSourceRoot } from './repository-candidates.js'
 import { getWorkspacesRoot } from '../aggregator/snapshot.js'
+import { listWorkspaces } from './registry.js'
 import { getDataDirectory } from '../security/token-store.js'
 import type { SettingsStore } from '../settings/settings-store.js'
 
-const scriptPath = join(
-  homedir(),
-  '.codebuddy',
-  'skills',
-  'create-workspace',
-  'scripts',
-  'create-workspace.ps1',
-)
+/**
+ * 实际干活的工作区脚本已内化到本仓库 apps/server/scripts/；外部 skill 脚本不再被引用。
+ * dev（tsx 跑 src）与 build（node 跑 dist）目录层级不同，按候选顺序取第一个存在者。
+ */
+const scriptCandidates = [
+  join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'create-workspace.ps1'),
+  join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'create-workspace.ps1'),
+]
 const maximumLogLines = 5000
+
+/** 解析本仓库内的工作区脚本路径；dev 与 dist 目录层级不同，取第一个存在者 */
+async function resolveScriptPath(): Promise<string> {
+  for (const candidate of scriptCandidates) {
+    try {
+      await access(candidate)
+      return candidate
+    } catch {
+      // 尝试下一个候选
+    }
+  }
+  throw new WorkspaceDependencyError(
+    `Workspace initialization script is unavailable: ${scriptCandidates.join(' | ')}`,
+  )
+}
 
 interface WorkspaceInitializerOptions {
   dataDirectory?: string
@@ -65,18 +83,23 @@ export class WorkspaceInitializer {
   }
 
   async preview(input: unknown): Promise<WorkspacePreview> {
-    const { request, sourceRoot } = await this.validate(input)
+    const { request, sourceRoot, scriptPath } = await this.validate(input)
     const logs: string[] = []
     const exitCode = await this.runPowerShell(
-      buildPowerShellArguments(request, true, sourceRoot),
+      buildPowerShellArguments(request, true, sourceRoot, scriptPath),
       (line) => logs.push(line),
     )
     return { logs, exitCode }
   }
 
   async start(input: unknown): Promise<WorkspaceInitializationJob> {
+    return this.startWithMode(input)
+  }
+
+  /** 以指定模式启动初始化任务；Add/Remove 与 Create 共用同一套 job 生命周期 */
+  private async startWithMode(input: unknown): Promise<WorkspaceInitializationJob> {
     await this.ready
-    const { request, sourceRoot } = await this.validate(input)
+    const { request, sourceRoot, scriptPath } = await this.validate(input)
     if (
       [...this.jobs.values()].some(
         (job) => job.workspaceName === request.workspaceName && job.status === 'running',
@@ -109,11 +132,14 @@ export class WorkspaceInitializer {
     }
 
     try {
-      await access(scriptPath)
-      const child = spawn('pwsh', buildPowerShellArguments(request, false, sourceRoot), {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-      })
+      const child = spawn(
+        'pwsh',
+        buildPowerShellArguments(request, false, sourceRoot, scriptPath),
+        {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        },
+      )
       this.consumeChild(job, child)
     } catch (error) {
       this.finish(
@@ -157,7 +183,7 @@ export class WorkspaceInitializer {
       throw new WorkspaceConflictError('该任务没有保存原始参数，无法续跑。')
     }
     // 与首次启动相同的前置校验：脚本仍存在、仓库仍可用
-    const { request, sourceRoot } = await this.validate(job.request)
+    const { request, sourceRoot, scriptPath } = await this.validate(job.request)
     const stageBefore = job.stage
     job.resumeCount = (job.resumeCount ?? 0) + 1
     job.status = 'running'
@@ -168,10 +194,14 @@ export class WorkspaceInitializer {
       `从阶段 ${stageBefore} 开始第 ${job.resumeCount} 次续跑；脚本为幂等执行，已完成的步骤会被跳过。`,
     )
     try {
-      const child = spawn('pwsh', buildPowerShellArguments(request, false, sourceRoot), {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-      })
+      const child = spawn(
+        'pwsh',
+        buildPowerShellArguments(request, false, sourceRoot, scriptPath),
+        {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        },
+      )
       this.consumeChild(job, child)
     } catch (error) {
       this.finish(
@@ -183,6 +213,40 @@ export class WorkspaceInitializer {
     }
     await this.persistJobs()
     return copyJob(job)
+  }
+
+  /**
+   * 从工作区移除指定项目：校验目标工作区与项目存在后，以 Remove 模式复用 job 生命周期。
+   * @param input 含 workspaceName / repositoryNames / confirmText 的原始请求
+   * @returns 进入 running 状态的任务快照
+   */
+  async startRemoval(input: unknown): Promise<WorkspaceInitializationJob> {
+    const body = z.object({
+      workspaceName: workspaceInitializationRequestSchema.shape.workspaceName,
+      ...workspaceProjectRemoveRequestSchema.shape,
+    })
+    const parsed = body.safeParse(input)
+    if (!parsed.success) {
+      throw new WorkspaceInputError(
+        `Workspace removal parameters are invalid: ${parsed.error.message}`,
+      )
+    }
+    const workspaces = await listWorkspaces(getWorkspacesRoot())
+    const workspace = workspaces.find((item) => item.name === parsed.data.workspaceName)
+    if (!workspace) {
+      throw new WorkspaceInputError(`工作区不存在：${parsed.data.workspaceName}`)
+    }
+    const available = new Set(workspace.projects.map((project) => project.name))
+    const missing = parsed.data.repositoryNames.filter((name) => !available.has(name))
+    if (missing.length) {
+      throw new WorkspaceInputError(`工作区中不存在以下项目：${missing.join(', ')}`)
+    }
+    return this.startWithMode({
+      ...parsed.data,
+      mode: 'Remove',
+      skipInstall: true,
+      skipGraphify: true,
+    })
   }
 
   async flush(): Promise<void> {
@@ -299,7 +363,7 @@ export class WorkspaceInitializer {
    */
   private async validate(
     input: unknown,
-  ): Promise<{ request: WorkspaceInitializationRequest; sourceRoot: string }> {
+  ): Promise<{ request: WorkspaceInitializationRequest; sourceRoot: string; scriptPath: string }> {
     const parsed = workspaceInitializationRequestSchema.safeParse(input)
     if (!parsed.success) {
       const details = parsed.error.issues
@@ -312,23 +376,19 @@ export class WorkspaceInitializer {
       throw new WorkspaceInputError('Branch names must not start with a hyphen.')
     }
     const sourceRoot = await resolveSourceRoot(await this.settings?.get())
-    const candidates = await listRepositoryCandidates(sourceRoot)
-    const availableNames = new Set(candidates.map((candidate) => candidate.name))
-    const unselectedCandidates = repositoryNames.filter((name) => !availableNames.has(name))
-    if (unselectedCandidates.length) {
-      throw new WorkspaceInputError(
-        `Selected repositories are no longer available: ${unselectedCandidates.join(', ')}.`,
-      )
+    // Remove 只操作已有工作区里的项目，不要求源仓库目录中仍有这些仓库
+    if (parsed.data.mode !== 'Remove') {
+      const candidates = await listRepositoryCandidates(sourceRoot)
+      const availableNames = new Set(candidates.map((candidate) => candidate.name))
+      const unselectedCandidates = repositoryNames.filter((name) => !availableNames.has(name))
+      if (unselectedCandidates.length) {
+        throw new WorkspaceInputError(
+          `Selected repositories are no longer available: ${unselectedCandidates.join(', ')}.`,
+        )
+      }
     }
-    try {
-      await access(scriptPath)
-    } catch (error) {
-      throw new WorkspaceDependencyError(
-        `Workspace initialization script is unavailable: ${scriptPath}`,
-        { cause: error },
-      )
-    }
-    return { request: { ...parsed.data, workspaceName }, sourceRoot }
+    const scriptPath = await resolveScriptPath()
+    return { request: { ...parsed.data, workspaceName }, sourceRoot, scriptPath }
   }
 
   private runPowerShell(args: string[], onLine: (line: string) => void): Promise<number> {
@@ -411,10 +471,12 @@ function buildPowerShellArguments(
   request: WorkspaceInitializationRequest,
   dryRun: boolean,
   sourceRoot: string,
+  scriptPath: string,
 ): string[] {
   const parameters = [
     `-Workspace ${quotePowerShell(request.workspaceName)}`,
     `-Repos ${quotePowerShell(request.repositoryNames.join(','))}`,
+    `-Mode ${quotePowerShell(request.mode ?? 'Create')}`,
     `-SourceRoot ${quotePowerShell(sourceRoot)}`,
     `-TargetRoot ${quotePowerShell(getWorkspacesRoot())}`,
   ]

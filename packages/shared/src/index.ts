@@ -77,6 +77,8 @@ export const workspaceInitializationRequestSchema = z.object({
     .optional(),
   skipInstall: z.boolean().default(false),
   skipGraphify: z.boolean().default(false),
+  /** 工作区操作模式：Create 新建/补齐、Add 向已有工作区新增项目、Remove 移除项目 */
+  mode: z.enum(['Create', 'Add', 'Remove']).default('Create'),
 })
 
 export const workspaceInitializationJobSchema = z.object({
@@ -148,6 +150,22 @@ export const workspaceSummarySchema = z.object({
 /** 删除工作区请求体：必须逐字输入确认文案 */
 export const workspaceDeleteRequestSchema = z.object({
   confirmText: z.literal('确认删除'),
+})
+
+/** 从工作区移除项目请求体：必须逐字输入确认文案；工作区名从路由参数取 */
+export const workspaceProjectRemoveRequestSchema = z.object({
+  repositoryNames: z
+    .array(
+      z
+        .string()
+        .min(1)
+        .max(200)
+        .regex(/^[^,\r\n]+$/),
+    )
+    .min(1)
+    .max(100)
+    .refine((names) => new Set(names).size === names.length, 'Repository names must be unique.'),
+  confirmText: z.literal('确认移除'),
 })
 
 /** 删除工作区结果：逐项目记录 worktree 移除情况 */
@@ -1091,6 +1109,7 @@ export type WorkspacePreview = z.infer<typeof workspacePreviewSchema>
 export type WorkspaceProject = z.infer<typeof workspaceProjectSchema>
 export type WorkspaceSummary = z.infer<typeof workspaceSummarySchema>
 export type WorkspaceDeleteResult = z.infer<typeof workspaceDeleteResultSchema>
+export type WorkspaceProjectRemoveRequest = z.infer<typeof workspaceProjectRemoveRequestSchema>
 export type MergeRequestTargetBranch = z.infer<typeof mergeRequestTargetBranchSchema>
 export type WorkspaceMergeRequestCreateRequest = z.infer<
   typeof workspaceMergeRequestCreateRequestSchema

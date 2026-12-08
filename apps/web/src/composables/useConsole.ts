@@ -15,11 +15,9 @@ import {
   type BuildEnvironment,
   type BuildEnvironmentSpec,
   type ConsoleSettings,
-  defaultMergeRequestTargetBranch,
   defaultTapdOwner,
   defaultTapdWorkspaceId,
   jobSchema,
-  mergeRequestTargetBranches,
   repositoryCandidateSchema,
   resumableSessionSchema,
   workspaceDeleteResultSchema,
@@ -34,12 +32,10 @@ import {
   type CronMode,
   type InboxItem,
   type Job,
-  type MergeRequestTargetBranch,
   type RepositoryCandidate,
   type WorkspaceDeleteResult,
   type WorkspaceInitializationJob,
   type WorkspaceMergeRequestCreateItem,
-  type WorkspaceMergeRequestCreateResult,
   type WorkspacePipeline,
   type WorkspacePreview,
   type WorkspaceSummary,
@@ -293,36 +289,27 @@ export function useConsole() {
   const deleting = ref(false)
   const deleteError = ref('')
   const deleteResult = ref<WorkspaceDeleteResult | null>(null)
-  /** 工作区创建 MR 使用的目标分支，默认 test */
-  const mrTargetBranch = ref<MergeRequestTargetBranch>(defaultMergeRequestTargetBranch)
-  /** 正在创建 MR 的项目名，用于逐个按钮的 loading 态 */
-  const mrCreatingProjects = ref<string[]>([])
-  /** 一键创建（工作区全部项目）是否进行中 */
-  const mrBatchRunning = ref(false)
-  /** 最近一次创建 MR 的逐项目结果 */
-  const workspaceMergeRequestResult = ref<WorkspaceMergeRequestCreateResult | null>(null)
-  /** 创建 MR 的错误提示（整批请求失败或存在失败项目） */
-  const workspaceMergeRequestError = ref('')
-  /** 有任一创建任务在跑时禁用所有创建入口，避免重复提交 */
-  const mrBusy = computed(() => mrBatchRunning.value || mrCreatingProjects.value.length > 0)
-  /**
-   * 取创建结果状态对应的展示文案。
-   * @param status 单项目的创建结果状态
-   * @returns 中文状态文案
-   */
-  function mergeRequestStatusLabel(status: WorkspaceMergeRequestCreateItem['status']): string {
-    return mrStatusLabel(status)
-  }
 
-  /**
-   * 取创建结果状态对应的标签样式类。
-   * @param status 单项目的创建结果状态
-   * @returns 标签样式类名
-   */
-  function mergeRequestStatusClass(status: WorkspaceMergeRequestCreateItem['status']): string {
-    return mrStatusClass(status)
-  }
-
+  /** 非 null 表示新建弹窗处于「向已有工作区新增项目」模式，值为目标工作区名 */
+  const addModeTarget = ref<string | null>(null)
+  /** 移除项目确认弹窗开关 */
+  const removeDialogOpen = ref(false)
+  /** 待移除项目的工作区 */
+  const removeTarget = ref<WorkspaceSummary | null>(null)
+  /** 待移除的项目名 */
+  const removeRepositoryNames = ref<string[]>([])
+  /** 移除项目确认文案 */
+  const removeConfirmationPhrase = '确认移除'
+  /** 移除确认输入框内容 */
+  const removeConfirmText = ref('')
+  const removing = ref(false)
+  const removeError = ref('')
+  /** 移除按钮是否可用：至少选一个项目且逐字输入确认文案 */
+  const canConfirmRemove = computed(
+    () =>
+      removeRepositoryNames.value.length > 0 &&
+      removeConfirmText.value.trim() === removeConfirmationPhrase,
+  )
   /**
    * 详情抽屉的 v-model 双向绑定。
    * 关闭时清空当前选中工作区，保证再次点击同一行也能正常打开。
@@ -2597,6 +2584,7 @@ export function useConsole() {
       ...(baseBranch.value ? { baseBranch: baseBranch.value } : {}),
       skipInstall: skipInstall.value,
       skipGraphify: skipGraphify.value,
+      ...(addModeTarget.value ? { mode: 'Add' } : {}),
     }
   }
 
@@ -2627,7 +2615,8 @@ export function useConsole() {
     cancelWorkspacePolling()
     // 记录本轮要绑定的 TAPD 输入，供 job 成功后写入；仅在填了链接时绑定。
     // 目标工作区名在此刻快照，避免回调的 await 期间被新一轮 job 覆盖导致写错工作区。
-    const tapdStoryId = workspaceTapdInput.value.trim()
+    // 向已有工作区新增项目时不做 TAPD 绑定（绑定属于工作区创建流程）
+    const tapdStoryId = addModeTarget.value ? '' : workspaceTapdInput.value.trim()
     pendingWorkspaceBinding = tapdStoryId
       ? {
           tapdStoryId,
@@ -2828,68 +2817,13 @@ export function useConsole() {
    */
   function openWorkspaceDetail(workspace: WorkspaceSummary): void {
     selectedWorkspace.value = workspace
-    // 切换工作区后上一次的创建结果不再适用，避免误读其它工作区的 MR 链接
-    workspaceMergeRequestResult.value = null
-    workspaceMergeRequestError.value = ''
-    mrTargetBranch.value = defaultMergeRequestTargetBranch
-  }
-
-  /**
-   * 为工作区内的项目创建合并请求（源分支 = 项目当前检出分支）。
-   * 不传项目名表示一键创建：对工作区内全部项目同时发起。
-   * @param projects 指定项目名清单；缺省表示全部项目
-   * @returns Promise<void>
-   */
-  async function createWorkspaceMergeRequest(projects?: string[]): Promise<void> {
-    const workspace = selectedWorkspace.value
-    if (!workspace || mrBusy.value) return
-    const names = projects ?? workspace.projects.map((project) => project.name)
-    if (!names.length) return
-
-    workspaceMergeRequestError.value = ''
-    workspaceMergeRequestResult.value = null
-    mrCreatingProjects.value = names
-    mrBatchRunning.value = projects === undefined
-    try {
-      const result: unknown = await apiRequest(
-        `/api/v1/workspaces/${encodeURIComponent(workspace.name)}/merge-requests`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            targetBranch: mrTargetBranch.value,
-            ...(projects ? { projects } : {}),
-          }),
-        },
-      )
-      const parsed = workspaceMergeRequestCreateResultSchema.parse(result)
-      workspaceMergeRequestResult.value = parsed
-
-      const created = parsed.items.filter((item) => item.status === 'created').length
-      const exists = parsed.items.filter((item) => item.status === 'exists').length
-      const failedItems = parsed.items.filter((item) => item.status === 'failed')
-      if (failedItems.length) {
-        workspaceMergeRequestError.value = failedItems
-          .map((item) => `${item.project}：${item.message ?? '创建失败'}`)
-          .join('；')
-      }
-      actionToasts.notify(
-        `合并请求处理完成：新建 ${created} 个，已存在 ${exists} 个${failedItems.length ? `，失败 ${failedItems.length} 个` : ''}`,
-        failedItems.length ? 'error' : 'success',
-      )
-    } catch (cause) {
-      workspaceMergeRequestError.value =
-        cause instanceof Error ? cause.message : '创建合并请求失败。'
-      actionToasts.notify(`创建合并请求失败：${workspaceMergeRequestError.value}`, 'error')
-    } finally {
-      mrCreatingProjects.value = []
-      mrBatchRunning.value = false
-    }
   }
 
   /** 重置新建表单并打开新建弹窗。 */
   function openCreateDialog(): void {
     // 作废旧 job 的在途回调，避免重复打开弹窗时被上一轮轮询覆盖状态或触发多余刷新
     cancelWorkspacePolling()
+    addModeTarget.value = null
     workspaceName.value = ''
     branch.value = ''
     baseBranch.value = ''
@@ -2907,11 +2841,36 @@ export function useConsole() {
     void ensureRepositoryCandidates()
   }
 
+  /**
+   * 以「向已有工作区新增项目」模式打开表单：工作区名预填且只读，
+   * 候选列表中已包含的项目在提交时由脚本幂等跳过。
+   * @param workspace 目标工作区
+   */
+  function openAddDialog(workspace: WorkspaceSummary): void {
+    cancelWorkspacePolling()
+    addModeTarget.value = workspace.name
+    workspaceName.value = workspace.name
+    branch.value = ''
+    baseBranch.value = ''
+    selectedRepositoryNames.value = []
+    skipInstall.value = false
+    skipGraphify.value = false
+    workspaceTapdInput.value = ''
+    workspaceTapdTitle.value = ''
+    pendingWorkspaceBinding = null
+    previewResult.value = null
+    workspaceJob.value = null
+    workspaceError.value = ''
+    createDialogOpen.value = true
+    void ensureRepositoryCandidates()
+  }
+
   /** 关闭新建弹窗；提交中或初始化任务运行中时禁止关闭，避免丢失进度。 */
   function closeCreateDialog(): void {
     if (workspaceBusy.value) return
     cancelWorkspacePolling()
     createDialogOpen.value = false
+    addModeTarget.value = null
   }
 
   /**
@@ -2925,6 +2884,7 @@ export function useConsole() {
       return
     }
     cancelWorkspacePolling()
+    addModeTarget.value = null
     done()
   }
 
@@ -2974,6 +2934,74 @@ export function useConsole() {
       deleteError.value = cause instanceof Error ? cause.message : '工作区删除失败。'
     } finally {
       deleting.value = false
+    }
+  }
+
+  /**
+   * 打开「移除项目」确认弹窗。
+   * @param workspace 目标工作区
+   * @param projects 预选项目；详情抽屉中针对单个项目移除时传入
+   */
+  function openRemoveDialog(workspace: WorkspaceSummary, projects?: string[]): void {
+    removeTarget.value = workspace
+    removeRepositoryNames.value = projects ? [...projects] : []
+    removeConfirmText.value = ''
+    removeError.value = ''
+    removeDialogOpen.value = true
+  }
+
+  /** 关闭移除确认弹窗并重置输入。 */
+  function closeRemoveDialog(): void {
+    if (removing.value) return
+    removeDialogOpen.value = false
+    removeTarget.value = null
+    removeRepositoryNames.value = []
+    removeConfirmText.value = ''
+    removeError.value = ''
+  }
+
+  /** el-dialog 关闭前守卫：移除进行中不允许 ESC / 遮罩关闭 */
+  function beforeRemoveDialogClose(done: () => void): void {
+    if (removing.value) return
+    closeRemoveDialog()
+    done()
+  }
+
+  /**
+   * 执行项目移除：后端以 Remove 模式启动初始化任务，轮询成功后统一刷新工作区数据。
+   * 源仓库的本地分支不会被删除。
+   * @returns Promise<void>
+   */
+  async function confirmRemoveProjects(): Promise<void> {
+    const workspace = removeTarget.value
+    if (!workspace || !canConfirmRemove.value || removing.value) return
+    removing.value = true
+    removeError.value = ''
+    cancelWorkspacePolling()
+    workspaceJob.value = null
+    try {
+      workspaceJob.value = workspaceInitializationJobSchema.parse(
+        await apiRequest<unknown>(
+          `/api/v1/workspaces/${encodeURIComponent(workspace.name)}/remove`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              repositoryNames: removeRepositoryNames.value,
+              confirmText: removeConfirmationPhrase,
+            }),
+          },
+        ),
+      )
+      pollWorkspaceJob(workspaceJob.value.id, workspacePollGeneration)
+      removeDialogOpen.value = false
+      removeTarget.value = null
+      removeRepositoryNames.value = []
+      removeConfirmText.value = ''
+      removeError.value = ''
+    } catch (cause) {
+      removeError.value = cause instanceof Error ? cause.message : '移除项目失败。'
+    } finally {
+      removing.value = false
     }
   }
 
@@ -3458,7 +3486,6 @@ export function useConsole() {
     route,
     defaultDevOpsGroup,
     deleteConfirmationPhrase,
-    mergeRequestTargetBranches,
     imageUploading,
     buildEnvironments,
     router,
@@ -3518,14 +3545,15 @@ export function useConsole() {
     deleting,
     deleteError,
     deleteResult,
-    mrTargetBranch,
-    mrCreatingProjects,
-    mrBatchRunning,
-    workspaceMergeRequestResult,
-    workspaceMergeRequestError,
-    mrBusy,
-    mergeRequestStatusLabel,
-    mergeRequestStatusClass,
+    addModeTarget,
+    removeDialogOpen,
+    removeTarget,
+    removeRepositoryNames,
+    removeConfirmationPhrase,
+    removeConfirmText,
+    removing,
+    removeError,
+    canConfirmRemove,
     workspaceDetailOpen,
     canConfirmDelete,
     workspaceLogs,
@@ -3736,13 +3764,17 @@ export function useConsole() {
     refreshWorkspaces,
     refreshWorkspacesAndBoard,
     openWorkspaceDetail,
-    createWorkspaceMergeRequest,
     openCreateDialog,
+    openAddDialog,
     closeCreateDialog,
     beforeCreateDialogClose,
     openDeleteDialog,
     closeDeleteDialog,
     confirmDeleteWorkspace,
+    openRemoveDialog,
+    closeRemoveDialog,
+    beforeRemoveDialogClose,
+    confirmRemoveProjects,
     selectedBuildEnv,
     devopsOk,
     releaseGatePhase,

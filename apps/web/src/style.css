@@ -1953,62 +1953,6 @@
   font-size: 12px;
   line-height: 1.5;
 }
-/* 工作区详情：合并请求操作区（目标分支 + 一键创建 + 逐项目结果） */
-.workspace-mr {
-  margin: 18px 0 6px;
-  padding: 14px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--surface-raised);
-}
-.workspace-mr-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px 16px;
-}
-.workspace-mr-head h3 {
-  margin: 0 0 4px;
-  color: var(--text);
-  font-size: 13px;
-}
-.workspace-mr-head .muted {
-  margin: 0;
-  font-size: 11px;
-  line-height: 1.6;
-}
-.workspace-mr-controls {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-left: auto;
-}
-.workspace-mr-controls .el-select {
-  width: 128px;
-}
-.workspace-mr-result {
-  display: grid;
-  margin: 12px 0 0;
-  padding: 0;
-  gap: 8px;
-  list-style: none;
-}
-.workspace-mr-result li {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  font-size: 12.5px;
-}
-.workspace-mr-result a {
-  margin-left: auto;
-  color: var(--accent);
-  text-decoration: none;
-}
-.workspace-mr-result a:hover {
-  text-decoration: underline;
-}
 .workspace-project-foot {
   display: flex;
   align-items: center;

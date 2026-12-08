@@ -55,22 +55,14 @@ const {
   mrKey,
   devopsAppOf,
   devopsGroupOf,
-  // 工作区详情抽屉与 MR
+  // 工作区详情抽屉
   selectedWorkspace,
   workspaceDetailOpen,
   openWorkspaceDetail,
-  workspaceMergeRequestError,
-  workspaceMergeRequestResult,
-  mergeRequestStatusLabel,
-  mergeRequestStatusClass,
-  mrTargetBranch,
-  mrBusy,
-  mergeRequestTargetBranches,
-  mrBatchRunning,
-  mrCreatingProjects,
-  createWorkspaceMergeRequest,
-  // 新建工作区
+  // 新建工作区 / 新增项目
   openCreateDialog,
+  openAddDialog,
+  addModeTarget,
   candidatesLoading,
   candidatesError,
   createDialogOpen,
@@ -128,6 +120,19 @@ const {
   confirmDeleteWorkspace,
   deleteError,
   deleteResult,
+  // 移除项目
+  openRemoveDialog,
+  closeRemoveDialog,
+  beforeRemoveDialogClose,
+  removeDialogOpen,
+  removeTarget,
+  removeRepositoryNames,
+  removeConfirmationPhrase,
+  removeConfirmText,
+  removing,
+  canConfirmRemove,
+  confirmRemoveProjects,
+  removeError,
   // 全局操作提示
   actionToasts,
 } = useConsoleContext()
@@ -390,6 +395,7 @@ async function copySummarizedProjects(): Promise<void> {
                 >
               </span>
             </el-tooltip>
+            <el-button size="small" @click="openAddDialog(workspace)">新增项目</el-button>
             <el-button size="small" @click="openWorkspaceDetail(workspace)">查看详情</el-button>
             <el-button size="small" type="danger" plain @click="openDeleteDialog(workspace)"
               >删除工作区</el-button
@@ -515,7 +521,7 @@ async function copySummarizedProjects(): Promise<void> {
     </p>
   </section>
 
-  <!-- 工作区详情抽屉：展示项目列表与工作区维度 MR -->
+  <!-- 工作区详情抽屉：展示项目列表，可单独移除项目 -->
   <el-drawer
     v-model="workspaceDetailOpen"
     title="工作区详情"
@@ -531,64 +537,6 @@ async function copySummarizedProjects(): Promise<void> {
         <span>更新时间</span><strong>{{ formatWorkspaceTime(selectedWorkspace.updatedAt) }}</strong>
         <span>项目数</span><strong>{{ selectedWorkspace.projects.length }}</strong>
       </div>
-      <section class="workspace-mr">
-        <div class="workspace-mr-head">
-          <div>
-            <h3>创建合并请求</h3>
-            <p class="muted">
-              源分支取项目当前检出的分支，目标分支可在下方选择；此处按工作区维度创建
-              MR，不绑定发布环境（上方项目行的 MR 使用顶部所选环境的 MR 目标）。只创建
-              MR，不推送代码、不删除分支。
-            </p>
-          </div>
-          <div class="workspace-mr-controls">
-            <el-select
-              v-model="mrTargetBranch"
-              size="small"
-              :disabled="mrBusy"
-              aria-label="合并目标分支"
-            >
-              <el-option
-                v-for="branchName in mergeRequestTargetBranches"
-                :key="branchName"
-                :label="branchName"
-                :value="branchName"
-              />
-            </el-select>
-            <el-tooltip :disabled="buildAllowed" :content="buildBlockReason" placement="bottom">
-              <span>
-                <el-button
-                  type="primary"
-                  size="small"
-                  :loading="mrBatchRunning"
-                  :disabled="!buildAllowed || !selectedWorkspace.projects.length || mrBusy"
-                  @click="createWorkspaceMergeRequest()"
-                >
-                  一键创建 {{ selectedWorkspace.projects.length }} 个项目
-                </el-button>
-              </span>
-            </el-tooltip>
-          </div>
-        </div>
-        <p v-if="workspaceMergeRequestError" class="mapping-error" role="status">
-          {{ workspaceMergeRequestError }}
-        </p>
-        <ul v-if="workspaceMergeRequestResult" class="workspace-mr-result">
-          <li v-for="item in workspaceMergeRequestResult.items" :key="item.project">
-            <span class="tag" :class="mergeRequestStatusClass(item.status)">{{
-              mergeRequestStatusLabel(item.status)
-            }}</span>
-            <strong>{{ item.project }}</strong>
-            <span class="muted"
-              >{{ item.sourceBranch || '未知分支' }} → {{ item.targetBranch }}</span
-            >
-            <a v-if="item.webUrl" :href="item.webUrl" target="_blank" rel="noreferrer">
-              {{ item.mergeRequestIid ? `!${item.mergeRequestIid}` : '打开 MR' }}
-            </a>
-            <span v-else-if="item.message" class="muted">{{ item.message }}</span>
-          </li>
-        </ul>
-      </section>
       <section class="bug-detail-list">
         <h3>包含的项目</h3>
         <article
@@ -606,23 +554,15 @@ async function copySummarizedProjects(): Promise<void> {
             <code>{{ project.path }}</code>
           </p>
           <div class="workspace-project-foot">
-            <span class="muted"
-              >当前分支：{{ project.branch || '未知' }}（按工作区维度建 MR，不绑定发布环境）</span
+            <span class="muted">当前分支：{{ project.branch || '未知' }}</span>
+            <el-button
+              size="small"
+              type="danger"
+              plain
+              :disabled="workspaceBusy"
+              @click="openRemoveDialog(selectedWorkspace, [project.name])"
+              >移除项目</el-button
             >
-            <el-tooltip :disabled="buildAllowed" :content="buildBlockReason" placement="bottom">
-              <span>
-                <el-button
-                  size="small"
-                  type="primary"
-                  plain
-                  :loading="mrCreatingProjects.includes(project.name)"
-                  :disabled="!buildAllowed || mrBusy || !project.branch"
-                  @click="createWorkspaceMergeRequest([project.name])"
-                >
-                  创建 MR
-                </el-button>
-              </span>
-            </el-tooltip>
           </div>
         </article>
         <p v-if="!selectedWorkspace.projects.length" class="muted">该工作区目录下没有 git 项目。</p>
@@ -640,7 +580,7 @@ async function copySummarizedProjects(): Promise<void> {
   <!-- 新建工作区 -->
   <el-dialog
     v-model="createDialogOpen"
-    title="新建工作区"
+    :title="addModeTarget ? `新增项目 · ${addModeTarget}` : '新建工作区'"
     width="min(760px, 94vw)"
     :close-on-click-modal="false"
     :before-close="beforeCreateDialogClose"
@@ -649,9 +589,14 @@ async function copySummarizedProjects(): Promise<void> {
       <label
         >工作区名<el-input
           v-model="workspaceName"
+          :disabled="Boolean(addModeTarget)"
           placeholder="ASCII 字母、数字、点、下划线或连字符"
       /></label>
-      <label>分支名<el-input v-model="branch" placeholder="默认 feat/&lt;工作区名&gt;" /></label>
+      <label
+        >分支名<el-input
+          v-model="branch"
+          :placeholder="addModeTarget ? '默认 feat/' + addModeTarget : '默认 feat/<工作区名>'"
+      /></label>
       <label>基线分支<el-input v-model="baseBranch" placeholder="默认 master" /></label>
       <label class="workspace-form-wide">
         <span class="workspace-form-candidates-head">
@@ -765,7 +710,7 @@ async function copySummarizedProjects(): Promise<void> {
         :loading="workspaceBusy"
         :disabled="!workspaceName || !selectedRepositoryNames.length || workspaceBusy"
         @click="startWorkspace"
-        >确认并创建</el-button
+        >{{ addModeTarget ? '确认新增' : '确认并创建' }}</el-button
       >
     </template>
   </el-dialog>
@@ -895,6 +840,44 @@ async function copySummarizedProjects(): Promise<void> {
         :disabled="!canConfirmDelete || deleting || Boolean(deleteResult)"
         @click="confirmDeleteWorkspace"
         >确认删除</el-button
+      >
+    </template>
+  </el-dialog>
+
+  <!-- 移除项目：必须输入“确认移除”，保留源仓库本地分支 -->
+  <el-dialog
+    v-model="removeDialogOpen"
+    title="移除工作区项目"
+    width="min(560px, 94vw)"
+    :close-on-click-modal="false"
+    :before-close="beforeRemoveDialogClose"
+  >
+    <template v-if="removeTarget">
+      <div class="detail-grid">
+        <span>工作区</span><strong>{{ removeTarget.name }}</strong>
+      </div>
+      <el-alert
+        type="warning"
+        :closable="false"
+        show-icon
+        title="仅移除该工作区内的项目目录与 git worktree 登记，不会删除源仓库的本地分支，也不会删除远程分支。"
+      />
+      <div class="workspace-form" style="margin-top: 12px">
+        <label class="workspace-form-wide">待移除项目</label>
+        <p class="muted">{{ removeRepositoryNames.join('、') || '未选择项目' }}</p>
+      </div>
+      <p>请输入「{{ removeConfirmationPhrase }}」以确认移除</p>
+      <el-input v-model="removeConfirmText" :placeholder="removeConfirmationPhrase" />
+      <p v-if="removeError" class="mapping-error" role="alert">{{ removeError }}</p>
+    </template>
+    <template #footer>
+      <el-button :disabled="removing" @click="closeRemoveDialog">取消</el-button>
+      <el-button
+        type="danger"
+        :loading="removing"
+        :disabled="!canConfirmRemove || removing"
+        @click="confirmRemoveProjects"
+        >确认移除</el-button
       >
     </template>
   </el-dialog>

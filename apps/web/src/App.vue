@@ -267,11 +267,11 @@ onBeforeUnmount(() => {
         <el-tooltip
           v-for="item in navItems"
           :key="item.path"
-          :content="`${item.title} · ${item.shortcut}`"
+          :content="item.title"
           placement="right"
           :disabled="!navCollapsed"
         >
-          <RouterLink :to="item.path" class="nav-link" :title="`${item.title} · ${item.shortcut}`">
+          <RouterLink :to="item.path" class="nav-link" :title="item.title">
             <el-icon><component :is="icons[item.icon]" /></el-icon>
             <span class="nav-label">{{ item.title }}</span>
             <span v-if="route.path === item.path" class="nav-active-mark" />

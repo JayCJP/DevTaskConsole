@@ -6,6 +6,7 @@ import {
   workspaceDeleteRequestSchema,
   workspaceInitializationResumeRequestSchema,
   workspaceMergeRequestCreateRequestSchema,
+  workspaceProjectRemoveRequestSchema,
   type RepositoryCandidate,
 } from '@devtask/shared'
 import type { TapdAdapter } from '../integrations/tapd.js'
@@ -135,6 +136,31 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
           message: error instanceof Error ? error.message : 'Unable to delete workspace.',
         },
       })
+    }
+  })
+
+  // 从工作区移除指定项目：返回 202 + 初始化任务，前端轮询 /initialize/:jobId
+  app.post('/api/v1/workspaces/:name/remove', async (request, reply) => {
+    const params = workspaceNameParamsSchema.safeParse(request.params)
+    const body = workspaceProjectRemoveRequestSchema.safeParse(request.body)
+    if (!params.success) return invalidParameters(reply)
+    if (!body.success) {
+      return reply.code(400).send({
+        error: {
+          code: 'INVALID_CONFIRMATION',
+          message: '请输入“确认移除”后才允许移除项目。',
+        },
+      })
+    }
+    try {
+      const job = await deps.initializer.startRemoval({
+        workspaceName: params.data.name,
+        repositoryNames: body.data.repositoryNames,
+        confirmText: body.data.confirmText,
+      })
+      return reply.code(202).send(job)
+    } catch (error) {
+      return workspaceInitializationError(request, reply, error)
     }
   })
 
