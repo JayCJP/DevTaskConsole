@@ -86,9 +86,10 @@ describe('page data endpoints', () => {
 
     expect(response.statusCode).toBe(200)
     expect(Object.keys(response.json()).sort()).toEqual(
-      ['inbox', 'requirements', 'snapshotAt', 'workspacePipelines'].sort(),
+      ['inbox', 'requirements', 'snapshotAt', 'workspacePipelines', 'openQuestions'].sort(),
     )
     expect(response.json().inbox).toEqual(fullSnapshot.inbox)
+    expect(response.json().openQuestions).toEqual(fullSnapshot.openQuestions)
     expect(provider).toHaveBeenCalledTimes(1)
   })
 
@@ -189,7 +190,9 @@ async function buildWithCountedLoaders(page: PageKind) {
     channel,
     requirements: [],
     harnessBugs: [],
-    openQuestions: [],
+    openQuestions: [
+      { id: 'Q1', storyId: 'S1', question: '本地待确认项', state: 'pending_confirmation' as const },
+    ],
     harnessActive: [],
     workspaces: [],
     localRootAvailable: true,
@@ -236,7 +239,7 @@ async function buildWithCountedLoaders(page: PageKind) {
     }),
   }
   const snapshot = await buildPageData('/ws', page, { loaders })
-  return { snapshot, calls }
+  return { snapshot, calls, local }
 }
 
 describe('page data only builds required segments', () => {
@@ -256,8 +259,10 @@ describe('page data only builds required segments', () => {
   })
 
   it('inbox page loads local + full runtime segment', async () => {
-    const { calls } = await buildWithCountedLoaders('inbox')
+    const { snapshot, calls, local } = await buildWithCountedLoaders('inbox')
     expect(calls).toEqual({ local: 1, tapd: 0, runtime: 1, codebuddy: 0, cron: 0, assemble: 1 })
+    // 建议稿依赖待确认项；该字段来自 local 段，不需要额外触发 TAPD 段
+    expect(snapshot.openQuestions).toEqual(local.openQuestions)
   })
 
   it('detail page loads local + tapd segment', async () => {

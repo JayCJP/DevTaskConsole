@@ -15,7 +15,8 @@ provideConsoleContext(ctx)
 
 const {
   pageHeading,
-  store,
+  snapshotError,
+  pageSnapshotAt,
   refreshCurrentPage,
   selectedRequirement,
   detailOpen,
@@ -37,17 +38,17 @@ const {
         <h1>{{ pageHeading }}</h1>
       </div>
       <div class="heading-actions">
-        <span v-if="store.snapshot" class="freshness"
-          >快照 {{ new Date(store.snapshot.snapshotAt).toLocaleTimeString() }}</span
+        <span v-if="pageSnapshotAt" class="freshness"
+          >快照 {{ new Date(pageSnapshotAt).toLocaleTimeString() }}</span
         >
       </div>
     </div>
 
-    <div v-if="store.error" class="notice notice-warning" role="status">
+    <div v-if="snapshotError" class="notice notice-warning" role="status">
       <span class="notice-symbol">!</span>
       <div>
         <strong>数据暂不可用</strong>
-        <p>{{ store.error }}</p>
+        <p>{{ snapshotError }}</p>
         <p>此页只聚合展示上游系统状态，不会替代它们执行操作；修复上方原因后可重试。</p>
       </div>
       <el-button text @click="refreshCurrentPage()">重试</el-button>

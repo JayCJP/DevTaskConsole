@@ -654,6 +654,8 @@ export async function buildPageData(
       requirements: assembled.requirements,
       inbox: assembled.inbox,
       workspacePipelines: assembled.workspacePipelines,
+      // 收件箱「建议稿」用待确认项的 resolution，取自 local 段，不触发 TAPD 段
+      openQuestions: assembled.openQuestions,
     }
   }
 

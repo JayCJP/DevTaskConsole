@@ -3,11 +3,13 @@
  * crons 页面视图。
  * 从 ConsolePage.vue 拆分而来，共享状态由 ConsoleShell 通过 provide 下发。
  */
+import { onMounted } from 'vue'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import CronTaskRow from '../components/CronTaskRow.vue'
 import CronExecutionList from '../components/CronExecutionList.vue'
 import CronEditorDialog from '../components/CronEditorDialog.vue'
 const {
+  loadCrons,
   crons,
   activeCronCount,
   pausedCronCount,
@@ -48,6 +50,11 @@ const {
   cronEditorError,
   submitCronEditor,
 } = useConsoleContext()
+
+/** 打开定时页即加载本页数据 */
+onMounted(() => {
+  void loadCrons()
+})
 </script>
 
 <template>

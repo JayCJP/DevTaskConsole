@@ -53,6 +53,7 @@ export function registerPageDataRoutes(app: FastifyInstance, deps: PageDataRoute
         inbox: snapshot.inbox,
         requirements: snapshot.requirements,
         workspacePipelines: snapshot.workspacePipelines,
+        openQuestions: snapshot.openQuestions,
         snapshotAt: snapshot.snapshotAt,
       }
     } catch (error) {

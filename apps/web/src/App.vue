@@ -83,7 +83,7 @@ const shortcutLabel = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctr
 
 /**
  * 使用本机令牌登录控制台。
- * 成功后把令牌持久化到 localStorage，并立即拉取首屏快照。
+ * 成功后把令牌持久化到 localStorage；页面数据由各页面挂载后按接口加载，不再拉全量快照。
  * @returns Promise<void>，失败时把错误写入 loginError
  */
 async function login(): Promise<void> {
@@ -95,7 +95,6 @@ async function login(): Promise<void> {
     })
     saveConsoleToken(token.value.trim())
     authenticated.value = true
-    await store.refresh()
   } catch (cause) {
     loginError.value = cause instanceof Error ? cause.message : 'Authentication failed.'
   }
@@ -103,8 +102,7 @@ async function login(): Promise<void> {
 
 /**
  * 刷新页面后恢复登录态。
- * 只要本地存有令牌就进入控制台并主动拉取快照，
- * 避免刷新后页面停留在“没有数据”的空状态。
+ * 只校验令牌有效性，不拉全量快照；数据由各页面挂载后按页面级接口加载。
  * @returns Promise<void>
  */
 async function validateSession(): Promise<void> {
@@ -121,8 +119,7 @@ async function validateSession(): Promise<void> {
     }
     store.error = cause instanceof Error ? cause.message : 'The console API is unavailable.'
   }
-  // 无论健康检查结果如何都尝试拉取一次快照，保证刷新后有数据（或明确的错误提示）
-  await store.refresh()
+  // 健康检查保留，但不再在壳层拉全量快照：各页面 onMounted 自行加载所需数据
 }
 
 function openCommand(): void {
