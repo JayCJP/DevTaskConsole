@@ -7,10 +7,12 @@ import { fileURLToPath } from 'node:url'
 import { loginRequestSchema, type BoardResponse, type Snapshot } from '@devtask/shared'
 import {
   buildCronFacts,
+  buildPageData,
   buildSnapshot,
   createChannelStatusDeps,
   getWorkspacesRoot,
   type CronFacts,
+  type PageKind,
   type SnapshotSegment,
 } from './aggregator/snapshot.js'
 import { buildBoard } from './aggregator/board.js'
@@ -48,6 +50,7 @@ import { registerSettingsRoutes } from './routes/settings.js'
 import { registerBoardRoutes } from './routes/board.js'
 import { registerApplicationMappingRoutes } from './routes/application-mappings.js'
 import { registerSnapshotRoutes } from './routes/snapshot.js'
+import { registerPageDataRoutes } from './routes/page-data.js'
 import { registerStoryRoutes } from './routes/stories.js'
 import { StoryWorkspaceUnavailableError } from './routes/errors.js'
 import { registerChannelsRoutes } from './routes/channels.js'
@@ -62,6 +65,8 @@ export interface ServerOptions {
   logger?: boolean
   /** 快照构建器；每次实时组装，注入后完全接管 */
   snapshotProvider?: (force?: boolean, segments?: SnapshotSegment[]) => Promise<Snapshot>
+  /** 页面级数据构建器；按页只构建必要段，注入后完全接管 */
+  pageDataProvider?: (page: PageKind, force?: boolean) => Promise<Snapshot>
   /** 看板 provider；每次实时组装，注入后完全接管 */
   boardProvider?: (
     owner: string,
@@ -259,6 +264,22 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         })
       }),
   )
+  // 页面级构建器：按页只执行必要段，单飞只做并发去重、不缓存数据。
+  // 通道状态仍走独立缓存：只有需要通道的页面才读取，轻量页用自己的段构建路径。
+  const pageDataProvider = createSingleFlight(
+    options.pageDataProvider ??
+      (async (page: PageKind, force?: boolean): Promise<Snapshot> => {
+        const channels = (await channelStatusProvider(force)).channels
+        return buildPageData(workspacesRoot, page, {
+          force,
+          channels,
+          workspaceTapdIds: () =>
+            readWorkspaceTapdIds(workspaceBindings, (message) => app.log.warn(message)),
+          storyIndex,
+          workspaceSummaries: () => workspaceBindings.listWorkspaceSummaries(),
+        })
+      }),
+  )
   // 定时任务只读事实：并发去重，且完全不触达上游系统
   const cronFactsProvider = createSingleFlight(
     options.cronFactsProvider ??
@@ -354,6 +375,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   registerBoardRoutes(app, { boardProvider, settings })
   registerApplicationMappingRoutes(app, { mappings: applicationMappings })
   registerSnapshotRoutes(app, { snapshotProvider })
+  // 页面级接口走按页构建的 provider，只挑本页字段；/api/v1/snapshot 仍走全量聚合器
+  registerPageDataRoutes(app, { pageDataProvider })
   registerChannelsRoutes(app, { channelStatusProvider })
   // 空工作区从 0 到 1：创建最小 Story 骨架，供实例页启动 CodeBuddy 后用 /start 补全
   registerStoryRoutes(app, {

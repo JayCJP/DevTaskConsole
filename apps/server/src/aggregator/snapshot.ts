@@ -177,7 +177,7 @@ export interface SnapshotBuildResult {
  * @param readWorkspaces 工作区列表读取器
  * @returns 本地段
  */
-async function loadLocalSegment(
+export async function loadLocalSegment(
   fetchedAt: string,
   workspacesRoot: string,
   readWorkspaces: () => Promise<WorkspaceSummary[]>,
@@ -221,7 +221,7 @@ async function loadLocalSegment(
  * @param skipConnectionCheck 已有通道缓存覆盖时跳过 checkConnection 探测（避免每次打 MCP listTools）
  * @returns TAPD 段
  */
-async function loadTapdSegment(
+export async function loadTapdSegment(
   fetchedAt: string,
   requirements: Snapshot['requirements'],
   force: boolean,
@@ -307,7 +307,7 @@ async function loadTapdSegment(
  * @param workspaces 工作区摘要
  * @returns runtime 段
  */
-async function loadRuntimeSegment(
+export async function loadRuntimeSegment(
   fetchedAt: string,
   workspacesRoot: string,
   requirements: Snapshot['requirements'],
@@ -332,7 +332,7 @@ async function loadRuntimeSegment(
  * @param force 是否强制刷新内存缓存
  * @returns 连通性段
  */
-async function loadConnectivitySegment(
+export async function loadConnectivitySegment(
   fetchedAt: string,
   force: boolean,
 ): Promise<ConnectivitySegment> {
@@ -356,7 +356,7 @@ async function loadConnectivitySegment(
  * @param params 四段与快照时间
  * @returns 最终快照
  */
-function assembleSnapshot(params: {
+export function assembleSnapshot(params: {
   workspacesRoot: string
   snapshotAt: string
   local: LocalSegment
@@ -482,6 +482,196 @@ export async function buildSnapshot(
   options: SnapshotBuildOptions = {},
 ): Promise<Snapshot> {
   return (await buildSnapshotResult(workspacesRoot, options)).snapshot
+}
+
+/** 页面级构建器支持的页面类型 */
+export type PageKind = 'inbox' | 'instances' | 'crons' | 'release-gate' | 'detail'
+
+/**
+ * 页面级段构建函数集合。buildPageData 只调用当前页需要的那几个，
+ * 测试可注入计数替身以断言轻量页没有触发无关段。
+ */
+export interface PageSegmentLoaders {
+  loadLocalSegment: typeof loadLocalSegment
+  loadTapdSegment: typeof loadTapdSegment
+  loadRuntimeSegment: typeof loadRuntimeSegment
+  loadCodeBuddySnapshot: typeof loadCodeBuddySnapshot
+  loadCronSnapshot: typeof loadCronSnapshot
+  loadConnectivitySegment: typeof loadConnectivitySegment
+  assembleSnapshot: typeof assembleSnapshot
+}
+
+/** 真实段构建函数集合；函数声明已提升，此处直接引用 */
+const defaultPageLoaders: PageSegmentLoaders = {
+  loadLocalSegment,
+  loadTapdSegment,
+  loadRuntimeSegment,
+  loadCodeBuddySnapshot,
+  loadCronSnapshot,
+  loadConnectivitySegment,
+  assembleSnapshot,
+}
+
+/** 页面级构建参数 */
+export interface PageDataBuildOptions extends Omit<SnapshotBuildOptions, 'channels'> {
+  /** 通道缓存（来自 channel-status）；release-gate 只取 devops，detail 用于跳过探测 */
+  channels?: Record<string, ChannelState>
+  /** 可注入的段构建函数；缺省使用真实实现 */
+  loaders?: PageSegmentLoaders
+}
+
+/**
+ * 构造没有任何数据的快照骨架，供页面级构建器只填充所需字段。
+ * 页面级接口只返回本页字段，其余字段为空数组不影响消费方。
+ * @param snapshotAt 快照时间
+ * @param channels 通道状态
+ * @returns 空快照
+ */
+function emptySnapshot(snapshotAt: string, channels: Record<string, ChannelState> = {}): Snapshot {
+  return {
+    snapshotAt,
+    channels,
+    requirements: [],
+    bugs: [],
+    harnessBugs: [],
+    openQuestions: [],
+    harnessActive: [],
+    inbox: [],
+    jobs: [],
+    crons: [],
+    workspacePipelines: [],
+  }
+}
+
+/**
+ * 页面级快照构建：按页面只执行必要的段，避免首屏为无关页面等待全部聚合。
+ *
+ * - instances：只拉 CodeBuddy jobs（跳过 local/tapd/runtime 其余部分/connectivity）
+ * - release-gate：只构建 local 段取 harnessActive，devops 通道直接读缓存
+ * - crons：local 段 + runtime 的 cron 部分，流水线由纯组装函数派生
+ * - inbox：local 段 + runtime 段，流水线与收件箱由纯组装函数派生
+ * - detail：local 段 + TAPD 增强，bugs/requirements 走合并结果
+ *
+ * `/api/v1/snapshot` 仍走 buildSnapshot/buildSnapshotResult，写操作语义完全不变。
+ *
+ * @param workspacesRoot 工作区根目录
+ * @param page 页面类型
+ * @param options 构建参数（force、通道缓存、段构建函数替身等）
+ * @returns 只包含必要字段的快照
+ */
+export async function buildPageData(
+  workspacesRoot = getWorkspacesRoot(),
+  page: PageKind,
+  options: PageDataBuildOptions = {},
+): Promise<Snapshot> {
+  const snapshotAt = new Date().toISOString()
+  const force = options.force === true
+  const loaders = options.loaders ?? defaultPageLoaders
+  const readWorkspaces =
+    options.workspaceSummaries ?? (() => new WorkspaceBindingStore().listWorkspaceSummaries())
+  const workspaceTapdIds = await resolveWorkspaceTapdIds(options.workspaceTapdIds)
+
+  if (page === 'instances') {
+    // 只取 jobs：不做本地扫描（需求骨架不可得），跳过归属校验，直接读各 Story 服务
+    const codeBuddy = await loaders.loadCodeBuddySnapshot(snapshotAt, workspacesRoot, [], true)
+    return {
+      ...emptySnapshot(snapshotAt, { codebuddy: codeBuddy.channel }),
+      jobs: codeBuddy.jobs,
+    }
+  }
+
+  const local = await loaders.loadLocalSegment(
+    snapshotAt,
+    workspacesRoot,
+    readWorkspaces,
+    workspaceTapdIds,
+    options.storyIndex,
+  )
+
+  if (page === 'release-gate') {
+    // harnessActive 来自 local 段；devops 通道读 channel-status 缓存，不触达连通性段
+    const channels = options.channels ?? {}
+    return {
+      ...emptySnapshot(snapshotAt, channels.devops ? { devops: channels.devops } : {}),
+      harnessActive: local.harnessActive,
+    }
+  }
+
+  // 纯组装辅助：空 tapd 段 + 空连通性段，只用来派生流水线/收件箱，不触达任何数据源
+  const emptyTapd = { fetchedAt: snapshotAt, channel: local.channel, enrichment: {} }
+  const emptyConnectivity = {
+    gitlab: local.channel,
+    devops: local.channel,
+  }
+
+  if (page === 'crons') {
+    // runtime 只取 cron 部分；jobs 不拉，流水线仍由 assembleSnapshot 派生
+    const cron = await loaders.loadCronSnapshot(
+      snapshotAt,
+      workspacesRoot,
+      local.requirements,
+      local.workspaces,
+    )
+    const assembled = loaders.assembleSnapshot({
+      workspacesRoot,
+      snapshotAt,
+      local,
+      tapd: emptyTapd,
+      runtime: {
+        codebuddyChannel: local.channel,
+        cronsChannel: cron.channel,
+        jobs: [],
+        crons: cron.crons,
+      },
+      connectivity: emptyConnectivity,
+      channels: options.channels,
+    })
+    return {
+      ...emptySnapshot(snapshotAt, assembled.channels),
+      crons: assembled.crons,
+      workspacePipelines: assembled.workspacePipelines,
+    }
+  }
+
+  if (page === 'inbox') {
+    const runtime = await loaders.loadRuntimeSegment(
+      snapshotAt,
+      workspacesRoot,
+      local.requirements,
+      local.workspaces,
+    )
+    const assembled = loaders.assembleSnapshot({
+      workspacesRoot,
+      snapshotAt,
+      local,
+      tapd: emptyTapd,
+      runtime,
+      connectivity: emptyConnectivity,
+      channels: options.channels,
+    })
+    return {
+      ...emptySnapshot(snapshotAt, assembled.channels),
+      requirements: assembled.requirements,
+      inbox: assembled.inbox,
+      workspacePipelines: assembled.workspacePipelines,
+    }
+  }
+
+  // detail: local + TAPD 增强；不构建 runtime/connectivity
+  const tapd = await loaders.loadTapdSegment(
+    snapshotAt,
+    local.requirements,
+    force,
+    options.channels !== undefined,
+  )
+  const merged = mergeTapdEnrichment(local.requirements, new Map(Object.entries(tapd.enrichment)))
+  return {
+    ...emptySnapshot(snapshotAt, options.channels),
+    requirements: merged.requirements,
+    bugs: merged.bugs,
+    harnessBugs: local.harnessBugs,
+    openQuestions: local.openQuestions,
+  }
 }
 
 /**
@@ -644,7 +834,7 @@ function buildInbox(
  * @param workspaces 工作区摘要
  * @returns 通道状态与合并后的任务列表
  */
-async function loadCronSnapshot(
+export async function loadCronSnapshot(
   fetchedAt: string,
   workspacesRoot: string,
   requirements: Snapshot['requirements'],
@@ -796,13 +986,16 @@ export async function detectCodeBuddyChannel(fetchedAt: string): Promise<Channel
  * 通道状态由本机 CodeBuddy CLI 是否安装决定，与 jobs 拉取结果解耦。
  * @param fetchedAt 快照时间
  * @param workspacesRoot 工作区根目录
- * @param requirements 本地需求
+ * @param requirements 本地需求（skipWorkspaceValidation 为 true 时忽略）
+ * @param skipWorkspaceValidation 轻量页专用：跳过「需求骨架 + cwd 归属」校验，只按服务自身端口取 jobs。
+ * 实例页不构建 local 段，拿不到需求骨架，但 jobs 本身就来自对应 Story 的服务，校验非必需。
  * @returns 通道状态与 jobs
  */
-async function loadCodeBuddySnapshot(
+export async function loadCodeBuddySnapshot(
   fetchedAt: string,
   workspacesRoot: string,
   requirements: Snapshot['requirements'],
+  skipWorkspaceValidation = false,
 ): Promise<{ channel: ChannelState; jobs: Job[] }> {
   // 通道状态只看 CLI 是否安装，与后续 jobs 拉取是否成功无关
   const channel = await detectCodeBuddyChannel(fetchedAt)
@@ -814,22 +1007,24 @@ async function loadCodeBuddySnapshot(
     // 并发拉取所有服务，单服务耗时不再累加；短超时实例把最坏等待封顶在 3s
     const results = await Promise.all(
       services.map(async (service) => {
-        const requirement = requirements.find((item) => item.storyId === service.storyId)
-        if (!requirement?.workspacePath) {
-          return {
-            jobs: [] as Job[],
-            error: `Story service ${service.storyId} has no associated workspace in the current snapshot.`,
+        if (!skipWorkspaceValidation) {
+          const requirement = requirements.find((item) => item.storyId === service.storyId)
+          if (!requirement?.workspacePath) {
+            return {
+              jobs: [] as Job[],
+              error: `Story service ${service.storyId} has no associated workspace in the current snapshot.`,
+            }
           }
-        }
-        const expectedCwd = resolve(workspacesRoot, requirement.workspacePath)
-        const isSameWorkspace =
-          process.platform === 'win32'
-            ? resolve(service.cwd).toLowerCase() === expectedCwd.toLowerCase()
-            : resolve(service.cwd) === expectedCwd
-        if (!isSameWorkspace) {
-          return {
-            jobs: [] as Job[],
-            error: `Story service ${service.storyId} workspace mapping no longer matches the snapshot.`,
+          const expectedCwd = resolve(workspacesRoot, requirement.workspacePath)
+          const isSameWorkspace =
+            process.platform === 'win32'
+              ? resolve(service.cwd).toLowerCase() === expectedCwd.toLowerCase()
+              : resolve(service.cwd) === expectedCwd
+          if (!isSameWorkspace) {
+            return {
+              jobs: [] as Job[],
+              error: `Story service ${service.storyId} workspace mapping no longer matches the snapshot.`,
+            }
           }
         }
         const inspected = await storyServiceSupervisor.inspect(service.storyId)
