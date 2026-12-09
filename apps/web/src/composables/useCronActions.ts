@@ -29,6 +29,8 @@ interface CronActionConfig {
   successMessage?: string
   /** 乐观覆盖字段，失败时整体回滚 */
   optimistic?: Partial<Cron>
+  /** 成功后跳过列表重拉（仅状态切换等乐观更新已足够、无需后端确认的场景） */
+  skipRefresh?: boolean
 }
 
 /**
@@ -113,7 +115,8 @@ export function useCronActions(options: CronActionsOptions) {
     if (config.optimistic) apply(taskId, config.optimistic)
     try {
       await operation()
-      await options.onRefresh()
+      // 启停等简单状态切换已有乐观覆盖，跳过重拉避免旧响应把新状态覆盖回去、造成 UI 滞后
+      if (!config.skipRefresh) await options.onRefresh()
       if (config.successMessage) notify(config.successMessage)
       return true
     } catch (error) {
@@ -141,6 +144,7 @@ export function useCronActions(options: CronActionsOptions) {
       },
       {
         optimistic: { enabled },
+        skipRefresh: true,
         successMessage: `已${enabled ? '启用' : '暂停'}任务 ${cron.id}`,
         errorMessage: '启停任务失败。',
       },

@@ -346,7 +346,7 @@ watch(
         </article>
       </div>
       <div v-if="!instanceGroups.length && !snapshotLoaded" class="empty-compact">
-        正在加载快照…
+        正在加载数据…
       </div>
       <div v-else-if="!instanceGroups.length" class="empty-state">
         <strong>还没有工作区</strong>

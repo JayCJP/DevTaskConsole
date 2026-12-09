@@ -1378,17 +1378,35 @@ export function useConsole() {
   })
 
   /**
-   * 判断定时页某个工作区的 Story 服务是否已启动。
-   * 定时任务的全部写操作都经该 Story 的服务执行，服务未启动时必须禁用；
-   * 没有 Story 的分组（仅未归属任务）无从判断服务，按可操作处理，避免误锁只读任务。
+   * 判断定时页某个工作区是否具备任务操作条件。
+   * 定时任务的全部写操作都经该 Story 的服务执行；服务需 running，且该 Story 必须已有会话
+   * （后端 resolveSessionId 需要服务下有会话，否则提交时才报「没有可用会话」）。
+   * 没有 Story 的分组（仅未归属任务）无从判断，按可操作处理，避免误锁只读任务。
    * @param group 定时页工作区分组
-   * @returns 服务就绪返回 true
+   * @returns 服务与会话均就绪返回 true
    */
   function isCronGroupServiceReady(group: CronGroup): boolean {
     if (!group.stories.length) return true
-    return group.stories.some(
+    return group.stories.some((story) => {
+      const storyId = story.requirement.storyId
+      if (storyServices.value[storyId]?.status !== 'running') return false
+      return jobsByStory(storyId).some((job) => Boolean(job.sessionId))
+    })
+  }
+
+  /**
+   * 定时页工作区不可操作的具体原因，供界面在按钮旁提示；可操作时返回空串。
+   * @param group 定时页工作区分组
+   * @returns 中文原因文案，可操作为空串
+   */
+  function cronGroupBlockReason(group: CronGroup): string {
+    if (!group.stories.length || isCronGroupServiceReady(group)) return ''
+    const anyRunning = group.stories.some(
       (story) => storyServices.value[story.requirement.storyId]?.status === 'running',
     )
+    return anyRunning
+      ? '该 Story 尚无会话，请先在实例页创建轮次后再操作定时任务'
+      : '服务未启动，任务操作已禁用 · 请在实例页启动该 Story 的服务'
   }
 
   /** 定时页是否一条任务都没有（用于空态提示） */
@@ -2616,6 +2634,8 @@ export function useConsole() {
           await applyPendingWorkspaceBinding()
           // 工作区初始化改了本地扫描结果，统一刷新快照、工作区列表与发布页映射
           await refreshAfterWorkspaceChange()
+          // 创建完成后自动关闭弹窗，避免用户误以为仍在提交中而手动关闭
+          closeCreateDialog()
         }
         // failed / interrupted 等其它终态：仅更新 workspaceJob，不触发刷新（沿用原行为）
       } catch (cause) {
@@ -2937,7 +2957,7 @@ export function useConsole() {
       return `Harness 正在执行 Phase ${releaseGatePhase.value}，由发布助手负责；此阶段禁止触发构建与创建 MR。`
     }
     if (!devopsOk.value)
-      return 'DevOps 通道不可用，无法触发构建或创建 MR；请到「连接与配置」检查会话。'
+      return 'DevOps 通道不可用：构建与创建 MR 已禁用，工作区管理不受影响；请到「连接与配置」检查会话。'
     return ''
   })
 
@@ -3595,6 +3615,7 @@ export function useConsole() {
     currentJobSession,
     cronGroupsEmpty,
     isCronGroupServiceReady,
+    cronGroupBlockReason,
     activeCronCount,
     pausedCronCount,
     cronNeedsAttention,

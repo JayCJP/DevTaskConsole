@@ -41,7 +41,9 @@ const {
   copyText,
   openCronCreator,
   cronGroupsEmpty,
+  snapshotLoaded,
   isCronGroupServiceReady,
+  cronGroupBlockReason,
   cronEditorOpen,
   editingCron,
   editorRequirement,
@@ -114,8 +116,8 @@ onMounted(() => {
             ><code>{{ group.path }}</code></small
           >
         </div>
-        <span v-if="!isCronGroupServiceReady(group)" class="cron-service-warning" role="status">
-          服务未启动，任务操作已禁用 · 请在实例页启动该 Story 的服务
+        <span v-if="cronGroupBlockReason(group)" class="cron-service-warning" role="status">
+          {{ cronGroupBlockReason(group) }}
         </span>
       </div>
       <article class="project-block">
@@ -237,7 +239,8 @@ onMounted(() => {
         </CronTaskRow>
       </template>
     </div>
-    <div v-if="cronGroupsEmpty && !visibleCronGroups.length" class="empty-state">
+    <div v-if="!snapshotLoaded" class="empty-compact">正在加载数据…</div>
+    <div v-else-if="cronGroupsEmpty && !visibleCronGroups.length" class="empty-state">
       <strong>暂无定时任务</strong>
       <p>
         检查需求工作区中的 .codebuddy/scheduled_tasks.json，或在 Story 行点击「新建任务」通过 API
