@@ -985,6 +985,7 @@ export async function detectCodeBuddyChannel(fetchedAt: string): Promise<Channel
  * @param requirements 本地需求（skipWorkspaceValidation 为 true 时忽略）
  * @param skipWorkspaceValidation 轻量页专用：跳过「需求骨架 + cwd 归属」校验，只按服务自身端口取 jobs。
  * 实例页不构建 local 段，拿不到需求骨架，但 jobs 本身就来自对应 Story 的服务，校验非必需。
+ * 该参数仅为 instances 轻量页新增，默认值为 false，保持既有调用行为完全不变（仅传 true 时跳过校验）。
  * @returns 通道状态与 jobs
  */
 export async function loadCodeBuddySnapshot(

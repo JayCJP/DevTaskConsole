@@ -92,10 +92,13 @@ export function usePageData() {
   const harnessActive = ref<HarnessActive[]>([])
   /** 发布门控的 DevOps 通道状态 */
   const devopsChannel = ref<ChannelState | undefined>(undefined)
-  /** 需求详情抽屉数据：按 storyId 过滤后的子集 */
+  /** 需求详情抽屉的本地缺陷数据（按 storyId 过滤） */
   const detailBugs = ref<Bug[]>([])
+  /** 需求详情抽屉的 Harness 缺陷数据（按 storyId 过滤） */
   const detailHarnessBugs = ref<HarnessBug[]>([])
+  /** 需求详情抽屉的待确认问题数据（按 storyId 过滤） */
   const detailOpenQuestions = ref<OpenQuestion[]>([])
+  /** 需求详情抽屉的需求数据（按 storyId 过滤） */
   const detailRequirements = ref<Requirement[]>([])
   /** 当前详情已加载的 Story ID；用于避免过期响应覆盖新选中 Story 的数据 */
   let loadedDetailStoryId = ''
@@ -146,18 +149,23 @@ export function usePageData() {
    * @returns Promise<void>
    */
   async function loadInbox(force = false): Promise<void> {
-    await fetchPage(
-      `inbox:${force}`,
-      `/api/v1/pages/inbox${force ? '?refresh=1' : ''}`,
-      inboxPageSchema,
-      (parsed) => {
-        inboxItems.value = parsed.inbox
-        inboxRequirements.value = parsed.requirements
-        inboxOpenQuestions.value = parsed.openQuestions
-        workspacePipelines.value = parsed.workspacePipelines
-        snapshotAt.value = parsed.snapshotAt
-      },
-    )
+    try {
+      await fetchPage(
+        `inbox:${force}`,
+        `/api/v1/pages/inbox${force ? '?refresh=1' : ''}`,
+        inboxPageSchema,
+        (parsed) => {
+          inboxItems.value = parsed.inbox
+          inboxRequirements.value = parsed.requirements
+          inboxOpenQuestions.value = parsed.openQuestions
+          workspacePipelines.value = parsed.workspacePipelines
+          snapshotAt.value = parsed.snapshotAt
+        },
+      )
+    } catch (cause) {
+      // fetchPage 内部已吞错并写入 error，此处仅作防御性兜底，避免 unhandled rejection
+      console.error('[pageData] 加载收件箱页数据失败', cause)
+    }
   }
 
   /**
@@ -166,18 +174,23 @@ export function usePageData() {
    * @returns Promise<void>
    */
   async function loadInstances(force = false): Promise<void> {
-    await Promise.all([
-      fetchPage(
-        `instances:${force}`,
-        `/api/v1/pages/instances${force ? '?refresh=1' : ''}`,
-        instancesPageSchema,
-        (parsed) => {
-          instancesJobs.value = parsed.jobs
-          snapshotAt.value = parsed.snapshotAt
-        },
-      ),
-      loadInbox(force),
-    ])
+    try {
+      await Promise.all([
+        fetchPage(
+          `instances:${force}`,
+          `/api/v1/pages/instances${force ? '?refresh=1' : ''}`,
+          instancesPageSchema,
+          (parsed) => {
+            instancesJobs.value = parsed.jobs
+            snapshotAt.value = parsed.snapshotAt
+          },
+        ),
+        loadInbox(force),
+      ])
+    } catch (cause) {
+      // 子请求内部已吞错并写入 error，此处仅作防御性兜底，避免 unhandled rejection
+      console.error('[pageData] 加载实例页数据失败', cause)
+    }
   }
 
   /**
@@ -186,16 +199,21 @@ export function usePageData() {
    * @returns Promise<void>
    */
   async function loadCrons(force = false): Promise<void> {
-    await fetchPage(
-      `crons:${force}`,
-      `/api/v1/pages/crons${force ? '?refresh=1' : ''}`,
-      cronsPageSchema,
-      (parsed) => {
-        cronsTasks.value = parsed.crons
-        workspacePipelines.value = parsed.workspacePipelines
-        snapshotAt.value = parsed.snapshotAt
-      },
-    )
+    try {
+      await fetchPage(
+        `crons:${force}`,
+        `/api/v1/pages/crons${force ? '?refresh=1' : ''}`,
+        cronsPageSchema,
+        (parsed) => {
+          cronsTasks.value = parsed.crons
+          workspacePipelines.value = parsed.workspacePipelines
+          snapshotAt.value = parsed.snapshotAt
+        },
+      )
+    } catch (cause) {
+      // fetchPage 内部已吞错并写入 error，此处仅作防御性兜底，避免 unhandled rejection
+      console.error('[pageData] 加载定时页数据失败', cause)
+    }
   }
 
   /**
@@ -204,16 +222,21 @@ export function usePageData() {
    * @returns Promise<void>
    */
   async function loadReleaseGate(force = false): Promise<void> {
-    await fetchPage(
-      `release-gate:${force}`,
-      `/api/v1/pages/release-gate${force ? '?refresh=1' : ''}`,
-      releaseGatePageSchema,
-      (parsed) => {
-        harnessActive.value = parsed.harnessActive
-        devopsChannel.value = parsed.channels.devops
-        snapshotAt.value = parsed.snapshotAt
-      },
-    )
+    try {
+      await fetchPage(
+        `release-gate:${force}`,
+        `/api/v1/pages/release-gate${force ? '?refresh=1' : ''}`,
+        releaseGatePageSchema,
+        (parsed) => {
+          harnessActive.value = parsed.harnessActive
+          devopsChannel.value = parsed.channels.devops
+          snapshotAt.value = parsed.snapshotAt
+        },
+      )
+    } catch (cause) {
+      // fetchPage 内部已吞错并写入 error，此处仅作防御性兜底，避免 unhandled rejection
+      console.error('[pageData] 加载发布门控数据失败', cause)
+    }
   }
 
   /**
@@ -233,18 +256,23 @@ export function usePageData() {
     }
     // 记录目标 Story：请求期间用户切换 Story 时，旧响应会被丢弃
     loadedDetailStoryId = storyId
-    await fetchPage(
-      `detail:${storyId}:${force}`,
-      `/api/v1/pages/stories/${encodeURIComponent(storyId)}/detail${force ? '?refresh=1' : ''}`,
-      storyDetailSchema,
-      (parsed) => {
-        if (loadedDetailStoryId !== storyId) return
-        detailBugs.value = parsed.bugs
-        detailHarnessBugs.value = parsed.harnessBugs
-        detailOpenQuestions.value = parsed.openQuestions
-        detailRequirements.value = parsed.requirements
-      },
-    )
+    try {
+      await fetchPage(
+        `detail:${storyId}:${force}`,
+        `/api/v1/pages/stories/${encodeURIComponent(storyId)}/detail${force ? '?refresh=1' : ''}`,
+        storyDetailSchema,
+        (parsed) => {
+          if (loadedDetailStoryId !== storyId) return
+          detailBugs.value = parsed.bugs
+          detailHarnessBugs.value = parsed.harnessBugs
+          detailOpenQuestions.value = parsed.openQuestions
+          detailRequirements.value = parsed.requirements
+        },
+      )
+    } catch (cause) {
+      // fetchPage 内部已吞错并写入 error，此处仅作防御性兜底，避免 unhandled rejection
+      console.error('[pageData] 加载需求详情数据失败', cause)
+    }
   }
 
   /**
@@ -253,7 +281,12 @@ export function usePageData() {
    * @returns Promise<void>
    */
   async function loadBoardContext(): Promise<void> {
-    await Promise.all([loadInbox(), loadReleaseGate()])
+    try {
+      await Promise.all([loadInbox(), loadReleaseGate()])
+    } catch (cause) {
+      // 子请求内部已吞错并写入 error，此处仅作防御性兜底，避免 unhandled rejection
+      console.error('[pageData] 加载看板上下文数据失败', cause)
+    }
   }
 
   return {
