@@ -216,13 +216,9 @@ export function useBoardStories(initialOwner = defaultBoardOwner) {
           body: JSON.stringify(input),
         }),
       )
-      // 服务端会把子需求归一化为父需求 ID，取返回记录里的实际 ID 与时间，避免本地不一致
+      // 绑定按用户提供的 ID 原样保存；只从服务端取权威 updatedAt 更新本地
       const saved = bindings.find((binding) => binding.workspaceName === input.workspaceName)
-      applyBindingLocally(
-        saved?.tapdStoryId ?? input.tapdStoryId,
-        input.workspaceName,
-        saved?.updatedAt,
-      )
+      applyBindingLocally(input.tapdStoryId, input.workspaceName, saved?.updatedAt)
       return true
     } catch (cause) {
       rowErrors.value = {
