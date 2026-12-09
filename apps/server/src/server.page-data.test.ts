@@ -2,8 +2,9 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { Snapshot } from '@devtask/shared'
+import type { ChannelState, Snapshot } from '@devtask/shared'
 import { buildServer } from './server.js'
+import { buildPageData, type PageKind, type PageSegmentLoaders } from './aggregator/snapshot.js'
 import { resetDatabaseForTests } from './storage/database.js'
 import { StoryServiceSupervisor } from './services/story-service-supervisor.js'
 import { WorkspaceInitializer } from './workspaces/initializer.js'
@@ -53,19 +54,25 @@ afterEach(async () => {
 })
 
 /**
- * 构造一个注入了快照 provider 的服务端，用于验证页面接口复用聚合链路。
- * @returns 服务端实例与 provider mock
+ * 构造一个注入了页面 provider 与快照 provider 的服务端，用于验证页面接口只返回本页字段。
+ * @param pageProvider 可选的页面 provider 替身；缺省返回 fullSnapshot
+ * @returns 服务端实例与页面 provider mock
  */
-function buildPageServer() {
-  const provider = vi.fn(async (_force?: boolean) => fullSnapshot)
+function buildPageServer(
+  pageProvider: (page: PageKind, force?: boolean) => Promise<Snapshot> = vi.fn(
+    async (_page: PageKind, _force?: boolean) => fullSnapshot,
+  ),
+  snapshotProvider: (force?: boolean) => Promise<Snapshot> = vi.fn(async () => fullSnapshot),
+) {
   server = buildServer({
     token,
     logger: false,
-    snapshotProvider: provider,
+    snapshotProvider,
+    pageDataProvider: pageProvider,
     workspaceInitializer: new WorkspaceInitializer({ dataDirectory }),
     storyServiceSupervisor: new StoryServiceSupervisor({ dataDirectory }),
   })
-  return provider
+  return pageProvider
 }
 
 describe('page data endpoints', () => {
@@ -147,7 +154,7 @@ describe('page data endpoints', () => {
     expect(response.json().openQuestions).toEqual([fullSnapshot.openQuestions[0]])
   })
 
-  it('passes refresh flag to the shared snapshot builder', async () => {
+  it('passes refresh flag to the page builder', async () => {
     const provider = buildPageServer()
     await server.inject({
       method: 'GET',
@@ -155,15 +162,106 @@ describe('page data endpoints', () => {
       headers,
     })
 
-    expect(provider).toHaveBeenCalledWith(true)
+    expect(provider).toHaveBeenCalledWith('instances', true)
   })
 
   it('does not expose other page data through the snapshot endpoint regression', async () => {
-    const provider = buildPageServer()
+    const snapshotProvider = vi.fn(async () => fullSnapshot)
+    buildPageServer(undefined, snapshotProvider)
     const response = await server.inject({ method: 'GET', url: '/api/v1/snapshot', headers })
 
     expect(response.statusCode).toBe(200)
     expect(Object.keys(response.json()).sort()).toEqual(Object.keys(fullSnapshot).sort())
-    expect(provider).toHaveBeenCalledTimes(1)
+    expect(snapshotProvider).toHaveBeenCalledTimes(1)
+  })
+})
+
+/**
+ * 构造注入了计数段构建函数的页面 provider，断言各页只触发必要段。
+ * @param page 页面类型
+ * @returns 页面数据与各段调用计数
+ */
+async function buildWithCountedLoaders(page: PageKind) {
+  const calls = { local: 0, tapd: 0, runtime: 0, codebuddy: 0, cron: 0, assemble: 0 }
+  const channel = { fetchedAt: null, ok: true, stale: false } as ChannelState
+  const local = {
+    fetchedAt: '2026-01-01T00:00:00.000Z',
+    channel,
+    requirements: [],
+    harnessBugs: [],
+    openQuestions: [],
+    harnessActive: [],
+    workspaces: [],
+    localRootAvailable: true,
+  }
+  const loaders: PageSegmentLoaders = {
+    loadCodeBuddySnapshot: vi.fn(async () => {
+      calls.codebuddy++
+      return { channel, jobs: [{ id: 'J1', name: '实例一', cwd: '/ws', state: 'running' }] }
+    }),
+    loadLocalSegment: vi.fn(async () => {
+      calls.local++
+      return local
+    }),
+    loadCronSnapshot: vi.fn(async () => {
+      calls.cron++
+      return { channel, crons: [] }
+    }),
+    loadTapdSegment: vi.fn(async () => {
+      calls.tapd++
+      return { fetchedAt: '2026-01-01T00:00:00.000Z', channel, enrichment: {} }
+    }),
+    loadRuntimeSegment: vi.fn(async () => {
+      calls.runtime++
+      return { codebuddyChannel: channel, cronsChannel: channel, jobs: [], crons: [] }
+    }),
+    loadConnectivitySegment: vi.fn(async () => {
+      throw new Error('页面级构建不应触发连通性段')
+    }),
+    assembleSnapshot: vi.fn((params) => {
+      calls.assemble++
+      return {
+        snapshotAt: params.snapshotAt,
+        channels: params.channels ?? {},
+        requirements: params.local.requirements,
+        bugs: [],
+        harnessBugs: params.local.harnessBugs,
+        openQuestions: params.local.openQuestions,
+        harnessActive: params.local.harnessActive,
+        inbox: [],
+        jobs: params.runtime.jobs,
+        crons: params.runtime.crons,
+        workspacePipelines: [],
+      }
+    }),
+  }
+  const snapshot = await buildPageData('/ws', page, { loaders })
+  return { snapshot, calls }
+}
+
+describe('page data only builds required segments', () => {
+  it('instances page only loads CodeBuddy jobs', async () => {
+    const { calls } = await buildWithCountedLoaders('instances')
+    expect(calls).toEqual({ local: 0, tapd: 0, runtime: 0, codebuddy: 1, cron: 0, assemble: 0 })
+  })
+
+  it('release-gate page only loads local segment', async () => {
+    const { calls } = await buildWithCountedLoaders('release-gate')
+    expect(calls).toEqual({ local: 1, tapd: 0, runtime: 0, codebuddy: 0, cron: 0, assemble: 0 })
+  })
+
+  it('crons page loads local + cron segment', async () => {
+    const { calls } = await buildWithCountedLoaders('crons')
+    expect(calls).toEqual({ local: 1, tapd: 0, runtime: 0, codebuddy: 0, cron: 1, assemble: 1 })
+  })
+
+  it('inbox page loads local + full runtime segment', async () => {
+    const { calls } = await buildWithCountedLoaders('inbox')
+    expect(calls).toEqual({ local: 1, tapd: 0, runtime: 1, codebuddy: 0, cron: 0, assemble: 1 })
+  })
+
+  it('detail page loads local + tapd segment', async () => {
+    const { calls } = await buildWithCountedLoaders('detail')
+    expect(calls).toEqual({ local: 1, tapd: 1, runtime: 0, codebuddy: 0, cron: 0, assemble: 0 })
   })
 })

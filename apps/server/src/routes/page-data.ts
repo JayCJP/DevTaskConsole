@@ -1,16 +1,16 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import type { Snapshot } from '@devtask/shared'
-import type { SnapshotSegment } from '../aggregator/snapshot.js'
+import type { PageKind } from '../aggregator/snapshot.js'
 import { invalidParameters } from './support.js'
 
 /** 页面级路由依赖 */
 export interface PageDataRouteDeps {
   /**
-   * 共享快照 provider（已套单飞，内部复用 buildSnapshot / buildSnapshotResult 及全部段构建函数）。
+   * 页面级快照 provider（已套单飞，内部按页只构建必要段）。
    * 页面接口只从结果中挑选本页字段，不重复实现聚合逻辑。
    */
-  snapshotProvider: (force?: boolean, segments?: SnapshotSegment[]) => Promise<Snapshot>
+  pageDataProvider: (page: PageKind, force?: boolean) => Promise<Snapshot>
 }
 
 /** 手动刷新查询参数 */
@@ -34,7 +34,7 @@ function parseRefresh(query: unknown): boolean | undefined {
 
 /**
  * 注册页面级数据接口。
- * 各接口内部复用同一份快照 provider（进而复用聚合段构建函数），仅返回当前页面所需字段，
+ * 各接口通过页面级 provider 只构建当前页所需段，仍复用同一批段构建函数，
  * 避免首屏等待与展示无关页面的数据。`/api/v1/snapshot` 保持兼容不动。
  * @param app Fastify 实例
  * @param deps 路由依赖
@@ -48,7 +48,7 @@ export function registerPageDataRoutes(app: FastifyInstance, deps: PageDataRoute
     const force = parseRefresh(request.query)
     if (force === undefined) return invalidParameters(reply)
     try {
-      const snapshot = await deps.snapshotProvider(force)
+      const snapshot = await deps.pageDataProvider('inbox', force)
       return {
         inbox: snapshot.inbox,
         requirements: snapshot.requirements,
@@ -70,7 +70,7 @@ export function registerPageDataRoutes(app: FastifyInstance, deps: PageDataRoute
     const force = parseRefresh(request.query)
     if (force === undefined) return invalidParameters(reply)
     try {
-      const snapshot = await deps.snapshotProvider(force)
+      const snapshot = await deps.pageDataProvider('instances', force)
       return { jobs: snapshot.jobs, snapshotAt: snapshot.snapshotAt }
     } catch (error) {
       request.log.error({ error }, 'Failed to build instances page data')
@@ -87,7 +87,7 @@ export function registerPageDataRoutes(app: FastifyInstance, deps: PageDataRoute
     const force = parseRefresh(request.query)
     if (force === undefined) return invalidParameters(reply)
     try {
-      const snapshot = await deps.snapshotProvider(force)
+      const snapshot = await deps.pageDataProvider('crons', force)
       return {
         crons: snapshot.crons,
         workspacePipelines: snapshot.workspacePipelines,
@@ -109,7 +109,7 @@ export function registerPageDataRoutes(app: FastifyInstance, deps: PageDataRoute
     const force = parseRefresh(request.query)
     if (force === undefined) return invalidParameters(reply)
     try {
-      const snapshot = await deps.snapshotProvider(force)
+      const snapshot = await deps.pageDataProvider('release-gate', force)
       const devops = snapshot.channels.devops
       return {
         harnessActive: snapshot.harnessActive,
@@ -133,7 +133,7 @@ export function registerPageDataRoutes(app: FastifyInstance, deps: PageDataRoute
     if (!params.success || force === undefined) return invalidParameters(reply)
     const storyId = params.data.id
     try {
-      const snapshot = await deps.snapshotProvider(force)
+      const snapshot = await deps.pageDataProvider('detail', force)
       return {
         bugs: snapshot.bugs.filter((item) => item.storyId === storyId),
         harnessBugs: snapshot.harnessBugs.filter((item) => item.storyId === storyId),
