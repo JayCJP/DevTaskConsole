@@ -1,7 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import {
-  defaultTapdWorkspaceId,
   workspaceBindingRequestSchema,
   workspaceDeleteRequestSchema,
   workspaceInitializationResumeRequestSchema,
@@ -47,8 +46,8 @@ export interface WorkspaceRouteDeps {
   candidateProvider: (sourceRoot: string, force?: boolean) => Promise<RepositoryCandidate[]>
   /** 工作区绑定存储 */
   bindings: WorkspaceBindingStore
-  /** TAPD 适配器；绑定时把子需求解析为父需求 */
-  tapd: Pick<TapdAdapter, 'listOwnedStories' | 'resolveParentStoryId'>
+  /** TAPD 适配器；候选需求列表从此处读取 */
+  tapd: Pick<TapdAdapter, 'listOwnedStories'>
   /** 工作区初始化器 */
   initializer: WorkspaceInitializer
   /** GitLab 适配器；创建合并请求时使用 */
@@ -209,13 +208,10 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
     const body = workspaceBindingRequestSchema.safeParse(request.body)
     if (!body.success) return invalidParameters(reply)
     try {
-      const normalizedId = normalizeTapdStoryId(body.data.tapdStoryId)
-      // 工作区绑定统一挂在父需求上：粘贴子需求链接时解析为其父需求 ID
-      const tapdStoryId = await deps.tapd.resolveParentStoryId(normalizedId)
-      const tapdUrl =
-        tapdStoryId === normalizedId
-          ? body.data.tapdUrl
-          : `https://www.tapd.cn/${defaultTapdWorkspaceId}/prong/stories/view/${tapdStoryId}`
+      // 绑定按用户提供的 ID 原样记录：不做远程父子解析，也不改写为父需求 ID。
+      // 子需求到父需求的归并由看板聚合层负责，绑定关系始终指向用户实际粘贴的需求。
+      const tapdStoryId = normalizeTapdStoryId(body.data.tapdStoryId)
+      const tapdUrl = body.data.tapdUrl
       // 绑定目标必须是一个真实存在的工作区，避免保存指向空目录的映射
       const workspaces = await listWorkspaces(deps.workspacesRoot)
       const target = workspaces.find((workspace) => workspace.name === body.data.workspaceName)

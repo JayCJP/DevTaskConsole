@@ -18,8 +18,9 @@ const firstStoryId = '1138260062001031810'
 const secondStoryId = '1138260062001031780'
 /** 已发布需求：默认被看板筛选排除 */
 const releasedStoryId = '1138260062001031733'
-/** 子需求：手动添加时应解析为其父需求 firstStoryId */
+/** 子需求：绑定时应原样记录其自身 ID，不解析为父需求 */
 const childStoryId = '1138260062001031896'
+const childStoryUrl = `https://www.tapd.cn/38260062/prong/stories/view/${childStoryId}`
 const storyUrl = `https://www.tapd.cn/38260062/prong/stories/view/${firstStoryId}`
 
 let workspacesRoot: string
@@ -81,8 +82,6 @@ beforeEach(async () => {
         ],
         urlTemplate: 'https://www.tapd.cn/38260062/prong/stories/view/{id}',
       }),
-      resolveParentStoryId: async (storyId: string) =>
-        storyId === childStoryId ? firstStoryId : storyId,
     },
   })
 })
@@ -161,6 +160,20 @@ describe('board API', () => {
     })
   })
 
+  it('stores the child story id as pasted without resolving it to its parent', async () => {
+    const saved = await server.inject({
+      method: 'PUT',
+      url: '/api/v1/workspace-bindings',
+      headers,
+      payload: { tapdStoryId: childStoryUrl, workspaceName: 'feature-x' },
+    })
+
+    expect(saved.statusCode).toBe(200)
+    expect(saved.json()).toEqual([
+      expect.objectContaining({ tapdStoryId: childStoryId, workspaceName: 'feature-x' }),
+    ])
+  })
+
   it('invalidates the board cache on binding so a plain refresh sees the new binding', async () => {
     // 先拉取一次建立看板缓存（此时无绑定）
     const before = await server.inject({
@@ -224,25 +237,6 @@ describe('board API', () => {
     expect(after.json().stories[0].workspaceName).toBeUndefined()
   })
 
-  it('resolves a child story link to its parent when manually binding a workspace', async () => {
-    const childUrl = `https://www.tapd.cn/38260062/prong/stories/view/${childStoryId}`
-    const saved = await server.inject({
-      method: 'PUT',
-      url: '/api/v1/workspace-bindings',
-      headers,
-      payload: { tapdStoryId: childUrl, workspaceName: 'feature-x' },
-    })
-
-    expect(saved.statusCode).toBe(200)
-    // 子需求链接被保存为父需求绑定，且链接也指向父需求
-    expect(saved.json()).toEqual([
-      expect.objectContaining({
-        tapdStoryId: firstStoryId,
-        tapdUrl: storyUrl,
-      }),
-    ])
-  })
-
   it('rejects unknown workspaces and duplicate workspace bindings', async () => {
     const unknown = await server.inject({
       method: 'PUT',
@@ -299,7 +293,6 @@ describe('board API file cache', () => {
       }>
       urlTemplate: string
     }>
-    resolveParentStoryId: (storyId: string) => Promise<string>
   }): Promise<{ calls: () => number }> {
     let count = 0
     await server.close()
@@ -318,7 +311,6 @@ describe('board API file cache', () => {
           count += 1
           return tapdImpl.listOwnedStories(owner)
         },
-        resolveParentStoryId: tapdImpl.resolveParentStoryId,
       },
     })
     return { calls: () => count }
@@ -331,7 +323,6 @@ describe('board API file cache', () => {
       ],
       urlTemplate: 'https://www.tapd.cn/38260062/prong/stories/view/{id}',
     }),
-    resolveParentStoryId: async (storyId: string) => storyId,
   }
 
   it('serves the second request from the file cache without hitting TAPD', async () => {
@@ -384,7 +375,6 @@ describe('board API file cache', () => {
       listOwnedStories: async () => {
         throw new Error('TAPD down')
       },
-      resolveParentStoryId: async (storyId) => storyId,
     })
     const url = '/api/v1/board/stories?owner=%E8%94%A1%E6%9D%B0%E9%B9%8F'
 
