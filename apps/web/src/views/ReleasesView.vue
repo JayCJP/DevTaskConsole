@@ -160,7 +160,7 @@ const deployHint = computed(() => {
  * @returns Promise<void>
  */
 async function refreshAll(): Promise<void> {
-  await Promise.all([refreshWorkspacesAndBoard(), refreshRepositoryCandidates()])
+  await Promise.all([refreshWorkspacesAndBoard(true), refreshRepositoryCandidates()])
 }
 
 /** 汇总项目弹窗是否打开 */

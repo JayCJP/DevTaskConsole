@@ -21,6 +21,10 @@ export interface StoryService {
   pid?: number | string
   status: StoryServiceStatus
   updatedAt: string
+  /**
+   * 失败原因仅在内存/当前返回值中给出，不写入 story_services（表已无 error 列）。
+   * 重新读取注册表时不会带回该字段。
+   */
   error?: string
 }
 
@@ -49,7 +53,6 @@ interface StoryServiceRow {
   pid_number: number | null
   pid_string: string | null
   status: StoryServiceStatus
-  error: string | null
   updated_at: string
 }
 
@@ -254,15 +257,17 @@ export class StoryServiceSupervisor {
       if (service.status === 'stopped') return service
       const healthy = await this.isHealthy(service.port)
       const status: StoryServiceStatus = healthy ? 'running' : 'failed'
+      // 失败原因随返回值透出给调用方，但不写入注册表（表无 error 列）
       const error = healthy ? undefined : 'CodeBuddy service is not responding to health checks.'
-      if (service.status === status && service.error === error) return service
+      if (service.status === status) {
+        return { ...service, ...(error ? { error } : {}) }
+      }
       const updated: StoryService = {
         ...service,
         status,
         updatedAt: new Date().toISOString(),
         ...(error ? { error } : {}),
       }
-      if (healthy) delete updated.error
       await this.upsert(services, updated)
       return updated
     })
@@ -388,13 +393,13 @@ export class StoryServiceSupervisor {
 
   /**
    * 从共享 SQLite 的 story_services 表读取全部登记（按 storyId 排序）。
-   * pid 的三列按 kind 无损还原为数字 PID 或字符串 address。
+   * pid 的三列按 kind 无损还原为数字 PID 或字符串 address；error 不入库，读取时不带回。
    * @returns 领域服务对象数组；表为空时返回空数组
    */
   private async readRegistry(): Promise<StoryService[]> {
     const rows = getDatabase(this.dataDirectory)
       .prepare(
-        `SELECT story_id, port, cwd, pid_kind, pid_number, pid_string, status, error, updated_at
+        `SELECT story_id, port, cwd, pid_kind, pid_number, pid_string, status, updated_at
          FROM story_services ORDER BY story_id`,
       )
       .all() as unknown as StoryServiceRow[]
@@ -418,8 +423,8 @@ export class StoryServiceSupervisor {
         database
           .prepare(
             `INSERT INTO story_services
-             (story_id, port, cwd, pid_kind, pid_number, pid_string, status, error, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             (story_id, port, cwd, pid_kind, pid_number, pid_string, status, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             service.storyId,
@@ -429,7 +434,6 @@ export class StoryServiceSupervisor {
             pidNumber,
             pidString,
             service.status,
-            service.error ?? null,
             service.updatedAt,
           )
       }, this.dataDirectory)
@@ -445,7 +449,15 @@ export class StoryServiceSupervisor {
     }
   }
 
+  /**
+   * 恢复失败时只落 failed 状态与日志，错误原因不再持久化（story_services 无 error 列）。
+   * @param storyId Story 标识
+   * @param error 恢复失败原因
+   * @returns Promise<void>
+   */
   private async markFailed(storyId: string, error: unknown): Promise<void> {
+    const reason = error instanceof Error ? error.message : 'CodeBuddy service recovery failed.'
+    console.warn(`[StoryServiceSupervisor] 恢复 Story ${storyId} 失败：${reason}`)
     await this.serialize(async () => {
       const services = await this.readRegistry()
       const service = services.find((item) => item.storyId === storyId)
@@ -454,7 +466,6 @@ export class StoryServiceSupervisor {
         ...service,
         status: 'failed',
         updatedAt: new Date().toISOString(),
-        error: error instanceof Error ? error.message : 'CodeBuddy service recovery failed.',
       })
     })
   }
@@ -587,7 +598,6 @@ function rowToStoryService(row: StoryServiceRow): StoryService {
     ...(pid === undefined ? {} : { pid }),
     status: row.status,
     updatedAt: row.updated_at,
-    ...(row.error === null ? {} : { error: row.error }),
   }
 }
 

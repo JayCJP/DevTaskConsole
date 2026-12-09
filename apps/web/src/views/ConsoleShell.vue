@@ -1,12 +1,11 @@
 <script setup lang="ts">
 /**
  * 控制台壳层视图。
- * 作为所有页面路由的父级，只创建一次：持有跨页共享状态（需求详情抽屉、审计抽屉、提示条），
+ * 作为所有页面路由的父级，只创建一次：持有跨页共享状态（需求详情抽屉、提示条），
  * 通过 provide 下发给各子页面，因此切换路由不会丢失抽屉状态或停止全局轮询。
  */
 import { useConsole } from '../composables/useConsole'
 import { provideConsoleContext } from '../composables/useConsoleContext'
-import AuditTrailDrawer from '../components/AuditTrailDrawer.vue'
 import RequirementDetailDrawer from '../components/RequirementDetailDrawer.vue'
 import ActionToasts from '../components/ActionToasts.vue'
 
@@ -24,17 +23,9 @@ const {
   selectedHarnessBugs,
   selectedQuestions,
   tapdAvailable,
-  auditOpen,
-  auditEntries,
-  auditLoading,
-  auditError,
-  auditUndoingId,
-  refreshAuditTrail,
-  undoAuditEntry,
   actionToastItems,
   cronNotices,
   dismissActionToast,
-  undoCronAction,
   dismissCronNotice,
 } = ctx
 </script>
@@ -76,23 +67,11 @@ const {
     :tapd-available="tapdAvailable"
   />
 
-  <!-- 操作审计抽屉：白名单动作可撤销 -->
-  <AuditTrailDrawer
-    v-model="auditOpen"
-    :entries="auditEntries"
-    :loading="auditLoading"
-    :error="auditError"
-    :undoing-id="auditUndoingId"
-    @refresh="refreshAuditTrail()"
-    @undo="undoAuditEntry($event)"
-  />
-
-  <!-- 撤销提示条：不打断流程，超时自动消失 -->
+  <!-- 短时提示条：不打断流程，超时自动消失 -->
   <ActionToasts
     :action-toast-items="actionToastItems"
     :cron-notices="cronNotices"
     @dismiss-action-toast="dismissActionToast($event)"
-    @undo-cron-action="undoCronAction($event)"
     @dismiss-cron-notice="dismissCronNotice($event)"
   />
 </template>

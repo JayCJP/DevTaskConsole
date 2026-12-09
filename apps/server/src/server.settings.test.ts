@@ -1,28 +1,37 @@
-import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { BoardResponse } from '@devtask/shared'
 import { buildServer } from './server.js'
-import { makeBoardResponse } from './aggregator/board-cache.fixture.js'
 import { SettingsStore } from './settings/settings-store.js'
-import type { CandidateCacheStore } from './workspaces/repository-candidates-cache.js'
 
 const token = 'c'.repeat(64)
 let dataDirectory: string
 let repositoriesRoot: string
 let settingsStore: SettingsStore
-let candidateCache: CandidateCacheStore
+
+/**
+ * 构造最小合法的看板响应，供注入的 boardProvider 使用。
+ * @returns 合法看板响应
+ */
+function makeBoardResponse(): BoardResponse {
+  return {
+    owner: '蔡杰鹏',
+    fetchedAt: '2026-11-18T00:00:00.000Z',
+    ok: true,
+    includeReleased: false,
+    hiddenReleased: 0,
+    stories: [],
+    workspaces: [],
+  }
+}
 
 beforeEach(async () => {
   dataDirectory = await mkdtemp(join(tmpdir(), 'devtask-settings-api-'))
   repositoriesRoot = await mkdtemp(join(tmpdir(), 'devtask-source-root-'))
   await mkdir(join(repositoriesRoot, 'project-a', '.git'), { recursive: true })
   settingsStore = new SettingsStore(dataDirectory)
-  candidateCache = {
-    read: vi.fn(() => undefined),
-    write: vi.fn(async () => {}),
-  }
 })
 
 afterEach(async () => {
@@ -35,7 +44,7 @@ afterEach(async () => {
  * @returns server 实例
  */
 function createServer() {
-  return buildServer({ token, logger: false, settingsStore, candidateCache })
+  return buildServer({ token, logger: false, settingsStore })
 }
 
 describe('console settings API', () => {
@@ -116,13 +125,12 @@ describe('console settings API', () => {
       expect(response.json()).toEqual([
         { name: 'project-a', path: join(repositoriesRoot, 'project-a') },
       ])
-      expect(candidateCache.write).toHaveBeenCalled()
     } finally {
       await server.close()
     }
   })
 
-  it('bypasses the candidate cache when refresh=1', async () => {
+  it('scans candidates live when refresh=1', async () => {
     await settingsStore.update({ devtaskSourceRoot: repositoriesRoot })
     const server = createServer()
     try {
@@ -132,7 +140,6 @@ describe('console settings API', () => {
         headers: { 'x-devtask-token': token },
       })
       expect(response.statusCode).toBe(200)
-      expect(candidateCache.read).not.toHaveBeenCalled()
       expect(response.json()).toHaveLength(1)
     } finally {
       await server.close()
@@ -159,7 +166,7 @@ describe('console settings API', () => {
     }
   })
 
-  it('keeps the cache directory setting without writing cache JSON files after restart', async () => {
+  it('keeps the cache directory setting and still scans candidates live after restart', async () => {
     const customCacheDir = join(dataDirectory, 'custom-cache')
     // 先保存配置（含自定义缓存目录与源根目录）
     const writer = createServer()
@@ -175,8 +182,8 @@ describe('console settings API', () => {
       await writer.close()
     }
 
-    // 缓存改由共享 SQLite 承载，cacheDirectory 设置仅保留兼容；注入替身避免触及真实数据目录
-    const restarted = buildServer({ token, logger: false, settingsStore, candidateCache })
+    // 缓存已移除：cacheDirectory 设置仅保留兼容，候选列表每次实时扫描
+    const restarted = createServer()
     try {
       const response = await restarted.inject({
         method: 'GET',
@@ -184,7 +191,9 @@ describe('console settings API', () => {
         headers: { 'x-devtask-token': token },
       })
       expect(response.statusCode).toBe(200)
-      expect(existsSync(join(customCacheDir, 'repository-candidates-cache.json'))).toBe(false)
+      expect(response.json()).toEqual([
+        { name: 'project-a', path: join(repositoriesRoot, 'project-a') },
+      ])
     } finally {
       await restarted.close()
     }

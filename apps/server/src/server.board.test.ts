@@ -3,11 +3,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { buildServer } from './server.js'
-import { BoardCache } from './aggregator/board-cache.js'
 import { CronMappingStore } from './aggregator/cron-data.js'
 import { ApplicationMappingStore } from './integrations/application-mappings.js'
 import { StoryServiceSupervisor } from './services/story-service-supervisor.js'
 import { WorkspaceBindingStore } from './workspaces/bindings.js'
+import { listWorkspaces } from './workspaces/registry.js'
 import { WorkspaceInitializer } from './workspaces/initializer.js'
 import { resetDatabaseForTests } from './storage/database.js'
 
@@ -43,18 +43,29 @@ beforeEach(async () => {
     'utf8',
   )
 
+  const bindings = new WorkspaceBindingStore(dataDirectory)
+  // 工作区常规读走 DB：预置扫描结果，等效于启动时的一次同步
+  for (const summary of await listWorkspaces(workspacesRoot)) {
+    await bindings.upsertScan({
+      name: summary.name,
+      path: summary.path,
+      ...(summary.workspaceFile ? { workspaceFile: summary.workspaceFile } : {}),
+      projectsJson: JSON.stringify(summary.projects),
+      missingProjectsJson: JSON.stringify(summary.missingProjects),
+      ...(summary.updatedAt ? { updatedAt: summary.updatedAt } : {}),
+    })
+  }
+
   server = buildServer({
     token,
     logger: false,
     workspacesRoot,
     // 所有本地持久化都指向临时目录，避免与其它测试文件争用真实数据目录
-    workspaceBindingStore: new WorkspaceBindingStore(dataDirectory),
+    workspaceBindingStore: bindings,
     workspaceInitializer: new WorkspaceInitializer({ dataDirectory }),
     applicationMappingStore: new ApplicationMappingStore(dataDirectory),
     cronMappingStore: new CronMappingStore(dataDirectory),
     storyServiceSupervisor: new StoryServiceSupervisor({ dataDirectory }),
-    // 看板文件缓存指向临时目录，避免污染真实数据目录或测试间串味
-    boardCache: new BoardCache(dataDirectory),
     tapdAdapter: {
       listOwnedStories: async (owner: string) => ({
         stories: [
@@ -140,11 +151,11 @@ describe('board API', () => {
     })
 
     expect(saved.statusCode).toBe(200)
+    // 新 workspaces 表不持久化 storyTitle/tapdUrl，这两个 optional 字段允许缺失
     expect(saved.json()).toEqual([
       expect.objectContaining({
         tapdStoryId: firstStoryId,
         workspaceName: 'feature-x',
-        storyTitle: '客服需求 A',
       }),
     ])
 
@@ -280,10 +291,13 @@ describe('board API', () => {
   })
 })
 
-describe('board API file cache', () => {
+describe('board API live assembly', () => {
   /** 构建带调用计数的 TAPD 替身 server，覆盖全局 server 以便 afterEach 统一关闭 */
   async function buildCountingServer(tapdImpl: {
-    listOwnedStories: (owner: string) => Promise<{
+    listOwnedStories: (
+      owner: string,
+      options?: { force?: boolean },
+    ) => Promise<{
       stories: Array<{
         storyId: string
         title: string
@@ -293,8 +307,9 @@ describe('board API file cache', () => {
       }>
       urlTemplate: string
     }>
-  }): Promise<{ calls: () => number }> {
+  }): Promise<{ calls: () => number; forces: () => Array<boolean | undefined> }> {
     let count = 0
+    const forces: Array<boolean | undefined> = []
     await server.close()
     server = buildServer({
       token,
@@ -305,15 +320,15 @@ describe('board API file cache', () => {
       applicationMappingStore: new ApplicationMappingStore(dataDirectory),
       cronMappingStore: new CronMappingStore(dataDirectory),
       storyServiceSupervisor: new StoryServiceSupervisor({ dataDirectory }),
-      boardCache: new BoardCache(dataDirectory),
       tapdAdapter: {
-        listOwnedStories: async (owner) => {
+        listOwnedStories: async (owner, options) => {
           count += 1
-          return tapdImpl.listOwnedStories(owner)
+          forces.push(options?.force)
+          return tapdImpl.listOwnedStories(owner, options)
         },
       },
     })
-    return { calls: () => count }
+    return { calls: () => count, forces: () => forces }
   }
 
   const okTapd = {
@@ -325,7 +340,7 @@ describe('board API file cache', () => {
     }),
   }
 
-  it('serves the second request from the file cache without hitting TAPD', async () => {
+  it('assembles every request live and hits TAPD each time', async () => {
     const { calls } = await buildCountingServer(okTapd)
     const url = '/api/v1/board/stories?owner=%E8%94%A1%E6%9D%B0%E9%B9%8F'
 
@@ -333,11 +348,14 @@ describe('board API file cache', () => {
     expect(first.statusCode).toBe(200)
     const second = await server.inject({ method: 'GET', url, headers })
 
-    expect(second.json()).toEqual(first.json())
-    expect(calls()).toBe(1)
+    // 实时组装：业务数据一致，但抓取时间戳可不同（不再命中缓存）
+    expect(second.json().stories).toEqual(first.json().stories)
+    expect(second.json().owner).toBe(first.json().owner)
+    // 无缓存：两次串行请求各自回源一次
+    expect(calls()).toBe(2)
   })
 
-  it('bypasses the file cache when refresh=1', async () => {
+  it('still assembles live when refresh=1', async () => {
     const { calls } = await buildCountingServer(okTapd)
     const url = '/api/v1/board/stories?owner=%E8%94%A1%E6%9D%B0%E9%B9%8F'
 
@@ -348,7 +366,17 @@ describe('board API file cache', () => {
     expect(calls()).toBe(2)
   })
 
-  it('keeps owner/includeReleased entries isolated', async () => {
+  it('passes force to the TAPD adapter only on refresh=1', async () => {
+    const { forces } = await buildCountingServer(okTapd)
+    const url = '/api/v1/board/stories?owner=%E8%94%A1%E6%9D%B0%E9%B9%8F'
+
+    await server.inject({ method: 'GET', url, headers })
+    await server.inject({ method: 'GET', url: `${url}&refresh=1`, headers })
+
+    expect(forces()).toEqual([false, true])
+  })
+
+  it('assembles independently for each owner and includeReleased combination', async () => {
     const { calls } = await buildCountingServer(okTapd)
 
     await server.inject({
@@ -370,7 +398,7 @@ describe('board API file cache', () => {
     expect(calls()).toBe(3)
   })
 
-  it('does not cache a failed TAPD channel (ok=false)', async () => {
+  it('retries a failed TAPD channel on the next request', async () => {
     const { calls } = await buildCountingServer({
       listOwnedStories: async () => {
         throw new Error('TAPD down')
@@ -380,7 +408,7 @@ describe('board API file cache', () => {
 
     const first = await server.inject({ method: 'GET', url, headers })
     expect(first.json().ok).toBe(false)
-    // 失败结果未写缓存，第二次仍会回源重试
+    // 无缓存：第二次仍会回源重试
     await server.inject({ method: 'GET', url, headers })
     expect(calls()).toBe(2)
   })

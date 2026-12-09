@@ -17,6 +17,8 @@ export const defaultBoardOwner = defaultTapdOwner
 export interface BoardOptions {
   /** 是否包含“已发布”需求；默认排除 */
   includeReleased?: boolean
+  /** 手动刷新：true 时打 MCP 重算并落库，false（默认）时从 tapd_source 读取 */
+  force?: boolean
 }
 
 /** 状态中文名缺失时用于识别“已发布”的 TAPD 状态码（该工作区 status_9 = 已发布） */
@@ -29,7 +31,10 @@ export interface BoardDependencies {
    * `parentStories` 提供时按「父一行、子折叠」展示；缺省时降级为扁平 stories。
    */
   tapd: {
-    listOwnedStories: (owner: string) => Promise<{
+    listOwnedStories: (
+      owner: string,
+      options?: { force?: boolean },
+    ) => Promise<{
       stories: TapdStory[]
       parentStories?: TapdParentStory[]
       urlTemplate: string
@@ -39,6 +44,13 @@ export interface BoardDependencies {
   bindings: { list: () => Promise<WorkspaceBinding[]> }
   /** 扫描本地工作区 */
   workspaces: () => Promise<WorkspaceSummary[]>
+  /**
+   * TAPD 源数据读取器（可选）。提供时，看板 bug 数以 `tapd_source` 持久化的父行计数为准，
+   * 与源数据表保持同一口径；缺省时沿用 listOwnedStories 返回的计数（兼容测试替身）。
+   */
+  tapdSource?: {
+    find(tapdStoryId: string): Promise<{ bugNew?: number; bugReopened?: number } | undefined>
+  }
 }
 
 /** TAPD 不可用时用于兜底生成链接的模板 */
@@ -49,7 +61,7 @@ const fallbackUrlTemplate = 'https://www.tapd.cn/38260062/prong/stories/view/{id
  * TAPD 请求失败时不隐藏本地手动绑定的需求，只把通道标记为不可用。
  * @param owner TAPD 处理人
  * @param dependencies 数据源依赖
- * @param options 筛选选项，默认排除“已发布”需求
+ * @param options 筛选选项（includeReleased 默认排除“已发布”需求；force 默认 false）
  * @returns 看板响应（需求列表 + 可绑定工作区清单）
  */
 export async function buildBoard(
@@ -59,6 +71,7 @@ export async function buildBoard(
 ): Promise<BoardResponse> {
   const normalizedOwner = owner.trim() || defaultBoardOwner
   const includeReleased = options.includeReleased === true
+  const force = options.force === true
   const errors: string[] = []
 
   let workspaces: WorkspaceSummary[] = []
@@ -80,7 +93,7 @@ export async function buildBoard(
   let urlTemplate = fallbackUrlTemplate
   let tapdOk = false
   try {
-    const result = await dependencies.tapd.listOwnedStories(normalizedOwner)
+    const result = await dependencies.tapd.listOwnedStories(normalizedOwner, { force })
     tapdStories = result.stories
     parentStories = result.parentStories
     urlTemplate = result.urlTemplate
@@ -130,6 +143,19 @@ export async function buildBoard(
     parentStory.parentTapdUrl = parentUrl
     // 工作区绑定统一挂在父需求上：子需求不单独绑定，只展示所属父需求的信息
     parentStory.children = visibleChildren.map((child) => toBoardChild(child, parentUrl))
+    // bug 数以 tapd_source 父行自身为准：子行不汇总，且与持久化数据一致。
+    // 读取失败视为无源数据，保留 listOwnedStories 返回的计数，不阻断看板。
+    if (dependencies.tapdSource) {
+      try {
+        const source = await dependencies.tapdSource.find(row.storyId)
+        if (source) {
+          parentStory.bugNew = source.bugNew ?? 0
+          parentStory.bugReopened = source.bugReopened ?? 0
+        }
+      } catch {
+        // 源数据读取属于展示增强，失败时保留现有计数
+      }
+    }
     visibleStoryIds.add(row.storyId)
     for (const child of visibleChildren) visibleStoryIds.add(child.storyId)
     const bound = bindingByStoryId.get(row.storyId)

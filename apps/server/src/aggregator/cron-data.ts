@@ -12,9 +12,10 @@ export interface CronTaskMapping {
   storyId: string
   ownerSessionId: string
   mode: 'query_only' | 'query_fix'
-  /** owner session 最近一次通过校验的时间；缺省表示人工录入但尚未校验 */
-  ownerVerifiedAt?: string
-  /** 是否因为 Story 服务被停止而由站点暂停；服务恢复后可据此自动重新启用 */
+  /**
+   * 是否因为 Story 服务被停止而由站点暂停；服务恢复后可据此自动重新启用。
+   * 数据库列为 NOT NULL DEFAULT 0，读出始终是布尔；此处保留可选以兼容仅填四个必填字段的调用方。
+   */
   pausedByServiceStop?: boolean
 }
 
@@ -24,13 +25,12 @@ interface CronMappingRow {
   story_id: string
   owner_session_id: string
   mode: 'query_only' | 'query_fix'
-  owner_verified_at: string | null
-  /** NULL=未显式设置；0/1=显式 false/true */
-  paused_by_service_stop: number | null
+  /** 0=未因停服暂停；1=因停服暂停（NOT NULL DEFAULT 0） */
+  paused_by_service_stop: number
 }
 
 /**
- * 把数据库行还原为应用领域映射对象；空列映射为 undefined，保持 public 返回值形状。
+ * 把数据库行还原为应用领域映射对象；0/1 还原为布尔，不再保留三态语义。
  * @param row 数据库行
  * @returns 应用领域映射对象
  */
@@ -40,10 +40,7 @@ function rowToMapping(row: CronMappingRow): CronTaskMapping {
     storyId: row.story_id,
     ownerSessionId: row.owner_session_id,
     mode: row.mode,
-    ...(row.owner_verified_at === null ? {} : { ownerVerifiedAt: row.owner_verified_at }),
-    ...(row.paused_by_service_stop === null
-      ? {}
-      : { pausedByServiceStop: row.paused_by_service_stop === 1 }),
+    pausedByServiceStop: row.paused_by_service_stop === 1,
   }
 }
 
@@ -69,7 +66,7 @@ export class CronMappingStore {
   async list(): Promise<CronTaskMapping[]> {
     const rows = getDatabase(this.dataDirectory)
       .prepare(
-        `SELECT task_id, story_id, owner_session_id, mode, owner_verified_at, paused_by_service_stop
+        `SELECT task_id, story_id, owner_session_id, mode, paused_by_service_stop
          FROM cron_mappings ORDER BY task_id`,
       )
       .all() as unknown as CronMappingRow[]
@@ -87,13 +84,12 @@ export class CronMappingStore {
   async save(mapping: CronTaskMapping): Promise<void> {
     getDatabase(this.dataDirectory)
       .prepare(
-        `INSERT INTO cron_mappings (task_id, story_id, owner_session_id, mode, owner_verified_at, paused_by_service_stop)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO cron_mappings (task_id, story_id, owner_session_id, mode, paused_by_service_stop)
+         VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(task_id) DO UPDATE SET
            story_id = excluded.story_id,
            owner_session_id = excluded.owner_session_id,
            mode = excluded.mode,
-           owner_verified_at = excluded.owner_verified_at,
            paused_by_service_stop = excluded.paused_by_service_stop`,
       )
       .run(
@@ -101,8 +97,7 @@ export class CronMappingStore {
         mapping.storyId,
         mapping.ownerSessionId,
         mapping.mode,
-        mapping.ownerVerifiedAt ?? null,
-        mapping.pausedByServiceStop === undefined ? null : mapping.pausedByServiceStop ? 1 : 0,
+        mapping.pausedByServiceStop ? 1 : 0,
       )
   }
 
@@ -114,7 +109,7 @@ export class CronMappingStore {
   async find(taskId: string): Promise<CronTaskMapping | undefined> {
     const row = getDatabase(this.dataDirectory)
       .prepare(
-        `SELECT task_id, story_id, owner_session_id, mode, owner_verified_at, paused_by_service_stop
+        `SELECT task_id, story_id, owner_session_id, mode, paused_by_service_stop
          FROM cron_mappings WHERE task_id = ?`,
       )
       .get(taskId) as unknown as CronMappingRow | undefined
@@ -125,8 +120,8 @@ export class CronMappingStore {
   }
 
   /**
-   * 局部更新映射（例如写入 owner 校验时间、标记因停服而暂停）。
-   * 仅允许白名单字段（ownerSessionId/mode/ownerVerifiedAt/pausedByServiceStop），
+   * 局部更新映射（例如标记/解除因停服而暂停）。
+   * 仅允许白名单字段（ownerSessionId/mode/pausedByServiceStop），
    * 其余字段（含 taskId/storyId）即使传入也忽略，防止身份字段被意外改写。
    * @param taskId 定时任务 ID
    * @param patch 待合并字段
@@ -138,13 +133,12 @@ export class CronMappingStore {
   ): Promise<CronTaskMapping | undefined> {
     const current = await this.find(taskId)
     if (!current) return undefined
-    // 固定字段白名单：只显式合并下列四个字段，身份字段 taskId / storyId 永不改写
+    // 固定字段白名单：只显式合并下列三个字段，身份字段 taskId / storyId 永不改写
     const updated: CronTaskMapping = {
       ...current,
       taskId,
       ...(patch.ownerSessionId !== undefined ? { ownerSessionId: patch.ownerSessionId } : {}),
       ...(patch.mode !== undefined ? { mode: patch.mode } : {}),
-      ...(patch.ownerVerifiedAt !== undefined ? { ownerVerifiedAt: patch.ownerVerifiedAt } : {}),
       ...(patch.pausedByServiceStop !== undefined
         ? { pausedByServiceStop: patch.pausedByServiceStop }
         : {}),
@@ -301,7 +295,6 @@ export async function readLocalCrons(
         ...((mapping?.mode ?? taskMode) ? { mode: mapping?.mode ?? taskMode } : {}),
         ...(mapping?.ownerSessionId ? { ownerSessionId: mapping.ownerSessionId } : {}),
         ...(task.sessionId ? { sessionId: task.sessionId } : {}),
-        ...(mapping?.ownerVerifiedAt ? { ownerVerifiedAt: mapping.ownerVerifiedAt } : {}),
         ...(task.durable !== undefined ? { durable: task.durable } : {}),
         ...(task.recurring !== undefined ? { recurring: task.recurring } : {}),
         ...(task.expiryDays !== undefined ? { expiryDays: task.expiryDays } : {}),
@@ -404,12 +397,7 @@ function isCronTaskMapping(value: unknown): value is CronTaskMapping {
     value.ownerSessionId.length > 0 &&
     (value.mode === 'query_only' || value.mode === 'query_fix')
   if (!baseValid) return false
-  // 新字段全部可选，保证早期仅含四个必填字段的映射文件仍可读取
-  if (
-    value.ownerVerifiedAt !== undefined &&
-    !dateTimeSchema.safeParse(value.ownerVerifiedAt).success
-  )
-    return false
+  // pausedByServiceStop 可选仅为兼容调用方省略；数据库读出时始终为布尔
   if (value.pausedByServiceStop !== undefined && typeof value.pausedByServiceStop !== 'boolean')
     return false
   return true

@@ -3,8 +3,6 @@ import { z } from 'zod'
 import type { ServiceEvent, Snapshot } from '@devtask/shared'
 import { resolve } from 'node:path'
 import type { CronMappingStore } from '../aggregator/cron-data.js'
-import type { AuditLog } from '../services/audit-log.js'
-import type { CronDispatchStore } from '../services/cron-dispatch.js'
 import type { ScheduledTaskClient } from '../services/scheduled-tasks.js'
 import type { StoryService, StoryServiceSupervisor } from '../services/story-service-supervisor.js'
 import { storyIdSchema } from './schemas.js'
@@ -20,10 +18,6 @@ export interface StoryServiceRouteDeps {
   mappings: CronMappingStore
   /** CodeBuddy 定时任务客户端，用于停服前暂停任务 */
   client: ScheduledTaskClient
-  /** 站点派发轮次登记 */
-  dispatches: CronDispatchStore
-  /** 审计流水 */
-  audit: AuditLog
   /** 工作区根目录；启动服务时用于解析 Story 工作区绝对路径 */
   workspacesRoot: string
   /** 快照获取函数；启动服务前用于确认 Story 已关联工作区 */
@@ -159,14 +153,6 @@ export function registerStoryServiceRoutes(
           `${messageOf(error)}（已尝试恢复 ${restored}/${pause.paused.length} 个被暂停的定时任务，请确认后再重试。）`,
         )
       }
-      await deps.audit.record({
-        action: 'service.stop',
-        target: params.data.storyId,
-        storyId: params.data.storyId,
-        before: { status: service.status, port: service.port },
-        after: { status: stopped.status, pausedTasks: pause.paused },
-        reversible: false,
-      })
       return {
         storyId: stopped.storyId,
         status: stopped.status,
@@ -182,27 +168,11 @@ export function registerStoryServiceRoutes(
     const params = z.object({ storyId: storyIdSchema }).safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
     try {
-      const openRounds = (await deps.dispatches.list()).filter(
-        (dispatch) => dispatch.storyId === params.data.storyId && dispatch.state === 'open',
-      )
-      if (openRounds.length > 0) {
-        throw new RouteError(
-          409,
-          'CRON_DISPATCH_OPEN',
-          `该 Story 还有 ${openRounds.length} 个未归档派发轮次，请先归档再删除服务映射。`,
-        )
-      }
+      // 派发轮次不再入库：删除映射只依赖 supervisor 的 stopped / 端口释放校验
       const removed = await deps.supervisor.remove(params.data.storyId)
       const mappings = (await deps.mappings.list()).filter(
         (mapping) => mapping.storyId === params.data.storyId,
       )
-      await deps.audit.record({
-        action: 'service.remove',
-        target: params.data.storyId,
-        storyId: params.data.storyId,
-        before: { port: removed.port, status: removed.status },
-        reversible: false,
-      })
       return {
         storyId: removed.storyId,
         removed: true,

@@ -7,19 +7,13 @@ import { fileURLToPath } from 'node:url'
 import { loginRequestSchema, type BoardResponse, type Snapshot } from '@devtask/shared'
 import {
   buildCronFacts,
-  createCachedSnapshotProvider,
+  buildSnapshot,
+  createChannelStatusDeps,
   getWorkspacesRoot,
   type CronFacts,
-  type SnapshotCacheStore,
   type SnapshotSegment,
 } from './aggregator/snapshot.js'
-import { SnapshotCache } from './aggregator/snapshot-cache.js'
 import { buildBoard } from './aggregator/board.js'
-import {
-  BoardCache,
-  createCachedBoardProvider,
-  type BoardCacheLike,
-} from './aggregator/board-cache.js'
 import { DevOpsAdapter } from './integrations/devops.js'
 import { GitLabAdapter } from './integrations/gitlab.js'
 import { TapdAdapter } from './integrations/tapd.js'
@@ -28,14 +22,10 @@ import { CronMappingStore } from './aggregator/cron-data.js'
 import { mcpClientRegistry } from './integrations/mcp-client.js'
 import { getDataDirectory, loadOrCreateToken, tokenMatches } from './security/token-store.js'
 import { SettingsStore } from './settings/settings-store.js'
-import {
-  createCachedCandidateProvider,
-  RepositoryCandidatesCache,
-} from './workspaces/repository-candidates-cache.js'
 import { listRepositoryCandidates } from './workspaces/repository-candidates.js'
-import { listWorkspaces } from './workspaces/registry.js'
 import { WorkspaceInitializer } from './workspaces/initializer.js'
 import { WorkspaceBindingStore } from './workspaces/bindings.js'
+import { syncWorkspaceScanOnStartup } from './workspaces/bootstrap.js'
 import { StoryServiceSupervisor, type StoryService } from './services/story-service-supervisor.js'
 import {
   createHerdrLifecycle,
@@ -46,8 +36,6 @@ import { createAppHcLifecycle, createCliRunner } from './services/app-hc-story-s
 import { CodeBuddyApi } from './services/codebuddy-api.js'
 import { ScheduledTaskClient } from './services/scheduled-tasks.js'
 import { CronExecutionReader } from './services/cron-executions.js'
-import { AuditLog } from './services/audit-log.js'
-import { CronDispatchStore } from './services/cron-dispatch.js'
 import { ServiceMonitor } from './services/service-monitor.js'
 import { registerCronRoutes } from './routes/crons.js'
 import { registerStoryServiceRoutes } from './routes/story-services.js'
@@ -60,29 +48,34 @@ import { registerSettingsRoutes } from './routes/settings.js'
 import { registerBoardRoutes } from './routes/board.js'
 import { registerApplicationMappingRoutes } from './routes/application-mappings.js'
 import { registerSnapshotRoutes } from './routes/snapshot.js'
-import { registerAuditRoutes } from './routes/audit.js'
 import { registerStoryRoutes } from './routes/stories.js'
 import { StoryWorkspaceUnavailableError } from './routes/errors.js'
+import { registerChannelsRoutes } from './routes/channels.js'
+import { loadChannelStatus } from './aggregator/channel-status.js'
 import { restoreCronOwners } from './services/cron-recovery.js'
 import { initializeStorage } from './storage/database.js'
+import { StoryStore } from './storage/stories-store.js'
+import { TapdSourceStore } from './storage/tapd-source-store.js'
 
 export interface ServerOptions {
   token: string
   logger?: boolean
-  /** 快照构建器；`force` 重建全部缓存段，`segments` 可按段定向失效。注入后完全接管，不套磁盘缓存 */
+  /** 快照构建器；每次实时组装，注入后完全接管 */
   snapshotProvider?: (force?: boolean, segments?: SnapshotSegment[]) => Promise<Snapshot>
-  /** 快照磁盘缓存；测试可注入内存替身 */
-  snapshotCache?: SnapshotCacheStore
-  /** 看板 provider；注入后完全接管（不套文件缓存），测试可注入替身 */
+  /** 看板 provider；每次实时组装，注入后完全接管 */
   boardProvider?: (
     owner: string,
     includeReleased: boolean,
     force?: boolean,
   ) => Promise<BoardResponse>
-  /** 看板文件缓存；测试可注入内存替身（需支持读写与失效） */
-  boardCache?: BoardCacheLike
   /** 只读定时任务事实的构建器，测试时可注入替身 */
   cronFactsProvider?: () => Promise<CronFacts>
+  /** 6 通道状态 provider；测试可注入替身，默认走 8 小时内存缓存 */
+  channelStatusProvider?: (force?: boolean) => Promise<{
+    channels: Record<string, import('@devtask/shared').ChannelState>
+    fetchedAt: string
+    stale: boolean
+  }>
   /** 定时任务 locate 快照兜底失败时的日志回调，测试可注入替身 */
   cronLogSnapshotError?: (message: string) => void
   devOpsAdapter?: DevOpsAdapter
@@ -91,6 +84,8 @@ export interface ServerOptions {
   applicationMappingStore?: ApplicationMappingStore
   cronMappingStore?: CronMappingStore
   workspaceBindingStore?: WorkspaceBindingStore
+  /** stories 本地索引 store；测试可注入临时目录 */
+  storyStore?: StoryStore
   workspaceInitializer?: WorkspaceInitializer
   storyServiceSupervisor?: StoryServiceSupervisor
   workspacesRoot?: string
@@ -101,10 +96,6 @@ export interface ServerOptions {
   dataDirectory?: string
   /** CodeBuddy 定时任务客户端；测试可注入桩 */
   scheduledTaskClient?: ScheduledTaskClient
-  /** 站点派发轮次登记；测试可注入临时目录 */
-  cronDispatchStore?: CronDispatchStore
-  /** 审计流水；测试可注入临时目录 */
-  auditLog?: AuditLog
   /** 运行期监督器；未注入时不暴露监督事件 */
   serviceMonitor?: ServiceMonitor
   /** 执行记录读取器；测试可注入桩 */
@@ -113,8 +104,6 @@ export interface ServerOptions {
   codeBuddyApi?: CodeBuddyApi
   /** 控制台可编辑配置存储；测试可注入临时目录 */
   settingsStore?: SettingsStore
-  /** 工作区候选项目缓存；测试可注入内存替身 */
-  candidateCache?: import('./workspaces/repository-candidates-cache.js').CandidateCacheStore
 }
 
 /**
@@ -214,15 +203,28 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   const applicationMappings =
     options.applicationMappingStore ?? new ApplicationMappingStore(dataDirectory)
   const cronMappings = options.cronMappingStore ?? new CronMappingStore(dataDirectory)
+  // stories 本地索引：每次快照/事实构建扫描到的 Story 都幂等回写该表
+  const storyIndex = options.storyStore ?? new StoryStore(dataDirectory)
   const workspaceBindings =
     options.workspaceBindingStore ?? new WorkspaceBindingStore(dataDirectory)
   const settings = options.settingsStore ?? new SettingsStore()
   // 缓存数据改由共享 SQLite 承载，实例在启动时固定数据目录；
   // cacheDirectory 设置保留兼容，不再决定缓存存储位置。
-  const tapd = options.tapdAdapter ?? new TapdAdapter()
+  const tapd =
+    options.tapdAdapter ??
+    new TapdAdapter(mcpClientRegistry, {
+      // 缺陷计数统一按系统默认处理人，源数据落 tapd_source；
+      // 看板 URL 的 ?owner= 只决定需求查询范围，不改变计数归属。
+      tapdOwner: async () => (await settings.get()).tapdOwner,
+      tapdSourceStore: new TapdSourceStore(dataDirectory),
+    })
   const workspaceInitializer =
     options.workspaceInitializer ??
-    new WorkspaceInitializer({ settingsStore: settings, dataDirectory })
+    new WorkspaceInitializer({
+      settingsStore: settings,
+      dataDirectory,
+      listWorkspaces: () => workspaceBindings.listWorkspaceSummaries(),
+    })
   const workspacesRoot = options.workspacesRoot ?? getWorkspacesRoot()
   const storyServiceSupervisor =
     options.storyServiceSupervisor ?? createStoryServiceSupervisor(workspacesRoot, dataDirectory)
@@ -231,17 +233,30 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     await workspaceInitializer.flush()
     await mcpClientRegistry.close()
   })
+  // 6 通道状态：8 小时内存缓存，普通请求复用，force 时并行重测所有通道；
+  // 探针全部复用 snapshot.ts 已有的探测函数，不在本模块重复实现。
+  const channelStatusProvider =
+    options.channelStatusProvider ??
+    ((force = false) =>
+      loadChannelStatus(new Date().toISOString(), force, createChannelStatusDeps(workspacesRoot)))
   // 多个页面/标签页可能同时请求快照：并发时共享同一次构建，避免重复打 TAPD/GitLab/DevOps。
-  // 注入的 provider 直接单飞；默认 provider 先读写磁盘缓存再单飞，force/non-force 按参数分 key。
+  // 每次请求实时组装；单飞只做并发去重，不缓存数据，force/non-force 按参数分 key。
   const snapshotProvider = createSingleFlight(
     options.snapshotProvider ??
-      createCachedSnapshotProvider({
-        workspacesRoot,
-        cache: options.snapshotCache ?? new SnapshotCache(dataDirectory),
-        // 复用同一份绑定 store：Story 未声明 TAPD ID 时用它兜底（仅 run 模式）
-        workspaceTapdIds: () =>
-          readWorkspaceTapdIds(workspaceBindings, (message) => app.log.warn(message)),
-        logError: (message) => app.log.error({ code: 'SNAPSHOT_CACHE_WRITE_FAILED' }, message),
+      // 每次请求都实时组装全部段，segments 对默认 provider 无意义，不再转发。
+      (async (force?: boolean): Promise<Snapshot> => {
+        // 通道状态走独立缓存：普通请求不重复探测 6 个通道；force 时随快照一起重测。
+        const channelStatus = await channelStatusProvider(force)
+        return buildSnapshot(workspacesRoot, {
+          force,
+          // 复用同一份绑定 store：Story 未声明 TAPD ID 时用它兜底（仅 run 模式）
+          workspaceTapdIds: () =>
+            readWorkspaceTapdIds(workspaceBindings, (message) => app.log.warn(message)),
+          storyIndex,
+          channels: channelStatus.channels,
+          // 工作区列表走 DB 派生数据，不再每次请求扫盘
+          workspaceSummaries: () => workspaceBindings.listWorkspaceSummaries(),
+        })
       }),
   )
   // 定时任务只读事实：并发去重，且完全不触达上游系统
@@ -251,37 +266,30 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         buildCronFacts(
           workspacesRoot,
           await readWorkspaceTapdIds(workspaceBindings, (message) => app.log.warn(message)),
+          storyIndex,
+          () => workspaceBindings.listWorkspaceSummaries(),
         )),
   )
-  // 看板缓存实例在此固定，供 provider 读写与绑定路由失效共用同一份文件
-  const boardCache = options.boardCache ?? new BoardCache(dataDirectory)
-  // 看板 provider：普通请求命中文件缓存直返（零 MCP），force 穿透；并发同 key 单飞去重。
-  // 注入的 provider 直接单飞；默认 provider 先读写文件缓存再单飞，force/non-force 按参数分 key。
+  // 看板 provider：每次请求实时组装；单飞只做并发去重，不缓存数据。
   const boardProvider = createSingleFlight(
     options.boardProvider ??
-      createCachedBoardProvider({
-        cache: boardCache,
-        build: (owner, includeReleased) =>
-          buildBoard(
-            owner,
-            {
-              tapd,
-              bindings: workspaceBindings,
-              workspaces: () => listWorkspaces(workspacesRoot),
-            },
-            { includeReleased },
-          ),
-        logError: (message) => app.log.error({ code: 'BOARD_CACHE_WRITE_FAILED' }, message),
-      }),
+      ((owner: string, includeReleased: boolean, force?: boolean): Promise<BoardResponse> =>
+        buildBoard(
+          owner,
+          {
+            tapd,
+            bindings: workspaceBindings,
+            workspaces: () => workspaceBindings.listWorkspaceSummaries(),
+            // 看板 bug 数直接读 tapd_source 父行，保证与源数据一致
+            tapdSource: new TapdSourceStore(dataDirectory),
+          },
+          { includeReleased, force },
+        )),
   )
-  // 工作区候选项目 provider：普通请求命中文件缓存直返（零 readdir），force 穿透；并发同 root 单飞去重。
-  const candidateProvider = createSingleFlight(
-    createCachedCandidateProvider({
-      cache: options.candidateCache ?? new RepositoryCandidatesCache(dataDirectory),
-      scan: (sourceRoot) => listRepositoryCandidates(sourceRoot),
-      logError: (message) =>
-        app.log.error({ code: 'REPOSITORY_CANDIDATES_CACHE_WRITE_FAILED' }, message),
-    }),
+  // 工作区候选项目 provider：每次请求实时扫描；单飞只做并发去重，不缓存数据。
+  // 扫描始终实时，无需接收路由的 force 参数（路由传入的额外参数不影响本函数）。
+  const candidateProvider = createSingleFlight(async (sourceRoot: string) =>
+    listRepositoryCandidates(sourceRoot),
   )
   const webDist = resolve(dirname(fileURLToPath(import.meta.url)), '../../web/dist')
   const ensureStoryService = async (storyId: string): Promise<StoryService> => {
@@ -300,10 +308,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   const scheduledTasks = options.scheduledTaskClient ?? new ScheduledTaskClient(codeBuddyApi)
   const cronExecutions =
     options.cronExecutionReader ?? new CronExecutionReader(workspacesRoot, scheduledTasks)
-  const auditLog = options.auditLog ?? new AuditLog(dataDirectory)
-  const cronDispatches = options.cronDispatchStore ?? new CronDispatchStore(dataDirectory)
 
-  // 定时任务、服务生命周期与审计三组路由共享同一套端口解析与审计流水
+  // 定时任务与服务生命周期路由共享同一套端口解析
   registerCronRoutes(app, {
     cronFacts: cronFactsProvider,
     // locate 在事实层找不到任务时回退到用户可见快照（例如上游实时任务）
@@ -317,16 +323,12 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     api: codeBuddyApi,
     executions: cronExecutions,
     mappings: cronMappings,
-    dispatches: cronDispatches,
-    audit: auditLog,
   })
   registerStoryServiceRoutes(app, {
     supervisor: storyServiceSupervisor,
     ...(options.serviceMonitor ? { monitor: options.serviceMonitor } : {}),
     mappings: cronMappings,
     client: scheduledTasks,
-    dispatches: cronDispatches,
-    audit: auditLog,
     workspacesRoot,
     snapshotProvider,
   })
@@ -336,14 +338,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     api: codeBuddyApi,
   })
   registerUploadRoutes(app, { ensureStoryService })
-  registerAuditRoutes(app, {
-    audit: auditLog,
-    cronFacts: cronFactsProvider,
-    supervisor: storyServiceSupervisor,
-    client: scheduledTasks,
-    mappings: cronMappings,
-  })
-  registerDevOpsRoutes(app, { devOps, audit: auditLog, snapshotProvider })
+  registerDevOpsRoutes(app, { devOps, snapshotProvider })
   registerGitLabRoutes(app, { gitLab })
   registerWorkspaceRoutes(app, {
     workspacesRoot,
@@ -354,16 +349,16 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     initializer: workspaceInitializer,
     gitLab,
     applicationMappings,
-    boardCache,
   })
   registerSettingsRoutes(app, { settings })
   registerBoardRoutes(app, { boardProvider, settings })
   registerApplicationMappingRoutes(app, { mappings: applicationMappings })
   registerSnapshotRoutes(app, { snapshotProvider })
+  registerChannelsRoutes(app, { channelStatusProvider })
   // 空工作区从 0 到 1：创建最小 Story 骨架，供实例页启动 CodeBuddy 后用 /start 补全
   registerStoryRoutes(app, {
     workspacesRoot,
-    audit: auditLog,
+    workspaces: () => workspaceBindings.listWorkspaceSummaries(),
     // 请求未带 TAPD 来源时按工作区绑定表反查，保证骨架一创建就带上需求 ID
     resolveWorkspaceBinding: async (workspaceName) => {
       const bindings = await workspaceBindings.list()
@@ -459,17 +454,18 @@ export async function startServer(): Promise<void> {
   const { backup } = initializeStorage()
   const workspacesRoot = getWorkspacesRoot()
   const storyServiceSupervisor = createStoryServiceSupervisor(workspacesRoot, getDataDirectory())
+  // 启动扫描与业务路由共用同一 store 实例，确保启动时写入的派生数据立即可见
+  const workspaceBindings = new WorkspaceBindingStore(getDataDirectory())
   const cronMappings = new CronMappingStore(getDataDirectory())
   const scheduledTasks = new ScheduledTaskClient()
-  const auditLog = new AuditLog(getDataDirectory())
   const serviceMonitor = new ServiceMonitor({ supervisor: storyServiceSupervisor, workspacesRoot })
   const app = buildServer({
     token,
     storyServiceSupervisor,
     workspacesRoot,
     cronMappingStore: cronMappings,
+    workspaceBindingStore: workspaceBindings,
     scheduledTaskClient: scheduledTasks,
-    auditLog,
     serviceMonitor,
   })
   const port = Number(process.env.PORT ?? 7788)
@@ -493,6 +489,8 @@ export async function startServer(): Promise<void> {
   serviceMonitor.start()
 
   void (async () => {
+    // 启动后扫一次工作区目录并写 DB，作为常规读路径的派生数据来源；失败不阻塞监听
+    await syncWorkspaceScanOnStartup(workspacesRoot, workspaceBindings, app.log)
     try {
       await storyServiceSupervisor.recoverPersistedServices(workspacesRoot)
       // 恢复顺序固定：先恢复服务与 owner，再重新启用被停服暂停的任务

@@ -44,10 +44,8 @@ import { z } from 'zod'
 import { useRoute, useRouter } from 'vue-router'
 import type { UploadFile } from 'element-plus'
 import { ApiError, apiRequest, readConsoleToken } from '../api/client'
-import { useAuditTrail } from '../composables/useAuditTrail'
 import { defaultBoardOwner, useBoardStories } from '../composables/useBoardStories'
 import { useCronActions } from '../composables/useCronActions'
-import { useCronDispatches, type DispatchOutcome } from '../composables/useCronDispatches'
 import { useCronExecutions } from '../composables/useCronExecutions'
 import { useActionToasts } from '../composables/useActionToasts'
 import { useConsoleSettings } from '../composables/useConsoleSettings'
@@ -141,7 +139,7 @@ export function useConsole() {
       return
     }
     if (current === 'workspaces') {
-      await Promise.all([refreshWorkspacesAndBoard(), refreshRepositoryCandidates()])
+      await Promise.all([refreshWorkspacesAndBoard(true), refreshRepositoryCandidates()])
       return
     }
     if (current === 'instances') {
@@ -151,7 +149,7 @@ export function useConsole() {
     if (current === 'crons') {
       // 自动修复模板要用 Story 服务的 cwd 拼 plans 绝对路径；
       // 该状态原先只在实例页加载，直接深链进定时页时为空，这里按同口径补拉。
-      await Promise.all([cronDispatches.refresh(), refreshStoryServices()])
+      await refreshStoryServices()
       return
     }
     if (current === 'releases') {
@@ -445,17 +443,11 @@ export function useConsole() {
   const cronQuery = ref('')
   /** 定时任务状态筛选 */
   const cronStatusFilter = ref<'all' | 'enabled' | 'paused' | 'attention'>('all')
-  /** 派发轮次：用于展示未归档轮次并提供归档入口 */
-  // cron 写操作会改变本地任务/轮次，发 force 让服务端重建 local 段；runtime 本就实时
-  const cronDispatches = useCronDispatches(async () => {
-    await store.refresh(true)
-  })
-  /** 定时任务写操作：乐观更新、失败回滚与撤销提示 */
+  /** 定时任务写操作：乐观更新、失败回滚与成功提示 */
   const cronActions = useCronActions({
-    // 写操作会改变任务与轮次状态，两者都要刷新
+    // 写操作会改变任务状态，发 force 让服务端重建 local 段；runtime 本就实时
     onRefresh: async () => {
       await store.refresh(true)
-      await cronDispatches.refresh()
     },
     onError: (message: string) => {
       cronError.value = message
@@ -475,12 +467,6 @@ export function useConsole() {
   const cronSaving = ref(false)
   /** 编辑保存错误 */
   const cronEditorError = ref('')
-  /** 审计抽屉开关 */
-  const auditOpen = ref(false)
-  /** 审计流水与撤销 */
-  const auditTrail = useAuditTrail(async () => {
-    await store.refresh(true)
-  })
   /* 组合式函数返回的 ref 需要顶层绑定，模板才会自动解包 */
   /** 执行记录列表 */
   const cronExecutionRows = cronExecutions.executions
@@ -494,18 +480,10 @@ export function useConsole() {
   const cronExecutionsWarning = cronExecutions.warning
   /** 执行记录是否还有下一页 */
   const cronExecutionsHasMore = cronExecutions.hasMore
-  /** 撤销提示条 */
+  /** 成功提示条 */
   const cronNotices = cronActions.notices
   /** 正在处理的任务 ID */
   const cronBusyTaskId = cronActions.busyTaskId
-  /** 审计条目 */
-  const auditEntries = auditTrail.entries
-  /** 审计加载中 */
-  const auditLoading = auditTrail.loading
-  /** 审计错误 */
-  const auditError = auditTrail.error
-  /** 正在撤销的审计条目 */
-  const auditUndoingId = auditTrail.undoingId
 
   /**
    * 按任务与过滤条件加载执行记录（模板调用的薄封装）。
@@ -529,33 +507,7 @@ export function useConsole() {
   }
 
   /**
-   * 刷新审计流水（模板调用的薄封装）。
-   * @returns Promise<void>
-   */
-  async function refreshAuditTrail(): Promise<void> {
-    await auditTrail.refresh()
-  }
-
-  /**
-   * 撤销一条审计动作（模板调用的薄封装）。
-   * @param id 审计条目 ID
-   * @returns Promise<void>
-   */
-  async function undoAuditEntry(id: string): Promise<void> {
-    await auditTrail.undo(id)
-  }
-
-  /**
-   * 撤销定时任务动作（撤销提示条调用）。
-   * @param auditId 审计条目 ID
-   * @returns Promise<void>
-   */
-  async function undoCronAction(auditId: string): Promise<void> {
-    await cronActions.undo(auditId)
-  }
-
-  /**
-   * 关闭一条撤销提示。
+   * 关闭一条定时任务成功提示。
    * @param id 提示 ID
    */
   function dismissCronNotice(id: string): void {
@@ -1616,8 +1568,6 @@ export function useConsole() {
         if (configured !== defaultBoardOwner) void board.load(true)
       }
     })
-    // 派发轮次决定能否再次派发，进入页面就要拿到
-    void cronDispatches.refresh()
     // 运行期监督事件由后端巡检产生，页面按固定间隔拉取
     lifecycle.startEventPolling()
     // 多个实例并行时状态会变化，实例页按 3 分钟轮询刷新；后台标签页不发起请求
@@ -1774,7 +1724,6 @@ export function useConsole() {
         },
       )
       await store.refresh(true)
-      await cronDispatches.refresh()
       cronEditorOpen.value = false
       // 上游创建成功但缺少归属配置时必须告知用户，否则任务会静默地没有 owner
       if (created?.warnings?.length) cronError.value = created.warnings.join('；')
@@ -1822,36 +1771,6 @@ export function useConsole() {
   }
 
   /**
-   * 读取任务当前未归档的派发轮次。
-   * @param taskId 任务 ID
-   * @returns 未归档轮次；没有时返回 undefined
-   */
-  function openDispatchOf(
-    taskId: string,
-  ): { roundId: string; createdAt: string; label?: string } | undefined {
-    const round = cronDispatches.openRoundOf(taskId)
-    if (!round) return undefined
-    return {
-      roundId: round.roundId,
-      createdAt: round.createdAt,
-      ...(round.label ? { label: round.label } : {}),
-    }
-  }
-
-  /**
-   * 归档派发轮次；归档成功后该任务才能再次派发。
-   * @param cron 任务
-   * @param outcome 归档终态
-   * @returns Promise<void>
-   */
-  async function archiveCronRound(cron: Cron, outcome: DispatchOutcome): Promise<void> {
-    const round = cronDispatches.openRoundOf(cron.id)
-    if (!round) return
-    const ok = await cronDispatches.archive(cron.id, round.roundId, outcome)
-    cronError.value = ok ? '' : cronDispatches.error.value
-  }
-
-  /**
    * 删除任务（组件内已二次确认）。
    * @param cron 任务
    * @returns Promise<void>
@@ -1868,15 +1787,6 @@ export function useConsole() {
    */
   async function copyText(text: string): Promise<void> {
     await copyToClipboard(text)
-  }
-
-  /**
-   * 打开审计抽屉并刷新流水。
-   * @returns Promise<void>
-   */
-  async function openAuditTrail(): Promise<void> {
-    auditOpen.value = true
-    await auditTrail.refresh()
   }
 
   /**
@@ -2688,8 +2598,9 @@ export function useConsole() {
     await board.load(true)
     const results = await Promise.allSettled([
       store.refresh(true),
-      // 此处 board 已由上方 board.load(true) 刷新，无需再同步下拉，只需工作区列表本身
-      refreshWorkspaces(),
+      // 此处 board 已由上方 board.load(true) 刷新，无需再同步下拉，只需工作区列表本身；
+      // 工作区刚创建/绑定，目录已变化，强制重扫写库
+      refreshWorkspaces(true),
       loadApplicationMappings(),
     ])
     const failed = results.filter(
@@ -2780,13 +2691,19 @@ export function useConsole() {
 
   /**
    * 拉取工作区列表（含每个工作区包含的项目及其分支）。
+   *
+   * 常规读走 DB 派生数据；force=true 时后端重扫磁盘并同步写库，
+   * 用于用户显式刷新或工作区目录刚发生变化的场景。
+   * @param force 是否强制重扫磁盘并同步 DB
    * @returns Promise<boolean> 是否拉取成功；失败信息同时写入 workspacesError
    */
-  async function refreshWorkspaces(): Promise<boolean> {
+  async function refreshWorkspaces(force = false): Promise<boolean> {
     workspacesLoading.value = true
     workspacesError.value = ''
     try {
-      const result: unknown = await apiRequest('/api/v1/workspaces')
+      const result: unknown = await apiRequest(
+        force ? '/api/v1/workspaces?refresh=1' : '/api/v1/workspaces',
+      )
       workspaces.value = workspaceSummarySchema.array().parse(result)
       // 抽屉打开时同步刷新详情，避免删除/新建后展示旧数据
       const current = selectedWorkspace.value
@@ -2809,14 +2726,15 @@ export function useConsole() {
    * 发布页/看板的「刷新」按钮都要走这里：看板「选择本地工作区」下拉的数据源是
    * board.workspaces，与发布页的 workspaces 相互独立。只刷 workspaces 会导致
    * 新建工作区在看板下拉中不可见、无法绑定 TAPD。
-   * refreshWorkspaces() 走 /api/v1/workspaces（纯 listWorkspaces，零 TAPD 请求），
+   * refreshWorkspaces() 默认走 DB（零 TAPD 请求），force=true 时重扫磁盘并写库；
    * 成功后把同一份结果注入 board.setWorkspaces；失败时保持旧值不动，避免用旧数据
    * 冒充「已刷新」。TAPD 数据由看板「刷新 TAPD」按钮单独负责。
+   * @param force 是否强制重扫磁盘并同步 DB
    * @returns Promise<void>，永不 reject
    */
-  async function refreshWorkspacesAndBoard(): Promise<void> {
+  async function refreshWorkspacesAndBoard(force = false): Promise<void> {
     // 用返回值判断成败，不读 workspacesError：并发刷新时该 ref 可能被其它请求清空
-    const ok = await refreshWorkspaces()
+    const ok = await refreshWorkspaces(force)
     if (ok) board.setWorkspaces(workspaces.value)
   }
 
@@ -2937,8 +2855,8 @@ export function useConsole() {
       )
       deleteResult.value = workspaceDeleteResultSchema.parse(result)
       if (selectedWorkspace.value?.name === workspace.name) selectedWorkspace.value = null
-      // 删除后同步看板下拉，避免已删除的工作区仍可被选择
-      await refreshWorkspacesAndBoard()
+      // 删除后同步看板下拉，避免已删除的工作区仍可被选择；强制重扫确认目录状态
+      await refreshWorkspacesAndBoard(true)
     } catch (cause) {
       deleteError.value = cause instanceof Error ? cause.message : '工作区删除失败。'
     } finally {
@@ -3609,7 +3527,6 @@ export function useConsole() {
     cronError,
     cronQuery,
     cronStatusFilter,
-    cronDispatches,
     cronActions,
     cronExecutions,
     expandedCronId,
@@ -3618,8 +3535,6 @@ export function useConsole() {
     editorStoryId,
     cronSaving,
     cronEditorError,
-    auditOpen,
-    auditTrail,
     cronExecutionRows,
     cronExecutionsLoading,
     cronExecutionsError,
@@ -3628,15 +3543,8 @@ export function useConsole() {
     cronExecutionsHasMore,
     cronNotices,
     cronBusyTaskId,
-    auditEntries,
-    auditLoading,
-    auditError,
-    auditUndoingId,
     loadCronExecutions,
     loadMoreCronExecutions,
-    refreshAuditTrail,
-    undoAuditEntry,
-    undoCronAction,
     dismissCronNotice,
     jobStreamController,
     jobsPollTimer,
@@ -3731,11 +3639,8 @@ export function useConsole() {
     toggleCronExecutions,
     renewCron,
     dispatchCron,
-    openDispatchOf,
-    archiveCronRound,
     removeCron,
     copyText,
-    openAuditTrail,
     focusStory,
     startStoryService,
     stopStoryService,

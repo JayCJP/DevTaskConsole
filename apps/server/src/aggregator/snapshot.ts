@@ -4,8 +4,16 @@ import { access } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { z } from 'zod'
 import {
+  bugSchema,
+  channelStateSchema,
+  harnessActiveSchema,
+  harnessBugSchema,
   jobSchema,
+  openQuestionSchema,
+  requirementSchema,
+  workspaceSummarySchema,
   type ChannelState,
   type InboxItem,
   type Job,
@@ -19,22 +27,66 @@ import {
 import { DevOpsAdapter } from '../integrations/devops.js'
 import { GitLabAdapter } from '../integrations/gitlab.js'
 import { TapdAdapter, mergeTapdEnrichment } from '../integrations/tapd.js'
-import { listWorkspaces } from '../workspaces/registry.js'
-import { readLocalHarness } from './local-harness.js'
+import { TapdSourceStore } from '../storage/tapd-source-store.js'
+import { SettingsStore } from '../settings/settings-store.js'
+import { mcpClientRegistry } from '../integrations/mcp-client.js'
+import { WorkspaceBindingStore } from '../workspaces/bindings.js'
+import { readLocalHarness, type StoryIndexWriter } from './local-harness.js'
 import { CodeBuddyApi } from '../services/codebuddy-api.js'
 import { ScheduledTaskClient } from '../services/scheduled-tasks.js'
 import { StoryServiceSupervisor } from '../services/story-service-supervisor.js'
 import { CronMappingStore, readLocalCrons } from './cron-data.js'
 import { mergeCronFacts, type CronRealtimeSource } from './cron-merge.js'
 import { buildWorkspacePipelines } from './workspace-pipelines.js'
-import {
-  SNAPSHOT_CACHE_VERSION,
-  type LocalSegment,
-  type SnapshotCacheFile,
-  type TapdSegment,
-} from './snapshot-cache.js'
+import type { ChannelStatusDeps } from './channel-status.js'
+/** 本地扫描段的结构（不再持久化，仅用于实时组装的内部类型） */
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- schema 仅用于下方 z.infer 推导导出类型
+const localSegmentSchema = z.object({
+  fetchedAt: z.string(),
+  channel: channelStateSchema,
+  requirements: z.array(requirementSchema),
+  harnessBugs: z.array(harnessBugSchema),
+  openQuestions: z.array(openQuestionSchema),
+  harnessActive: z.array(harnessActiveSchema),
+  workspaces: z.array(workspaceSummarySchema),
+  localRootAvailable: z.boolean(),
+})
+/** TAPD 段的结构（不再持久化，仅用于实时组装的内部类型） */
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- schema 仅用于下方 z.infer 推导导出类型
+const tapdSegmentSchema = z.object({
+  fetchedAt: z.string(),
+  channel: channelStateSchema,
+  /** tapdStoryId → 原始增强字段与缺陷；合并时以本地需求为骨架 */
+  enrichment: z.record(
+    z.string(),
+    z.object({
+      enrichment: z.object({
+        title: z.string().optional(),
+        status: z.string().optional(),
+        priority: z.string().optional(),
+        owner: z.string().optional(),
+        iterationName: z.string().optional(),
+        bugNew: z.number().int().nonnegative().optional(),
+        bugReopened: z.number().int().nonnegative().optional(),
+      }),
+      bugs: z.array(bugSchema.omit({ storyId: true })),
+    }),
+  ),
+})
+/** 本地扫描段 */
+export type LocalSegment = z.infer<typeof localSegmentSchema>
+/** TAPD 段 */
+export type TapdSegment = z.infer<typeof tapdSegmentSchema>
 
-const tapd = new TapdAdapter()
+// 快照链路的 TAPD 适配器：缺陷计数归属读系统默认处理人，源数据落 tapd_source。
+// 两个实例都按数据目录绑定，测试通过 DEVTASK_DATA_DIR 注入隔离目录。
+const snapshotSettings = new SettingsStore()
+const snapshotTapdSource = new TapdSourceStore()
+const tapd = new TapdAdapter(mcpClientRegistry, {
+  tapdOwner: async () => (await snapshotSettings.get()).tapdOwner,
+  // 复用同一个 store 实例：非 force 从它读取增强字段，force 时回写
+  tapdSourceStore: snapshotTapdSource,
+})
 const gitLab = new GitLabAdapter()
 const devOps = new DevOpsAdapter()
 const storyServiceSupervisor = new StoryServiceSupervisor()
@@ -49,20 +101,9 @@ const RUNTIME_TIMEOUT_MS = 3_000
 /** ScheduledTaskClient 内部调用不透传单次超时，用短超时实例保证 cron 链路同样封顶 */
 const runtimeCronClient = new ScheduledTaskClient(new CodeBuddyApi(RUNTIME_TIMEOUT_MS))
 
-/** 连通性 / viewer 内存缓存有效期：冷启动必拉一次，60s 内复用，手动刷新强制失效 */
-const CONNECTIVITY_TTL_MS = 60_000
+/** 连通性 / viewer 内存缓存有效期：冷启动必拉一次，8 小时内复用，手动刷新强制失效 */
+const CONNECTIVITY_TTL_MS = 8 * 60 * 60 * 1000
 let connectivityMemory: { at: number; value: ConnectivitySegment } | undefined
-
-/**
- * 标记缓存段的 stale 状态，返回新对象（不改动入参）。
- * 读取命中时置 true 如实反映数据来自缓存；写盘时置 false 保持缓存文件干净。
- * @param segment 缓存段（local 或 tapd）
- * @param stale 是否标记为陈旧
- * @returns 带新 stale 标记的段
- */
-function markStale<T extends { channel: ChannelState }>(segment: T, stale: boolean): T {
-  return { ...segment, channel: { ...segment.channel, stale } }
-}
 
 /**
  * 解析工作区扫描根目录。
@@ -93,40 +134,38 @@ interface RuntimeSegment {
 }
 
 /**
- * 需要强制重建的快照段。
- * - local：本地 worktree/workspace 扫描、harnessActive、requirements、openQuestions
- * - tapd：TAPD 增强字段与缺陷（远端慢请求，易触发限流）
- * pipeline / inbox 页的数据只依赖 local + runtime，刷新时应只传 local，避免触达 TAPD/连通性。
+ * 快照段名，供路由解析 `segments` 查询参数使用。
+ * 每次请求都实时组装全部段，段名仅用于兼容既有查询参数，不再影响组装范围。
  */
 export type SnapshotSegment = 'local' | 'tapd'
 
 /** 快照构建参数 */
 export interface SnapshotBuildOptions {
-  /** 手动刷新：强制重建 local + tapd 两段并刷新连通性内存缓存 */
+  /** 手动刷新：刷新连通性内存缓存；TAPD 段始终实时拉取 */
   force?: boolean
-  /**
-   * 按段强制重建（不改变 force 对 connectivity 的语义）。
-   * 传入 local 时只重扫本地段而复用 cachedTapd；传入 tapd 时只重拉 TAPD 而复用 cachedLocal。
-   */
-  segments?: SnapshotSegment[]
-  /** 命中的本地段缓存；注入后跳过磁盘扫描 */
-  cachedLocal?: LocalSegment
-  /** 命中的 TAPD 段缓存；注入后跳过整个 TAPD 请求（含 checkConnection） */
-  cachedTapd?: TapdSegment
   /**
    * 工作区名 → TAPD 需求 ID 的绑定表快照。
    * Story 自身未声明 TAPD ID 时用它对 run 模式 Story 兜底。
-   * 支持传函数：只有真正重建本地段时才会调用，命中 cachedLocal 时零额外 I/O。
    */
   workspaceTapdIds?: Map<string, string> | (() => Promise<Map<string, string> | undefined>)
+  /** 本地扫描完成后用于重建 stories 索引的写入器；缺省时不写索引 */
+  storyIndex?: StoryIndexWriter
+  /**
+   * 通道状态覆盖：由 channel-status 的 8 小时缓存提供。
+   * 传入时最终快照的 6 个 channel 一律取此处的缓存值，避免普通请求重复探测 6 个通道。
+   */
+  channels?: Record<string, ChannelState>
+  /**
+   * 工作区列表读取器（常规走 DB）。
+   * 缺省时从默认数据目录的 workspaces 表读；生产由 server 注入同一 store 实例。
+   */
+  workspaceSummaries?: () => Promise<WorkspaceSummary[]>
 }
 
-/** 快照构建结果：快照本体 + 本次实际使用的段，供调用方写回磁盘缓存 */
+/** 快照构建结果：快照本体 + 本次实时组装使用的段 */
 export interface SnapshotBuildResult {
   snapshot: Snapshot
   segments: { local: LocalSegment; tapd: TapdSegment }
-  /** 各段本次是否发生重建（决定是否需要写盘） */
-  rebuilt: { local: boolean; tapd: boolean }
 }
 
 /**
@@ -135,17 +174,20 @@ export interface SnapshotBuildResult {
  * @param fetchedAt 快照时间
  * @param workspacesRoot 工作区根目录
  * @param workspaceTapdIds 工作区名 → TAPD 需求 ID 的绑定表快照，用于兜底未声明 TAPD ID 的 Story
+ * @param readWorkspaces 工作区列表读取器
  * @returns 本地段
  */
 async function loadLocalSegment(
   fetchedAt: string,
   workspacesRoot: string,
+  readWorkspaces: () => Promise<WorkspaceSummary[]>,
   workspaceTapdIds?: Map<string, string>,
+  storyIndex?: StoryIndexWriter,
 ): Promise<LocalSegment> {
   const [localResult, localRootAvailable, workspaceScan] = await Promise.all([
-    readLocalHarness(workspacesRoot, workspaceTapdIds),
+    readLocalHarness(workspacesRoot, workspaceTapdIds, storyIndex),
     directoryExists(workspacesRoot),
-    loadWorkspaceScan(workspacesRoot),
+    loadWorkspaceScan(readWorkspaces),
   ])
   const localErrors = [...localResult.errors, ...(workspaceScan.error ? [workspaceScan.error] : [])]
   const channel: ChannelState = {
@@ -171,64 +213,79 @@ async function loadLocalSegment(
 }
 
 /**
- * 加载 TAPD 段：校验连通性后强制/复用拉取，导出原始增强字段而非整份需求数组。
+ * 加载 TAPD 段：校验连通性后实时拉取，使用本次返回的原始增强字段而非整份需求数组。
  * 只存 TAPD 侧字段，重组时以本地需求为骨架叠加，避免本地新增/删除被旧数组覆盖。
  * @param fetchedAt 快照时间
  * @param requirements 本地需求骨架
- * @param force 是否强制穿透 TAPD 的 60s 内存缓存
+ * @param force 手动刷新：true 时打 MCP 重算并落库，false 时从 tapd_source 读取
+ * @param skipConnectionCheck 已有通道缓存覆盖时跳过 checkConnection 探测（避免每次打 MCP listTools）
  * @returns TAPD 段
  */
 async function loadTapdSegment(
   fetchedAt: string,
   requirements: Snapshot['requirements'],
   force: boolean,
+  skipConnectionCheck = false,
 ): Promise<TapdSegment> {
-  const storyIds = [
-    ...new Set(
-      requirements
-        .filter(
-          (item): item is Requirement & { tapdStoryId: string } =>
-            typeof item.tapdStoryId === 'string' && item.tapdStoryId.trim().length > 0,
-        )
-        .map((item) => item.tapdStoryId),
-    ),
-  ]
   // 通道健康只取决于 TAPD MCP 是否连接成功：
   // 只要 checkConnection() 通过，就视为「链接正常」，与后续能否取到数据无关。
   // 取数失败仅记日志，不再把通道标红——连接通但某次聚合偶发失败不等于链接异常。
-  let configured: boolean
-  try {
-    configured = await tapd.checkConnection()
-  } catch (error) {
-    return {
-      fetchedAt,
-      channel: {
+  // 已由 channel-status 缓存提供通道状态时跳过该探测，其返回值会被 assembleSnapshot 的覆盖值替换。
+  if (!skipConnectionCheck) {
+    let configured: boolean
+    try {
+      configured = await tapd.checkConnection()
+    } catch (error) {
+      return {
         fetchedAt,
-        ok: false,
-        stale: false,
-        error: error instanceof Error ? error.message : 'TAPD MCP connection failed.',
-      },
-      enrichment: {},
+        channel: {
+          fetchedAt,
+          ok: false,
+          stale: false,
+          error: error instanceof Error ? error.message : 'TAPD MCP connection failed.',
+        },
+        enrichment: {},
+      }
     }
-  }
-  if (!configured) {
-    return {
-      fetchedAt,
-      channel: { fetchedAt: null, ok: false, stale: false, error: 'TAPD is not configured.' },
-      enrichment: {},
+    if (!configured) {
+      return {
+        fetchedAt,
+        channel: { fetchedAt: null, ok: false, stale: false, error: 'TAPD is not configured.' },
+        enrichment: {},
+      }
     }
   }
 
   // MCP 已连接：无论聚合是否成功，通道都标记为 ok。
   try {
     const data = await tapd.aggregate(requirements, { force })
-    const raw = tapd.exportRawEnrichment(storyIds)
-    const segmentAt = data.cachedAt ?? fetchedAt
+    const raw = data.raw ?? new Map<string, TapdSegment['enrichment'][string]>()
+    // bug 数从 tapd_source 读回，保证与持久化源数据一致；子行不汇总、各存各的。
+    // 源数据读取失败时保留本次聚合结果，不因展示计数拖垮整个 TAPD 段。
+    const enrichment = new Map(raw)
+    try {
+      for (const storyId of raw.keys()) {
+        const source = await snapshotTapdSource.find(storyId)
+        if (!source) continue
+        const entry = raw.get(storyId)
+        if (!entry) continue
+        enrichment.set(storyId, {
+          ...entry,
+          enrichment: {
+            ...entry.enrichment,
+            bugNew: source.bugNew,
+            bugReopened: source.bugReopened,
+          },
+        })
+      }
+    } catch {
+      // 读回失败时仍用本次聚合的计数
+    }
     return {
-      fetchedAt: segmentAt,
-      // 复用内存缓存时如实回传缓存时间并标记 stale，避免把 60 秒前的数据说成刚拉取
-      channel: { fetchedAt: segmentAt, ok: true, stale: data.cachedAt !== undefined },
-      enrichment: Object.fromEntries(raw),
+      fetchedAt,
+      // 每次请求实时拉取，不存在缓存复用，stale 恒为 false
+      channel: { fetchedAt, ok: true, stale: false },
+      enrichment: Object.fromEntries(enrichment),
     }
   } catch (error) {
     // 取数失败不影响链接状态，仅记录服务端日志便于排查上游偶发问题
@@ -269,7 +326,7 @@ async function loadRuntimeSegment(
 }
 
 /**
- * 加载连通性与 viewer 段，60s 内存缓存；手动刷新强制刷新。
+ * 加载连通性与 viewer 段，8 小时内存缓存；手动刷新强制刷新。
  * GitLab/DevOps 的 checkConnection 是远端 HTTP（10s/30s），不能每次首屏都打。
  * @param fetchedAt 快照时间
  * @param force 是否强制刷新内存缓存
@@ -306,10 +363,22 @@ function assembleSnapshot(params: {
   tapd: TapdSegment
   runtime: RuntimeSegment
   connectivity: ConnectivitySegment
+  /** 可选通道覆盖：来自 channel-status 缓存；未传时沿用各段实时探测结果 */
+  channels?: Record<string, ChannelState>
 }): Snapshot {
-  const { workspacesRoot, snapshotAt, local, tapd, runtime, connectivity } = params
+  const {
+    workspacesRoot,
+    snapshotAt,
+    local,
+    tapd,
+    runtime,
+    connectivity,
+    channels: override,
+  } = params
   const merged = mergeTapdEnrichment(local.requirements, new Map(Object.entries(tapd.enrichment)))
-  const channels: Record<string, ChannelState> = {
+  // 缓存覆盖优先：普通请求复用 8 小时内的 6 通道状态，避免每段重复探测；
+  // 未传覆盖时仍按原逻辑取各段的实时 channel，保持直接调用 buildSnapshot 的行为不变。
+  const channels: Record<string, ChannelState> = override ?? {
     localHarness: local.channel,
     tapd: tapd.channel,
     gitlab: connectivity.gitlab,
@@ -349,10 +418,10 @@ function assembleSnapshot(params: {
 }
 
 /**
- * 构建快照并返回本次实际使用的段。
+ * 构建快照并返回本次实时组装使用的段。
  *
- * local / tapd 命中缓存时直接复用（stale 标 true），否则重建；runtime 与连通性每次实时/走内存缓存。
- * TAPD 强制重建失败但旧缓存可用时保留旧段，只更新 local 段。
+ * local / tapd / runtime 每次请求都实时组装；连通性按 force 决定是否刷新内存缓存。
+ * TAPD 拉取失败时仅记录日志，不回退任何旧数据。
  *
  * @param workspacesRoot 工作区根目录
  * @param options 构建参数
@@ -364,39 +433,24 @@ export async function buildSnapshotResult(
 ): Promise<SnapshotBuildResult> {
   const snapshotAt = new Date().toISOString()
   const force = options.force === true
-  // 按段强制：force 仍重建全部；segments 可对单段定向失效，其余段复用缓存。
-  // pipeline / inbox 只需 local 段新鲜，传 segments=['local'] 即可避开 TAPD 远端请求。
-  const forceLocal = force || options.segments?.includes('local') === true
-  const forceTapd = force || options.segments?.includes('tapd') === true
 
-  let local: LocalSegment
-  let localRebuilt = false
-  if (!forceLocal && options.cachedLocal) {
-    // 缓存命中：如实标记 stale，fetchedAt 保留原抓取时间
-    local = markStale(options.cachedLocal, true)
-  } else {
-    local = await loadLocalSegment(
-      snapshotAt,
-      workspacesRoot,
-      await resolveWorkspaceTapdIds(options.workspaceTapdIds),
-    )
-    localRebuilt = true
-  }
+  // 本地段：每次实时扫描工作区与 story 文件，不再复用缓存段
+  const local = await loadLocalSegment(
+    snapshotAt,
+    workspacesRoot,
+    options.workspaceSummaries ?? (() => new WorkspaceBindingStore().listWorkspaceSummaries()),
+    await resolveWorkspaceTapdIds(options.workspaceTapdIds),
+    options.storyIndex,
+  )
 
-  let tapd: TapdSegment
-  let tapdRebuilt = false
-  if (!forceTapd && options.cachedTapd) {
-    tapd = markStale(options.cachedTapd, true)
-  } else {
-    const fresh = await loadTapdSegment(snapshotAt, local.requirements, forceTapd)
-    if (!fresh.channel.ok && options.cachedTapd) {
-      // force 重建失败但旧缓存可用：保留旧 TAPD 段，只更新 local 段（评审 Q12）
-      tapd = markStale(options.cachedTapd, true)
-    } else {
-      tapd = fresh
-      tapdRebuilt = true
-    }
-  }
+  // TAPD 段：force 时实时拉取并落库；非 force 从 tapd_source 读取，不打 MCP 取数工具
+  const tapd = await loadTapdSegment(
+    snapshotAt,
+    local.requirements,
+    force,
+    // 通道状态已由 channel-status 缓存提供时，不再打 MCP listTools 探测
+    options.channels !== undefined,
+  )
 
   const [runtime, connectivity] = await Promise.all([
     // runtime 段每次请求实时拉（不缓存），保证 pipeline/inbox 的 jobs/crons 计数新鲜
@@ -412,12 +466,9 @@ export async function buildSnapshotResult(
     tapd,
     runtime,
     connectivity,
+    ...(options.channels ? { channels: options.channels } : {}),
   })
-  return {
-    snapshot,
-    segments: { local, tapd },
-    rebuilt: { local: localRebuilt, tapd: tapdRebuilt },
-  }
+  return { snapshot, segments: { local, tapd } }
 }
 
 /**
@@ -433,15 +484,8 @@ export async function buildSnapshot(
   return (await buildSnapshotResult(workspacesRoot, options)).snapshot
 }
 
-/** 缓存存储的最小接口，便于测试注入内存替身 */
-export interface SnapshotCacheStore {
-  read(workspacesRoot: string): SnapshotCacheFile | undefined
-  write(entry: SnapshotCacheFile): Promise<void>
-}
-
 /**
  * 解析绑定表参数：直接传入的 Map 原样返回，函数形式则调用并吞掉异常。
- * 只在重建本地段时被调用，命中 cachedLocal 时不会产生额外 I/O。
  * @param source 绑定表或读取器
  * @returns 工作区名 → TAPD 需求 ID 的映射；读取失败时为 undefined
  */
@@ -455,63 +499,6 @@ async function resolveWorkspaceTapdIds(
   } catch {
     // 绑定表读取失败视为「无兜底」，不影响本地段其余内容
     return undefined
-  }
-}
-
-/**
- * 构造带磁盘缓存的快照 provider：普通请求命中 local+tapd 缓存直返，force 强制重建并写盘。
- * runtime 与连通性不经过此缓存——它们由 `buildSnapshotResult` 每次实时/走内存缓存。
- *
- * @param options.workspacesRoot 工作区根目录
- * @param options.cache 缓存存储（默认由调用方注入 SnapshotCache）
- * @param options.build 快照构建器，测试可注入替身
- * @param options.workspaceTapdIds 绑定表懒加载读取器，用于兜底 Story 缺失的 TAPD ID
- * @param options.logError 写盘失败时的日志回调
- * @returns 带缓存的 provider，接收 force 与 segments 参数
- */
-export function createCachedSnapshotProvider(options: {
-  workspacesRoot: string
-  cache: SnapshotCacheStore
-  build?: (root: string, buildOptions: SnapshotBuildOptions) => Promise<SnapshotBuildResult>
-  /**
-   * 工作区名 → TAPD 需求 ID 绑定表的懒加载读取器。
-   * 仅在重建本地段时调用；命中 cachedLocal 时不会触发。抛错时视为无兜底，不阻断快照。
-   */
-  workspaceTapdIds?: () => Promise<Map<string, string>>
-  logError?: (message: string) => void
-}): (force?: boolean, segments?: SnapshotSegment[]) => Promise<Snapshot> {
-  const build = options.build ?? buildSnapshotResult
-  return async (force = false, segments?: SnapshotSegment[]) => {
-    // force 时也读缓存：TAPD 强拉失败要保留旧段（Q12）
-    const cached = options.cache.read(options.workspacesRoot)
-    const result = await build(options.workspacesRoot, {
-      force,
-      segments,
-      cachedLocal: cached?.segments.local,
-      cachedTapd: cached?.segments.tapd,
-      // 命中缓存的本地段不会重建，绑定表读了也用不上，因此传懒加载函数而非提前读取
-      workspaceTapdIds: options.workspaceTapdIds,
-    })
-    if (force || !cached || result.rebuilt.local || result.rebuilt.tapd) {
-      try {
-        await options.cache.write({
-          version: SNAPSHOT_CACHE_VERSION,
-          snapshotAt: result.snapshot.snapshotAt,
-          workspacesRoot: options.workspacesRoot,
-          // stale 是读取时的派生标记，写盘时复位，保持缓存文件干净
-          segments: {
-            local: markStale(result.segments.local, false),
-            tapd: markStale(result.segments.tapd, false),
-          },
-        })
-      } catch (error) {
-        // 缓存是加速手段，写盘失败不阻断刷新，只记日志（评审 Q3）
-        options.logError?.(
-          `Failed to write snapshot cache: ${error instanceof Error ? error.message : String(error)}`,
-        )
-      }
-    }
-    return result.snapshot
   }
 }
 
@@ -539,11 +526,15 @@ export interface CronFacts {
 export async function buildCronFacts(
   workspacesRoot = getWorkspacesRoot(),
   workspaceTapdIds?: Map<string, string>,
+  storyIndex?: StoryIndexWriter,
+  workspaceSummaries?: () => Promise<WorkspaceSummary[]>,
 ): Promise<CronFacts> {
   const fetchedAt = new Date().toISOString()
   const [localResult, workspaceScan] = await Promise.all([
-    readLocalHarness(workspacesRoot, workspaceTapdIds),
-    loadWorkspaceScan(workspacesRoot),
+    readLocalHarness(workspacesRoot, workspaceTapdIds, storyIndex),
+    loadWorkspaceScan(
+      workspaceSummaries ?? (() => new WorkspaceBindingStore().listWorkspaceSummaries()),
+    ),
   ])
   const cronResult = await loadCronSnapshot(
     fetchedAt,
@@ -782,7 +773,7 @@ function sameWorkspace(left: string, right: string): boolean {
  * @param fetchedAt 快照时间
  * @returns codebuddy 通道状态
  */
-async function detectCodeBuddyChannel(fetchedAt: string): Promise<ChannelState> {
+export async function detectCodeBuddyChannel(fetchedAt: string): Promise<ChannelState> {
   try {
     const { stdout } = await execAsync('codebuddy --version', { timeout: RUNTIME_TIMEOUT_MS })
     const version = stdout.trim().split('\n')[0]?.trim()
@@ -894,7 +885,7 @@ async function loadCodeBuddySnapshot(
  * GitLab 取访问令牌对应用户名，DevOps 取当前登录账号；任一失败只缺省该字段，不阻塞快照。
  * @returns 身份信息；两项都识别失败时返回 undefined
  */
-async function loadViewerIdentity(): Promise<ViewerIdentity | undefined> {
+export async function loadViewerIdentity(): Promise<ViewerIdentity | undefined> {
   const [gitlabUser, devopsOperator] = await Promise.all([
     gitLab.getCurrentUser().catch(() => null),
     devOps.getLoginUser().catch(() => null),
@@ -912,7 +903,7 @@ async function loadViewerIdentity(): Promise<ViewerIdentity | undefined> {
  * @param fetchedAt 快照时间
  * @returns 通道状态
  */
-async function checkGitLabConnection(fetchedAt: string): Promise<ChannelState> {
+export async function checkGitLabConnection(fetchedAt: string): Promise<ChannelState> {
   try {
     const configured = await gitLab.checkConnection()
     return configured
@@ -934,7 +925,7 @@ async function checkGitLabConnection(fetchedAt: string): Promise<ChannelState> {
  * @param fetchedAt 快照时间
  * @returns 通道状态
  */
-async function checkDevOpsConnection(fetchedAt: string): Promise<ChannelState> {
+export async function checkDevOpsConnection(fetchedAt: string): Promise<ChannelState> {
   try {
     const configured = await devOps.checkConnection()
     return configured
@@ -951,15 +942,17 @@ async function checkDevOpsConnection(fetchedAt: string): Promise<ChannelState> {
 }
 
 /**
- * 扫描工作区（*.code-workspace），失败时返回空列表与错误信息。
- * @param workspacesRoot 工作区根目录
+ * 读取工作区列表，失败时返回空列表与错误信息。
+ *
+ * 常规读已改为从 DB 读取（启动与手动刷新时才扫盘写库）；这里只调用注入的读取器。
+ * @param readWorkspaces 工作区列表读取器
  * @returns 工作区摘要与错误信息
  */
 async function loadWorkspaceScan(
-  workspacesRoot: string,
+  readWorkspaces: () => Promise<WorkspaceSummary[]>,
 ): Promise<{ workspaces: WorkspaceSummary[]; error?: string }> {
   try {
-    return { workspaces: await listWorkspaces(workspacesRoot) }
+    return { workspaces: await readWorkspaces() }
   } catch (error) {
     return {
       workspaces: [],
@@ -975,5 +968,71 @@ async function directoryExists(path: string): Promise<boolean> {
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return false
     throw error
+  }
+}
+
+/**
+ * 探测 TAPD 通道状态：通道健康只取决于 MCP 是否连接成功，判定语义与 loadTapdSegment 一致。
+ * @param fetchedAt 探测时间
+ * @returns TAPD 通道状态
+ */
+async function checkTapdChannel(fetchedAt: string): Promise<ChannelState> {
+  let configured: boolean
+  try {
+    configured = await tapd.checkConnection()
+  } catch (error) {
+    return {
+      fetchedAt,
+      ok: false,
+      stale: false,
+      error: error instanceof Error ? error.message : 'TAPD MCP connection failed.',
+    }
+  }
+  return configured
+    ? { fetchedAt, ok: true, stale: false }
+    : { fetchedAt: null, ok: false, stale: false, error: 'TAPD is not configured.' }
+}
+
+/**
+ * 探测本地 Harness 通道状态：复用 loadLocalSegment 的工作区扫描判定，不复制判定逻辑。
+ * @param fetchedAt 探测时间
+ * @param workspacesRoot 工作区根目录
+ * @returns 本地 Harness 通道状态
+ */
+async function checkLocalHarnessChannel(
+  fetchedAt: string,
+  workspacesRoot: string,
+): Promise<ChannelState> {
+  const local = await loadLocalSegment(fetchedAt, workspacesRoot, () =>
+    new WorkspaceBindingStore().listWorkspaceSummaries(),
+  )
+  return local.channel
+}
+
+/**
+ * 探测定时任务通道状态：复用 buildCronFacts 的合并判定，不复制判定逻辑。
+ * @param fetchedAt 探测时间
+ * @param workspacesRoot 工作区根目录
+ * @returns 定时任务通道状态
+ */
+async function checkCronChannel(fetchedAt: string, workspacesRoot: string): Promise<ChannelState> {
+  const facts = await buildCronFacts(workspacesRoot)
+  return facts.channel
+}
+
+/**
+ * 构造 6 通道探针，全部复用 snapshot.ts 已有的探测函数，channel-status 模块不再实现第二套。
+ * @param workspacesRoot 工作区根目录，缺省时取默认扫描根目录
+ * @returns 通道探针集合
+ */
+export function createChannelStatusDeps(workspacesRoot = getWorkspacesRoot()): ChannelStatusDeps {
+  return {
+    tapd: (fetchedAt) => checkTapdChannel(fetchedAt),
+    gitlab: (fetchedAt) => checkGitLabConnection(fetchedAt),
+    devops: (fetchedAt) => checkDevOpsConnection(fetchedAt),
+    codebuddy: (fetchedAt) => detectCodeBuddyChannel(fetchedAt),
+    crons: (fetchedAt) => checkCronChannel(fetchedAt, workspacesRoot),
+    localHarness: (fetchedAt) => checkLocalHarnessChannel(fetchedAt, workspacesRoot),
+    viewer: () => loadViewerIdentity(),
   }
 }

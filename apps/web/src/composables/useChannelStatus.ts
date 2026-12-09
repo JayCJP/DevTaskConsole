@@ -1,0 +1,121 @@
+import { computed, ref } from 'vue'
+import { channelStateSchema, type ChannelState } from '@devtask/shared'
+import { apiRequest } from '../api/client'
+import { CHANNEL_CATALOG } from '../utils/channels'
+
+/** 通道行的展示结构，供设置页模板直接使用 */
+export interface ChannelRow {
+  key: string
+  label: string
+  purpose: string
+  channel?: ChannelState
+}
+
+/** 通道接口响应结构 */
+interface ChannelStatusResponse {
+  channels: Record<string, ChannelState>
+  fetchedAt: string
+  stale: boolean
+}
+
+/**
+ * 读取独立通道状态接口的轻量 composable。
+ *
+ * 设置页只读 `/api/v1/channels`（8 小时服务端缓存），不再因刷新页面而重复探测 6 个通道；
+ * 「重新检测」通过 refresh=1 强制后端重测并刷新缓存。
+ *
+ * @returns 6 通道行、加载/错误状态与加载/重新检测动作
+ */
+export function useChannelStatus() {
+  const channels = ref<Record<string, ChannelState>>({})
+  const fetchedAt = ref('')
+  const stale = ref(false)
+  const loading = ref(false)
+  const error = ref('')
+
+  /**
+   * 按 CHANNEL_CATALOG 顺序构造展示行：已知通道即使缺失也列出并标注「未检测」，
+   * 未知通道追加在末尾（与旧 useConsole 的行为一致）。
+   */
+  const channelRows = computed<ChannelRow[]>(() => {
+    const present = channels.value
+    const known = CHANNEL_CATALOG.map((entry) => ({
+      key: entry.key,
+      label: entry.label,
+      purpose: entry.purpose,
+      ...(present[entry.key] ? { channel: present[entry.key] } : {}),
+    }))
+    const extra = Object.entries(present)
+      .filter(([key]) => !CHANNEL_CATALOG.some((entry) => entry.key === key))
+      .map(([key, channel]) => ({ key, label: key, purpose: '', channel }))
+    return [...known, ...extra]
+  })
+
+  /** 任一已知通道不可用或尚未检测 */
+  const channelUnavailable = computed(() =>
+    channelRows.value.some((row) => !row.channel || !row.channel.ok),
+  )
+
+  /**
+   * 从后端读取通道状态。
+   * @param force 是否强制重测（对应 ?refresh=1）
+   * @returns Promise<void>，错误写入 error
+   */
+  async function load(force = false): Promise<void> {
+    loading.value = true
+    error.value = ''
+    try {
+      const result: unknown = await apiRequest(
+        force ? '/api/v1/channels?refresh=1' : '/api/v1/channels',
+      )
+      const parsed = parseResponse(result)
+      channels.value = parsed.channels
+      fetchedAt.value = parsed.fetchedAt
+      stale.value = parsed.stale
+    } catch (cause) {
+      channels.value = {}
+      error.value = cause instanceof Error ? cause.message : '通道状态加载失败。'
+    } finally {
+      loading.value = false
+    }
+  }
+
+  /**
+   * 强制重测 6 通道并刷新缓存。
+   * @returns Promise<void>
+   */
+  async function refresh(): Promise<void> {
+    await load(true)
+  }
+
+  return {
+    channels,
+    fetchedAt,
+    stale,
+    loading,
+    error,
+    channelRows,
+    channelUnavailable,
+    load,
+    refresh,
+  }
+}
+
+/** 校验通道接口响应，失败时抛出以便 load 统一处理 */
+function parseResponse(result: unknown): ChannelStatusResponse {
+  if (typeof result !== 'object' || result === null) throw new Error('通道状态响应格式错误。')
+  const record = result as Record<string, unknown>
+  if (typeof record.fetchedAt !== 'string' || typeof record.stale !== 'boolean') {
+    throw new Error('通道状态响应格式错误。')
+  }
+  const rawChannels = record.channels
+  if (typeof rawChannels !== 'object' || rawChannels === null) {
+    throw new Error('通道状态响应格式错误。')
+  }
+  const channels: Record<string, ChannelState> = {}
+  for (const [key, value] of Object.entries(rawChannels)) {
+    const parsed = channelStateSchema.safeParse(value)
+    if (parsed.success) channels[key] = parsed.data
+  }
+  return { channels, fetchedAt: record.fetchedAt, stale: record.stale }
+}

@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessByStdio } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { access } from 'node:fs/promises'
+import { access, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Readable } from 'node:stream'
@@ -11,17 +11,12 @@ import {
   workspaceProjectRemoveRequestSchema,
   type WorkspaceInitializationJob,
   type WorkspaceInitializationRequest,
+  type WorkspaceSummary,
 } from '@devtask/shared'
 import { listRepositoryCandidates, resolveSourceRoot } from './repository-candidates.js'
 import { getWorkspacesRoot } from '../aggregator/snapshot.js'
 import { listWorkspaces } from './registry.js'
 import { getDataDirectory } from '../security/token-store.js'
-import {
-  getDatabase,
-  isUniqueConstraintError,
-  withTransaction,
-  type DatabaseSync,
-} from '../storage/database.js'
 import type { SettingsStore } from '../settings/settings-store.js'
 
 /**
@@ -35,6 +30,8 @@ const scriptCandidates = [
 const maximumLogLines = 5000
 /** 初始化任务总数上限；running 任务不计入限额，也不被裁剪 */
 const maximumJobs = 50
+/** 初始化任务持久化文件名（位于数据目录）；任务与日志同文件，接受 .tmp 孤儿风险 */
+const jobsFileName = 'workspace-initialization-jobs.json'
 
 /** 解析本仓库内的工作区脚本路径；dev 与 dist 目录层级不同，取第一个存在者 */
 async function resolveScriptPath(): Promise<string> {
@@ -57,6 +54,8 @@ interface WorkspaceInitializerOptions {
   settingsStore?: SettingsStore
   /** 脚本非零退出时复核工作区是否已创建；默认扫描真实工作区根目录，测试可注入替身 */
   listWorkspacesForVerification?: () => Promise<Array<{ name: string }>>
+  /** 工作区列表读取器（常规走 DB）；未注入时回退扫盘，兼容既有测试 */
+  listWorkspaces?: () => Promise<WorkspaceSummary[]>
 }
 
 export interface WorkspacePreview {
@@ -75,34 +74,21 @@ export class WorkspaceJobNotFoundError extends Error {
   }
 }
 
-/** workspace_jobs 表的一行；列名 snake_case，读出时还原为应用领域字段 */
-interface WorkspaceJobRow {
-  id: string
-  workspace_name: string
-  status: WorkspaceInitializationJob['status']
-  stage: WorkspaceInitializationJob['stage']
-  started_at: string
-  updated_at: string
-  exit_code: number | null
-  pid: number | null
-  resume_count: number
-  request_json: string | null
-}
-
 /**
- * 工作区初始化任务：主表存任务字段，日志子表按行存日志；公开 API 与错误类型保持不变。
- * 高频日志写入复用 serialize() 串行队列，按「已持久化行数」增量插行，避免重写整份数据。
+ * 工作区初始化任务：任务与日志统一持久化在数据目录的 JSON 文件；公开 API 与错误类型保持不变。
+ * 高频日志写入复用 serialize() 串行队列，保证文件写入不互相覆盖。
  */
 export class WorkspaceInitializer {
   private readonly dataDirectory: string
-  /** 内存中的任务工作副本；进程内高频日志追加在此累积，再增量刷入数据库 */
+  /** 任务持久化文件绝对路径 */
+  private readonly jobsFilePath: string
+  /** 内存中的任务工作副本；进程内高频日志追加在此累积，再整体刷入文件 */
   private readonly jobs = new Map<string, WorkspaceInitializationJob>()
-  /** 每个任务已写入数据库 workspace_job_logs 的行数，用于增量追加 */
-  private readonly persistedLogCounts = new Map<string, number>()
   private readonly settings?: SettingsStore
   private readonly listWorkspacesForVerification?: () => Promise<Array<{ name: string }>>
+  private readonly listWorkspacesReader?: () => Promise<WorkspaceSummary[]>
   private readonly ready: Promise<void>
-  /** 所有数据库写操作的串行队列，兼作高频日志写入的批处理载体 */
+  /** 所有文件写操作的串行队列，兼作高频日志写入的批处理载体 */
   private queue: Promise<void> = Promise.resolve()
 
   /**
@@ -110,8 +96,10 @@ export class WorkspaceInitializer {
    */
   constructor(options: WorkspaceInitializerOptions = {}) {
     this.dataDirectory = options.dataDirectory ?? getDataDirectory()
+    this.jobsFilePath = join(this.dataDirectory, jobsFileName)
     this.settings = options.settingsStore
     this.listWorkspacesForVerification = options.listWorkspacesForVerification
+    this.listWorkspacesReader = options.listWorkspaces
     this.ready = this.loadPersistedJobs()
   }
 
@@ -131,7 +119,7 @@ export class WorkspaceInitializer {
   }
 
   /**
-   * 启动一个初始化任务；同名工作区只能有一个 running（数据库部分唯一索引保证）。
+   * 启动一个初始化任务；同名工作区只能有一个 running（序列化写入时检查保证）。
    * @param input 原始初始化参数
    * @returns 进入 running 状态的任务快照
    */
@@ -162,26 +150,22 @@ export class WorkspaceInitializer {
       request,
     })
 
-    // 直接在数据库插入：部分唯一索引 uq_ws_active 把同名 running 冲突下推到数据库，
-    // 消除「先查再写」的竞态窗口；冲突映射回原有领域错误。
-    try {
-      await this.serialize(async () => {
-        withTransaction((database) => {
-          this.insertJobRow(database, job)
-          this.pruneCompletedRows(database)
-        }, this.dataDirectory)
-      })
-    } catch (error) {
-      if (isUniqueConstraintError(error)) {
+    // 在 serialize 队列内完成「检查同名 running → 写入文件」，消除竞态窗口；
+    // 冲突映射回原有领域错误。
+    await this.serialize(async () => {
+      const active = [...this.jobs.values()].some(
+        (existing) =>
+          existing.workspaceName === request.workspaceName && existing.status === 'running',
+      )
+      if (active) {
         throw new WorkspaceConflictError(
           `Workspace ${request.workspaceName} already has an active initialization job.`,
-          { cause: error },
         )
       }
-      throw error
-    }
-    this.jobs.set(job.id, job)
-    this.persistedLogCounts.set(job.id, 0)
+      this.jobs.set(job.id, job)
+      this.pruneCompletedJobs()
+      await this.writeJobsFile()
+    })
 
     try {
       const child = spawn(
@@ -250,34 +234,23 @@ export class WorkspaceInitializer {
     const now = new Date().toISOString()
     const resumeCount = (job.resumeCount ?? 0) + 1
     const resumeLog = `从阶段 ${stageBefore} 开始第 ${resumeCount} 次续跑；脚本为幂等执行，已完成的步骤会被跳过。`
-    // 前置校验全部通过后，才在同一事务内落状态变更与续跑日志
-    try {
-      await this.serialize(async () => {
-        withTransaction((database) => {
-          database
-            .prepare(
-              `UPDATE workspace_jobs
-                 SET status = 'running', exit_code = NULL, resume_count = ?, updated_at = ?
-               WHERE id = ?`,
-            )
-            .run(resumeCount, now, job.id)
-          this.appendLogs(database, job.id, [resumeLog])
-        }, this.dataDirectory)
-      })
-    } catch (error) {
-      if (isUniqueConstraintError(error)) {
+    // 前置校验全部通过后，才在 serialize 队列内落状态变更与续跑日志
+    await this.serialize(async () => {
+      const active = [...this.jobs.values()].some(
+        (existing) => existing.workspaceName === job.workspaceName && existing.status === 'running',
+      )
+      if (active) {
         throw new WorkspaceConflictError(
           `Workspace ${job.workspaceName} already has an active initialization job.`,
-          { cause: error },
         )
       }
-      throw error
-    }
-    job.status = 'running'
-    job.exitCode = null
-    job.resumeCount = resumeCount
-    job.updatedAt = now
-    addLog(job, resumeLog)
+      job.status = 'running'
+      job.exitCode = null
+      job.resumeCount = resumeCount
+      job.updatedAt = now
+      addLog(job, resumeLog)
+      await this.writeJobsFile()
+    })
 
     try {
       const child = spawn(
@@ -316,7 +289,9 @@ export class WorkspaceInitializer {
         `Workspace removal parameters are invalid: ${parsed.error.message}`,
       )
     }
-    const workspaces = await listWorkspaces(getWorkspacesRoot())
+    const workspaces = this.listWorkspacesReader
+      ? await this.listWorkspacesReader()
+      : await listWorkspaces(getWorkspacesRoot())
     const workspace = workspaces.find((item) => item.name === parsed.data.workspaceName)
     if (!workspace) {
       throw new WorkspaceInputError(`工作区不存在：${parsed.data.workspaceName}`)
@@ -335,7 +310,7 @@ export class WorkspaceInitializer {
   }
 
   /**
-   * 等待所有排队的数据库写入完成；供服务器关闭时调用，保证进度不丢。
+   * 等待所有排队的文件写入完成；供服务器关闭时调用，保证进度不丢。
    */
   async flush(): Promise<void> {
     await this.ready
@@ -343,188 +318,96 @@ export class WorkspaceInitializer {
   }
 
   /**
-   * 服务启动时从数据库恢复任务：读取全部行（含按行日志），对残留 running 行按 PID 判活，
+   * 服务启动时从 JSON 文件恢复任务：对残留 running 任务按 PID 判活，
    * 存活标 orphaned、死亡标 interrupted（并复位 stage/exit_code），最后按 50 上限裁剪。
    */
   private async loadPersistedJobs(): Promise<void> {
-    const database = getDatabase(this.dataDirectory)
-    const rows = database
-      .prepare('SELECT * FROM workspace_jobs')
-      .all() as unknown as WorkspaceJobRow[]
-    const parsed = workspaceInitializationJobSchema.array().safeParse(rows.map(rowToJob))
-    if (!parsed.success) throw new Error('初始化任务数据库行结构非法。', { cause: parsed.error })
-
-    const logRows = database
-      .prepare('SELECT job_id, line FROM workspace_job_logs ORDER BY job_id, seq')
-      .all() as Array<{ job_id: string; line: string }>
-    const logsByJob = new Map<string, string[]>()
-    for (const row of logRows) {
-      const lines = logsByJob.get(row.job_id) ?? []
-      lines.push(row.line)
-      logsByJob.set(row.job_id, lines)
+    let text: string
+    try {
+      text = await readFile(this.jobsFilePath, 'utf8')
+    } catch {
+      // 文件不存在视为空任务列表；其它读取错误同样降级为空，不让初始化阻塞启动
+      return
     }
-
-    for (const job of parsed.data) {
-      job.logs = logsByJob.get(job.id) ?? []
-      this.jobs.set(job.id, job)
-      this.persistedLogCounts.set(job.id, job.logs.length)
+    let rawJobs: unknown
+    try {
+      rawJobs = (JSON.parse(text) as { jobs?: unknown }).jobs
+    } catch {
+      return
     }
+    const parsed = workspaceInitializationJobSchema.array().safeParse(rawJobs ?? [])
+    if (!parsed.success) throw new Error('初始化任务文件结构非法。', { cause: parsed.error })
 
-    // running 行是服务重启前的残留：按 PID 判活区分「外部仍在跑」与「进程已消失」
+    for (const job of parsed.data) this.jobs.set(job.id, job)
+
+    // running 任务是服务重启前的残留：按 PID 判活区分「外部仍在跑」与「进程已消失」
     const recovered = [...this.jobs.values()].filter((job) => job.status === 'running')
     if (recovered.length === 0) return
     await this.serialize(async () => {
-      withTransaction((db) => {
-        for (const job of recovered) {
-          if (job.pid !== undefined && isProcessAlive(job.pid)) {
-            job.status = 'orphaned'
-            job.updatedAt = new Date().toISOString()
-            addLog(
-              job,
-              `The server restarted while this job was running; process ${job.pid} is still alive but detached. ` +
-                'Its output can no longer be captured, so this job is shown as an external process.',
-            )
-          } else {
-            job.status = 'interrupted'
-            job.stage = 'failed'
-            job.exitCode = null
-            job.updatedAt = new Date().toISOString()
-            addLog(
-              job,
-              'The server restarted while this job was running and its process is gone; the job can be resumed.',
-            )
-          }
-          // 恢复时新增的日志按当前行数之后追加，并同步更新已持久化计数
-          const persisted = this.persistedLogCounts.get(job.id) ?? 0
-          this.updateRecoveryRow(db, job)
-          this.appendLogsFrom(db, job.id, job.logs, persisted)
-          this.persistedLogCounts.set(job.id, job.logs.length)
+      for (const job of recovered) {
+        if (job.pid !== undefined && isProcessAlive(job.pid)) {
+          job.status = 'orphaned'
+          job.updatedAt = new Date().toISOString()
+          addLog(
+            job,
+            `The server restarted while this job was running; process ${job.pid} is still alive but detached. ` +
+              'Its output can no longer be captured, so this job is shown as an external process.',
+          )
+        } else {
+          job.status = 'interrupted'
+          job.stage = 'failed'
+          job.exitCode = null
+          job.updatedAt = new Date().toISOString()
+          addLog(
+            job,
+            'The server restarted while this job was running and its process is gone; the job can be resumed.',
+          )
         }
-        this.pruneCompletedRows(db)
-      }, this.dataDirectory)
+      }
+      this.pruneCompletedJobs()
+      await this.writeJobsFile()
     })
   }
 
   /**
-   * 把一条新任务写入主表（日志行为空，后续由增量追加负责）。
-   * @param database 数据库实例
-   * @param job 待写入的任务
-   */
-  private insertJobRow(database: DatabaseSync, job: WorkspaceInitializationJob): void {
-    database
-      .prepare(
-        `INSERT INTO workspace_jobs
-          (id, workspace_name, status, stage, started_at, updated_at, exit_code, pid, resume_count, request_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        job.id,
-        job.workspaceName,
-        job.status,
-        job.stage,
-        job.startedAt,
-        job.updatedAt,
-        job.exitCode,
-        job.pid ?? null,
-        job.resumeCount ?? 0,
-        job.request === undefined ? null : JSON.stringify(job.request),
-      )
-  }
-
-  /**
-   * 回写重启恢复后的任务状态字段（含 stage/exit_code 复位）。
-   * @param database 数据库实例
-   * @param job 已恢复的任务
-   */
-  private updateRecoveryRow(database: DatabaseSync, job: WorkspaceInitializationJob): void {
-    database
-      .prepare(
-        `UPDATE workspace_jobs
-           SET status = ?, stage = ?, updated_at = ?, exit_code = ?
-         WHERE id = ?`,
-      )
-      .run(job.status, job.stage, job.updatedAt, job.exitCode, job.id)
-  }
-
-  /**
-   * 增量追加日志行：只写入尚未持久化的部分，避免重写整份日志；按每任务 5000 行裁剪旧行。
-   * @param database 数据库实例
-   * @param jobId 任务 ID
-   * @param lines 当前完整日志数组
-   */
-  private appendLogs(database: DatabaseSync, jobId: string, lines: string[]): void {
-    const persisted = this.persistedLogCounts.get(jobId) ?? 0
-    this.appendLogsFrom(database, jobId, lines, persisted)
-    this.persistedLogCounts.set(jobId, lines.length)
-  }
-
-  /**
-   * 从指定起始行数开始追加日志，并裁剪到上限。
-   * @param database 数据库实例
-   * @param jobId 任务 ID
-   * @param lines 当前完整日志数组
-   * @param from 已持久化的行数起点
-   */
-  private appendLogsFrom(
-    database: DatabaseSync,
-    jobId: string,
-    lines: string[],
-    from: number,
-  ): void {
-    for (let index = from; index < lines.length; index += 1) {
-      database
-        .prepare('INSERT INTO workspace_job_logs (job_id, line, seq) VALUES (?, ?, ?)')
-        .run(jobId, lines[index], index)
-    }
-    // 每任务最多 5000 行，超出时删最旧的 seq
-    database
-      .prepare(
-        `DELETE FROM workspace_job_logs WHERE job_id = ? AND seq < (
-           SELECT MAX(seq) - ? FROM workspace_job_logs WHERE job_id = ?
-         )`,
-      )
-      .run(jobId, maximumLogLines - 1, jobId)
-  }
-
-  /**
    * 50 任务上限：当总数 > 50 时，删最旧的非 running 任务；running 任务既不删除也不计入限额。
-   * ON DELETE CASCADE 自动清理对应日志。
-   * @param database 数据库实例
    */
-  private pruneCompletedRows(database: DatabaseSync): void {
-    database
-      .prepare(
-        `DELETE FROM workspace_jobs WHERE id IN (
-           SELECT id FROM workspace_jobs WHERE status != 'running'
-           ORDER BY updated_at ASC
-           LIMIT (SELECT MAX(0, COUNT(*) - ?) FROM workspace_jobs)
-         )`,
-      )
-      .run(maximumJobs)
+  private pruneCompletedJobs(): void {
+    const completed = [...this.jobs.values()]
+      .filter((job) => job.status !== 'running')
+      .sort((left, right) => left.updatedAt.localeCompare(right.updatedAt))
+    const overflow = Math.max(0, this.jobs.size - maximumJobs)
+    for (let index = 0; index < Math.min(overflow, completed.length); index += 1) {
+      this.jobs.delete(completed[index].id)
+    }
   }
 
   /**
-   * 把任务当前状态与增量日志写入数据库，复用 serialize() 队列串行化所有写操作。
+   * 把当前全部任务（含日志）原子写入 JSON 文件：先写 .tmp 再 rename。
+   * 接受进程在 rename 前崩溃留下 .tmp 孤儿文件的风险——下次启动只读正式文件。
+   * @returns Promise<void>
+   */
+  private async writeJobsFile(): Promise<void> {
+    const temporaryPath = `${this.jobsFilePath}.tmp`
+    await writeFile(
+      temporaryPath,
+      JSON.stringify({ jobs: [...this.jobs.values()] }, null, 2),
+      'utf8',
+    )
+    // Windows 上 rename 不允许覆盖已存在的目标文件，先移除旧文件再原子换名
+    await rm(this.jobsFilePath, { force: true })
+    await rename(temporaryPath, this.jobsFilePath)
+  }
+
+  /**
+   * 把任务当前状态与日志写入 JSON 文件，复用 serialize() 队列串行化所有写操作。
    * @param job 待持久化的任务工作副本
    */
   private persistJob(job: WorkspaceInitializationJob): void {
-    const status = job.status
-    const stage = job.stage
-    const updatedAt = job.updatedAt
-    const exitCode = job.exitCode
-    const pid = job.pid ?? null
-    const resumeCount = job.resumeCount ?? 0
+    // 写入前同步更新内存副本的 map 键，保证并发写读到的是同一份引用
+    this.jobs.set(job.id, job)
     void this.serialize(async () => {
-      withTransaction((database) => {
-        database
-          .prepare(
-            `UPDATE workspace_jobs
-               SET status = ?, stage = ?, updated_at = ?, exit_code = ?, pid = ?, resume_count = ?
-             WHERE id = ?`,
-          )
-          .run(status, stage, updatedAt, exitCode, pid, resumeCount, job.id)
-        this.appendLogs(database, job.id, job.logs)
-      }, this.dataDirectory)
+      await this.writeJobsFile()
     }).catch((error: unknown) => {
       addLog(
         job,
@@ -665,7 +548,9 @@ export class WorkspaceInitializer {
       if (mode !== 'Remove') {
         const workspaces = this.listWorkspacesForVerification
           ? await this.listWorkspacesForVerification()
-          : await listWorkspaces(getWorkspacesRoot())
+          : this.listWorkspacesReader
+            ? await this.listWorkspacesReader()
+            : await listWorkspaces(getWorkspacesRoot())
         if (workspaces.some((workspace) => workspace.name === job.workspaceName)) {
           addLog(job, `${notice} 工作区已创建成功，按 succeeded 处理（后台初始化不影响创建结果）。`)
           job.stage = 'complete'
@@ -801,27 +686,6 @@ function stageFromLine(line: string): WorkspaceInitializationJob['stage'] | unde
 /** 复制任务（含日志数组），避免外部修改内存工作副本 */
 function copyJob(job: WorkspaceInitializationJob): WorkspaceInitializationJob {
   return { ...job, logs: [...job.logs] }
-}
-
-/**
- * 把数据库行还原为应用领域任务对象；空列映射为 undefined，保持 public 返回形状。
- * @param row 数据库行
- * @returns 任务对象（日志暂为空，由调用方填充）
- */
-function rowToJob(row: WorkspaceJobRow): WorkspaceInitializationJob {
-  return workspaceInitializationJobSchema.parse({
-    id: row.id,
-    workspaceName: row.workspace_name,
-    status: row.status,
-    stage: row.stage,
-    logs: [],
-    startedAt: row.started_at,
-    updatedAt: row.updated_at,
-    exitCode: row.exit_code,
-    ...(row.pid === null ? {} : { pid: row.pid }),
-    ...(row.resume_count ? { resumeCount: row.resume_count } : {}),
-    ...(row.request_json === null ? {} : { request: JSON.parse(row.request_json) as unknown }),
-  })
 }
 
 /**

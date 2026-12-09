@@ -54,10 +54,13 @@ describe('StoryServiceSupervisor', () => {
     ).resolves.toMatchObject({ port: first.port, status: 'running' })
     expect(launch).toHaveBeenCalledTimes(2)
     healthyPorts.delete(first.port)
-    await expect(afterRestart.inspect('STORY-1')).resolves.toMatchObject({
+    // 健康探测的失败原因随返回值给出，但不写入 story_services（表已无 error 列）
+    const unhealthy = await afterRestart.inspect('STORY-1')
+    expect(unhealthy).toMatchObject({
       status: 'failed',
       error: 'CodeBuddy service is not responding to health checks.',
     })
+    expect(await afterRestart.get('STORY-1')).not.toHaveProperty('error')
     await expect(afterRestart.list()).resolves.toHaveLength(2)
   })
 
@@ -119,11 +122,12 @@ describe('StoryServiceSupervisor', () => {
     ).rejects.toThrow('startup timeout')
     // 已拉起的进程必须被结束，否则端口一直被占用、停止与重启都无从下手
     expect(killProcessTree).toHaveBeenCalledWith(5678, 'STORY-1')
+    // 启动失败原因只在内存/返回值中保留，不持久化到 story_services
     await expect(supervisor.get('STORY-1')).resolves.toMatchObject({
       status: 'failed',
       pid: 5678,
-      error: expect.not.stringContaining('清理未完成'),
     })
+    expect(await supervisor.get('STORY-1')).not.toHaveProperty('error')
   })
 
   it('清理后端口仍未释放时保留 PID 并如实记录原因', async () => {
@@ -149,11 +153,12 @@ describe('StoryServiceSupervisor', () => {
     await expect(
       supervisor.ensureRunning('STORY-1', workspacesRoot, workspacesRoot),
     ).rejects.toThrow('startup timeout')
+    // 清理未完成的原因不再入库：只保留 failed 状态与 PID 供后续停止/排查
     await expect(supervisor.get('STORY-1')).resolves.toMatchObject({
       status: 'failed',
       pid: 6789,
-      error: expect.stringContaining('启动失败后进程清理未完成'),
     })
+    expect(await supervisor.get('STORY-1')).not.toHaveProperty('error')
   })
 
   it('重启后仍能以保留的 PID 停止残留进程', async () => {
@@ -247,9 +252,7 @@ describe('StoryServiceSupervisor 数据库注册表', () => {
    * @param handle launch 返回的进程标识（数字 PID 或 hc address）
    * @returns 监督器实例与临时工作区根目录
    */
-  async function createSupervisor(
-    handle: number | string,
-  ): Promise<{
+  async function createSupervisor(handle: number | string): Promise<{
     supervisor: StoryServiceSupervisor
     workspace: string
     options: Record<string, unknown>

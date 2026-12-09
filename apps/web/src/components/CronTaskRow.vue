@@ -10,8 +10,6 @@ const props = defineProps<{
   busy?: boolean
   /** 执行记录区是否已展开 */
   expanded?: boolean
-  /** 当前未归档的派发轮次；存在时只能归档后才能再次派发 */
-  openRound?: { roundId: string; createdAt: string; label?: string }
   /** 该 Story 的服务是否已启动；未启动时禁止一切写操作，仅保留只读的执行记录 */
   serviceReady?: boolean
 }>()
@@ -27,8 +25,6 @@ const emit = defineEmits<{
   renew: []
   /** 派发到独立轮次 */
   dispatch: []
-  /** 归档当前未归档轮次 */
-  archive: [outcome: 'succeeded' | 'failed' | 'stopped']
   /** 删除任务 */
   remove: []
 }>()
@@ -83,7 +79,7 @@ const actionsDisabled = computed(() => props.busy || props.serviceReady === fals
 const toggleLabel = computed(() => (props.cron.enabled === true ? '暂停任务' : '启用任务'))
 
 /** 是否存在需要在任务摘要下方展示的风险提示 */
-const hasWarnings = computed(() => isFixMode.value || Boolean(props.openRound))
+const hasWarnings = computed(() => isFixMode.value)
 
 /**
  * 下次运行时间的可读文本。
@@ -113,9 +109,6 @@ const scheduleLabel = computed(() => describeCron(props.cron.cron))
 function handleMoreCommand(command: string): void {
   if (command === 'renew') emit('renew')
   if (command === 'dispatch') emit('dispatch')
-  if (command === 'archive-succeeded') confirmArchive('succeeded')
-  if (command === 'archive-failed') confirmArchive('failed')
-  if (command === 'archive-stopped') confirmArchive('stopped')
   if (command === 'remove') confirmRemove()
 }
 
@@ -124,19 +117,6 @@ function handleMoreCommand(command: string): void {
  */
 function confirmRemove(): void {
   if (window.confirm(`删除定时任务「${props.cron.id}」？该操作不可撤销。`)) emit('remove')
-}
-
-/**
- * 归档前二次确认：归档后该任务才能再次派发。
- * @param outcome 归档终态
- */
-function confirmArchive(outcome: 'succeeded' | 'failed' | 'stopped'): void {
-  const round = props.openRound
-  if (!round) return
-  const label = outcome === 'succeeded' ? '成功' : outcome === 'failed' ? '失败' : '已停止'
-  if (window.confirm(`把轮次 ${round.roundId} 归档为「${label}」？归档后该任务才能再次派发。`)) {
-    emit('archive', outcome)
-  }
 }
 </script>
 
@@ -199,9 +179,6 @@ function confirmArchive(outcome: 'succeeded' | 'failed' | 'stopped'): void {
 
     <div v-if="hasWarnings" class="cron-warnings">
       <span v-if="isFixMode">修复模式可能修改代码或写回 TAPD。</span>
-      <span v-if="props.openRound">
-        轮次 {{ props.openRound.roundId }} 尚未归档，归档前无法再次派发。
-      </span>
     </div>
 
     <footer class="cron-footer">
@@ -229,20 +206,8 @@ function confirmArchive(outcome: 'succeeded' | 'failed' | 'stopped'): void {
             <el-dropdown-item command="renew" :disabled="!props.cron.durable"
               >续期任务</el-dropdown-item
             >
-            <el-dropdown-item
-              command="dispatch"
-              :disabled="!props.cron.storyId || Boolean(props.openRound)"
-            >
-              {{ props.openRound ? '立即派发（需先归档）' : '立即派发' }}
-            </el-dropdown-item>
-            <el-dropdown-item v-if="props.openRound" command="archive-succeeded">
-              归档轮次（成功）
-            </el-dropdown-item>
-            <el-dropdown-item v-if="props.openRound" command="archive-failed">
-              归档轮次（失败）
-            </el-dropdown-item>
-            <el-dropdown-item v-if="props.openRound" command="archive-stopped">
-              归档轮次（已停止）
+            <el-dropdown-item command="dispatch" :disabled="!props.cron.storyId">
+              立即派发
             </el-dropdown-item>
             <el-dropdown-item command="remove" divided
               ><span class="cron-danger-action">删除任务</span></el-dropdown-item

@@ -14,7 +14,6 @@ const {
   attentionCronCount,
   filteredCronCount,
   cronError,
-  openAuditTrail,
   cronQuery,
   cronStatusFilter,
   cronHasActiveFilters,
@@ -22,13 +21,11 @@ const {
   visibleCronGroups,
   cronBusyTaskId,
   expandedCronId,
-  openDispatchOf,
   toggleCron,
   openCronEditor,
   toggleCronExecutions,
   renewCron,
   dispatchCron,
-  archiveCronRound,
   removeCron,
   cronExecutionRows,
   cronExecutionsLoading,
@@ -60,7 +57,6 @@ const {
         <h2>任务调度</h2>
         <p>按工作区查看任务；实例自动绑定，执行记录在卡片内查看。</p>
       </div>
-      <el-button @click="openAuditTrail">操作审计</el-button>
     </div>
     <div class="cron-overview" aria-label="定时任务概览">
       <div>
@@ -131,13 +127,11 @@ const {
           :cron="cron"
           :busy="cronBusyTaskId === cron.id"
           :expanded="expandedCronId === cron.id"
-          :open-round="openDispatchOf(cron.id)"
           @toggle="toggleCron(cron, $event)"
           @edit="openCronEditor(cron)"
           @executions="toggleCronExecutions(cron)"
           @renew="renewCron(cron)"
           @dispatch="dispatchCron(cron)"
-          @archive="archiveCronRound(cron, $event)"
           @remove="removeCron(cron)"
         >
           <template #executions>
@@ -178,14 +172,12 @@ const {
             :cron="cron"
             :busy="cronBusyTaskId === cron.id"
             :expanded="expandedCronId === cron.id"
-            :open-round="openDispatchOf(cron.id)"
             :service-ready="isCronGroupServiceReady(group)"
             @toggle="toggleCron(cron, $event)"
             @edit="openCronEditor(cron)"
             @executions="toggleCronExecutions(cron)"
             @renew="renewCron(cron)"
             @dispatch="dispatchCron(cron)"
-            @archive="archiveCronRound(cron, $event)"
             @remove="removeCron(cron)"
           >
             <template #executions>
@@ -213,13 +205,11 @@ const {
           :cron="cron"
           :busy="cronBusyTaskId === cron.id"
           :expanded="expandedCronId === cron.id"
-          :open-round="openDispatchOf(cron.id)"
           @toggle="toggleCron(cron, $event)"
           @edit="openCronEditor(cron)"
           @executions="toggleCronExecutions(cron)"
           @renew="renewCron(cron)"
           @dispatch="dispatchCron(cron)"
-          @archive="archiveCronRound(cron, $event)"
           @remove="removeCron(cron)"
         >
           <template #executions>

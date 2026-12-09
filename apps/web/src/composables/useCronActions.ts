@@ -1,15 +1,13 @@
 import { onUnmounted, ref, type Ref } from 'vue'
-import type { AuditAction, Cron, CronMode } from '@devtask/shared'
+import type { Cron, CronMode } from '@devtask/shared'
 import { apiRequest } from '../api/client'
 
-/** 撤销提示条 */
-export interface CronUndoNotice {
+/** 定时任务动作的成功提示 */
+export interface CronNotice {
   /** 提示唯一标识 */
   id: string
   /** 展示文案 */
   message: string
-  /** 对应审计条目 ID；缺省表示该动作不可撤销 */
-  auditId?: string
 }
 
 /** composer 依赖 */
@@ -29,8 +27,6 @@ interface CronActionConfig {
   errorMessage: string
   /** 成功后的提示文案；缺省表示不提示 */
   successMessage?: string
-  /** 对应的审计动作；提供时会尝试取回审计条目以便撤销 */
-  auditAction?: AuditAction
   /** 乐观覆盖字段，失败时整体回滚 */
   optimistic?: Partial<Cron>
 }
@@ -38,7 +34,7 @@ interface CronActionConfig {
 /**
  * 定时任务写操作的统一入口。
  * 采用「乐观更新 + 失败回滚」：先本地覆盖展示值，请求成功后刷新快照，
- * 失败则撤销本地覆盖并回报错误。可撤销动作成功后给出撤销提示条。
+ * 失败则撤销本地覆盖并回报错误。成功后给出短时提示条。
  * 所有写操作共用同一条执行路径，避免各动作各自实现一遍忙碌标记与错误处理。
  * @param options 刷新与错误回调
  * @returns 覆盖表、忙碌标记、提示条与动作方法
@@ -48,8 +44,8 @@ export function useCronActions(options: CronActionsOptions) {
   const overrides = ref<Record<string, Partial<Cron>>>({})
   /** 正在执行动作的任务 ID；用于禁用该行按钮 */
   const busyTaskId = ref<string | null>(null)
-  /** 撤销提示列表 */
-  const notices = ref<CronUndoNotice[]>([])
+  /** 成功提示列表 */
+  const notices = ref<CronNotice[]>([])
   const timers = new Map<string, ReturnType<typeof setTimeout>>()
 
   // 页面卸载后不再保留提示定时器，避免回调触达已销毁的组件状态
@@ -78,14 +74,16 @@ export function useCronActions(options: CronActionsOptions) {
   }
 
   /**
-   * 弹出撤销提示条，超时自动消失。
+   * 弹出成功提示条，超时自动消失。
    * @param message 展示文案
-   * @param auditId 审计条目 ID
    */
-  function notify(message: string, auditId?: string): void {
+  function notify(message: string): void {
     const id = `${Date.now()}-${Math.random().toString(16).slice(2)}`
-    notices.value = [...notices.value, { id, message, ...(auditId ? { auditId } : {}) }]
-    timers.set(id, setTimeout(() => dismiss(id), noticeTimeoutMs))
+    notices.value = [...notices.value, { id, message }]
+    timers.set(
+      id,
+      setTimeout(() => dismiss(id), noticeTimeoutMs),
+    )
   }
 
   /**
@@ -97,25 +95,6 @@ export function useCronActions(options: CronActionsOptions) {
     if (timer) clearTimeout(timer)
     timers.delete(id)
     notices.value = notices.value.filter((notice) => notice.id !== id)
-  }
-
-  /**
-   * 查询刚刚产生的审计条目 ID，用于提供撤销入口。
-   * @param target 动作目标
-   * @param action 预期动作
-   * @returns 审计条目 ID；未找到时返回 undefined
-   */
-  async function latestAuditId(target: string, action: AuditAction): Promise<string | undefined> {
-    try {
-      const result = await apiRequest<{ entries: Array<{ id: string; action: string; target: string; undone: boolean }> }>(
-        '/api/v1/audit?limit=10',
-      )
-      const entry = result.entries.find((item) => item.target === target && item.action === action && !item.undone)
-      return entry?.id
-    } catch {
-      // 撤销入口属于增强能力，取不到不影响主流程
-      return undefined
-    }
   }
 
   /**
@@ -135,10 +114,7 @@ export function useCronActions(options: CronActionsOptions) {
     try {
       await operation()
       await options.onRefresh()
-      if (config.successMessage) {
-        const auditId = config.auditAction ? await latestAuditId(taskId, config.auditAction) : undefined
-        notify(config.successMessage, auditId)
-      }
+      if (config.successMessage) notify(config.successMessage)
       return true
     } catch (error) {
       revert(taskId)
@@ -166,7 +142,6 @@ export function useCronActions(options: CronActionsOptions) {
       {
         optimistic: { enabled },
         successMessage: `已${enabled ? '启用' : '暂停'}任务 ${cron.id}`,
-        auditAction: 'cron.toggle',
         errorMessage: '启停任务失败。',
       },
     )
@@ -189,7 +164,6 @@ export function useCronActions(options: CronActionsOptions) {
       {
         optimistic: { cron: input.cron },
         successMessage: `已更新任务 ${cron.id} 的调度规则`,
-        auditAction: 'cron.update',
         errorMessage: '更新调度规则失败。',
       },
     )
@@ -272,26 +246,12 @@ export function useCronActions(options: CronActionsOptions) {
     )
   }
 
-  /**
-   * 撤销一条审计动作。
-   * @param auditId 审计条目 ID
-   */
-  async function undo(auditId: string): Promise<void> {
-    try {
-      await apiRequest(`/api/v1/audit/${encodeURIComponent(auditId)}/undo`, { method: 'POST' })
-      await options.onRefresh()
-      notices.value = notices.value.filter((notice) => notice.auditId !== auditId)
-    } catch (error) {
-      options.onError(error instanceof Error ? error.message : '撤销失败。')
-    }
-  }
-
   return {
     /** 本地乐观覆盖表 */
     overrides: overrides as Ref<Record<string, Partial<Cron>>>,
     /** 正在处理的任务 ID */
     busyTaskId,
-    /** 撤销提示条 */
+    /** 成功提示条 */
     notices,
     toggle,
     update,
@@ -299,7 +259,6 @@ export function useCronActions(options: CronActionsOptions) {
     renew,
     dispatch,
     saveOwner,
-    undo,
     dismiss,
   }
 }

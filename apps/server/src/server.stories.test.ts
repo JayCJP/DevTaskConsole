@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { buildServer } from './server.js'
 import { resetDatabaseForTests } from './storage/database.js'
 import { WorkspaceBindingStore } from './workspaces/bindings.js'
-import { AuditLog } from './services/audit-log.js'
+import { listWorkspaces } from './workspaces/registry.js'
 
 const accessToken = 's'.repeat(64)
 const headers = { 'x-devtask-token': accessToken }
@@ -14,7 +14,6 @@ const workspaceName = 'feature-x'
 let workspacesRoot: string
 let dataDirectory: string
 let projectRoot: string
-let auditLog: AuditLog
 let server: ReturnType<typeof buildServer>
 
 /**
@@ -42,12 +41,22 @@ beforeEach(async () => {
   // 绑定表默认落在 getDataDirectory()，测试指向临时目录避免碰到本机真实绑定
   process.env.DEVTASK_DATA_DIR = dataDirectory
   await createWorkspaceFixture()
-  auditLog = new AuditLog(dataDirectory)
+  // 工作区常规读走 DB：预置扫描结果，等效于启动时的一次同步
+  const bindings = new WorkspaceBindingStore(dataDirectory)
+  for (const summary of await listWorkspaces(workspacesRoot)) {
+    await bindings.upsertScan({
+      name: summary.name,
+      path: summary.path,
+      ...(summary.workspaceFile ? { workspaceFile: summary.workspaceFile } : {}),
+      projectsJson: JSON.stringify(summary.projects),
+      missingProjectsJson: JSON.stringify(summary.missingProjects),
+      ...(summary.updatedAt ? { updatedAt: summary.updatedAt } : {}),
+    })
+  }
   server = buildServer({
     token: accessToken,
     logger: false,
     workspacesRoot,
-    auditLog,
   })
 })
 
@@ -251,21 +260,5 @@ describe('story creation API', () => {
     const response = await createStory({ storyId: 's1', title: '标题', workspaceName: 'nope' })
     expect(response.statusCode).toBe(404)
     expect(response.json().error.code).toBe('WORKSPACE_NOT_FOUND')
-  })
-
-  it('成功创建写入审计，重复请求不再产生成功审计', async () => {
-    const ok = await createStory({ storyId: 'audit-ok', title: '审计成功', workspaceName })
-    expect(ok.statusCode).toBe(201)
-    const bad = await createStory({ storyId: 'audit-ok', title: '重复', workspaceName })
-    expect(bad.statusCode).toBe(409)
-
-    const entries = await auditLog.list()
-    const storyEntries = entries.filter((entry) => entry.action === 'story.create')
-    expect(storyEntries).toHaveLength(1)
-    expect(storyEntries[0]).toMatchObject({
-      result: 'succeeded',
-      target: `${workspaceName}/audit-ok`,
-    })
-    expect(storyEntries[0]?.storyId).toBe('audit-ok')
   })
 })

@@ -101,10 +101,13 @@ describe('local scheduled task aggregation', () => {
     const reopened = new CronMappingStore(dataDirectory)
     expect((await reopened.list()).filter((item) => item.taskId === 'task-1')).toHaveLength(1)
     expect((await reopened.find('task-1'))?.mode).toBe('query_fix')
+    // paused_by_service_stop 非空：新建映射默认未因停服暂停，读出为布尔 false
+    expect((await reopened.find('task-1'))?.pausedByServiceStop).toBe(false)
+    // owner_verified_at 列已移除：领域对象不再携带该字段
+    expect(await reopened.find('task-1')).not.toHaveProperty('ownerVerifiedAt')
 
     // update 只合并白名单内的字段，不覆盖 taskId / storyId 等身份字段
     const updated = await reopened.update('task-1', {
-      ownerVerifiedAt: '2026-12-08T00:00:00.000Z',
       pausedByServiceStop: true,
       taskId: ' forged',
       storyId: 'FORGED',
@@ -112,9 +115,11 @@ describe('local scheduled task aggregation', () => {
     expect(updated).toMatchObject({
       taskId: 'task-1',
       storyId: 'STORY-1',
-      ownerVerifiedAt: '2026-12-08T00:00:00.000Z',
       pausedByServiceStop: true,
     })
+    // 停服暂停标记可写回 false（停服失败补偿），不再是三态 undefined
+    const resumed = await reopened.update('task-1', { pausedByServiceStop: false })
+    expect(resumed?.pausedByServiceStop).toBe(false)
     expect(await reopened.remove('task-1')).toBe(true)
     expect(await reopened.find('task-1')).toBeUndefined()
   })

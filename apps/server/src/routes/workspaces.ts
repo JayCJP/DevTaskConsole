@@ -8,7 +8,6 @@ import {
   workspaceProjectRemoveRequestSchema,
   type RepositoryCandidate,
 } from '@devtask/shared'
-import type { BoardCacheLike } from '../aggregator/board-cache.js'
 import type { TapdAdapter } from '../integrations/tapd.js'
 import type { ApplicationMappingStore } from '../integrations/application-mappings.js'
 import type { GitLabAdapter } from '../integrations/gitlab.js'
@@ -42,7 +41,7 @@ export interface WorkspaceRouteDeps {
   workspacesRoot: string
   /** 控制台配置；候选项目扫描根目录从此读取 */
   settings: SettingsStore
-  /** 候选项目 provider（已套缓存与单飞） */
+  /** 候选项目 provider（实时扫描，单飞只做并发去重） */
   candidateProvider: (sourceRoot: string, force?: boolean) => Promise<RepositoryCandidate[]>
   /** 工作区绑定存储 */
   bindings: WorkspaceBindingStore
@@ -54,27 +53,37 @@ export interface WorkspaceRouteDeps {
   gitLab: GitLabAdapter
   /** 应用映射；创建合并请求时解析项目 */
   applicationMappings: ApplicationMappingStore
-  /** 看板缓存；绑定增删后递增代数，使普通刷新不再命中旧绑定数据 */
-  boardCache: BoardCacheLike
 }
 
 /**
- * 绑定变更后让看板缓存失效。
- * 缓存失只是加速手段，失败时只记日志、不影响已成功的绑定写入。
- * @param boardCache 看板缓存失效器
+ * 把扫描到的工作区元信息写入 `workspaces` 表，供看板与 TAPD 兜底读取。
+ *
+ * 写库是派生行为，失败只记日志，不能让工作区列表/绑定这些主流程失败。
+ * @param store 工作区 store
+ * @param summaries 本次扫描结果
  * @param request Fastify 请求，用于写错误日志
  * @returns Promise<void>
  */
-async function invalidateBoardCache(
-  boardCache: BoardCacheLike,
+async function persistWorkspaceScan(
+  store: WorkspaceBindingStore,
+  summaries: Awaited<ReturnType<typeof listWorkspaces>>,
   request: FastifyRequest,
 ): Promise<void> {
   try {
-    await boardCache.invalidate()
+    await store.syncScanRows(
+      summaries.map((summary) => ({
+        name: summary.name,
+        path: summary.path,
+        ...(summary.workspaceFile ? { workspaceFile: summary.workspaceFile } : {}),
+        projectsJson: JSON.stringify(summary.projects),
+        missingProjectsJson: JSON.stringify(summary.missingProjects),
+        ...(summary.updatedAt ? { updatedAt: summary.updatedAt } : {}),
+      })),
+    )
   } catch (error) {
     request.log.error(
-      { code: 'BOARD_CACHE_INVALIDATE_FAILED', error },
-      'Unable to invalidate board cache after workspace binding change',
+      { code: 'WORKSPACE_SCAN_PERSIST_FAILED', error },
+      'Unable to persist workspace scan results',
     )
   }
 }
@@ -114,8 +123,17 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
   })
 
   app.get('/api/v1/workspaces', async (request, reply) => {
+    const query = z.object({ refresh: z.enum(['0', '1']).optional() }).safeParse(request.query)
+    if (!query.success) return invalidParameters(reply)
     try {
-      return await listWorkspaces(deps.workspacesRoot)
+      if (query.data.refresh === '1') {
+        // 手动刷新：重扫磁盘并同步写 DB；分支/项目等外部变动只有此时才会同步
+        const summaries = await listWorkspaces(deps.workspacesRoot)
+        await persistWorkspaceScan(deps.bindings, summaries, request)
+        return summaries
+      }
+      // 常规读：直接读 DB 派生数据，不扫盘、不写库
+      return await deps.bindings.listWorkspaceSummaries()
     } catch (error) {
       request.log.error({ code: 'WORKSPACE_LIST_FAILED' }, 'Unable to list workspaces')
       return reply.code(503).send({
@@ -140,7 +158,10 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
       })
     }
     try {
-      return await deleteWorkspace(deps.workspacesRoot, params.data.name)
+      const result = await deleteWorkspace(deps.workspacesRoot, params.data.name)
+      // 目录已删除，定点清理 DB 行，避免工作区列表残留
+      await deps.bindings.deleteWorkspaceByName(params.data.name)
+      return result
     } catch (error) {
       if (error instanceof WorkspaceNotFoundError) {
         return reply.code(404).send({
@@ -212,8 +233,9 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
       // 子需求到父需求的归并由看板聚合层负责，绑定关系始终指向用户实际粘贴的需求。
       const tapdStoryId = normalizeTapdStoryId(body.data.tapdStoryId)
       const tapdUrl = body.data.tapdUrl
-      // 绑定目标必须是一个真实存在的工作区，避免保存指向空目录的映射
-      const workspaces = await listWorkspaces(deps.workspacesRoot)
+      // 绑定目标必须是 DB 中已登记的工作区（启动/刷新时同步），避免保存指向空目录的映射；
+      // 绑定写入不再触发磁盘扫描
+      const workspaces = await deps.bindings.listWorkspaceSummaries()
       const target = workspaces.find((workspace) => workspace.name === body.data.workspaceName)
       if (!target) {
         return reply.code(404).send({
@@ -229,9 +251,6 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
         ...(body.data.storyTitle ? { storyTitle: body.data.storyTitle } : {}),
         ...(tapdUrl ? { tapdUrl } : {}),
       })
-      // 绑定关系已落盘，让看板缓存失效：下一次普通刷新即可拿到新绑定，
-      // 不依赖前端 force 或就地更新，避免其它标签页仍看到旧数据。
-      await invalidateBoardCache(deps.boardCache, request)
       return bindings
     } catch (error) {
       if (error instanceof WorkspaceBindingConflictError) {
@@ -267,8 +286,6 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
     if (!params.success) return invalidParameters(reply)
     try {
       const bindings = await deps.bindings.remove(params.data.tapdStoryId)
-      // 解绑同样改变看板派生数据，失效缓存保证普通刷新不再显示旧绑定
-      await invalidateBoardCache(deps.boardCache, request)
       return bindings
     } catch (error) {
       request.log.error(
@@ -349,6 +366,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
       return await createWorkspaceMergeRequests(deps.workspacesRoot, params.data.name, body.data, {
         gitlab: deps.gitLab,
         mappings: deps.applicationMappings,
+        workspaces: () => deps.bindings.listWorkspaceSummaries(),
       })
     } catch (error) {
       if (error instanceof WorkspaceNotFoundError) {

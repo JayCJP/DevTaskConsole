@@ -47,12 +47,38 @@ function createDependencies(overrides: Partial<BoardDependencies> = {}): BoardDe
 }
 
 describe('board aggregation', () => {
+  it('forwards the force flag to listOwnedStories', async () => {
+    const calls: Array<{ owner: string; options?: { force?: boolean } }> = []
+    const deps = createDependencies({
+      tapd: {
+        listOwnedStories: async (owner, options) => {
+          calls.push({ owner, options })
+          const stories: TapdStory[] = []
+          return { stories, urlTemplate: 'https://www.tapd.cn/38260062/prong/stories/view/{id}' }
+        },
+      },
+    })
+
+    await buildBoard('蔡杰鹏', deps, { force: true })
+    await buildBoard('蔡杰鹏', deps)
+    await buildBoard('蔡杰鹏', deps, { force: false })
+
+    expect(calls).toEqual([
+      { owner: '蔡杰鹏', options: { force: true } },
+      { owner: '蔡杰鹏', options: { force: false } },
+      { owner: '蔡杰鹏', options: { force: false } },
+    ])
+  })
+
   it('lists TAPD stories and resolves their bound workspace', async () => {
     const bindings: WorkspaceBinding[] = [
       { tapdStoryId: '1001', workspaceName: 'feature-x', updatedAt: '2026-11-14T00:00:00.000Z' },
     ]
 
-    const board = await buildBoard('蔡杰鹏', createDependencies({ bindings: { list: async () => bindings } }))
+    const board = await buildBoard(
+      '蔡杰鹏',
+      createDependencies({ bindings: { list: async () => bindings } }),
+    )
 
     expect(board).toMatchObject({ owner: '蔡杰鹏', ok: true, includeReleased: false })
     expect(board.stories).toHaveLength(1)
@@ -65,6 +91,43 @@ describe('board aggregation', () => {
       workspacePath: workspace.path,
     })
     expect(board.workspaces).toEqual([workspace])
+  })
+
+  it('reads parent-row bug counts from tapd_source instead of aggregating children', async () => {
+    const deps = createDependencies({
+      tapd: {
+        listOwnedStories: async () => ({
+          stories: [],
+          parentStories: [
+            {
+              storyId: '1001',
+              title: '客服需求 A',
+              tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/1001',
+              children: [
+                {
+                  storyId: '1002',
+                  title: '子需求',
+                  tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/1002',
+                },
+              ],
+              isParentRow: true,
+              parentTapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/1001',
+              // 在看板口径之外的值，应被 tapd_source 覆盖
+              bugNew: 99,
+              bugReopened: 99,
+            },
+          ],
+          urlTemplate: 'https://www.tapd.cn/38260062/prong/stories/view/{id}',
+        }),
+      },
+      tapdSource: {
+        find: async (id) => (id === '1001' ? { bugNew: 2, bugReopened: 1 } : undefined),
+      },
+    })
+
+    const board = await buildBoard('蔡杰鹏', deps, { includeReleased: true })
+
+    expect(board.stories[0]).toMatchObject({ storyId: '1001', bugNew: 2, bugReopened: 1 })
   })
 
   it('excludes released stories by default and reports how many were hidden', async () => {
@@ -84,31 +147,38 @@ describe('board aggregation', () => {
   })
 
   it('treats status_9 as released when TAPD returns no status label', async () => {
-    const board = await buildBoard('蔡杰鹏', createDependencies({
-      tapd: {
-        listOwnedStories: async () => ({
-          stories: [{
-            storyId: '1003',
-            title: '无状态中文名的需求',
-            status: 'status_9',
-            tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/1003',
-          }],
-          urlTemplate: 'https://www.tapd.cn/38260062/prong/stories/view/{id}',
-        }),
-      },
-    }))
+    const board = await buildBoard(
+      '蔡杰鹏',
+      createDependencies({
+        tapd: {
+          listOwnedStories: async () => ({
+            stories: [
+              {
+                storyId: '1003',
+                title: '无状态中文名的需求',
+                status: 'status_9',
+                tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/1003',
+              },
+            ],
+            urlTemplate: 'https://www.tapd.cn/38260062/prong/stories/view/{id}',
+          }),
+        },
+      }),
+    )
 
     expect(board.stories).toEqual([])
     expect(board.hiddenReleased).toBe(1)
   })
 
   it('keeps locally bound stories visible when TAPD is unavailable', async () => {
-    const bindings: WorkspaceBinding[] = [{
-      tapdStoryId: '1001',
-      workspaceName: 'feature-x',
-      storyTitle: '手动添加的需求',
-      updatedAt: '2026-11-14T00:00:00.000Z',
-    }]
+    const bindings: WorkspaceBinding[] = [
+      {
+        tapdStoryId: '1001',
+        workspaceName: 'feature-x',
+        storyTitle: '手动添加的需求',
+        updatedAt: '2026-11-14T00:00:00.000Z',
+      },
+    ]
     const dependencies = createDependencies({
       tapd: {
         listOwnedStories: async () => {
@@ -136,10 +206,17 @@ describe('board aggregation', () => {
 
   it('keeps the binding name when the workspace directory is gone', async () => {
     const bindings: WorkspaceBinding[] = [
-      { tapdStoryId: '1001', workspaceName: 'deleted-workspace', updatedAt: '2026-11-14T00:00:00.000Z' },
+      {
+        tapdStoryId: '1001',
+        workspaceName: 'deleted-workspace',
+        updatedAt: '2026-11-14T00:00:00.000Z',
+      },
     ]
 
-    const board = await buildBoard('蔡杰鹏', createDependencies({ bindings: { list: async () => bindings } }))
+    const board = await buildBoard(
+      '蔡杰鹏',
+      createDependencies({ bindings: { list: async () => bindings } }),
+    )
 
     expect(board.stories[0]).toMatchObject({ workspaceName: 'deleted-workspace', inTapdList: true })
     expect(board.stories[0]?.workspacePath).toBeUndefined()
@@ -166,17 +243,19 @@ describe('board aggregation', () => {
       tapd: {
         listOwnedStories: async () => ({
           stories: [releasedChild, activeChild],
-          parentStories: [{
-            storyId: parentId,
-            title: '父需求',
-            status: 'status_7',
-            statusLabel: '开发中',
-            tapdUrl: `https://www.tapd.cn/38260062/prong/stories/view/${parentId}`,
-            children: [releasedChild, activeChild],
-            isParentRow: true,
-            parentTapdUrl: `https://www.tapd.cn/38260062/prong/stories/view/${parentId}`,
-            bugNew: 2,
-          }],
+          parentStories: [
+            {
+              storyId: parentId,
+              title: '父需求',
+              status: 'status_7',
+              statusLabel: '开发中',
+              tapdUrl: `https://www.tapd.cn/38260062/prong/stories/view/${parentId}`,
+              children: [releasedChild, activeChild],
+              isParentRow: true,
+              parentTapdUrl: `https://www.tapd.cn/38260062/prong/stories/view/${parentId}`,
+              bugNew: 2,
+            },
+          ],
           urlTemplate: 'https://www.tapd.cn/38260062/prong/stories/view/{id}',
         }),
       },
@@ -196,7 +275,8 @@ describe('board aggregation', () => {
     })
     expect(board.stories[0]?.children?.map((child) => child.storyId)).toEqual(['2002'])
     expect(board.stories[0]?.children?.[0]?.parentTapdUrl).toBe(
-      `https://www.tapd.cn/38260062/prong/stories/view/${parentId}`)
+      `https://www.tapd.cn/38260062/prong/stories/view/${parentId}`,
+    )
     expect(board.hiddenReleased).toBe(1)
   })
 
@@ -212,14 +292,16 @@ describe('board aggregation', () => {
       tapd: {
         listOwnedStories: async () => ({
           stories: [allReleased],
-          parentStories: [{
-            storyId: '3000',
-            title: '父需求',
-            tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/3000',
-            children: [allReleased],
-            isParentRow: true,
-            parentTapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/3000',
-          }],
+          parentStories: [
+            {
+              storyId: '3000',
+              title: '父需求',
+              tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/3000',
+              children: [allReleased],
+              isParentRow: true,
+              parentTapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/3000',
+            },
+          ],
           urlTemplate: 'https://www.tapd.cn/38260062/prong/stories/view/{id}',
         }),
       },
@@ -248,14 +330,16 @@ describe('board aggregation', () => {
       tapd: {
         listOwnedStories: async () => ({
           stories: [child],
-          parentStories: [{
-            storyId: '4000',
-            title: '父需求',
-            tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/4000',
-            children: [child],
-            isParentRow: true,
-            parentTapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/4000',
-          }],
+          parentStories: [
+            {
+              storyId: '4000',
+              title: '父需求',
+              tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/4000',
+              children: [child],
+              isParentRow: true,
+              parentTapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/4000',
+            },
+          ],
           urlTemplate: 'https://www.tapd.cn/38260062/prong/stories/view/{id}',
         }),
       },
@@ -283,20 +367,26 @@ describe('board aggregation', () => {
       tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/5001',
     }
     const bindings: WorkspaceBinding[] = [
-      { tapdStoryId: '5000', workspaceName: 'deleted-workspace', updatedAt: '2026-11-14T00:00:00.000Z' },
+      {
+        tapdStoryId: '5000',
+        workspaceName: 'deleted-workspace',
+        updatedAt: '2026-11-14T00:00:00.000Z',
+      },
     ]
     const deps = createDependencies({
       tapd: {
         listOwnedStories: async () => ({
           stories: [releasedChild],
-          parentStories: [{
-            storyId: '5000',
-            title: '父需求',
-            tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/5000',
-            children: [releasedChild],
-            isParentRow: true,
-            parentTapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/5000',
-          }],
+          parentStories: [
+            {
+              storyId: '5000',
+              title: '父需求',
+              tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/5000',
+              children: [releasedChild],
+              isParentRow: true,
+              parentTapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/5000',
+            },
+          ],
           urlTemplate: 'https://www.tapd.cn/38260062/prong/stories/view/{id}',
         }),
       },

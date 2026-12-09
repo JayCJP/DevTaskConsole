@@ -51,6 +51,21 @@ beforeAll(async () => {
   // 数据目录由环境变量决定，因此设置好临时目录后再加载模块
   const module = await import('./snapshot.js')
   buildCronFacts = module.buildCronFacts
+
+  // 工作区常规读走 DB：预置扫描结果，等效于启动时的一次同步
+  const { WorkspaceBindingStore } = await import('../workspaces/bindings.js')
+  const { listWorkspaces } = await import('../workspaces/registry.js')
+  const store = new WorkspaceBindingStore(dataDirectory)
+  for (const summary of await listWorkspaces(workspacesRoot)) {
+    await store.upsertScan({
+      name: summary.name,
+      path: summary.path,
+      ...(summary.workspaceFile ? { workspaceFile: summary.workspaceFile } : {}),
+      projectsJson: JSON.stringify(summary.projects),
+      missingProjectsJson: JSON.stringify(summary.missingProjects),
+      ...(summary.updatedAt ? { updatedAt: summary.updatedAt } : {}),
+    })
+  }
 })
 
 afterAll(async () => {

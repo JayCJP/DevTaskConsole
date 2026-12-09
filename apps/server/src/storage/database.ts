@@ -1,4 +1,13 @@
-import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmdirSync } from 'node:fs'
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  rmdirSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { getDataDirectory } from '../security/token-store.js'
@@ -15,6 +24,13 @@ const DATABASE_FILENAME = 'devtask.db'
 const BACKUP_DIRECTORY = 'backup'
 /** 旧文件改名留档的后缀 */
 const SWITCHED_SUFFIX = '.switched'
+/**
+ * 旧库已备份标记：一旦写入，后续启动不再备份数据库。
+ *
+ * 仅靠"devtask.db 是否存在"无法区分旧库与新库（initializeStorage 每次都会打开新库），
+ * 因此用这个标记保证备份严格只发生一次。
+ */
+const DATABASE_BACKUP_MARKER = '.devtask-db-backed-up'
 /**
  * 需要备份留档的旧 JSON 状态文件。
  *
@@ -46,93 +62,69 @@ export interface LegacyBackupResult {
 }
 
 /**
- * 建表语句全集。所有表幂等创建；跨实体只用逻辑外键，只有 job_logs → jobs 使用物理外键。
+ * 建表语句全集：按数据源各一张表的最终 7 表结构。
+ *
+ * 所有表幂等创建；跨数据源只用逻辑外键（见 docs/数据库结构重构方案.md），
+ * 唯一物理外键是 `tapd_source.parent_tapd_story_id` 的自关联。
  * 常量在模块加载时构造，不接触数据库。
  */
 const SCHEMA_STATEMENTS = [
-  // 通用元信息表：记录 schema 版本等，测试也用它验证持久化与隔离
-  `CREATE TABLE IF NOT EXISTS meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
+  // 本地 Story 索引：身份来自 story-info.json，tapd_story_id 为逻辑关联
+  `CREATE TABLE IF NOT EXISTS stories (
+    story_id TEXT PRIMARY KEY,
+    tapd_story_id TEXT,
+    title TEXT NOT NULL,
+    mode TEXT CHECK (mode IN ('run','fixbugs')),
+    phase INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
   )`,
 
-  // 审计流水：500 条上限按 rowid 裁剪（由应用层保证），撤销标志为 0/1
-  `CREATE TABLE IF NOT EXISTS audit_entries (
-    id TEXT PRIMARY KEY,
-    action TEXT NOT NULL,
-    target TEXT NOT NULL,
-    story_id TEXT,
-    before_json TEXT,
-    after_json TEXT,
-    reversible INTEGER NOT NULL CHECK (reversible IN (0,1)),
-    undone INTEGER NOT NULL CHECK (undone IN (0,1)),
-    undone_at TEXT,
-    result TEXT NOT NULL CHECK (result IN ('succeeded','failed')),
-    error TEXT,
-    created_at TEXT NOT NULL
+  // TAPD 需求源数据：父子关系同表自关联，唯一物理外键；父行存 bug 计数
+  `CREATE TABLE IF NOT EXISTS tapd_source (
+    tapd_story_id TEXT PRIMARY KEY,
+    parent_tapd_story_id TEXT REFERENCES tapd_source(tapd_story_id),
+    title TEXT,
+    status TEXT,
+    priority TEXT,
+    owner TEXT,
+    iteration_name TEXT,
+    bug_new INTEGER NOT NULL DEFAULT 0,
+    bug_reopened INTEGER NOT NULL DEFAULT 0,
+    bugs_json TEXT NOT NULL DEFAULT '[]',
+    fetched_at TEXT NOT NULL
   )`,
-  'CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_entries(created_at DESC)',
-  'CREATE INDEX IF NOT EXISTS idx_audit_story ON audit_entries(story_id)',
+  'CREATE INDEX IF NOT EXISTS idx_tapd_parent ON tapd_source(parent_tapd_story_id)',
 
-  // 工作区初始化任务：同名工作区只允许一个 running（部分唯一索引）
-  `CREATE TABLE IF NOT EXISTS workspace_jobs (
-    id TEXT PRIMARY KEY,
-    workspace_name TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('running','succeeded','failed','interrupted','orphaned')),
-    stage TEXT NOT NULL,
-    started_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    exit_code INTEGER,
-    pid INTEGER,
-    resume_count INTEGER NOT NULL DEFAULT 0,
-    request_json TEXT
+  // 工作区元信息与一对一绑定：tapd_story_id UNIQUE 保证一个 Story 最多一个工作区
+  `CREATE TABLE IF NOT EXISTS workspaces (
+    name TEXT PRIMARY KEY,
+    path TEXT NOT NULL,
+    workspace_file TEXT,
+    tapd_story_id TEXT UNIQUE,
+    projects_json TEXT,
+    missing_projects_json TEXT,
+    updated_at TEXT NOT NULL
   )`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS uq_ws_active ON workspace_jobs(workspace_name)
-    WHERE status = 'running'`,
 
-  // 任务日志：唯一的物理外键关系，级联删除；按 job_id + seq 查询
-  `CREATE TABLE IF NOT EXISTS workspace_job_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    job_id TEXT NOT NULL REFERENCES workspace_jobs(id) ON DELETE CASCADE,
-    line TEXT NOT NULL,
-    seq INTEGER NOT NULL
-  )`,
-  'CREATE INDEX IF NOT EXISTS idx_job_logs ON workspace_job_logs(job_id, seq)',
-
-  // 定时映射：mode 枚举约束，story_id 为逻辑外键
+  // 定时巡检归属：mode 枚举约束，story_id 为逻辑外键，paused_by_service_stop 非空
   `CREATE TABLE IF NOT EXISTS cron_mappings (
     task_id TEXT PRIMARY KEY,
     story_id TEXT NOT NULL,
     owner_session_id TEXT NOT NULL,
     mode TEXT NOT NULL CHECK (mode IN ('query_only','query_fix')),
-    owner_verified_at TEXT,
-    -- NULL 表示该字段从未显式设置（读出时省略），0/1 表示显式 false/true，
-    -- 用于保留「停服失败补偿后 pausedByServiceStop 为 false」的 public 返回形状
-    paused_by_service_stop INTEGER CHECK (paused_by_service_stop IN (0,1))
+    paused_by_service_stop INTEGER NOT NULL DEFAULT 0 CHECK (paused_by_service_stop IN (0,1))
   )`,
 
-  // 派发轮次：同一任务只允许一个 open 轮次（部分唯一索引）
-  `CREATE TABLE IF NOT EXISTS cron_dispatches (
-    round_id TEXT PRIMARY KEY,
-    task_id TEXT NOT NULL,
-    story_id TEXT NOT NULL,
-    owner_session_id TEXT,
-    job_id TEXT,
-    state TEXT NOT NULL CHECK (state IN ('open','archived')),
-    outcome TEXT CHECK (outcome IN ('succeeded','failed','stopped')),
-    label TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  )`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS uq_open_dispatch ON cron_dispatches(task_id)
-    WHERE state = 'open'`,
-
-  // 工作区绑定：story 主键 + 工作区名唯一
-  `CREATE TABLE IF NOT EXISTS workspace_bindings (
-    tapd_story_id TEXT PRIMARY KEY,
-    workspace_name TEXT NOT NULL UNIQUE,
-    story_title TEXT,
-    tapd_url TEXT,
+  // 服务实例端口登记：pid 是 number | string，用 kind + 两列保存并在读出时还原
+  `CREATE TABLE IF NOT EXISTS story_services (
+    story_id TEXT PRIMARY KEY,
+    port INTEGER NOT NULL UNIQUE,
+    cwd TEXT NOT NULL,
+    pid_kind TEXT CHECK (pid_kind IN ('number','string')),
+    pid_number INTEGER,
+    pid_string TEXT,
+    status TEXT NOT NULL CHECK (status IN ('starting','running','failed','stopped')),
     updated_at TEXT NOT NULL
   )`,
 
@@ -146,31 +138,44 @@ const SCHEMA_STATEMENTS = [
     CHECK ((devops_app IS NULL) = (devops_group IS NULL))
   )`,
 
-  // 服务注册表：pid 是 number | string，用 kind + 两列保存并在读出时还原
-  `CREATE TABLE IF NOT EXISTS story_services (
-    story_id TEXT PRIMARY KEY,
-    port INTEGER NOT NULL UNIQUE,
-    cwd TEXT NOT NULL,
-    pid_kind TEXT CHECK (pid_kind IN ('number','string')),
-    pid_number INTEGER,
-    pid_string TEXT,
-    status TEXT NOT NULL CHECK (status IN ('starting','running','failed','stopped')),
-    error TEXT,
-    updated_at TEXT NOT NULL
-  )`,
-
-  // 三类缓存共用一个表，用 namespace 区分；保留版本、工作区根与看板 generation 上下文
-  `CREATE TABLE IF NOT EXISTS cache_entries (
-    namespace TEXT NOT NULL,
-    key TEXT NOT NULL,
-    value_json TEXT NOT NULL,
-    version TEXT,
-    workspace_root TEXT,
-    generation TEXT,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (namespace, key)
+  // 通用元信息表：记录 schema 版本等，测试也用它验证持久化与隔离
+  `CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
   )`,
 ] as const
+
+/**
+ * 为旧库补加 `tapd_source.bugs_json` 列（幂等）。
+ *
+ * `CREATE TABLE IF NOT EXISTS` 不会给已存在的表补列，因此升级时需单独迁移。
+ * 列已存在时 SQLite 报 "duplicate column name"，视为迁移已完成并忽略。
+ * @param database 已打开、已建表的数据库实例
+ */
+export function ensureTapdSourceBugsColumn(database: DatabaseSync): void {
+  try {
+    database.exec("ALTER TABLE tapd_source ADD COLUMN bugs_json TEXT NOT NULL DEFAULT '[]'")
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('duplicate column name')) return
+    throw error
+  }
+}
+
+/**
+ * 为旧库补加 `workspaces.missing_projects_json` 列（幂等）。
+ *
+ * 该列承载扫描时发现的「声明但目录缺失的项目名」，是工作区列表从磁盘改走 DB 读所必需。
+ * 列已存在时 SQLite 报 "duplicate column name"，视为迁移已完成并忽略。
+ * @param database 已打开、已建表的数据库实例
+ */
+export function ensureWorkspacesMissingProjectsColumn(database: DatabaseSync): void {
+  try {
+    database.exec('ALTER TABLE workspaces ADD COLUMN missing_projects_json TEXT')
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('duplicate column name')) return
+    throw error
+  }
+}
 
 /**
  * 返回数据目录对应的数据库单例，首次调用时打开文件并幂等建表。
@@ -189,8 +194,15 @@ export function getDatabase(dataDirectory = getDataDirectory()): DatabaseSync {
     // busy_timeout 必须先于 WAL 切换设置：多个测试 worker 可能同时打开同一个
     // 默认数据目录的数据库，WAL 切换需独占锁；先设超时让并发打开方等待而非直接失败
     database.exec('PRAGMA busy_timeout = 5000')
+    // 跨表关系均为逻辑关联（ADR-0004）：TAPD 父需求可能不属于当前处理人、不在本地库里，
+    // 强制外键会让子需求整批写入失败。关闭外键，由聚合层用父 ID 兜底造父行。
+    database.exec('PRAGMA foreign_keys = OFF')
     database.exec('PRAGMA journal_mode = WAL')
     for (const statement of SCHEMA_STATEMENTS) database.exec(statement)
+    // 旧库已存在 tapd_source 表但缺列时补列；空库此时列已在 CREATE TABLE 中，调用会命中 duplicate 并忽略
+    ensureTapdSourceBugsColumn(database)
+    // 旧库 workspaces 表缺 missing_projects_json 时补列，兼容工作区列表改走 DB 读之前创建的库
+    ensureWorkspacesMissingProjectsColumn(database)
   } catch (error) {
     database.close()
     throw error
@@ -248,10 +260,51 @@ export function initializeStorage(dataDirectory = getDataDirectory()): {
   backup: LegacyBackupResult
   database: DatabaseSync
 } {
-  // 必须在 getDatabase 之前备份：一旦库文件生成，旧 JSON 就不再是运行时的数据来源
+  // 必须在 getDatabase 之前备份：一旦库文件生成，旧 JSON 与旧库就不再是运行时的数据来源
   const backup = backupLegacyJsonFiles(dataDirectory)
+  if (backupLegacyDatabase(dataDirectory, backup.backupDirectory)) {
+    backup.files.push(DATABASE_FILENAME)
+  }
   const database = getDatabase(dataDirectory)
   return { backup, database }
+}
+
+/**
+ * 把旧 `devtask.db` 复制到本次启动的备份目录并移除原文件，使新库从空开始。
+ *
+ * 幂等：写入标记后不再重复备份；标记不存在但库文件也不存在时为空操作。
+ * 标记与备份目录共用同一时间戳目录，便于把旧 JSON 与旧库一起留档。
+ * @param dataDirectory 数据目录；缺省使用 `getDataDirectory()`
+ * @param backupDirectory 本次启动的备份目录；缺省时按当前时间戳新建
+ * @returns 是否实际备份了旧库（供调用方观察）
+ */
+export function backupLegacyDatabase(
+  dataDirectory = getDataDirectory(),
+  backupDirectory?: string,
+): boolean {
+  const marker = join(dataDirectory, DATABASE_BACKUP_MARKER)
+  if (existsSync(marker)) return false
+
+  const databasePath = join(dataDirectory, DATABASE_FILENAME)
+  if (!existsSync(databasePath)) {
+    // 没有旧库也要写标记，避免下次启动时把新建的空库当成旧库备份
+    writeFileSync(marker, new Date().toISOString(), 'utf8')
+    return false
+  }
+
+  const targetDirectory =
+    backupDirectory ??
+    join(
+      dataDirectory,
+      BACKUP_DIRECTORY,
+      new Date().toISOString().replace(/[:.]/g, '-').replace('T', '_').slice(0, 19),
+    )
+  mkdirSync(targetDirectory, { recursive: true })
+  copyFileSync(databasePath, join(targetDirectory, DATABASE_FILENAME))
+  // 新库从空开始：删除旧库，让 getDatabase 重新建表
+  unlinkSync(databasePath)
+  writeFileSync(marker, new Date().toISOString(), 'utf8')
+  return true
 }
 
 /**
@@ -290,8 +343,7 @@ export function backupLegacyJsonFiles(dataDirectory = getDataDirectory()): Legac
  * 判断错误是否为 SQLite UNIQUE 约束冲突。
  *
  * 各 store 的冲突映射都以此为准：优先看驱动统一错误码 2067，
- * 再兼容不同 node 版本下形如 `UNIQUE constraint failed: <table>.<column>` 的消息，
- * 以及部分唯一索引名（如 `uq_ws_active`）出现在消息里的情况。
+ * 再兼容不同 node 版本下形如 `UNIQUE constraint failed: <table>.<column>` 的消息。
  * @param error 捕获到的未知错误
  * @returns 是否为唯一约束冲突
  */
@@ -299,7 +351,6 @@ export function isUniqueConstraintError(error: unknown): boolean {
   if (!(error instanceof Error)) return false
   return (
     ('errcode' in error && error.errcode === 2067) ||
-    error.message.includes('UNIQUE constraint failed:') ||
-    error.message.includes('uq_ws_active')
+    error.message.includes('UNIQUE constraint failed:')
   )
 }

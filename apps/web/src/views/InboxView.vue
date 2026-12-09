@@ -9,7 +9,6 @@ import { boldPartsOf } from '../composables/useInboxAnswers'
 
 const {
   refreshSegments,
-  cronDispatches,
   refreshWorkspacesAndBoard,
   actionToasts,
   inbox,
@@ -33,18 +32,14 @@ const storyRefreshing = ref(false)
 
 /**
  * 刷新 Story 状态：一次同步所有本地数据，不查询 TAPD。
- * 与看板页同款实现——重扫 local 段快照、定时任务派发、本地工作区列表 + 看板工作区选项。
+ * 与看板页同款实现——重扫 local 段快照、本地工作区列表 + 看板工作区选项。
  * @returns Promise<void>
  */
 async function refreshStoryState(): Promise<void> {
   if (storyRefreshing.value) return
   storyRefreshing.value = true
   try {
-    await Promise.all([
-      refreshSegments(['local']),
-      cronDispatches.refresh(),
-      refreshWorkspacesAndBoard(),
-    ])
+    await Promise.all([refreshSegments(['local']), refreshWorkspacesAndBoard(true)])
     actionToasts.notify('Story 状态已刷新。', 'success')
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error)

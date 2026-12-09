@@ -4,22 +4,46 @@
  * 从 ConsolePage.vue 拆分而来，共享状态由 ConsoleShell 通过 provide 下发。
  * 展示数据源通道状态，并承载控制台可编辑配置（源仓库根目录 / TAPD 处理人 / 缓存目录）。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useConsoleContext } from '../composables/useConsoleContext'
+import { useChannelStatus } from '../composables/useChannelStatus'
 
 const {
   codebuddyChannelView,
   describeChannelError,
-  snapshotLoading,
-  refreshSnapshot,
-  channelRows,
-  channelUnavailable,
   settings,
   settingsSaving,
   settingsError,
   saveSettings,
   actionToasts,
 } = useConsoleContext()
+
+// 通道状态改读独立接口（8 小时服务端缓存），刷新页面不再重复探测 6 个通道
+const channelStatus = useChannelStatus()
+const {
+  channelRows,
+  channelUnavailable,
+  loading: channelsLoading,
+  error: channelsError,
+  load: loadChannels,
+  refresh: recheckChannels,
+} = channelStatus
+
+onMounted(() => {
+  void loadChannels()
+})
+
+/**
+ * 点击「重新检测」：强制后端重测 6 通道并刷新缓存。
+ * @returns Promise<void>
+ */
+async function onRecheckChannels(): Promise<void> {
+  await recheckChannels()
+  actionToasts.notify(
+    channelsError.value ? `通道状态重新检测失败：${channelsError.value}` : '通道状态已重新检测。',
+    channelsError.value ? 'error' : 'success',
+  )
+}
 
 /** 源仓库根目录草稿 */
 const sourceRootDraft = ref('')
@@ -85,9 +109,9 @@ async function onSaveSettings(): Promise<void> {
       <div class="section-heading">
         <div>
           <h2>通道状态</h2>
-          <p>读取统一快照中的数据源健康状态</p>
+          <p>读取独立通道状态接口（8 小时内复用，不随页面刷新重复探测）</p>
         </div>
-        <el-button :loading="snapshotLoading" @click="refreshSnapshot(true)">重新检测</el-button>
+        <el-button :loading="channelsLoading" @click="onRecheckChannels">重新检测</el-button>
       </div>
       <div
         v-for="row in channelRows"
@@ -138,7 +162,8 @@ async function onSaveSettings(): Promise<void> {
           }}{{ row.channel?.stale ? ' · 缓存' : '' }}</small
         >
       </div>
-      <p v-if="channelUnavailable" class="mapping-footnote">
+      <p v-if="channelsError" class="mapping-footnote">通道状态读取失败：{{ channelsError }}</p>
+      <p v-else-if="channelUnavailable" class="mapping-footnote">
         以上任一通道不可用都会影响对应页面的数据；控制台不会用旧数据冒充新数据。
       </p>
     </section>

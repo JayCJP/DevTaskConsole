@@ -1,7 +1,9 @@
 import type { FastifyReply, FastifyRequest } from 'fastify'
 import { CodeBuddyApiError } from '../services/codebuddy-api.js'
-import { CronDispatchConflictError } from '../services/cron-dispatch.js'
-import { StoryServiceRemoveError, StoryServiceStopError } from '../services/story-service-supervisor.js'
+import {
+  StoryServiceRemoveError,
+  StoryServiceStopError,
+} from '../services/story-service-supervisor.js'
 
 /**
  * 携带 HTTP 状态与错误码的路由错误。
@@ -49,22 +51,20 @@ export function controlError(
     request.log.warn({ code: error.code }, 'Control request rejected')
     return reply.code(error.status).send({ error: { code: error.code, message: error.message } })
   }
-  if (
-    error instanceof StoryServiceStopError
-    || error instanceof StoryServiceRemoveError
-    || error instanceof CronDispatchConflictError
-  ) {
-    const code = error instanceof StoryServiceStopError
-      ? 'STORY_SERVICE_STOP_FAILED'
-      : error instanceof StoryServiceRemoveError
-        ? 'STORY_SERVICE_REMOVE_FAILED'
-        : 'CRON_DISPATCH_CONFLICT'
+  if (error instanceof StoryServiceStopError || error instanceof StoryServiceRemoveError) {
+    const code =
+      error instanceof StoryServiceStopError
+        ? 'STORY_SERVICE_STOP_FAILED'
+        : 'STORY_SERVICE_REMOVE_FAILED'
     request.log.warn({ code }, 'Control request rejected')
     return reply.code(409).send({ error: { code, message: error.message } })
   }
   if (error instanceof CodeBuddyApiError) {
     const mapped = mapUpstreamStatus(error.status)
-    request.log.error({ code: mapped.code, upstreamStatus: error.status }, 'CodeBuddy API request failed')
+    request.log.error(
+      { code: mapped.code, upstreamStatus: error.status },
+      'CodeBuddy API request failed',
+    )
     return reply.code(mapped.status).send({
       error: {
         code: mapped.code,
@@ -96,7 +96,11 @@ function mapUpstreamStatus(upstreamStatus: number): {
   if (upstreamStatus === 400) return { status: 400, code: 'CODEBUDDY_INVALID_REQUEST' }
   if (upstreamStatus === 404) return { status: 404, code: 'CODEBUDDY_NOT_FOUND' }
   if (upstreamStatus === 409) {
-    return { status: 409, code: 'CODEBUDDY_CONFLICT', hint: '上游拒绝了本次变更，任务状态可能已被其它操作修改。' }
+    return {
+      status: 409,
+      code: 'CODEBUDDY_CONFLICT',
+      hint: '上游拒绝了本次变更，任务状态可能已被其它操作修改。',
+    }
   }
   if (upstreamStatus === 401 || upstreamStatus === 403) {
     return {

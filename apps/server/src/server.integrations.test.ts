@@ -7,7 +7,6 @@ import { DevOpsAdapter } from './integrations/devops.js'
 import { GitLabAdapter } from './integrations/gitlab.js'
 import { WorkspaceInitializer } from './workspaces/initializer.js'
 import { StoryServiceSupervisor } from './services/story-service-supervisor.js'
-import { AuditLog } from './services/audit-log.js'
 import { CronMappingStore } from './aggregator/cron-data.js'
 import { resetDatabaseForTests } from './storage/database.js'
 
@@ -31,8 +30,6 @@ describe('read-only integration API', () => {
       token: accessToken,
       logger: false,
       cronMappingStore: new CronMappingStore(dataDirectory),
-      // 审计流水必须落在临时目录，避免测试写入真实数据目录
-      auditLog: new AuditLog(dataDirectory),
       snapshotProvider: async () => ({
         snapshotAt: '2026-01-01T00:00:00.000Z',
         channels: {},
@@ -89,6 +86,7 @@ describe('read-only integration API', () => {
       storyId: 'STORY-1',
       ownerSessionId: 'owner-1',
       mode: 'query_only',
+      pausedByServiceStop: false,
     })
     expect(mismatch.statusCode).toBe(404)
   })

@@ -9,8 +9,6 @@ import {
   type Snapshot,
 } from '@devtask/shared'
 import { DevOpsAdapter, isDevOpsSessionExpired } from '../integrations/devops.js'
-import type { AuditLog } from '../services/audit-log.js'
-import { errorMessage, withWriteAudit } from './audit-writer.js'
 import { checkHarnessGate, type GateResult } from './gate.js'
 import { relayUpstreamRead } from './errors.js'
 import { invalidParameters } from './support.js'
@@ -19,8 +17,6 @@ import { invalidParameters } from './support.js'
 export interface DevOpsRouteDeps {
   /** DevOps 适配器 */
   devOps: DevOpsAdapter
-  /** 审计流水；构建与发布写操作必须留痕 */
-  audit: AuditLog
   /** 快照获取函数；写操作前用于校验 Harness 门控 */
   snapshotProvider: (force?: boolean) => Promise<Snapshot>
 }
@@ -48,6 +44,16 @@ function extractBuildNumber(raw: unknown): string | undefined {
   const data = record.data
   if (typeof data === 'object' && data !== null) return extractBuildNumber(data)
   return undefined
+}
+
+/**
+ * 提取错误文案：非 Error 实例时使用兜底文案。
+ * @param error 原始错误
+ * @param fallback 兜底文案
+ * @returns 错误文案
+ */
+function errorMessage(error: unknown, fallback: string): string {
+  return error instanceof Error ? error.message : fallback
 }
 
 /**
@@ -124,38 +130,24 @@ export function registerDevOpsRoutes(app: FastifyInstance, deps: DevOpsRouteDeps
 
     // 环境固定口径：分支 / build_other / env 字段均由后端映射决定，不信任前端传参
     const spec = buildEnvironmentSpecs[input.env]
-    const requestSummary = { branch: spec.branch, env: input.env, buildOther: spec.buildOther }
     try {
-      return await withWriteAudit({
-        audit: deps.audit,
-        action: 'build.trigger',
-        target: `${input.group}/${input.app}`,
-        afterSuccess: (result) => ({
-          ...requestSummary,
-          ...(result.number ? { number: result.number } : {}),
-        }),
-        afterFailure: requestSummary,
-        fallbackMessage: '触发构建失败。',
-        run: async () => {
-          const raw = await deps.devOps.triggerBuild({
-            group: input.group,
-            app: input.app,
-            branch: spec.branch,
-            buildOther: spec.buildOther,
-            ...(spec.sendEnv ? { env: input.env } : {}),
-          })
-          const number = extractBuildNumber(raw)
-          return buildTriggerResultSchema.parse({
-            group: input.group,
-            app: input.app,
-            env: input.env,
-            branch: spec.branch,
-            buildOther: spec.buildOther,
-            ...(number ? { number } : {}),
-            ...(raw !== undefined ? { raw } : {}),
-            triggeredAt: new Date().toISOString(),
-          })
-        },
+      const raw = await deps.devOps.triggerBuild({
+        group: input.group,
+        app: input.app,
+        branch: spec.branch,
+        buildOther: spec.buildOther,
+        ...(spec.sendEnv ? { env: input.env } : {}),
+      })
+      const number = extractBuildNumber(raw)
+      return buildTriggerResultSchema.parse({
+        group: input.group,
+        app: input.app,
+        env: input.env,
+        branch: spec.branch,
+        buildOther: spec.buildOther,
+        ...(number ? { number } : {}),
+        ...(raw !== undefined ? { raw } : {}),
+        triggeredAt: new Date().toISOString(),
       })
     } catch (error) {
       const message = errorMessage(error, '触发构建失败。')
@@ -190,36 +182,20 @@ export function registerDevOpsRoutes(app: FastifyInstance, deps: DevOpsRouteDeps
     )
     if (rejected !== undefined) return rejected
 
-    const requestSummary = {
-      urls: input.urls,
-      env: input.env,
-      force: input.force,
-      timeout: input.timeout,
-    }
     try {
-      return await withWriteAudit({
-        audit: deps.audit,
-        action: 'deploy.multiple',
-        target: input.env,
-        afterSuccess: requestSummary,
-        afterFailure: requestSummary,
-        fallbackMessage: '批量发布失败。',
-        run: async () => {
-          const raw = await deps.devOps.deployMultiple({
-            urls: input.urls,
-            env: input.env,
-            force: input.force,
-            timeout: input.timeout,
-          })
-          return deployMultipleResultSchema.parse({
-            env: input.env,
-            urls: input.urls,
-            force: input.force,
-            timeout: input.timeout,
-            ...(raw !== undefined ? { raw } : {}),
-            deployedAt: new Date().toISOString(),
-          })
-        },
+      const raw = await deps.devOps.deployMultiple({
+        urls: input.urls,
+        env: input.env,
+        force: input.force,
+        timeout: input.timeout,
+      })
+      return deployMultipleResultSchema.parse({
+        env: input.env,
+        urls: input.urls,
+        force: input.force,
+        timeout: input.timeout,
+        ...(raw !== undefined ? { raw } : {}),
+        deployedAt: new Date().toISOString(),
       })
     } catch (error) {
       const message = errorMessage(error, '批量发布失败。')

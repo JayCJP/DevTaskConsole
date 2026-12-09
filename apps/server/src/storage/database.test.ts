@@ -6,6 +6,7 @@ import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   backupLegacyJsonFiles,
+  ensureTapdSourceBugsColumn,
   getDatabase,
   initializeStorage,
   isUniqueConstraintError,
@@ -43,23 +44,96 @@ describe('database adapter', () => {
     expect(existsSync(join(first, 'devtask.db'))).toBe(true)
     expect(existsSync(join(second, 'devtask.db'))).toBe(true)
 
-    // 两张核心表与缓存表都应建好；跨库写入互不干扰
+    // 7 张新表都应建好；跨库写入互不干扰
     firstDb.exec("INSERT INTO meta (key, value) VALUES ('marker', 'first')")
     expect(secondDb.prepare('SELECT value FROM meta WHERE key = ?').get('marker')).toBeUndefined()
     for (const table of [
-      'audit_entries',
-      'workspace_jobs',
-      'workspace_job_logs',
+      'stories',
+      'tapd_source',
+      'workspaces',
       'cron_mappings',
-      'cron_dispatches',
-      'workspace_bindings',
-      'application_mappings',
       'story_services',
-      'cache_entries',
+      'application_mappings',
       'meta',
     ]) {
       expect(() => firstDb.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get(), table).not.toThrow()
     }
+
+    // 旧表必须全部消失，避免历史包袱残留
+    const tableNames = firstDb
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+      .all()
+      .map((row) => (row as { name: string }).name)
+    expect(tableNames.sort()).toEqual(
+      [
+        'stories',
+        'tapd_source',
+        'workspaces',
+        'cron_mappings',
+        'story_services',
+        'application_mappings',
+        'meta',
+      ].sort(),
+    )
+
+    // 关键列形状：tapd_source 父子自关联索引、workspaces 一对一唯一约束、
+    // cron_mappings 去 owner_verified_at 且 paused_by_service_stop 非空、story_services 去 error
+    expect(() => firstDb.exec('SELECT parent_tapd_story_id FROM tapd_source LIMIT 1')).not.toThrow()
+    // 缺陷明细列默认空数组，空库建表即带列
+    expect(() => firstDb.exec('SELECT bugs_json FROM tapd_source LIMIT 1')).not.toThrow()
+    expect(
+      firstDb
+        .prepare("SELECT dflt_value FROM pragma_table_info('tapd_source') WHERE name = 'bugs_json'")
+        .get(),
+    ).toEqual({ dflt_value: "'[]'" })
+    expect(
+      firstDb
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_tapd_parent'")
+        .get(),
+    ).toEqual({ 1: 1 })
+    expect(() => firstDb.exec('SELECT tapd_story_id FROM workspaces LIMIT 1')).not.toThrow()
+    expect(() =>
+      firstDb.exec('SELECT paused_by_service_stop FROM cron_mappings LIMIT 1'),
+    ).not.toThrow()
+    expect(() => firstDb.exec('SELECT owner_verified_at FROM cron_mappings LIMIT 1')).toThrow()
+    expect(() => firstDb.exec('SELECT error FROM story_services LIMIT 1')).toThrow()
+  })
+
+  it('adds bugs_json to a legacy tapd_source table idempotently', async () => {
+    const directory = await createDataDirectory()
+    // 模拟旧库：先只建不含 bugs_json 的 tapd_source，再重新打开触发迁移
+    const legacy = getDatabase(directory)
+    legacy.exec('DROP TABLE tapd_source')
+    legacy.exec(
+      `CREATE TABLE tapd_source (
+        tapd_story_id TEXT PRIMARY KEY,
+        parent_tapd_story_id TEXT REFERENCES tapd_source(tapd_story_id),
+        title TEXT,
+        status TEXT,
+        priority TEXT,
+        owner TEXT,
+        iteration_name TEXT,
+        bug_new INTEGER NOT NULL DEFAULT 0,
+        bug_reopened INTEGER NOT NULL DEFAULT 0,
+        fetched_at TEXT NOT NULL
+      )`,
+    )
+    legacy.exec("INSERT INTO tapd_source (tapd_story_id, fetched_at) VALUES ('OLD', '2026-01-01')")
+    resetDatabaseForTests()
+
+    const db = getDatabase(directory)
+    expect(() => db.exec('SELECT bugs_json FROM tapd_source LIMIT 1')).not.toThrow()
+    expect(
+      db.prepare('SELECT bugs_json FROM tapd_source WHERE tapd_story_id = ?').get('OLD'),
+    ).toEqual({ bugs_json: '[]' })
+
+    // 重复迁移不报错，且保留已有值
+    expect(() => ensureTapdSourceBugsColumn(db)).not.toThrow()
+    db.exec('UPDATE tapd_source SET bugs_json = \'[{"id":"B1"}]\' WHERE tapd_story_id = \'OLD\'')
+    expect(() => ensureTapdSourceBugsColumn(db)).not.toThrow()
+    expect(
+      db.prepare('SELECT bugs_json FROM tapd_source WHERE tapd_story_id = ?').get('OLD'),
+    ).toEqual({ bugs_json: '[{"id":"B1"}]' })
   })
 
   it('enables WAL and a busy timeout', async () => {
@@ -128,16 +202,22 @@ describe('database adapter', () => {
     expect(await readdir(directory)).toEqual([])
   })
 
-  it('initializeStorage backs up legacy files before opening the database, idempotently', async () => {
+  it('initializeStorage backs up legacy files and the old database before starting empty, idempotently', async () => {
     const directory = await createDataDirectory()
     await writeFile(join(directory, 'audit-log.json'), '[{"id":"a1"}]', 'utf8')
     await writeFile(join(directory, 'board-cache.json'), '{"version":"v1"}', 'utf8')
     await writeFile(join(directory, 'console-settings.json'), '{}', 'utf8')
+    // 旧库含一张不存在的表作为"旧数据"标记，备份后新库不应继承它
+    const oldDb = getDatabase(directory)
+    oldDb.exec('CREATE TABLE legacy_marker (id TEXT)')
+    oldDb.exec("INSERT INTO legacy_marker VALUES ('old-row')")
+    oldDb.close()
+    resetDatabaseForTests()
 
     const first = initializeStorage(directory)
 
     expect(first.backup.files).toEqual(
-      expect.arrayContaining(['audit-log.json', 'board-cache.json']),
+      expect.arrayContaining(['audit-log.json', 'board-cache.json', 'devtask.db']),
     )
     expect(first.backup.files).not.toContain('console-settings.json')
     expect(await readFile(join(first.backup.backupDirectory, 'audit-log.json'), 'utf8')).toBe(
@@ -146,9 +226,12 @@ describe('database adapter', () => {
     expect(existsSync(join(directory, 'audit-log.json.switched'))).toBe(true)
     expect(existsSync(join(directory, 'devtask.db'))).toBe(true)
     expect(await readdir(directory)).toContain('devtask.db')
-    expect(() => first.database.prepare('SELECT 1 FROM cache_entries LIMIT 1').get()).not.toThrow()
+    expect(existsSync(join(first.backup.backupDirectory, 'devtask.db'))).toBe(true)
+    // 新库从空开始：旧库中的标记表没有被导入
+    expect(() => first.database.prepare('SELECT 1 FROM legacy_marker LIMIT 1').get()).toThrow()
+    expect(() => first.database.prepare('SELECT 1 FROM cache_entries LIMIT 1').get()).toThrow()
 
-    // 重复启动不重复备份：旧文件已改名，第二次没有任何文件进入备份
+    // 重复启动不重复备份：旧文件已改名、旧库已备份，第二次没有任何文件进入备份
     const second = initializeStorage(directory)
     expect(second.backup.files).toEqual([])
     expect(second.database).toBe(first.database)
@@ -170,20 +253,17 @@ describe('isUniqueConstraintError', () => {
   it('recognizes the shared errcode and every table-specific message shape', () => {
     expect(isUniqueConstraintError(sqliteError('any message'))).toBe(true)
     expect(
-      isUniqueConstraintError(
-        new Error('UNIQUE constraint failed: workspace_bindings.workspace_name'),
-      ),
+      isUniqueConstraintError(new Error('UNIQUE constraint failed: workspaces.tapd_story_id')),
     ).toBe(true)
     expect(
-      isUniqueConstraintError(new Error('UNIQUE constraint failed: cron_dispatches.round_id')),
+      isUniqueConstraintError(new Error('UNIQUE constraint failed: tapd_source.tapd_story_id')),
     ).toBe(true)
     expect(
       isUniqueConstraintError(new Error('UNIQUE constraint failed: story_services.port')),
     ).toBe(true)
-    expect(
-      isUniqueConstraintError(new Error('UNIQUE constraint failed: workspace_jobs.workspace_name')),
-    ).toBe(true)
-    expect(isUniqueConstraintError(new Error('constraint failed: uq_ws_active'))).toBe(true)
+    expect(isUniqueConstraintError(new Error('UNIQUE constraint failed: workspaces.name'))).toBe(
+      true,
+    )
   })
 
   it('rejects non-unique errors and non-Error values', () => {
