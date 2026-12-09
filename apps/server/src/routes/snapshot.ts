@@ -5,7 +5,7 @@ import { invalidParameters } from './support.js'
 
 /** 快照路由依赖 */
 export interface SnapshotRouteDeps {
-  /** 快照 provider（已套磁盘缓存与单飞） */
+  /** 快照 provider（单飞去重，实时组装，无缓存） */
   snapshotProvider: (force?: boolean) => Promise<unknown>
 }
 
@@ -17,13 +17,17 @@ const snapshotQuerySchema = z.object({
 /**
  * 注册快照路由。
  *
- * - `refresh=1|true`：用户手动刷新，重建全部缓存段并刷新连通性
+ * - `refresh=1|true`：强制重建全部段并刷新连通性（兼容聚合器，无缓存）
  *
  * @param app Fastify 实例
  * @param deps 路由依赖
  * @returns 无返回值
  */
 export function registerSnapshotRoutes(app: FastifyInstance, deps: SnapshotRouteDeps): void {
+  /**
+   * 兼容聚合器：保留供后端写操作与既有调用方使用。
+   * @deprecated 首屏与各页面已改走 `/api/v1/pages/*` 页面级接口，新代码不要依赖本路由。
+   */
   app.get('/api/v1/snapshot', async (request, reply) => {
     const query = snapshotQuerySchema.safeParse(request.query)
     if (!query.success) return invalidParameters(reply)

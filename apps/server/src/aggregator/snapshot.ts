@@ -467,6 +467,7 @@ export async function buildSnapshotResult(
 
 /**
  * 构建控制台统一快照（对外兼容入口）。
+ * @deprecated 页面数据请改用 buildPageData；本函数仅供后端写操作读取 requirements.workspacePath / harnessActive / crons 等共享事实。
  * @param workspacesRoot 工作区根目录
  * @param options 构建参数
  * @returns 快照

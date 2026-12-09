@@ -78,4 +78,4 @@ Blocked by: 04
 
 ### 补充：真实写操作的自动化覆盖说明
 
-浏览器层以「切页再回来」替代真实写操作完成实测（见第 5 节），未伪造写操作实景数据。真实写操作（创建 Story / cron / 发布 / job 服务变更）触发的刷新链路已由自动化回归测试覆盖：前端 `usePageData.test.ts` 验证各 `load(force)` 刷新行为，服务端 `server.page-data.test.ts` / `aggregator/snapshot.test.ts` 验证写后重建页面数据段。当前数据集下 `harnessActive` 为空、收件箱 `inbox` 为空、`openQuestions` 全为 `confirmed`，浏览器层无法实景触发上述写操作入口，属客观数据条件限制，非功能回归。
+浏览器层以「切页再回来」替代真实写操作完成实测（见第 5 节），未伪造写操作实景数据。真实写操作（创建 Story / cron / 发布 / job 服务变更）触发的刷新链路已由自动化回归测试覆盖：前端 `usePageData.test.ts` 验证各 `load(force)` 的 URL 与响应解析，服务端 `server.page-data.test.ts` 验证页面字段筛选与按页段计数、`aggregator/snapshot.test.ts` 验证快照聚合行为；这些测试覆盖了写后刷新所调用的页面级构建路径，但**没有显式的「写操作 → 重新构建」端到端断言**。当前数据集下 `harnessActive` 为空、收件箱 `inbox` 为空、`openQuestions` 全为 `confirmed`，浏览器层无法实景触发上述写操作入口，属客观数据条件限制，非功能回归。
