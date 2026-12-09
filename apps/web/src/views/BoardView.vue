@@ -3,7 +3,7 @@
  * board 页面视图。
  * 从 ConsolePage.vue 拆分而来，共享状态由 ConsoleShell 通过 provide 下发。
  */
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { phaseLabel, phaseTag } from '../utils/phase-labels'
 
@@ -13,6 +13,7 @@ const ctx = useConsoleContext()
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const board = ctx.board as any
 const {
+  loadBoardContext,
   boardStatusTag,
   boardErrorHint,
   openRequirement,
@@ -25,6 +26,11 @@ const {
 
 /** Story 状态刷新进行中（重扫本地数据，不查 TAPD） */
 const storyRefreshing = ref(false)
+
+/** 打开看板页即加载行渲染所需的流水线与活跃流程上下文 */
+onMounted(() => {
+  void loadBoardContext()
+})
 
 /**
  * 刷新 Story 状态：一次同步所有本地数据，不查询 TAPD。

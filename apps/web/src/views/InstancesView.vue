@@ -3,7 +3,7 @@
  * instances 页面视图。
  * 从 ConsolePage.vue 拆分而来，共享状态由 ConsoleShell 通过 provide 下发。
  */
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import type { InputInstance } from 'element-plus'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { parseJobOutput } from '../utils/job-output'
@@ -11,6 +11,7 @@ import { renderMarkdown } from '../utils/markdown'
 import InstanceStoryCard from '../components/InstanceStoryCard.vue'
 import JobDetailPanel from '../components/JobDetailPanel.vue'
 const {
+  loadInstances,
   jobs,
   emptyWorkspaceGuides,
   jobStateLabel,
@@ -89,6 +90,11 @@ const {
 
 /** 实时输出区域的 DOM 引用，用于内容更新后滚动到底部 */
 const outputRef = ref<HTMLDivElement | null>(null)
+
+/** 打开实例页即加载本页数据 */
+onMounted(() => {
+  void loadInstances()
+})
 
 /** 从原始 SSE 输出中解析出用户/助手消息列表 */
 const parsedOutput = computed(() => parseJobOutput(jobOutput.value))
