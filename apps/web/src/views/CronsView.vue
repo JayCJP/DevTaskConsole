@@ -10,6 +10,7 @@ import CronExecutionList from '../components/CronExecutionList.vue'
 import CronEditorDialog from '../components/CronEditorDialog.vue'
 const {
   loadCrons,
+  loadInbox,
   crons,
   activeCronCount,
   pausedCronCount,
@@ -51,9 +52,9 @@ const {
   submitCronEditor,
 } = useConsoleContext()
 
-/** 打开定时页即加载本页数据 */
+/** 打开定时页即加载本页数据；编辑器模板需要需求骨架，故同时加载收件箱页的需求数据 */
 onMounted(() => {
-  void loadCrons()
+  void Promise.all([loadCrons(), loadInbox()])
 })
 </script>
 

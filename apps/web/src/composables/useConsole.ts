@@ -135,8 +135,12 @@ export function useConsole() {
       return
     }
     if (current === 'crons') {
-      // 自动修复模板要用 Story 服务的 cwd 拼 plans 绝对路径；同时重拉定时页数据。
-      await Promise.all([pageData.loadCrons(true), refreshStoryServices()])
+      // 自动修复模板要用 Story 服务的 cwd 拼 plans 绝对路径；同时重拉定时页与编辑器所需的需求数据。
+      await Promise.all([
+        pageData.loadCrons(true),
+        pageData.loadInbox(true),
+        refreshStoryServices(),
+      ])
       return
     }
     if (current === 'releases') {
