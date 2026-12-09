@@ -75,3 +75,7 @@ Blocked by: 04
 ### 结论
 
 **全部验收项通过，未发现回归 bug。** 首屏性能显著提升（0.08–0.16s vs 1.42–1.57s），顶栏状态稳定，五页数据正常，兼容聚合器保留，写操作刷新链路正常。UI 抽屉/建议稿受当前数据状态（harnessActive 空、inbox 空、openQuestions 全 confirmed）限制未能实景触发，已通过接口数据与渲染代码双重核对确认修复生效。
+
+### 补充：真实写操作的自动化覆盖说明
+
+浏览器层以「切页再回来」替代真实写操作完成实测（见第 5 节），未伪造写操作实景数据。真实写操作（创建 Story / cron / 发布 / job 服务变更）触发的刷新链路已由自动化回归测试覆盖：前端 `usePageData.test.ts` 验证各 `load(force)` 刷新行为，服务端 `server.page-data.test.ts` / `aggregator/snapshot.test.ts` 验证写后重建页面数据段。当前数据集下 `harnessActive` 为空、收件箱 `inbox` 为空、`openQuestions` 全为 `confirmed`，浏览器层无法实景触发上述写操作入口，属客观数据条件限制，非功能回归。

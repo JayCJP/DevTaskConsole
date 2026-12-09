@@ -1573,7 +1573,12 @@ export function useConsole() {
    */
   async function openRequirement(requirement: Requirement): Promise<void> {
     selectedRequirement.value = requirement
-    await pageData.loadDetail(requirement.storyId)
+    try {
+      await pageData.loadDetail(requirement.storyId)
+    } catch (cause) {
+      // loadDetail 内部已吞错并写入 pageData.error，此处仅作防御性兜底，避免 unhandled rejection
+      console.error('[console] 加载需求详情失败', cause)
+    }
   }
 
   /**
