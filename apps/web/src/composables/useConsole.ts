@@ -108,16 +108,6 @@ export function useConsole() {
   }
 
   /**
-   * 按段刷新快照的兼容入口（segments 参数清理由 T03 负责）。
-   * 当前实现改为重新拉取当前页面的页面级接口，但保留原有签名供页面「刷新」按钮调用。
-   * @param segments 保留原签名，实现中不区分段
-   * @returns Promise<void>
-   */
-  async function refreshSegments(_segments: Array<'local' | 'tapd'>): Promise<void> {
-    await refreshCurrentPage()
-  }
-
-  /**
    * 刷新当前路由页面的数据——「来自哪里就刷新哪里」。
    * 各页都重新调用自己的页面级接口（force=1），tools 页仍走全量快照以重测连通性。
    * @returns Promise<void>
@@ -3408,7 +3398,6 @@ export function useConsole() {
     loadDetail: pageData.loadDetail,
     pageSnapshotAt: pageData.snapshotAt,
     refreshSnapshot,
-    refreshSegments,
     refreshCurrentPage,
     detailOpen,
     search,

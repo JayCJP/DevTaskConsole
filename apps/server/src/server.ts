@@ -13,7 +13,6 @@ import {
   getWorkspacesRoot,
   type CronFacts,
   type PageKind,
-  type SnapshotSegment,
 } from './aggregator/snapshot.js'
 import { buildBoard } from './aggregator/board.js'
 import { DevOpsAdapter } from './integrations/devops.js'
@@ -64,7 +63,7 @@ export interface ServerOptions {
   token: string
   logger?: boolean
   /** 快照构建器；每次实时组装，注入后完全接管 */
-  snapshotProvider?: (force?: boolean, segments?: SnapshotSegment[]) => Promise<Snapshot>
+  snapshotProvider?: (force?: boolean) => Promise<Snapshot>
   /** 页面级数据构建器；按页只构建必要段，注入后完全接管 */
   pageDataProvider?: (page: PageKind, force?: boolean) => Promise<Snapshot>
   /** 看板 provider；每次实时组装，注入后完全接管 */

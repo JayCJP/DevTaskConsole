@@ -133,12 +133,6 @@ interface RuntimeSegment {
   crons: Snapshot['crons']
 }
 
-/**
- * 快照段名，供路由解析 `segments` 查询参数使用。
- * 每次请求都实时组装全部段，段名仅用于兼容既有查询参数，不再影响组装范围。
- */
-export type SnapshotSegment = 'local' | 'tapd'
-
 /** 快照构建参数 */
 export interface SnapshotBuildOptions {
   /** 手动刷新：刷新连通性内存缓存；TAPD 段始终实时拉取 */
