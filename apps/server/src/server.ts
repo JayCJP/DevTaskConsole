@@ -48,6 +48,7 @@ import { registerSettingsRoutes } from './routes/settings.js'
 import { registerBoardRoutes } from './routes/board.js'
 import { registerApplicationMappingRoutes } from './routes/application-mappings.js'
 import { registerSnapshotRoutes } from './routes/snapshot.js'
+import { registerPageDataRoutes } from './routes/page-data.js'
 import { registerStoryRoutes } from './routes/stories.js'
 import { StoryWorkspaceUnavailableError } from './routes/errors.js'
 import { registerChannelsRoutes } from './routes/channels.js'
@@ -354,6 +355,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   registerBoardRoutes(app, { boardProvider, settings })
   registerApplicationMappingRoutes(app, { mappings: applicationMappings })
   registerSnapshotRoutes(app, { snapshotProvider })
+  // 页面级接口与 /api/v1/snapshot 共用同一 provider（单飞 + 段构建函数），只挑本页字段
+  registerPageDataRoutes(app, { snapshotProvider })
   registerChannelsRoutes(app, { channelStatusProvider })
   // 空工作区从 0 到 1：创建最小 Story 骨架，供实例页启动 CodeBuddy 后用 /start 补全
   registerStoryRoutes(app, {
