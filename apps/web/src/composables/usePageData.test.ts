@@ -13,7 +13,7 @@ const channel: ChannelState = { fetchedAt: snapshotAt, ok: true, stale: false }
 /** 每个页面接口的最小合法响应（空数组即可通过 zod 校验） */
 function responseFor(path: string): unknown {
   if (path.includes('/pages/inbox')) {
-    return { inbox: [], requirements: [], workspacePipelines: [], snapshotAt }
+    return { inbox: [], requirements: [], workspacePipelines: [], openQuestions: [], snapshotAt }
   }
   if (path.includes('/pages/instances')) {
     return { jobs: [], snapshotAt }
@@ -87,6 +87,30 @@ describe('usePageData', () => {
     const data = usePageData()
     await expect(data.loadInbox()).resolves.toBeUndefined()
     expect(data.error.value).toBe('网络异常')
+  })
+
+  it('writes inbox open questions used by answer suggestions', async () => {
+    const question = {
+      id: 'Q1',
+      storyId: 'S1',
+      question: '待确认',
+      state: 'pending_confirmation',
+      resolution: '建议答案',
+    }
+    mockedRequest.mockImplementation(async (path: string) =>
+      path.includes('/pages/inbox')
+        ? {
+            inbox: [],
+            requirements: [],
+            workspacePipelines: [],
+            openQuestions: [question],
+            snapshotAt,
+          }
+        : responseFor(path),
+    )
+    const data = usePageData()
+    await data.loadInbox()
+    expect(data.inboxOpenQuestions.value).toEqual([question])
   })
 
   it('writes instance jobs from the instances endpoint', async () => {

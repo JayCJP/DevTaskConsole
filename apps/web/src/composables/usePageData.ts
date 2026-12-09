@@ -36,6 +36,7 @@ const inboxPageSchema = z.object({
   inbox: z.array(inboxItemSchema),
   requirements: z.array(requirementSchema),
   workspacePipelines: z.array(workspacePipelineSchema),
+  openQuestions: z.array(openQuestionSchema),
   snapshotAt: z.string(),
 })
 
@@ -79,6 +80,8 @@ export function usePageData() {
   const inboxItems = ref<InboxItem[]>([])
   /** 收件箱页需求（标题映射与搜索） */
   const inboxRequirements = ref<Requirement[]>([])
+  /** 收件箱页待确认项：收件箱「建议稿」用其 resolution，取自 local 段 */
+  const inboxOpenQuestions = ref<OpenQuestion[]>([])
   /** 实例页的 CodeBuddy 实例 */
   const instancesJobs = ref<Job[]>([])
   /** 定时页任务 */
@@ -150,6 +153,7 @@ export function usePageData() {
       (parsed) => {
         inboxItems.value = parsed.inbox
         inboxRequirements.value = parsed.requirements
+        inboxOpenQuestions.value = parsed.openQuestions
         workspacePipelines.value = parsed.workspacePipelines
         snapshotAt.value = parsed.snapshotAt
       },
@@ -255,6 +259,7 @@ export function usePageData() {
   return {
     inboxItems,
     inboxRequirements,
+    inboxOpenQuestions,
     instancesJobs,
     cronsTasks,
     workspacePipelines,

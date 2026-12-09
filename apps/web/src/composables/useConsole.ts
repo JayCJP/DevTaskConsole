@@ -673,12 +673,15 @@ export function useConsole() {
 
   /**
    * 建议稿索引：以 `storyId:questionId` 为键，值为建议稿文本。
-   * 来源与看板「需求待确认项」一致（store.snapshot.openQuestions），只取有 resolution 的条目。
+   * 来源为收件箱页与需求详情接口返回的待确认项（均来自 local 段），只取有 resolution 的条目。
    * 收件箱 open_question 事项的 id 形如 `question:<storyId>:<questionId>:<标题指纹>`，据此关联。
    */
   const questionSuggestions = computed<Map<string, string>>(() => {
     const map = new Map<string, string>()
-    for (const question of pageData.detailOpenQuestions.value) {
+    for (const question of [
+      ...pageData.inboxOpenQuestions.value,
+      ...pageData.detailOpenQuestions.value,
+    ]) {
       if (question.resolution?.trim()) {
         map.set(`${question.storyId}:${question.id}`, question.resolution)
       }
