@@ -59,7 +59,6 @@ import { useServiceLifecycle, type StoryServiceInfo } from '../composables/useSe
 import { useStoryUpload, type UploadedAsset } from '../composables/useStoryUpload'
 import { useConsoleStore } from '../stores/console'
 import { buildMappingRows } from '../utils/application-mapping'
-import { CHANNEL_CATALOG } from '../utils/channels'
 import { copyToClipboard } from '../utils/clipboard'
 import { formatRelativeTime, formatTime } from '../utils/format-time'
 import { isJobReadyForReply, needsRespawnBeforeReply } from '../utils/job-respawn'
@@ -813,14 +812,7 @@ export function useConsole() {
     crons.value.filter((cron) => !assignedCronIds.value.has(cron.id)),
   )
   const activeWorkflows = computed(() => store.snapshot?.harnessActive ?? [])
-  /**
-   * 已知数据通道的展示顺序与中文名。
-   * 快照里完全没有该 key 时仍然要列出来并标注「未检测」，
-   * 否则用户看到的是一句兜底话，而不是「哪条通道没接」。
-   */
   /* ------------------------- 通道状态展示（看板 / 连接与配置共用） ------------------------- */
-
-  const channelCatalog = CHANNEL_CATALOG
 
   /**
    * 把上游原始报错翻译成「谁出的问题 + 可能原因 + 该做什么」。
@@ -890,25 +882,6 @@ export function useConsole() {
       : { tone: 'tag-warning', label: 'TAPD 不可用' }
   })
 
-  const channelRows = computed(() => {
-    const present = store.snapshot?.channels ?? {}
-    const known = channelCatalog.map((entry) => ({
-      key: entry.key,
-      label: entry.label,
-      purpose: entry.purpose,
-      channel: (
-        present as Record<
-          string,
-          { ok: boolean; error?: string; fetchedAt?: string; stale?: boolean } | undefined
-        >
-      )[entry.key],
-    }))
-    const extra = Object.entries(present)
-      .filter(([key]) => !channelCatalog.some((entry) => entry.key === key))
-      .map(([key, channel]) => ({ key, label: key, purpose: '', channel }))
-    return [...known, ...extra]
-  })
-
   /**
    * 解析 CodeBuddy 通道的展示信息。
    * 后端把 CLI 版本或安装提示统一放在 channel.error 字段中承载：
@@ -923,11 +896,6 @@ export function useConsole() {
     const text = installUrl ? raw.replace(installUrl, '').trim() : raw
     return { text, installUrl }
   }
-
-  /** 任一已知通道不可用或尚未检测 */
-  const channelUnavailable = computed(() =>
-    channelRows.value.some((row) => !row.channel || !row.channel.ok),
-  )
 
   /**
    * 取某个 Story 关联的实例列表：快照聚合的实例与本地新拉的实例合并后按 storyId 过滤。
@@ -3576,9 +3544,7 @@ export function useConsole() {
     describeChannelError,
     boardErrorHint,
     boardStatusTag,
-    channelRows,
     codebuddyChannelView,
-    channelUnavailable,
     jobsByStory,
     isMainSessionSelected,
     hasSelectedJob,

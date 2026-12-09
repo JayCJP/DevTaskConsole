@@ -56,12 +56,45 @@ describe('useChannelStatus', () => {
     expect(status.stale.value).toBe(false)
   })
 
-  it('marks all rows as unchecked when the request fails', async () => {
+  it('shows loading rows before the first response instead of claiming channels are unchecked', async () => {
+    let resolveRequest: (value: unknown) => void = () => {}
+    mockedRequest.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRequest = resolve
+        }),
+    )
+    const status = useChannelStatus()
+    const pending = status.load()
+    // 首屏请求在途：标记为 loading，不能误报「未检测」
+    expect(status.channelRows.value.every((row) => row.status === 'loading')).toBe(true)
+    expect(status.channelUnavailable.value).toBe(false)
+    resolveRequest(response('2026-01-01T00:00:00.000Z', false))
+    await pending
+    expect(status.channelRows.value.every((row) => row.status === 'ready')).toBe(true)
+  })
+
+  it('shows error rows when the first request fails', async () => {
     mockedRequest.mockRejectedValue(new Error('offline'))
     const status = useChannelStatus()
     await status.load()
 
     expect(status.error.value).toBe('offline')
-    expect(status.channelRows.value.every((row) => row.channel === undefined)).toBe(true)
+    expect(status.channelRows.value.every((row) => row.status === 'error')).toBe(true)
+    // 错误态不误报「通道不可用」
+    expect(status.channelUnavailable.value).toBe(false)
+  })
+
+  it('marks missing only after a successful response with incomplete channels', async () => {
+    mockedRequest.mockResolvedValue({
+      channels: {},
+      fetchedAt: '2026-01-01T00:00:00.000Z',
+      stale: false,
+    })
+    const status = useChannelStatus()
+    await status.load()
+
+    expect(status.channelRows.value.every((row) => row.status === 'missing')).toBe(true)
+    expect(status.channelUnavailable.value).toBe(true)
   })
 })

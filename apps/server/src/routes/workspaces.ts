@@ -41,8 +41,8 @@ export interface WorkspaceRouteDeps {
   workspacesRoot: string
   /** 控制台配置；候选项目扫描根目录从此读取 */
   settings: SettingsStore
-  /** 候选项目 provider（实时扫描，单飞只做并发去重） */
-  candidateProvider: (sourceRoot: string, force?: boolean) => Promise<RepositoryCandidate[]>
+  /** 候选项目 provider（始终实时扫描；单飞只做并发去重，不接受无效的 force 参数） */
+  candidateProvider: (sourceRoot: string) => Promise<RepositoryCandidate[]>
   /** 工作区绑定存储 */
   bindings: WorkspaceBindingStore
   /** TAPD 适配器；候选需求列表从此处读取 */
@@ -103,10 +103,11 @@ const initJobParamsSchema = z.object({ jobId: z.string().uuid() })
 export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRouteDeps): void {
   app.get('/api/v1/workspaces/candidates', async (request, reply) => {
     try {
+      // 候选仓库本身始终实时扫描；refresh 参数保留仅为兼容既有调用方，不影响扫描行为
       const query = z.object({ refresh: z.enum(['0', '1']).optional() }).safeParse(request.query)
       if (!query.success) return invalidParameters(reply)
       const sourceRoot = await resolveSourceRoot(await deps.settings.get())
-      return await deps.candidateProvider(sourceRoot, query.data.refresh === '1')
+      return await deps.candidateProvider(sourceRoot)
     } catch (error) {
       const code =
         error instanceof Error && 'code' in error && typeof error.code === 'string'

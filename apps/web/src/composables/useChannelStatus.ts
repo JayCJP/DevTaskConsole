@@ -3,11 +3,15 @@ import { channelStateSchema, type ChannelState } from '@devtask/shared'
 import { apiRequest } from '../api/client'
 import { CHANNEL_CATALOG } from '../utils/channels'
 
+/** 通道行的展示状态：接口未返回时为加载中/失败，返回后为就绪或确实未检测 */
+export type ChannelRowStatus = 'loading' | 'error' | 'ready' | 'missing'
+
 /** 通道行的展示结构，供设置页模板直接使用 */
 export interface ChannelRow {
   key: string
   label: string
   purpose: string
+  status: ChannelRowStatus
   channel?: ChannelState
 }
 
@@ -32,28 +36,49 @@ export function useChannelStatus() {
   const stale = ref(false)
   const loading = ref(false)
   const error = ref('')
+  /** 是否至少成功加载过一次：区分「首屏未返回」与「接口返回后确实缺失」 */
+  const loaded = ref(false)
 
   /**
-   * 按 CHANNEL_CATALOG 顺序构造展示行：已知通道即使缺失也列出并标注「未检测」，
-   * 未知通道追加在末尾（与旧 useConsole 的行为一致）。
+   * 按 CHANNEL_CATALOG 顺序构造展示行。
+   *
+   * 首屏接口未返回前标记为 loading/error，避免把「尚未探测」误显示为「未检测」；
+   * 接口返回后按真实结果标记 ready/missing。未知通道追加在末尾。
    */
   const channelRows = computed<ChannelRow[]>(() => {
     const present = channels.value
-    const known = CHANNEL_CATALOG.map((entry) => ({
-      key: entry.key,
-      label: entry.label,
-      purpose: entry.purpose,
-      ...(present[entry.key] ? { channel: present[entry.key] } : {}),
-    }))
+    const statusOf = (channel?: ChannelState): ChannelRowStatus => {
+      // 首次请求未返回前不判定通道缺失：要么在加载，要么首次请求失败
+      if (!loaded.value) return error.value ? 'error' : 'loading'
+      return channel ? 'ready' : 'missing'
+    }
+    const known = CHANNEL_CATALOG.map((entry) => {
+      const channel = present[entry.key]
+      return {
+        key: entry.key,
+        label: entry.label,
+        purpose: entry.purpose,
+        status: statusOf(channel),
+        ...(channel ? { channel } : {}),
+      }
+    })
     const extra = Object.entries(present)
       .filter(([key]) => !CHANNEL_CATALOG.some((entry) => entry.key === key))
-      .map(([key, channel]) => ({ key, label: key, purpose: '', channel }))
+      .map(([key, channel]) => ({
+        key,
+        label: key,
+        purpose: '',
+        status: statusOf(channel),
+        channel,
+      }))
     return [...known, ...extra]
   })
 
-  /** 任一已知通道不可用或尚未检测 */
+  /** 接口已返回后，任一已知通道不可用或确实未检测；加载中/失败不参与此判定 */
   const channelUnavailable = computed(() =>
-    channelRows.value.some((row) => !row.channel || !row.channel.ok),
+    channelRows.value.some(
+      (row) => loaded.value && (row.status === 'missing' || (row.channel && !row.channel.ok)),
+    ),
   )
 
   /**
@@ -72,9 +97,11 @@ export function useChannelStatus() {
       channels.value = parsed.channels
       fetchedAt.value = parsed.fetchedAt
       stale.value = parsed.stale
+      loaded.value = true
     } catch (cause) {
       channels.value = {}
       error.value = cause instanceof Error ? cause.message : '通道状态加载失败。'
+      // 首次失败保持 loaded=false，让各行显示 error 态而非「未检测」
     } finally {
       loading.value = false
     }
@@ -93,6 +120,7 @@ export function useChannelStatus() {
     fetchedAt,
     stale,
     loading,
+    loaded,
     error,
     channelRows,
     channelUnavailable,

@@ -360,7 +360,9 @@ export class WorkspaceBindingStore {
    * 用一次扫描结果整体同步 DB 工作区行：删除本次未扫到的行，再写入扫描元信息。
    *
    * 用于启动与手动刷新，使 DB 与磁盘目录保持一致；ON CONFLICT 只更新扫描列，
-   * 保留仍有工作区的 `tapd_story_id` 绑定，但磁盘已删除的工作区连同绑定一起移除。
+   * 保留仍有工作区的 `tapd_story_id` 绑定，磁盘已删除的工作区连同绑定一起移除。
+   * 例外：`path=''` 的占位绑定行（绑定时尚未扫描到 worktree）会被保留，
+   * 待后续扫描到同名工作区时再补上真实路径，避免启动扫描误删绑定。
    * @param rows 本次扫描到的工作区列表
    * @returns 同步后的完整工作区记录列表
    */
@@ -379,11 +381,13 @@ export class WorkspaceBindingStore {
         const names = normalized.map((row) => row.name)
         if (names.length) {
           const placeholders = names.map(() => '?').join(', ')
+          // 保留 path='' 的占位绑定行：它代表「已绑定但 worktree 尚未扫描到」，
+          // 不能因本次启动扫描未覆盖而误判为「磁盘已删除」并连同绑定一起清理。
           database
-            .prepare(`DELETE FROM workspaces WHERE name NOT IN (${placeholders})`)
+            .prepare(`DELETE FROM workspaces WHERE name NOT IN (${placeholders}) AND path <> ''`)
             .run(...names)
         } else {
-          database.prepare('DELETE FROM workspaces').run()
+          database.prepare("DELETE FROM workspaces WHERE path <> ''").run()
         }
         const statement = database.prepare(
           `INSERT INTO workspaces (name, path, workspace_file, tapd_story_id, projects_json, missing_projects_json, updated_at)

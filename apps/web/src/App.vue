@@ -23,12 +23,15 @@ import {
   saveConsoleToken,
 } from './api/client'
 import { navItems } from './router'
+import { useChannelStatus } from './composables/useChannelStatus'
 import { useConsoleStore } from './stores/console'
 import { hasChannelWarning } from './utils/channels'
 
 const router = useRouter()
 const route = useRoute()
 const store = useConsoleStore()
+/** 顶栏连接状态读独立通道接口（8 小时缓存），不再等整份快照返回 */
+const channelStatus = useChannelStatus()
 const icons = {
   inbox: MessageBox,
   board: Grid,
@@ -57,20 +60,23 @@ const commandItems = computed(() => {
 const pageTitle = computed(() => String(route.meta.title ?? 'DevTask Console'))
 /**
  * 顶栏连接状态。
- * 只有在「快照已加载」且「全部已知通道都 ok」时才显示正常；
- * 快照未加载、全局错误、任一通道失败或缺失，都按需检查处理，
- * 避免出现「看板报错、顶栏却写连接正常」的矛盾。
+ * 数据来自独立通道接口 /api/v1/channels（8 小时缓存），与快照聚合解耦，
+ * 刷新页面时不再因为等快照而先闪一段「尚未加载快照」。
+ * 通道未加载完成前不判定告警；接口已返回后任一已知通道失败或缺失才告警。
+ * 快照失败仍独立提示，避免出现「看板报错、顶栏却写连接正常」的矛盾。
  */
-const connectionWarning = computed(() =>
-  hasChannelWarning(
-    store.snapshot?.channels as Record<string, { ok: boolean } | undefined> | undefined,
-    Boolean(store.error),
-  ),
+const connectionWarning = computed(
+  () =>
+    Boolean(channelStatus.error.value || store.error) ||
+    (channelStatus.loaded.value && hasChannelWarning(channelStatus.channels.value, false)),
 )
 /** 顶栏状态的说明文案，供 title 与无障碍标签使用 */
 const connectionLabel = computed(() => {
-  if (!store.snapshot) return '尚未加载快照'
   if (store.error) return '快照加载失败'
+  if (channelStatus.error.value) return '连接检查失败'
+  if (!channelStatus.loaded.value) {
+    return channelStatus.loading.value ? '正在检查连接…' : '尚未加载快照'
+  }
   return connectionWarning.value ? '需检查连接' : '连接正常'
 })
 const shortcutLabel = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K'
@@ -215,6 +221,8 @@ function onKeydown(event: KeyboardEvent): void {
 onMounted(() => {
   applyTheme(darkMode.value)
   window.addEventListener('keydown', onKeydown)
+  // 顶栏连接状态走独立接口，命中服务端缓存时毫秒级返回，不与快照聚合互相等待
+  void channelStatus.load()
   void validateSession()
 })
 

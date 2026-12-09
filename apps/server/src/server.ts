@@ -287,7 +287,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         )),
   )
   // 工作区候选项目 provider：每次请求实时扫描；单飞只做并发去重，不缓存数据。
-  // 扫描始终实时，无需接收路由的 force 参数（路由传入的额外参数不影响本函数）。
+  // 扫描始终实时，provider 签名不接收 force 参数。
   const candidateProvider = createSingleFlight(async (sourceRoot: string) =>
     listRepositoryCandidates(sourceRoot),
   )

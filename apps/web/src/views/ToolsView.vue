@@ -125,35 +125,41 @@ async function onSaveSettings(): Promise<void> {
         />
         <strong>{{ row.label }}</strong>
         <span>
-          <template v-if="!row.channel">未检测 · 快照中暂无该通道结果</template>
-          <template v-else-if="row.key === 'codebuddy'">
-            <template v-if="row.channel.ok"
-              >已安装 · {{ codebuddyChannelView(row.channel.error || '').text }}</template
+          <template v-if="row.status === 'loading'">加载中…</template>
+          <template v-else-if="row.status === 'error'"
+            >检测失败 · {{ channelsError || '请稍后重试' }}</template
+          >
+          <template v-else-if="row.status === 'missing'">未检测 · 该通道暂无状态</template>
+          <template v-else-if="row.channel">
+            <template v-if="row.key === 'codebuddy'">
+              <template v-if="row.channel.ok"
+                >已安装 · {{ codebuddyChannelView(row.channel.error || '').text }}</template
+              >
+              <template v-else>
+                <div>{{ codebuddyChannelView(row.channel.error || '').text }}</div>
+                <a
+                  v-if="codebuddyChannelView(row.channel.error || '').installUrl"
+                  :href="codebuddyChannelView(row.channel.error || '').installUrl"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="channel-install-link"
+                  >前往安装</a
+                >
+              </template>
+            </template>
+            <template v-else-if="row.channel.ok"
+              >连接正常<small class="channel-purpose">{{ row.purpose }}</small></template
             >
             <template v-else>
-              <div>{{ codebuddyChannelView(row.channel.error || '').text }}</div>
-              <a
-                v-if="codebuddyChannelView(row.channel.error || '').installUrl"
-                :href="codebuddyChannelView(row.channel.error || '').installUrl"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="channel-install-link"
-                >前往安装</a
+              <div>
+                不可用 —— {{ describeChannelError(row.channel.error || '').reason }}。{{
+                  describeChannelError(row.channel.error || '').action
+                }}。
+              </div>
+              <small v-if="row.channel.error" class="channel-error-raw"
+                >原始信息：{{ row.channel.error }}</small
               >
             </template>
-          </template>
-          <template v-else-if="row.channel.ok"
-            >连接正常<small class="channel-purpose">{{ row.purpose }}</small></template
-          >
-          <template v-else>
-            <div>
-              不可用 —— {{ describeChannelError(row.channel.error || '').reason }}。{{
-                describeChannelError(row.channel.error || '').action
-              }}。
-            </div>
-            <small v-if="row.channel.error" class="channel-error-raw"
-              >原始信息：{{ row.channel.error }}</small
-            >
           </template>
         </span>
         <small

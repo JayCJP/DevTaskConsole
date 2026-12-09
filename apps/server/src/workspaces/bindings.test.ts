@@ -309,6 +309,30 @@ describe('workspace summaries read from DB', () => {
     expect((await store.listWorkspaces()).map((row) => row.name)).toEqual(['feature-y'])
   })
 
+  it('keeps placeholder bindings when a full scan sync removes real workspaces', async () => {
+    const store = await createStore()
+    // upsert 为尚未扫描到的工作区创建 path='' 的占位绑定行
+    await store.upsert({ tapdStoryId: '1001', workspaceName: 'pending-workspace' })
+    // 一个真实工作区随后被磁盘删除
+    await store.syncScanRows([
+      { name: 'deleted-workspace', path: '/ws/deleted', projectsJson: '[]' },
+    ])
+    await store.upsert({ tapdStoryId: '1002', workspaceName: 'deleted-workspace' })
+
+    // 启动全量同步：真实工作区已消失，占位行仍在
+    await store.syncScanRows([
+      { name: 'feature-y', path: '/ws/y', projectsJson: '[]', missingProjectsJson: '[]' },
+    ])
+
+    const rows = await store.listWorkspaces()
+    expect(rows.map((row) => row.name).sort()).toEqual(['feature-y', 'pending-workspace'])
+    await expect(store.findByTapdStory('1001')).resolves.toMatchObject({
+      workspaceName: 'pending-workspace',
+    })
+    // 已删除的真实工作区连同其绑定一起被清理
+    await expect(store.findByTapdStory('1002')).resolves.toBeUndefined()
+  })
+
   it('deletes a workspace row by name', async () => {
     const store = await createStore()
     await store.upsertScan({ name: 'feature-x', path: '/ws/x', projectsJson: '[]' })
