@@ -11,7 +11,7 @@ import {
   type Snapshot,
 } from '@devtask/shared'
 import { mergeCronFacts } from '../aggregator/cron-merge.js'
-import type { CronFacts, SnapshotSegment } from '../aggregator/snapshot.js'
+import type { CronFacts } from '../aggregator/snapshot.js'
 import type { CronMappingStore } from '../aggregator/cron-data.js'
 import { extractJob, type CodeBuddyApi } from '../services/codebuddy-api.js'
 import type { CronExecutionReader } from '../services/cron-executions.js'
@@ -27,7 +27,7 @@ export interface CronRouteDeps {
    * 用户可见快照的 provider，仅供 locate 在事实层找不到任务时兜底。
    * 快照可能来自磁盘缓存，仍含实时重扫时已消失的上游任务；调用方显式传 false 复用缓存，不触发 TAPD 聚合。
    */
-  snapshotProvider?: (force?: boolean, segments?: SnapshotSegment[]) => Promise<Snapshot>
+  snapshotProvider?: (force?: boolean) => Promise<Snapshot>
   /** 快照兜底读取失败时的日志回调，避免把上游故障静默伪装成 404 */
   logSnapshotError?: (message: string) => void
   /** 工作区根目录 */

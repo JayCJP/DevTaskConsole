@@ -19,7 +19,7 @@ const {
   openRequirement,
   activeWorkflows,
   goCrons,
-  refreshSegments,
+  refreshCurrentPage,
   refreshWorkspacesAndBoard,
   actionToasts,
 } = ctx
@@ -44,7 +44,7 @@ async function refreshStoryState(): Promise<void> {
   if (storyRefreshing.value) return
   storyRefreshing.value = true
   try {
-    await Promise.all([refreshSegments(['local']), refreshWorkspacesAndBoard(true)])
+    await Promise.all([refreshCurrentPage(), refreshWorkspacesAndBoard(true)])
     actionToasts.notify('Story 状态已刷新。', 'success')
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error)
