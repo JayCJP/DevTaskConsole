@@ -12,6 +12,7 @@ import {
   EditPen,
   FolderOpened,
   Monitor,
+  Operation,
   Plus,
   Promotion,
   Refresh,
@@ -19,12 +20,24 @@ import {
   Timer,
   WarningFilled,
 } from '@element-plus/icons-vue'
-import type { AgentSession, AgentToolCall } from '@devtask/shared'
+import type {
+  AgentPromptTemplate,
+  AgentSession,
+  AgentToolCall,
+  AgentToolCatalogItem,
+} from '@devtask/shared'
+import AgentMcpPickerPopover from '../components/AgentMcpPickerPopover.vue'
+import AgentPromptTemplateBar from '../components/AgentPromptTemplateBar.vue'
 import { useBearAgent } from '../composables/useBearAgent'
 import { CHANNELS_UPDATED_EVENT, useChannelStatus } from '../composables/useChannelStatus'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { formatAgentChannelSummary } from '../utils/channels'
 import { renderMarkdown } from '../utils/markdown'
+import {
+  findFirstPlaceholderRange,
+  formatMcpToolReference,
+  insertTextAtCursor,
+} from '../utils/agent-catalog'
 import {
   cardKindLabel,
   cardShortId,
@@ -46,10 +59,17 @@ const channelStatus = useChannelStatus()
 const rightInspectorOpen = ref(true)
 const pickerOpen = ref(false)
 const pickerQuery = ref('')
+const mcpPickerOpen = ref(false)
+const templatePickerOpen = ref(false)
+const mcpOpenedByHash = ref(false)
+const templateOpenedBySlash = ref(false)
 const expandedMessageCards = ref<Record<string, boolean>>({})
 const selectedInspectorCardId = ref('')
 const streamRef = ref<HTMLElement | null>(null)
 const pickerInputRef = ref<HTMLInputElement | null>(null)
+const composerTextareaRef = ref<HTMLTextAreaElement | null>(null)
+let savedCursorStart = 0
+let savedCursorEnd = 0
 
 /** 行内重命名状态 */
 const renamingSessionId = ref<string | null>(null)
@@ -121,21 +141,67 @@ function toggleMessageCard(key: string): void {
   }
 }
 
-function handleComposerInput(value: string): void {
+function syncComposerCursor(): void {
+  const el = composerTextareaRef.value
+  if (!el) return
+  savedCursorStart = el.selectionStart ?? agent.draftText.value.length
+  savedCursorEnd = el.selectionEnd ?? savedCursorStart
+}
+
+function closeAllComposerPopovers(): void {
+  pickerOpen.value = false
+  mcpPickerOpen.value = false
+  templatePickerOpen.value = false
+  mcpOpenedByHash.value = false
+  templateOpenedBySlash.value = false
+}
+
+function handleComposerInput(event: Event): void {
+  const target = event.target as HTMLTextAreaElement
+  const value = target.value
   agent.draftText.value = value
-  if (value.endsWith('@')) {
+  savedCursorStart = target.selectionStart ?? value.length
+  savedCursorEnd = target.selectionEnd ?? savedCursorStart
+  const beforeCursor = value.slice(0, savedCursorStart)
+
+  if (beforeCursor.endsWith('@')) {
+    closeAllComposerPopovers()
     pickerOpen.value = true
+    pickerQuery.value = ''
+    void nextTick(() => pickerInputRef.value?.focus())
+  } else if (beforeCursor.endsWith('#')) {
+    closeAllComposerPopovers()
+    mcpOpenedByHash.value = true
+    mcpPickerOpen.value = true
+  } else if (beforeCursor === '/' || beforeCursor.endsWith('\n/') || beforeCursor.endsWith(' /')) {
+    closeAllComposerPopovers()
+    templateOpenedBySlash.value = true
+    templatePickerOpen.value = true
+  }
+}
+
+function togglePicker(): void {
+  const next = !pickerOpen.value
+  closeAllComposerPopovers()
+  pickerOpen.value = next
+  if (pickerOpen.value) {
     pickerQuery.value = ''
     void nextTick(() => pickerInputRef.value?.focus())
   }
 }
 
-function togglePicker(): void {
-  pickerOpen.value = !pickerOpen.value
-  if (pickerOpen.value) {
-    pickerQuery.value = ''
-    void nextTick(() => pickerInputRef.value?.focus())
-  }
+function toggleMcpPicker(): void {
+  syncComposerCursor()
+  const next = !mcpPickerOpen.value
+  closeAllComposerPopovers()
+  mcpPickerOpen.value = next
+}
+
+function toggleTemplatePicker(): void {
+  syncComposerCursor()
+  const next = !templatePickerOpen.value
+  closeAllComposerPopovers()
+  templatePickerOpen.value = next
 }
 
 function pickCard(card: DisplayableContextCard): void {
@@ -148,13 +214,74 @@ function pickCard(card: DisplayableContextCard): void {
   pickerOpen.value = false
 }
 
+function pickMcpTool(tool: AgentToolCatalogItem): void {
+  const snippet = formatMcpToolReference(tool)
+  const draft = agent.draftText.value
+  const start = savedCursorStart > draft.length ? draft.length : savedCursorStart
+  const end = savedCursorEnd > draft.length ? draft.length : savedCursorEnd
+  const { text, nextCursor } = insertTextAtCursor(
+    draft,
+    snippet,
+    start,
+    end,
+    mcpOpenedByHash.value ? '#' : undefined,
+  )
+  agent.draftText.value = text
+  closeAllComposerPopovers()
+  void nextTick(() => {
+    const el = composerTextareaRef.value
+    if (!el) return
+    el.focus()
+    el.setSelectionRange(nextCursor, nextCursor)
+    savedCursorStart = nextCursor
+    savedCursorEnd = nextCursor
+  })
+}
+
+function applyPromptTemplate(template: AgentPromptTemplate): void {
+  const trimmed = agent.draftText.value.trim()
+  let nextText: string
+  let offset = 0
+  if (!trimmed || (templateOpenedBySlash.value && trimmed === '/')) {
+    nextText = template.prompt
+  } else {
+    const cleaned =
+      templateOpenedBySlash.value && agent.draftText.value.endsWith('/')
+        ? agent.draftText.value.slice(0, -1).trimEnd()
+        : agent.draftText.value.trimEnd()
+    nextText = cleaned ? `${cleaned}\n${template.prompt}` : template.prompt
+    offset = cleaned ? cleaned.length + 1 : 0
+  }
+  agent.draftText.value = nextText
+  closeAllComposerPopovers()
+  void nextTick(() => {
+    const el = composerTextareaRef.value
+    if (!el) return
+    el.focus()
+    const placeholder = findFirstPlaceholderRange(template.prompt)
+    if (placeholder) {
+      el.setSelectionRange(offset + placeholder.start, offset + placeholder.end)
+      savedCursorStart = offset + placeholder.start
+      savedCursorEnd = offset + placeholder.end
+    } else {
+      el.setSelectionRange(nextText.length, nextText.length)
+      savedCursorStart = nextText.length
+      savedCursorEnd = nextText.length
+    }
+  })
+}
+
 function onComposerKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && pickerOpen.value) {
-    pickerOpen.value = false
+  if (
+    event.key === 'Escape' &&
+    (pickerOpen.value || mcpPickerOpen.value || templatePickerOpen.value)
+  ) {
+    closeAllComposerPopovers()
     return
   }
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
     event.preventDefault()
+    closeAllComposerPopovers()
     void agent.sendMessage()
   }
 }
@@ -743,10 +870,39 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 已附着卡片 Chips -->
+        <!-- # MCP 工具快捷引用弹层 -->
+        <AgentMcpPickerPopover
+          :open="mcpPickerOpen"
+          :tools="agent.catalogTools.value"
+          :loading="agent.catalogLoading.value"
+          @select="pickMcpTool"
+          @close="mcpPickerOpen = false"
+        />
+
+        <!-- 预设提示词模板快捷栏 + / 全部模板弹层 -->
+        <AgentPromptTemplateBar
+          :templates="agent.catalogTemplates.value"
+          :staged-cards="agent.stagedCards.value"
+          :open="templatePickerOpen"
+          :disabled="agent.isBusy.value"
+          @apply="applyPromptTemplate"
+          @toggle-open="toggleTemplatePicker"
+          @close="templatePickerOpen = false"
+        />
+
+        <!-- 已附着卡片 Chips & MCP 工具触发按钮 -->
         <div class="va-chip-tray">
           <button type="button" class="va-btn-mini" @click="togglePicker">
             <el-icon><Plus /></el-icon>引用需求 (@)
+          </button>
+          <button
+            type="button"
+            class="va-btn-mini"
+            :class="{ 'is-active': mcpPickerOpen }"
+            :disabled="agent.isBusy.value"
+            @click="toggleMcpPicker"
+          >
+            <el-icon><Operation /></el-icon>MCP 工具 (#)
           </button>
           <span
             v-for="card in agent.stagedCards.value"
@@ -769,6 +925,7 @@ onBeforeUnmount(() => {
 
         <div class="va-input-row">
           <textarea
+            ref="composerTextareaRef"
             :value="agent.draftText.value"
             rows="2"
             class="va-textarea"
@@ -776,9 +933,11 @@ onBeforeUnmount(() => {
             :placeholder="
               agent.isBusy.value
                 ? '当前会话执行中或等待审批，请等待完成或点击右侧「停止生成」…'
-                : '输入指令，按 @ 引用需求上下文卡（Enter 发送，Shift+Enter 换行）…'
+                : '输入指令：@ 引用需求卡，# 引用 MCP 工具，/ 选提示词模板（Enter 发送）…'
             "
-            @input="handleComposerInput(($event.target as HTMLTextAreaElement).value)"
+            @input="handleComposerInput"
+            @click="syncComposerCursor"
+            @keyup="syncComposerCursor"
             @keydown="onComposerKeydown"
           />
           <button

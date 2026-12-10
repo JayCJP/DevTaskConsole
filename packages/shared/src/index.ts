@@ -2014,3 +2014,60 @@ export type AgentSseTurnDoneEvent = z.infer<typeof agentSseTurnDoneEventSchema>
 export type AgentSseTurnErrorEvent = z.infer<typeof agentSseTurnErrorEventSchema>
 export type AgentSseTurnAbortedEvent = z.infer<typeof agentSseTurnAbortedEventSchema>
 export type AgentSseEvent = z.infer<typeof agentSseEventSchema>
+
+/** 小熊 Agent 进程内 MCP 工具所属领域分组 */
+export const agentToolCategorySchema = z.enum([
+  'context',
+  'tapd',
+  'workspace',
+  'instance',
+  'cron',
+  'gitlab',
+  'devops',
+])
+
+/** 单个 MCP 工具目录条目（供前端快捷引用浮层展示与插入） */
+export const agentToolCatalogItemSchema = z.object({
+  name: z.string().min(1),
+  fullName: z.string().min(1),
+  labelZh: z.string().min(1),
+  description: z.string().min(1),
+  category: agentToolCategorySchema,
+  categoryLabel: z.string().min(1),
+  risk: agentToolRiskLevelSchema,
+  requiresApproval: z.boolean(),
+  paramHint: z.string().optional(),
+})
+
+/** 预设提示词模板的动态推荐条件 */
+export const agentPromptTemplateRecommendSchema = z.enum([
+  'always',
+  'tapd_unbound',
+  'has_workspace',
+  'instance_stopped',
+  'full_story',
+])
+
+/** 小熊 Agent 预设提示词模板条目 */
+export const agentPromptTemplateSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  summary: z.string().min(1),
+  category: z.string().min(1),
+  recommendedWhen: agentPromptTemplateRecommendSchema,
+  toolNames: z.array(z.string().min(1)),
+  requiresApproval: z.boolean(),
+  prompt: z.string().min(1),
+})
+
+/** `GET /api/v1/agent/catalog` 响应体 */
+export const agentCatalogResponseSchema = z.object({
+  tools: z.array(agentToolCatalogItemSchema),
+  templates: z.array(agentPromptTemplateSchema),
+})
+
+export type AgentToolCategory = z.infer<typeof agentToolCategorySchema>
+export type AgentToolCatalogItem = z.infer<typeof agentToolCatalogItemSchema>
+export type AgentPromptTemplateRecommend = z.infer<typeof agentPromptTemplateRecommendSchema>
+export type AgentPromptTemplate = z.infer<typeof agentPromptTemplateSchema>
+export type AgentCatalogResponse = z.infer<typeof agentCatalogResponseSchema>

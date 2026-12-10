@@ -1,6 +1,7 @@
 import { computed, ref } from 'vue'
 import {
   agentApprovalDecisionResponseSchema,
+  agentCatalogResponseSchema,
   agentSessionAbortResponseSchema,
   agentSessionDeleteResponseSchema,
   agentSessionDetailSchema,
@@ -10,9 +11,11 @@ import {
   type AgentApprovalDecision,
   type AgentCitedCard,
   type AgentMessage,
+  type AgentPromptTemplate,
   type AgentSession,
   type AgentSseEvent,
   type AgentToolCall,
+  type AgentToolCatalogItem,
   type StoryContextCard,
   type ToolCallStatus,
 } from '@devtask/shared'
@@ -60,6 +63,9 @@ export function useBearAgent() {
   const cards = ref<StoryContextCard[]>([])
   const cardsSnapshotAt = ref('')
   const cardsLoading = ref(false)
+  const catalogTools = ref<AgentToolCatalogItem[]>([])
+  const catalogTemplates = ref<AgentPromptTemplate[]>([])
+  const catalogLoading = ref(false)
 
   const sessions = ref<AgentSession[]>([])
   const activeSessionId = ref('')
@@ -330,6 +336,27 @@ export function useBearAgent() {
       }
       if (event.session) upsertSession(event.session)
       else patchLocalSession(sessionId, { status: 'aborted' })
+    }
+  }
+
+  /**
+   * 拉取服务端单一真源的 MCP 工具目录与内置提示词模板列表。
+   * 目录加载失败不阻塞主对话流程（静默保留当前列表）。
+   * @returns Promise<void>
+   */
+  async function refreshCatalog(): Promise<void> {
+    catalogLoading.value = true
+    try {
+      const raw: unknown = await apiRequest('/api/v1/agent/catalog')
+      const parsed = agentCatalogResponseSchema.safeParse(raw)
+      if (parsed.success) {
+        catalogTools.value = parsed.data.tools
+        catalogTemplates.value = parsed.data.templates
+      }
+    } catch {
+      // 目录属于辅助增强功能，加载失败不覆盖主错误横幅
+    } finally {
+      catalogLoading.value = false
     }
   }
 
@@ -880,7 +907,7 @@ export function useBearAgent() {
     loading.value = true
     error.value = ''
     try {
-      await Promise.all([refreshCards(), refreshSessions()])
+      await Promise.all([refreshCards(), refreshSessions(), refreshCatalog()])
       if (sessions.value.length > 0) {
         const targetId =
           activeSessionId.value && sessions.value.some((s) => s.id === activeSessionId.value)
@@ -902,6 +929,9 @@ export function useBearAgent() {
     cards,
     cardsSnapshotAt,
     cardsLoading,
+    catalogTools,
+    catalogTemplates,
+    catalogLoading,
     sessions,
     activeSessionId,
     activeSession,
@@ -919,6 +949,7 @@ export function useBearAgent() {
     error,
     initialize,
     refreshCards,
+    refreshCatalog,
     refreshSessions,
     selectSession,
     createSession,

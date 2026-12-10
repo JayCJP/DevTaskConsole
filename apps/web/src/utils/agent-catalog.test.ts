@@ -1,0 +1,143 @@
+import { describe, expect, it } from 'vitest'
+import type { AgentPromptTemplate, AgentToolCatalogItem, StoryContextCard } from '@devtask/shared'
+import {
+  filterMcpTools,
+  findFirstPlaceholderRange,
+  formatMcpToolReference,
+  insertTextAtCursor,
+  rankPromptTemplates,
+  toolRiskLabel,
+} from './agent-catalog'
+
+const SAMPLE_TOOLS: AgentToolCatalogItem[] = [
+  {
+    name: 'list_story_context_cards',
+    fullName: 'mcp__devtask__list_story_context_cards',
+    labelZh: '查询全部需求上下文卡',
+    description: '实时聚合所有卡片的 5 维快照',
+    category: 'context',
+    categoryLabel: '上下文与刷新',
+    risk: 'read_auto',
+    requiresApproval: false,
+  },
+  {
+    name: 'create_workspace_merge_requests',
+    fullName: 'mcp__devtask__create_workspace_merge_requests',
+    labelZh: '按工作区批量建 MR',
+    description: '按工作区向目标基线分支批量创建 GitLab MR',
+    category: 'gitlab',
+    categoryLabel: 'GitLab',
+    risk: 'confirm_required',
+    requiresApproval: true,
+  },
+]
+
+const SAMPLE_TEMPLATES: AgentPromptTemplate[] = [
+  {
+    id: 'health',
+    title: '需求全景体检',
+    summary: '汇总全貌',
+    category: '排查诊断',
+    recommendedWhen: 'always',
+    toolNames: ['list_story_context_cards'],
+    requiresApproval: false,
+    prompt: '请检查需求全貌。',
+  },
+  {
+    id: 'init',
+    title: '初始化工作区并绑定 TAPD',
+    summary: '未建工作区专用',
+    category: '工作区管理',
+    recommendedWhen: 'tapd_unbound',
+    toolNames: ['init_workspace'],
+    requiresApproval: true,
+    prompt: '请初始化工作区（仓库：[填写仓库名]）。',
+  },
+  {
+    id: 'mr',
+    title: '批量建 MR',
+    summary: '带工作区专用',
+    category: 'GitLab 提测',
+    recommendedWhen: 'has_workspace',
+    toolNames: ['create_workspace_merge_requests'],
+    requiresApproval: true,
+    prompt: '请向 [pre] 建 MR。',
+  },
+]
+
+describe('agent-catalog helpers', () => {
+  it('formats MCP tool reference with Chinese label and exact short name', () => {
+    expect(formatMcpToolReference(SAMPLE_TOOLS[1]!)).toBe(
+      '「按工作区批量建 MR (create_workspace_merge_requests)」',
+    )
+  })
+
+  it('inserts snippet at cursor and strips trigger # when requested', () => {
+    const res = insertTextAtCursor(
+      '请调用 # 帮我建MR',
+      '「按工作区批量建 MR (create_workspace_merge_requests)」',
+      5,
+      5,
+      '#',
+    )
+    expect(res.text).toBe('请调用 「按工作区批量建 MR (create_workspace_merge_requests)」 帮我建MR')
+    expect(res.nextCursor).toBe(
+      4 + '「按工作区批量建 MR (create_workspace_merge_requests)」'.length,
+    )
+
+    const appendRes = insertTextAtCursor(
+      '先检查再',
+      '「查询全部需求上下文卡 (list_story_context_cards)」',
+      4,
+      4,
+    )
+    expect(appendRes.text).toBe('先检查再「查询全部需求上下文卡 (list_story_context_cards)」')
+  })
+
+  it('finds the first bracket placeholder range for quick user editing', () => {
+    const prompt = '请向 [pre] 环境触发 [vzan-live-web] 构建'
+    const range = findFirstPlaceholderRange(prompt)
+    expect(range).toEqual({ start: 3, end: 8 })
+    expect(prompt.slice(range!.start, range!.end)).toBe('[pre]')
+    expect(findFirstPlaceholderRange('没有占位符')).toBeNull()
+  })
+
+  it('filters MCP tools by category and Chinese/English keyword', () => {
+    expect(filterMcpTools(SAMPLE_TOOLS, 'gitlab', '')).toHaveLength(1)
+    expect(filterMcpTools(SAMPLE_TOOLS, 'all', '批量建')).toHaveLength(1)
+    expect(filterMcpTools(SAMPLE_TOOLS, 'all', 'list_story')).toHaveLength(1)
+    expect(filterMcpTools(SAMPLE_TOOLS, 'devops', 'MR')).toHaveLength(0)
+  })
+
+  it('ranks prompt templates dynamically based on staged StoryContextCards', () => {
+    const unboundCard: StoryContextCard = {
+      cardId: 'tapd:1102344',
+      kind: 'tapd_unbound',
+      crons: [],
+      snapshotAt: '2026-12-10T00:00:00.000Z',
+    }
+    const workspaceCard: StoryContextCard = {
+      cardId: 'tapd:1098412',
+      kind: 'full_story',
+      workspace: {
+        name: 'story-1098412',
+        localPath: 'D:/ws/story-1098412',
+        repos: [{ name: 'vzan-live-web', branch: 'feat/x' }],
+        missingProjects: [],
+      },
+      crons: [],
+      snapshotAt: '2026-12-10T00:00:00.000Z',
+    }
+
+    expect(rankPromptTemplates(SAMPLE_TEMPLATES, [unboundCard])[0]?.id).toBe('init')
+    expect(rankPromptTemplates(SAMPLE_TEMPLATES, [workspaceCard])[0]?.id).toBe('mr')
+    expect(rankPromptTemplates(SAMPLE_TEMPLATES, [])[0]?.id).toBe('health')
+  })
+
+  it('maps risk levels to concise Chinese badges', () => {
+    expect(toolRiskLabel('read_auto')).toBe('只读自动')
+    expect(toolRiskLabel('local_low')).toBe('本地低风险')
+    expect(toolRiskLabel('confirm_required')).toBe('需审批')
+    expect(toolRiskLabel('native_confirm')).toBe('需审批')
+  })
+})

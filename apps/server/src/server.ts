@@ -69,6 +69,7 @@ import { registerStoryRoutes } from './routes/stories.js'
 import { StoryWorkspaceUnavailableError } from './routes/errors.js'
 import { registerChannelsRoutes } from './routes/channels.js'
 import { registerAgentCardRoutes } from './routes/agent-cards.js'
+import { registerAgentCatalogRoutes } from './routes/agent-catalog.js'
 import { registerAgentSessionRoutes } from './routes/agent-sessions.js'
 import { invalidateCachedChannel, loadChannelStatus } from './aggregator/channel-status.js'
 import { restoreCronOwners } from './services/cron-recovery.js'
@@ -573,6 +574,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   registerPageDataRoutes(app, { pageDataProvider })
   registerChannelsRoutes(app, { channelStatusProvider })
   registerAgentCardRoutes(app, { listCards: storyContextCardsProvider })
+  registerAgentCatalogRoutes(app)
   registerAgentSessionRoutes(app, {
     sessions: agentSessions,
     appSettings,
