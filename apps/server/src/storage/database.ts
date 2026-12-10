@@ -335,11 +335,19 @@ export function backupLegacyJsonFiles(dataDirectory = getDataDirectory()): Legac
     files.push(filename)
   }
 
-  // 没有文件时不要留下空目录，保持"无副作用"的可观察行为
-  if (files.length === 0 && readdirSync(backupDirectory).length === 0) {
-    rmdirSync(backupDirectory)
-    const backupRoot = join(dataDirectory, BACKUP_DIRECTORY)
-    if (readdirSync(backupRoot).length === 0) rmdirSync(backupRoot)
+  // 没有文件时不要留下空目录，保持"无副作用"的可观察行为。
+  // 同一秒并发启动（tsx watch 重启或两个 worktree）时，另一个进程可能已清理同名目录，
+  // 因此这里只做尽力清理：目录消失属于正常竞态，不能让备份逻辑阻塞服务启动。
+  if (files.length === 0) {
+    try {
+      if (readdirSync(backupDirectory).length === 0) {
+        rmdirSync(backupDirectory)
+        const backupRoot = join(dataDirectory, BACKUP_DIRECTORY)
+        if (readdirSync(backupRoot).length === 0) rmdirSync(backupRoot)
+      }
+    } catch (error) {
+      if (!(error instanceof Error) || !('code' in error) || error.code !== 'ENOENT') throw error
+    }
   }
 
   return { backupDirectory, files }
