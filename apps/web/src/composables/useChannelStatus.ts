@@ -22,13 +22,25 @@ interface ChannelStatusResponse {
   stale: boolean
 }
 
+/** 跨组件通知通道状态已变更的事件名（例如配置页保存小熊 Agent 配置后通知顶栏刷新） */
+export const CHANNELS_UPDATED_EVENT = 'devtask:channels-updated'
+
+/**
+ * 通知顶栏等其他挂载点重新拉取 `/api/v1/channels`。
+ */
+export function notifyChannelsUpdated(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(CHANNELS_UPDATED_EVENT))
+  }
+}
+
 /**
  * 读取独立通道状态接口的轻量 composable。
  *
- * 设置页只读 `/api/v1/channels`（8 小时服务端缓存），不再因刷新页面而重复探测 6 个通道；
+ * 设置页只读 `/api/v1/channels`（8 小时服务端缓存），不再因刷新页面而重复探测 7 个通道；
  * 「重新检测」通过 refresh=1 强制后端重测并刷新缓存。
  *
- * @returns 6 通道行、加载/错误状态与加载/重新检测动作
+ * @returns 7 通道行、加载/错误状态与加载/重新检测动作
  */
 export function useChannelStatus() {
   const channels = ref<Record<string, ChannelState>>({})
@@ -108,7 +120,7 @@ export function useChannelStatus() {
   }
 
   /**
-   * 强制重测 6 通道并刷新缓存。
+   * 强制重测 7 通道并刷新缓存。
    * @returns Promise<void>
    */
   async function refresh(): Promise<void> {

@@ -264,6 +264,166 @@ describe('setup config API', () => {
       await server.close()
     }
   })
+
+  it('stores Bear Agent settings, never returns plaintext API key, ignores empty key writes, and supports explicit clear', async () => {
+    const { store } = await createStore()
+    await store.set('initialized', '1')
+    await store.set('password', 'my-secret')
+    const prevEnvKey = process.env.CODEBUDDY_API_KEY
+    const prevEnvInternet = process.env.CODEBUDDY_INTERNET_ENVIRONMENT
+    delete process.env.CODEBUDDY_API_KEY
+    delete process.env.CODEBUDDY_INTERNET_ENVIRONMENT
+    const server = createServer(store)
+    try {
+      // 初始未配置：默认 agentInternetEnv 为 'internal'，无可用 Key
+      const initial = await server.inject({
+        method: 'GET',
+        url: '/api/v1/setup-config',
+        headers: { 'x-devtask-token': 'my-secret' },
+      })
+      expect(initial.statusCode).toBe(200)
+      expect(initial.json()).toMatchObject({
+        hasAgentApiKey: false,
+        agentApiKeySource: 'none',
+        agentInternetEnv: 'internal',
+      })
+      expect(initial.json()).not.toHaveProperty('agentApiKey')
+
+      // 写入新 Key、模型、最大轮数，并显式清空 agentInternetEnv 切换海外版
+      const secretKey = 'cb_live_super_secret_token_9988'
+      const saved = await server.inject({
+        method: 'PUT',
+        url: '/api/v1/setup-config',
+        headers: { 'x-devtask-token': 'my-secret' },
+        payload: {
+          agentApiKey: secretKey,
+          agentInternetEnv: '',
+          agentModel: 'claude-opus-4',
+          agentMaxTurns: 30,
+        },
+      })
+      expect(saved.statusCode).toBe(200)
+      const savedBody = saved.json() as Record<string, unknown>
+      expect(JSON.stringify(savedBody)).not.toContain(secretKey)
+      expect(savedBody).not.toHaveProperty('agentApiKey')
+      expect(savedBody).toMatchObject({
+        hasAgentApiKey: true,
+        agentApiKeySource: 'settings',
+        agentApiKeyMask: 'cb_l****9988',
+        agentInternetEnv: '',
+        agentModel: 'claude-opus-4',
+        agentMaxTurns: 30,
+      })
+
+      // 再次保存其它字段或传空串 agentApiKey，不得覆盖已存 Key
+      const keepKey = await server.inject({
+        method: 'PUT',
+        url: '/api/v1/setup-config',
+        headers: { 'x-devtask-token': 'my-secret' },
+        payload: {
+          agentApiKey: '   ',
+          agentModel: 'claude-sonnet-4',
+        },
+      })
+      expect(keepKey.statusCode).toBe(200)
+      expect(keepKey.json()).toMatchObject({
+        hasAgentApiKey: true,
+        agentApiKeySource: 'settings',
+        agentApiKeyMask: 'cb_l****9988',
+        agentModel: 'claude-sonnet-4',
+        agentInternetEnv: '',
+      })
+      expect(await store.get('agentApiKey')).toBe(secretKey)
+
+      // 显式清除已存 Key 与最大轮数
+      const cleared = await server.inject({
+        method: 'PUT',
+        url: '/api/v1/setup-config',
+        headers: { 'x-devtask-token': 'my-secret' },
+        payload: {
+          clearAgentApiKey: true,
+          agentMaxTurns: null,
+        },
+      })
+      expect(cleared.statusCode).toBe(200)
+      const clearedBody = cleared.json() as Record<string, unknown>
+      expect(clearedBody).toMatchObject({
+        hasAgentApiKey: false,
+        agentApiKeySource: 'none',
+      })
+      expect(clearedBody.agentApiKeyMask).toBeUndefined()
+      expect(clearedBody.agentMaxTurns).toBeUndefined()
+      expect(await store.get('agentApiKey')).toBe('')
+    } finally {
+      await server.close()
+      if (prevEnvKey !== undefined) process.env.CODEBUDDY_API_KEY = prevEnvKey
+      else delete process.env.CODEBUDDY_API_KEY
+      if (prevEnvInternet !== undefined)
+        process.env.CODEBUDDY_INTERNET_ENVIRONMENT = prevEnvInternet
+      else delete process.env.CODEBUDDY_INTERNET_ENVIRONMENT
+    }
+  })
+
+  it('falls back to CODEBUDDY_API_KEY and CODEBUDDY_INTERNET_ENVIRONMENT in setup-config without exposing plaintext', async () => {
+    const { store } = await createStore()
+    await store.set('initialized', '1')
+    await store.set('password', 'my-secret')
+    const prevEnvKey = process.env.CODEBUDDY_API_KEY
+    const prevEnvInternet = process.env.CODEBUDDY_INTERNET_ENVIRONMENT
+    const envSecret = 'cb_env_only_key_4321'
+    process.env.CODEBUDDY_API_KEY = envSecret
+    process.env.CODEBUDDY_INTERNET_ENVIRONMENT = 'ioa'
+    const server = createServer(store)
+    try {
+      const response = await server.inject({
+        method: 'GET',
+        url: '/api/v1/setup-config',
+        headers: { 'x-devtask-token': 'my-secret' },
+      })
+      expect(response.statusCode).toBe(200)
+      const body = response.json() as Record<string, unknown>
+      expect(JSON.stringify(body)).not.toContain(envSecret)
+      expect(body).toMatchObject({
+        hasAgentApiKey: true,
+        agentApiKeySource: 'env',
+        agentApiKeyMask: 'cb_e****4321',
+        agentInternetEnv: 'ioa',
+      })
+    } finally {
+      await server.close()
+      if (prevEnvKey !== undefined) process.env.CODEBUDDY_API_KEY = prevEnvKey
+      else delete process.env.CODEBUDDY_API_KEY
+      if (prevEnvInternet !== undefined)
+        process.env.CODEBUDDY_INTERNET_ENVIRONMENT = prevEnvInternet
+      else delete process.env.CODEBUDDY_INTERNET_ENVIRONMENT
+    }
+  })
+
+  it('rejects invalid agentMaxTurns or conflicting clearAgentApiKey with 400', async () => {
+    const { store } = await createStore()
+    await store.set('initialized', '1')
+    await store.set('password', 'my-secret')
+    const server = createServer(store)
+    try {
+      const badTurns = await server.inject({
+        method: 'PUT',
+        url: '/api/v1/setup-config',
+        headers: { 'x-devtask-token': 'my-secret' },
+        payload: { agentMaxTurns: 0 },
+      })
+      expect(badTurns.statusCode).toBe(400)
+
+      const conflict = await server.inject({
+        method: 'PUT',
+        url: '/api/v1/setup-config',
+        headers: { 'x-devtask-token': 'my-secret' },
+        payload: { clearAgentApiKey: true, agentApiKey: 'cb_conflict_1234' },
+      })
+      expect(conflict.statusCode).toBe(400)
+    } finally {
+      await server.close()
+    }
+  })
 })
 
 describe('change password API', () => {

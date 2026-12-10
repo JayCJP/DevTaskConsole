@@ -1,10 +1,28 @@
 import { z } from 'zod'
 
+/** 小熊 Agent 默认网络环境标识（国内版）；清空后切换为海外版 */
+export const defaultAgentInternetEnv = 'internal'
+
+/** 小熊 Agent 单轮默认最大推理轮数 */
+export const defaultAgentMaxTurns = 20
+
+/** 小熊 Agent API Key 生效来源：配置表 / 服务端环境变量 / 未配置 */
+export const agentApiKeySourceSchema = z.enum(['settings', 'env', 'none'])
+
+/** 通道状态可选元数据（目前用于 agent 通道展示凭证来源、生效模型与网络环境） */
+export const channelMetaSchema = z.object({
+  configured: z.boolean().optional(),
+  source: agentApiKeySourceSchema.optional(),
+  model: z.string().optional(),
+  internetEnv: z.string().optional(),
+})
+
 export const channelStateSchema = z.object({
   fetchedAt: z.string().datetime().nullable(),
   ok: z.boolean(),
   stale: z.boolean(),
   error: z.string().optional(),
+  meta: channelMetaSchema.optional(),
 })
 
 export const repositoryCandidateSchema = z.object({
@@ -389,6 +407,44 @@ export const setupConfigSchema = z.object({
   tapdOwner: z.string().trim().min(1).max(100),
   cacheDirectory: z.string().trim().max(1000).optional(),
   storyLauncher: storyLauncherSchema.default('app-hc'),
+})
+
+/**
+ * `/api/v1/setup-config` 对外读取响应的公共字段 schema。
+ * 密码与小熊 Agent API Key 永不回传明文，仅暴露 hasAgentApiKey、脱敏摘要与来源标记。
+ */
+export const setupConfigPublicSchema = setupConfigSchema
+  .omit({ password: true })
+  .partial()
+  .extend({
+    hasAgentApiKey: z.boolean().optional(),
+    agentApiKeyMask: z.string().optional(),
+    agentApiKeySource: agentApiKeySourceSchema.optional(),
+    agentInternetEnv: z.string().trim().max(100).optional(),
+    agentModel: z.string().trim().max(200).optional(),
+    agentMaxTurns: z.number().int().min(1).max(200).optional(),
+  })
+
+/**
+ * `PUT /api/v1/setup-config` 请求体 schema：支持增量合并更新。
+ * - `agentApiKey`：仅非空字符串覆盖已存 Key，空串/缺省保持原值不变；
+ * - `clearAgentApiKey: true`：显式清除配置表中已存的 Key（随后自动回退环境变量）；
+ * - `agentInternetEnv`：传空串 `''` 表示显式切换海外版；
+ * - `agentMaxTurns`：传正整数覆盖，传 `null` 清除配置表值并回退默认。
+ */
+export const setupConfigUpdateSchema = z.object({
+  mcpConfigPath: z.string().trim().min(1).max(1000).optional(),
+  tapdWorkspaceId: z.number().int().positive().optional(),
+  workspacesRoot: z.string().trim().min(1).max(1000).optional(),
+  devtaskSourceRoot: z.string().trim().min(1).max(1000).optional(),
+  tapdOwner: z.string().trim().min(1).max(100).optional(),
+  cacheDirectory: z.string().trim().max(1000).optional(),
+  storyLauncher: storyLauncherSchema.optional(),
+  agentApiKey: z.string().trim().max(500).optional(),
+  clearAgentApiKey: z.boolean().optional(),
+  agentInternetEnv: z.string().trim().max(100).optional(),
+  agentModel: z.string().trim().max(200).optional(),
+  agentMaxTurns: z.number().int().min(1).max(200).nullable().optional(),
 })
 
 /** 初始化状态响应 schema：initialized 由配置表 initialized=1 判定。 */
@@ -1101,13 +1157,19 @@ export const loginRequestSchema = z.object({
   token: z.string().min(1),
 })
 
+export type ChannelMeta = z.infer<typeof channelMetaSchema>
 export type ChannelState = z.infer<typeof channelStateSchema>
+export type AgentApiKeySource = z.infer<typeof agentApiKeySourceSchema>
 export type RepositoryCandidate = z.infer<typeof repositoryCandidateSchema>
 export type ConsoleSettings = z.infer<typeof consoleSettingsSchema>
 export type ConsoleSettingsUpdate = z.infer<typeof consoleSettingsUpdateSchema>
 export type ConsoleSettingsFile = z.infer<typeof consoleSettingsFileSchema>
 /** 初始化配置（写入 app_settings 表前的表单形状） */
 export type SetupConfig = z.infer<typeof setupConfigSchema>
+/** 对外可见的配置读取结果（不含明文密码与明文 API Key） */
+export type SetupConfigPublic = z.infer<typeof setupConfigPublicSchema>
+/** 配置增量更新请求体 */
+export type SetupConfigUpdate = z.infer<typeof setupConfigUpdateSchema>
 /** 初始化状态响应 */
 export type SetupStatus = z.infer<typeof setupStatusSchema>
 /** 重置密码结果 */
