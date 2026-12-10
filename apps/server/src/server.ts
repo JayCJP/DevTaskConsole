@@ -24,6 +24,8 @@ import { mcpClientRegistry } from './integrations/mcp-client.js'
 import { getDataDirectory, tokenMatches } from './security/token-store.js'
 import { AppSettingsStore } from './settings/app-settings-store.js'
 import { SettingsStore } from './settings/settings-store.js'
+import { createConsoleSettingsView } from './settings/console-settings-adapter.js'
+import { resolveCacheDirectory } from './settings/cache-directory.js'
 import { listRepositoryCandidates } from './workspaces/repository-candidates.js'
 import { WorkspaceInitializer } from './workspaces/initializer.js'
 import { WorkspaceBindingStore } from './workspaces/bindings.js'
@@ -32,7 +34,7 @@ import { StoryServiceSupervisor, type StoryService } from './services/story-serv
 import {
   createHerdrLifecycle,
   createHerdrRunner,
-  resolveStoryServiceLauncher,
+  resolveStoryServiceLauncherFromConfig,
 } from './services/herdr-story-service.js'
 import { createAppHcLifecycle, createCliRunner } from './services/app-hc-story-service.js'
 import { CodeBuddyApi } from './services/codebuddy-api.js'
@@ -199,18 +201,20 @@ async function readWorkspaceTapdIds(
 /**
  * 构造 Story 服务监督器。
  * 默认由 herdr-app 起终端、hc 查停：服务显示在桌面 tab 上，窗口关闭也不会带走服务。
- * - `DEVTASK_STORY_LAUNCHER=herdr`：回退到老的 herdr 常驻 pane 实现。
- * - `DEVTASK_STORY_LAUNCHER=spawn`：回退到内置的 detached 实现。
+ * 托管方式从 app_settings.storyLauncher 读取，配置为空时回退环境变量
+ * `DEVTASK_STORY_LAUNCHER`（herdr / spawn），再回退默认 app-hc。
  * 三种实现共用同一套端口分配、健康检查、退避重启与注册表逻辑。
  * @param appSpaceFolder herdr-app+hc 实现里固定 space 的工作目录
  * @param dataDirectory 注入监督器的 DB 数据目录，服务注册表落在该目录的共享数据库中
+ * @param appSettings 全局配置表 store；未注入时按默认目录构造，测试可注入隔离实例
  * @returns 已装配启动/停止实现的监督器
  */
 function createStoryServiceSupervisor(
   appSpaceFolder: string,
   dataDirectory: string = getDataDirectory(),
+  appSettings: AppSettingsStore = new AppSettingsStore(dataDirectory),
 ): StoryServiceSupervisor {
-  const launcher = resolveStoryServiceLauncher()
+  const launcher = resolveStoryServiceLauncherFromConfig(process.env, appSettings)
   if (launcher === 'spawn') return new StoryServiceSupervisor({ dataDirectory })
   if (launcher === 'app-hc') {
     const lifecycle = createAppHcLifecycle(
@@ -275,11 +279,14 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   const storyIndex = options.storyStore ?? new StoryStore(dataDirectory)
   const workspaceBindings =
     options.workspaceBindingStore ?? new WorkspaceBindingStore(dataDirectory)
-  const settings = options.settingsStore ?? new SettingsStore()
-  // 全局配置表：认证与后续 setup/status 路由共用同一 store 实例
+  // 全局配置表：认证、setup/status 路由与所有配置读取端共用的唯一真源
   const appSettings = options.appSettingsStore ?? new AppSettingsStore(dataDirectory)
-  // 缓存数据改由共享 SQLite 承载，实例在启动时固定数据目录；
-  // cacheDirectory 设置保留兼容，不再决定缓存存储位置。
+  // 业务读取端统一的配置视图：底层读写 app_settings；旧 JSON store 仅在未配置时回退，
+  // 保证「DB 有值就用 DB 值」，同时兼容依赖 settingsStore 注入的存量测试。
+  const settings =
+    options.settingsStore !== undefined
+      ? createConsoleSettingsView(appSettings, options.settingsStore)
+      : createConsoleSettingsView(appSettings)
   const tapd =
     options.tapdAdapter ??
     new TapdAdapter(mcpClientRegistry, {
@@ -295,9 +302,12 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       dataDirectory,
       listWorkspaces: () => workspaceBindings.listWorkspaceSummaries(),
     })
-  const workspacesRoot = options.workspacesRoot ?? getWorkspacesRoot()
+  // 启动期字段只在此处读一次 DB（Q3：改动后需重启才会生效）；
+  // 测试注入的 workspacesRoot 仍优先，保证原有注入能力不变。
+  const workspacesRoot = options.workspacesRoot ?? getWorkspacesRoot(appSettings)
   const storyServiceSupervisor =
-    options.storyServiceSupervisor ?? createStoryServiceSupervisor(workspacesRoot, dataDirectory)
+    options.storyServiceSupervisor ??
+    createStoryServiceSupervisor(workspacesRoot, dataDirectory, appSettings)
   const codeBuddyApi = options.codeBuddyApi ?? new CodeBuddyApi()
   app.addHook('onClose', async () => {
     await workspaceInitializer.flush()
@@ -556,8 +566,15 @@ export async function startServer(): Promise<void> {
   // 启动顺序：settings 文件 → 数据目录 → 数据库文件。所有 store 已迁到 SQLite，
   // 这里先把旧 JSON 备份改名、再建库；重复启动不会重复备份（见 initializeStorage）。
   const { backup } = initializeStorage()
-  const workspacesRoot = getWorkspacesRoot()
-  const storyServiceSupervisor = createStoryServiceSupervisor(workspacesRoot, getDataDirectory())
+  // 启动期字段统一从 app_settings 读取；DB 为空时回退环境变量/平台默认值。
+  const appSettings = new AppSettingsStore(getDataDirectory())
+  const workspacesRoot = getWorkspacesRoot(appSettings)
+  const cacheDirectory = resolveCacheDirectory(undefined, appSettings)
+  const storyServiceSupervisor = createStoryServiceSupervisor(
+    workspacesRoot,
+    getDataDirectory(),
+    appSettings,
+  )
   // 启动扫描与业务路由共用同一 store 实例，确保启动时写入的派生数据立即可见
   const workspaceBindings = new WorkspaceBindingStore(getDataDirectory())
   const cronMappings = new CronMappingStore(getDataDirectory())
@@ -584,8 +601,9 @@ export async function startServer(): Promise<void> {
       host,
       port,
       dataDirectory: getDataDirectory(),
+      cacheDirectory,
       backedUpLegacyFiles: backup.files,
-      storyServiceLauncher: resolveStoryServiceLauncher(),
+      storyServiceLauncher: resolveStoryServiceLauncherFromConfig(process.env, appSettings),
     },
     'DevTask Console server started',
   )

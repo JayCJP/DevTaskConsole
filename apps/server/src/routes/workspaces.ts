@@ -11,7 +11,7 @@ import {
 import type { TapdAdapter } from '../integrations/tapd.js'
 import type { ApplicationMappingStore } from '../integrations/application-mappings.js'
 import type { GitLabAdapter } from '../integrations/gitlab.js'
-import type { SettingsStore } from '../settings/settings-store.js'
+import type { ConsoleSettingsView } from '../settings/console-settings-adapter.js'
 import {
   deleteWorkspace,
   listWorkspaces,
@@ -39,8 +39,8 @@ import { invalidParameters } from './support.js'
 export interface WorkspaceRouteDeps {
   /** 工作区根目录 */
   workspacesRoot: string
-  /** 控制台配置；候选项目扫描根目录从此读取 */
-  settings: SettingsStore
+  /** 控制台配置视图（底层为 app_settings）；候选项目扫描根目录从此读取 */
+  settings: ConsoleSettingsView
   /** 候选项目 provider（始终实时扫描；单飞只做并发去重，不接受无效的 force 参数） */
   candidateProvider: (sourceRoot: string) => Promise<RepositoryCandidate[]>
   /** 工作区绑定存储 */

@@ -17,7 +17,7 @@ import { listRepositoryCandidates, resolveSourceRoot } from './repository-candid
 import { getWorkspacesRoot } from '../aggregator/snapshot.js'
 import { listWorkspaces } from './registry.js'
 import { getDataDirectory } from '../security/token-store.js'
-import type { SettingsStore } from '../settings/settings-store.js'
+import type { ConsoleSettingsView } from '../settings/console-settings-adapter.js'
 
 /**
  * 实际干活的工作区脚本已内化到本仓库 apps/server/scripts/；外部 skill 脚本不再被引用。
@@ -51,7 +51,7 @@ async function resolveScriptPath(): Promise<string> {
 interface WorkspaceInitializerOptions {
   dataDirectory?: string
   /** 控制台配置存储；用于解析源仓库根目录，未注入时使用环境变量/默认值 */
-  settingsStore?: SettingsStore
+  settingsStore?: ConsoleSettingsView
   /** 脚本非零退出时复核工作区是否已创建；默认扫描真实工作区根目录，测试可注入替身 */
   listWorkspacesForVerification?: () => Promise<Array<{ name: string }>>
   /** 工作区列表读取器（常规走 DB）；未注入时回退扫盘，兼容既有测试 */
@@ -84,7 +84,7 @@ export class WorkspaceInitializer {
   private readonly jobsFilePath: string
   /** 内存中的任务工作副本；进程内高频日志追加在此累积，再整体刷入文件 */
   private readonly jobs = new Map<string, WorkspaceInitializationJob>()
-  private readonly settings?: SettingsStore
+  private readonly settings?: ConsoleSettingsView
   private readonly listWorkspacesForVerification?: () => Promise<Array<{ name: string }>>
   private readonly listWorkspacesReader?: () => Promise<WorkspaceSummary[]>
   private readonly ready: Promise<void>

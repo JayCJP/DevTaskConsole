@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
+import { AppSettingsStore, resolveConfigSync } from '../settings/app-settings-store.js'
 
 const serverConfigSchema = z.object({
   command: z.string().min(1),
@@ -14,8 +15,18 @@ const serverConfigSchema = z.object({
 
 export type McpServerConfig = z.infer<typeof serverConfigSchema>
 
-export function getMcpConfigPath(): string {
-  return process.env.DEVTASK_MCP_CONFIG ?? join(homedir(), '.codebuddy', 'mcp.json')
+/**
+ * 解析 mcp.json 路径（启动期读取，改动后需重启服务生效）。
+ *
+ * 优先级：app_settings.mcpConfigPath → 环境变量 DEVTASK_MCP_CONFIG → 用户目录下默认路径。
+ * @param store 全局配置表 store；缺省时按默认数据目录构造，测试可注入隔离实例
+ * @returns 生效的 mcp.json 路径
+ */
+export function getMcpConfigPath(store: AppSettingsStore = new AppSettingsStore()): string {
+  return (
+    resolveConfigSync('mcpConfigPath', process.env.DEVTASK_MCP_CONFIG, store) ??
+    join(homedir(), '.codebuddy', 'mcp.json')
+  )
 }
 
 export async function loadMcpServerConfig(
