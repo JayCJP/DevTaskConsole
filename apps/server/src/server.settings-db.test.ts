@@ -77,7 +77,7 @@ describe('配置读取端统一到 app_settings', () => {
     }
   })
 
-  it('看板路由的缺省处理人优先读 app_settings 而非旧 JSON', async () => {
+  it('看板路由的缺省处理人只读 app_settings，旧 JSON 冲突值被忽略', async () => {
     await legacySettingsStore.update({ tapdOwner: '旧JSON处理人' })
     await appSettingsStore.set('tapdOwner', 'DB处理人')
     const boardProvider = vi.fn(async () => makeBoardResponse())
@@ -97,6 +97,32 @@ describe('配置读取端统一到 app_settings', () => {
       })
       expect(response.statusCode).toBe(200)
       expect(boardProvider).toHaveBeenCalledWith('DB处理人', false, false)
+    } finally {
+      await server.close()
+    }
+  })
+
+  it('DB 未配置时旧 JSON 的值被忽略，看板回退到默认处理人', async () => {
+    // Q17=B：忽略旧 json、全部重填。DB 无 tapdOwner 时不应读旧 JSON 的冲突值
+    await legacySettingsStore.update({ tapdOwner: '旧JSON处理人' })
+    const boardProvider = vi.fn(async () => makeBoardResponse())
+    const server = buildServer({
+      token,
+      logger: false,
+      dataDirectory,
+      appSettingsStore,
+      settingsStore: legacySettingsStore,
+      boardProvider,
+    })
+    try {
+      const response = await server.inject({
+        method: 'GET',
+        url: '/api/v1/board/stories',
+        headers: { 'x-devtask-token': token },
+      })
+      expect(response.statusCode).toBe(200)
+      // 旧 JSON 的值被忽略，回退到共享默认处理人蔡杰鹏
+      expect(boardProvider).toHaveBeenCalledWith('蔡杰鹏', false, false)
     } finally {
       await server.close()
     }

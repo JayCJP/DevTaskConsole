@@ -28,8 +28,8 @@ import { DevOpsAdapter } from '../integrations/devops.js'
 import { GitLabAdapter } from '../integrations/gitlab.js'
 import { TapdAdapter, mergeTapdEnrichment } from '../integrations/tapd.js'
 import { TapdSourceStore } from '../storage/tapd-source-store.js'
-import { SettingsStore } from '../settings/settings-store.js'
 import { AppSettingsStore, resolveConfigSync } from '../settings/app-settings-store.js'
+import { createConsoleSettingsView } from '../settings/console-settings-adapter.js'
 import { mcpClientRegistry } from '../integrations/mcp-client.js'
 import { WorkspaceBindingStore } from '../workspaces/bindings.js'
 import { readLocalHarness, type StoryIndexWriter } from './local-harness.js'
@@ -80,8 +80,10 @@ export type LocalSegment = z.infer<typeof localSegmentSchema>
 export type TapdSegment = z.infer<typeof tapdSegmentSchema>
 
 // 快照链路的 TAPD 适配器：缺陷计数归属读系统默认处理人，源数据落 tapd_source。
+// 处理人改从 app_settings 读（与看板同源），不再读已废弃的 console-settings.json；
 // 两个实例都按数据目录绑定，测试通过 DEVTASK_DATA_DIR 注入隔离目录。
-const snapshotSettings = new SettingsStore()
+const snapshotAppSettings = new AppSettingsStore()
+const snapshotSettings = createConsoleSettingsView(snapshotAppSettings)
 const snapshotTapdSource = new TapdSourceStore()
 const tapd = new TapdAdapter(mcpClientRegistry, {
   tapdOwner: async () => (await snapshotSettings.get()).tapdOwner,
