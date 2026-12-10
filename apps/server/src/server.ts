@@ -21,7 +21,8 @@ import { TapdAdapter } from './integrations/tapd.js'
 import { ApplicationMappingStore } from './integrations/application-mappings.js'
 import { CronMappingStore } from './aggregator/cron-data.js'
 import { mcpClientRegistry } from './integrations/mcp-client.js'
-import { getDataDirectory, loadOrCreateToken, tokenMatches } from './security/token-store.js'
+import { getDataDirectory, tokenMatches } from './security/token-store.js'
+import { AppSettingsStore } from './settings/app-settings-store.js'
 import { SettingsStore } from './settings/settings-store.js'
 import { listRepositoryCandidates } from './workspaces/repository-candidates.js'
 import { WorkspaceInitializer } from './workspaces/initializer.js'
@@ -60,7 +61,12 @@ import { StoryStore } from './storage/stories-store.js'
 import { TapdSourceStore } from './storage/tapd-source-store.js'
 
 export interface ServerOptions {
-  token: string
+  /**
+   * 访问令牌（仅测试注入用）。注入后即为唯一校验基准，并视为已完成初始化：
+   * 这样依赖 ServerOptions.token 的存量测试无需写 DB 即可访问受保护 API。
+   * 生产路径不注入，改从 app_settings 表读取 password/initialized。
+   */
+  token?: string
   logger?: boolean
   /** 快照构建器；每次实时组装，注入后完全接管 */
   snapshotProvider?: (force?: boolean) => Promise<Snapshot>
@@ -108,6 +114,61 @@ export interface ServerOptions {
   codeBuddyApi?: CodeBuddyApi
   /** 控制台可编辑配置存储；测试可注入临时目录 */
   settingsStore?: SettingsStore
+  /** 全局配置表存储；测试可注入隔离实例以控制 initialized/password */
+  appSettingsStore?: AppSettingsStore
+}
+
+/**
+ * 初始化权限判定所需的状态：是否放行业务 API，以及当前有效密码。
+ */
+interface AuthState {
+  initialized: boolean
+  password: string | undefined
+}
+
+/**
+ * 判断请求路径是否命中初始化权限白名单。
+ *
+ * 白名单路由在「未初始化」状态下仍可访问，用于打破「没有密码就进不了初始化页」的死锁。
+ * 匹配基于不含查询串的路径；setup-status 仅放行 GET，setup 仅放行 POST。
+ * @param method HTTP 方法
+ * @param urlWithQuery 原始请求 URL（可能带查询串）
+ * @returns 命中白名单时返回 true
+ */
+function isSetupWhitelisted(method: string, urlWithQuery: string): boolean {
+  const path = urlWithQuery.split('?')[0]
+  if (path === '/api/auth/login') return true
+  if (path === '/api/v1/setup-status') return method === 'GET'
+  if (path === '/api/v1/setup') return method === 'POST'
+  return (path === '/api/v1/health' || path === '/api/v1/channels') && method === 'GET'
+}
+
+/**
+ * 读取当前认证状态：测试注入 token 优先，否则以配置表为准。
+ *
+ * 每次请求都从配置表实时读取，初始化页写入 password/initialized 后无需重启即可生效；
+ * 空密码无论 initialized 为何都按未初始化处理，避免出现「已初始化却无密码可用」的死角。
+ * @param store 全局配置表 store
+ * @param injectedToken 测试注入的令牌，存在时优先并视为已初始化
+ * @returns 当前认证状态
+ */
+async function resolveAuthState(
+  store: AppSettingsStore,
+  injectedToken: string | undefined,
+): Promise<AuthState> {
+  if (injectedToken !== undefined) {
+    return { initialized: true, password: injectedToken }
+  }
+  try {
+    const [initialized, password] = await Promise.all([
+      store.get('initialized'),
+      store.get('password'),
+    ])
+    return { initialized: initialized === '1' && Boolean(password), password }
+  } catch {
+    // 配置表不可读时按未初始化处理，让请求进入白名单/503 边界而非崩溃
+    return { initialized: false, password: undefined }
+  }
 }
 
 /**
@@ -212,6 +273,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   const workspaceBindings =
     options.workspaceBindingStore ?? new WorkspaceBindingStore(dataDirectory)
   const settings = options.settingsStore ?? new SettingsStore()
+  // 全局配置表：认证与后续 setup/status 路由共用同一 store 实例
+  const appSettings = options.appSettingsStore ?? new AppSettingsStore(dataDirectory)
   // 缓存数据改由共享 SQLite 承载，实例在启动时固定数据目录；
   // cacheDirectory 设置保留兼容，不再决定缓存存储位置。
   const tapd =
@@ -406,15 +469,21 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   })
 
   app.addHook('onRequest', async (request, reply) => {
-    if (request.url === '/api/auth/login') {
-      return
-    }
-    if (!request.url.startsWith('/api/')) {
-      return
+    // 非 API 请求（静态资源、SPA 路由）不参与权限边界
+    if (!request.url.startsWith('/api/')) return
+    // 白名单放行：初始化状态接口、初始化提交、登录、健康检查、通道探测
+    if (isSetupWhitelisted(request.method, request.url)) return
+
+    const auth = await resolveAuthState(appSettings, options.token)
+    // 未初始化（含「标记已初始化但密码为空」）时，白名单外 API 统一返回 503
+    if (!auth.initialized || !auth.password) {
+      return reply.code(503).send({
+        error: { code: 'SETUP_REQUIRED', message: '需先完成初始化。' },
+      })
     }
 
     const candidate = request.headers['x-devtask-token']
-    if (typeof candidate !== 'string' || !tokenMatches(candidate, options.token)) {
+    if (typeof candidate !== 'string' || !tokenMatches(candidate, auth.password)) {
       return reply.code(401).send({
         error: { code: 'UNAUTHORIZED', message: 'A valid local access token is required.' },
       })
@@ -422,8 +491,15 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   })
 
   app.post('/api/auth/login', async (request, reply) => {
+    const auth = await resolveAuthState(appSettings, options.token)
+    if (!auth.initialized || !auth.password) {
+      // 登录本身在白名单内：无密码时按凭据无效处理（401），而非 503
+      return reply
+        .code(401)
+        .send({ error: { code: 'UNAUTHORIZED', message: 'The access token is invalid.' } })
+    }
     const parsed = loginRequestSchema.safeParse(request.body)
-    if (!parsed.success || !tokenMatches(parsed.data.token, options.token)) {
+    if (!parsed.success || !tokenMatches(parsed.data.token, auth.password)) {
       return reply
         .code(401)
         .send({ error: { code: 'UNAUTHORIZED', message: 'The access token is invalid.' } })
@@ -470,7 +546,7 @@ function createSingleFlight<TArgs extends unknown[], TResult>(
 }
 
 export async function startServer(): Promise<void> {
-  const token = await loadOrCreateToken()
+  // 不再读取/生成 control-panel-token 文件：密码来自配置表，由认证钩子实时读取。
   // 启动顺序：settings 文件 → 数据目录 → 数据库文件。所有 store 已迁到 SQLite，
   // 这里先把旧 JSON 备份改名、再建库；重复启动不会重复备份（见 initializeStorage）。
   const { backup } = initializeStorage()
@@ -482,7 +558,6 @@ export async function startServer(): Promise<void> {
   const scheduledTasks = new ScheduledTaskClient()
   const serviceMonitor = new ServiceMonitor({ supervisor: storyServiceSupervisor, workspacesRoot })
   const app = buildServer({
-    token,
     storyServiceSupervisor,
     workspacesRoot,
     cronMappingStore: cronMappings,
