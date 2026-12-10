@@ -21,6 +21,7 @@ const DEVTASK_READ_AUTO_TOOLS = new Set([
   'get_workspace',
   'list_workspace_candidates',
   'list_repository_candidates',
+  'get_workspace_init_job',
   'workspace_list',
   'workspace_list_candidates',
   'list_instances',

@@ -72,6 +72,11 @@ import { restoreCronOwners } from './services/cron-recovery.js'
 import { initializeStorage } from './storage/database.js'
 import { AgentSessionStore } from './storage/agent-sessions-store.js'
 import { AgentOrchestrator } from './agent/orchestrator.js'
+import {
+  createDevtaskMcpServer,
+  DEVTASK_MCP_SERVER_NAME,
+  DEVTASK_MCP_TOOL_RISKS,
+} from './agent/devtask-mcp.js'
 import { createDefaultAgentSdkRuntime, type AgentSdkRuntime } from './agent/runtime.js'
 import { StoryStore } from './storage/stories-store.js'
 import { TapdSourceStore } from './storage/tapd-source-store.js'
@@ -458,14 +463,47 @@ export function buildServer(options: ServerOptions): FastifyInstance {
           scheduledTaskClient: scheduledTasks,
         })),
   )
+  const devtaskMcpDeps = {
+    workspacesRoot,
+    settings,
+    storyContextCardsProvider,
+    snapshotProvider,
+    channelStatusProvider,
+    boardProvider,
+    tapd,
+    tapdSourceStore,
+    candidateProvider,
+    workspaceBindings,
+    workspaceInitializer,
+    storyServiceSupervisor,
+    ...(options.serviceMonitor ? { serviceMonitor: options.serviceMonitor } : {}),
+    cronFactsProvider,
+    scheduledTasks,
+    codeBuddyApi,
+    cronExecutions,
+    cronMappings,
+    gitLab,
+    applicationMappings,
+    devOps,
+    logWarn: (message: string) => app.log.warn(message),
+  }
+  const agentMcpServers =
+    options.agentMcpServers ??
+    (() => ({
+      [DEVTASK_MCP_SERVER_NAME]: createDevtaskMcpServer(devtaskMcpDeps),
+    }))
+  const agentToolRisks: Readonly<Record<string, AgentToolRiskLevel>> = options.agentToolRisks
+    ? { ...DEVTASK_MCP_TOOL_RISKS, ...options.agentToolRisks }
+    : DEVTASK_MCP_TOOL_RISKS
+
   const agentOrchestrator = new AgentOrchestrator({
     sessions: agentSessions,
     appSettings,
     workspacesRoot,
     listStoryContextCards: storyContextCardsProvider,
     runtime: options.agentRuntime ?? createDefaultAgentSdkRuntime(),
-    ...(options.agentMcpServers ? { mcpServers: options.agentMcpServers } : {}),
-    ...(options.agentToolRisks ? { toolRisks: options.agentToolRisks } : {}),
+    mcpServers: agentMcpServers,
+    toolRisks: agentToolRisks,
     ...(options.agentApprovalTimeoutMs !== undefined
       ? { approvalTimeoutMs: options.agentApprovalTimeoutMs }
       : {}),

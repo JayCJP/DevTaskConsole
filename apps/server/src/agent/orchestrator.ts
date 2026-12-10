@@ -93,8 +93,8 @@ export interface AgentOrchestratorDeps {
   listStoryContextCards: () => Promise<StoryContextCardListResponse>
   /** 外部 SDK 运行时接缝 */
   runtime: AgentSdkRuntime
-  /** 注入给 SDK 的 MCP 服务器集合（供 Ticket 05 挂载进程内 `devtask` MCP Server） */
-  mcpServers?: Record<string, McpServerConfig>
+  /** 注入给 SDK 的 MCP 服务器集合，或按轮次创建新实例的工厂（避免并发会话共用同一 McpServer 连接冲突） */
+  mcpServers?: Record<string, McpServerConfig> | (() => Record<string, McpServerConfig>)
   /** 可选工具风险覆盖表（供 Ticket 05 声明自定义 MCP 工具的风险等级） */
   toolRisks?: Readonly<Record<string, AgentToolRiskLevel>>
   /** 人工审批超时时间（毫秒），默认 5 分钟；测试可注入更短值 */
@@ -722,6 +722,9 @@ export class AgentOrchestrator {
       return this.handleCanUseTool(activeTurn, toolName, input, options)
     }
 
+    const resolvedMcpServers =
+      typeof this.deps.mcpServers === 'function' ? this.deps.mcpServers() : this.deps.mcpServers
+
     let handle: AgentSdkQueryHandle
     try {
       handle = this.deps.runtime.startQuery({
@@ -732,8 +735,8 @@ export class AgentOrchestrator {
         ...(prepared.model ? { model: prepared.model } : {}),
         maxTurns: prepared.maxTurns,
         ...(resumeSessionId ? { resumeSessionId } : {}),
-        ...(this.deps.mcpServers && Object.keys(this.deps.mcpServers).length > 0
-          ? { mcpServers: this.deps.mcpServers }
+        ...(resolvedMcpServers && Object.keys(resolvedMcpServers).length > 0
+          ? { mcpServers: resolvedMcpServers }
           : {}),
         canUseTool,
         abortController: activeTurn.abortController,
