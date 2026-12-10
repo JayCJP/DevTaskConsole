@@ -15,7 +15,7 @@ import {
   type BuildEnvironment,
   type BuildEnvironmentSpec,
   type ConsoleSettings,
-  type SetupConfig,
+  type SetupConfigUpdate,
   defaultTapdOwner,
   defaultTapdWorkspaceId,
   jobSchema,
@@ -49,7 +49,7 @@ import { defaultBoardOwner, useBoardStories } from '../composables/useBoardStori
 import { useCronActions } from '../composables/useCronActions'
 import { useCronExecutions } from '../composables/useCronExecutions'
 import { useActionToasts } from '../composables/useActionToasts'
-import { useChannelStatus } from '../composables/useChannelStatus'
+import { notifyChannelsUpdated, useChannelStatus } from '../composables/useChannelStatus'
 import { useConsoleSettings } from '../composables/useConsoleSettings'
 import {
   buildInboxAnswerText,
@@ -3384,7 +3384,7 @@ export function useConsole() {
    * @param patch 要保存的配置字段
    * @returns 是否保存成功
    */
-  async function saveSettings(patch: ConsoleSettings | Partial<SetupConfig>): Promise<boolean> {
+  async function saveSettings(patch: ConsoleSettings | SetupConfigUpdate): Promise<boolean> {
     const before = consoleSettings.settings.value
     const ok = await consoleSettings.update(patch)
     if (!ok) return false
@@ -3399,6 +3399,17 @@ export function useConsole() {
       // 空串表示清空配置：看板回退到默认处理人，与后端取值保持一致
       board.owner = patch.tapdOwner.trim() || defaultTapdOwner
       await board.load(true)
+    }
+    const agentPatch = patch as SetupConfigUpdate
+    if (
+      agentPatch.agentApiKey !== undefined ||
+      agentPatch.clearAgentApiKey ||
+      agentPatch.agentInternetEnv !== undefined ||
+      agentPatch.agentModel !== undefined ||
+      agentPatch.agentMaxTurns !== undefined
+    ) {
+      await channelStatus.load()
+      notifyChannelsUpdated()
     }
     return true
   }

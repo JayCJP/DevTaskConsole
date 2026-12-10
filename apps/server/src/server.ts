@@ -65,7 +65,7 @@ import { StoryWorkspaceUnavailableError } from './routes/errors.js'
 import { registerChannelsRoutes } from './routes/channels.js'
 import { registerAgentCardRoutes } from './routes/agent-cards.js'
 import { registerAgentSessionRoutes } from './routes/agent-sessions.js'
-import { loadChannelStatus } from './aggregator/channel-status.js'
+import { invalidateCachedChannel, loadChannelStatus } from './aggregator/channel-status.js'
 import { restoreCronOwners } from './services/cron-recovery.js'
 import { initializeStorage } from './storage/database.js'
 import { AgentSessionStore } from './storage/agent-sessions-store.js'
@@ -336,12 +336,16 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     await workspaceInitializer.flush()
     await mcpClientRegistry.close()
   })
-  // 6 通道状态：8 小时内存缓存，普通请求复用，force 时并行重测所有通道；
+  // 7 通道状态：8 小时内存缓存，普通请求复用，force 时并行重测所有通道；
   // 探针全部复用 snapshot.ts 已有的探测函数，不在本模块重复实现。
   const channelStatusProvider =
     options.channelStatusProvider ??
     ((force = false) =>
-      loadChannelStatus(new Date().toISOString(), force, createChannelStatusDeps(workspacesRoot)))
+      loadChannelStatus(
+        new Date().toISOString(),
+        force,
+        createChannelStatusDeps(workspacesRoot, appSettings),
+      ))
   // 多个页面/标签页可能同时请求快照：并发时共享同一次构建，避免重复打 TAPD/GitLab/DevOps。
   // 每次请求实时组装；单飞只做并发去重，不缓存数据，force/non-force 按参数分 key。
   const snapshotProvider = createSingleFlight(
@@ -488,7 +492,11 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   registerSettingsRoutes(app, { settings })
   // 初始化状态与配置读写：与认证钩子共用同一 appSettings 实例，
   // 写入后认证钩子下次请求即可实时读到新密码/initialized。
-  registerSetupRoutes(app, { appSettings, injectedToken: options.token })
+  registerSetupRoutes(app, {
+    appSettings,
+    injectedToken: options.token,
+    onAgentConfigChanged: () => invalidateCachedChannel('agent'),
+  })
   registerBoardRoutes(app, { boardProvider, settings })
   registerApplicationMappingRoutes(app, { mappings: applicationMappings })
   registerSnapshotRoutes(app, { snapshotProvider })

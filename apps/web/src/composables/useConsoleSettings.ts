@@ -1,6 +1,10 @@
 import { ref } from 'vue'
-import { setupConfigSchema, type SetupConfig } from '@devtask/shared'
-import type { ConsoleSettings } from '@devtask/shared'
+import {
+  setupConfigPublicSchema,
+  type ConsoleSettings,
+  type SetupConfigPublic,
+  type SetupConfigUpdate,
+} from '@devtask/shared'
 import { apiRequest, saveConsoleToken } from '../api/client'
 
 /**
@@ -8,7 +12,7 @@ import { apiRequest, saveConsoleToken } from '../api/client'
  * 模块级变量在 SPA 路由切换/组件重建时保留，整页刷新时随模块重新加载而清空，
  * 正好满足「改配置后横幅出现、刷新页面后横幅消失」的语义。
  */
-let startupConfigSnapshot: Partial<SetupConfig> | undefined
+let startupConfigSnapshot: SetupConfigPublic | undefined
 
 /**
  * 控制台配置与密码的加载/保存。
@@ -17,16 +21,16 @@ let startupConfigSnapshot: Partial<SetupConfig> | undefined
  * @returns 配置状态、加载/保存/改密码动作
  */
 export function useConsoleSettings() {
-  /** 设置页可直接编辑的配置（SetupConfig 的超集，tapdWorkspaceId 也在此暴露） */
-  const settings = ref<Partial<SetupConfig>>({})
-  /** 完整的初始化配置（含启动期字段，密码永远为空） */
-  const config = ref<Partial<SetupConfig>>({})
+  /** 设置页可直接编辑的配置（SetupConfigPublic 的子集，tapdWorkspaceId 也在此暴露） */
+  const settings = ref<SetupConfigPublic>({})
+  /** 完整的公开配置（含启动期字段与小熊 Agent 脱敏状态，密码与 API Key 永不回传明文） */
+  const config = ref<SetupConfigPublic>({})
   /**
    * 本次会话启动时的配置快照，用于判断重启生效字段是否被改动。
    * 从模块级快照初始化，同一次页面会话内多次 load()/update() 都不会覆盖它；
    * 整页刷新后模块重新加载，快照随之更新为当前值，横幅消失。
    */
-  const savedConfig = ref<Partial<SetupConfig>>(startupConfigSnapshot ?? {})
+  const savedConfig = ref<SetupConfigPublic>(startupConfigSnapshot ?? {})
   const loading = ref(false)
   const saving = ref(false)
   const error = ref('')
@@ -36,15 +40,15 @@ export function useConsoleSettings() {
 
   /**
    * 把接口返回的配置拆成「设置页子集」与「完整配置」。
-   * 服务端不回传密码明文，返回的 password 恒为空字符串。
+   * 服务端不回传密码与小熊 Agent API Key 明文，返回的 password 恒为空字符串。
    * @param result 接口原始响应
-   * @returns 解析后的配置（已通过 schema 校验的字段子集）
+   * @returns 解析后的公开配置
    */
-  function parseConfig(result: unknown): Partial<SetupConfig> {
-    // 服务端 password 恒为空字符串；setupConfigSchema 要求非空，解析前先剔除
+  function parseConfig(result: unknown): SetupConfigPublic {
+    // 服务端 password 恒为空字符串；setupConfigPublicSchema 已排除 password，解析前先剔除
     const { password: _password, ...publicConfig } = (result ?? {}) as Record<string, unknown>
     void _password
-    const parsed = setupConfigSchema.partial().parse(publicConfig)
+    const parsed = setupConfigPublicSchema.parse(publicConfig)
     config.value = parsed
     // 启动快照只捕获一次：后续 load/update 只改 config，保留改动前的字段用于重启提示。
     // storyLauncher 有默认值 'app-hc'，空配置经 schema 解析后也会带该键，
@@ -87,7 +91,7 @@ export function useConsoleSettings() {
    * @param patch 要更新的配置字段（不含密码）
    * @returns 是否保存成功
    */
-  async function update(patch: ConsoleSettings | Partial<SetupConfig>): Promise<boolean> {
+  async function update(patch: ConsoleSettings | SetupConfigUpdate): Promise<boolean> {
     const sequence = ++requestSequence
     saving.value = true
     error.value = ''

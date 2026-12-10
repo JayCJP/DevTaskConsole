@@ -145,4 +145,61 @@ describe('useConsoleSettings 新配置接口', () => {
     await settings.load()
     expect(settings.savedConfig.value.workspacesRoot).toBe('D:\\ws')
   })
+
+  it('读取与保存小熊 Agent 脱敏配置，且改动 Agent 字段不触发重启提示', async () => {
+    mockedRequest.mockResolvedValueOnce({
+      ...fullConfig,
+      hasAgentApiKey: true,
+      agentApiKeyMask: 'cb_l****9988',
+      agentApiKeySource: 'settings',
+      agentInternetEnv: 'internal',
+      agentModel: 'claude-sonnet-4',
+      agentMaxTurns: 25,
+    })
+    const settings = await createSettings()
+    await settings.load()
+
+    expect(settings.config.value.hasAgentApiKey).toBe(true)
+    expect(settings.config.value.agentApiKeyMask).toBe('cb_l****9988')
+    expect(settings.config.value.agentApiKeySource).toBe('settings')
+    expect(settings.config.value.agentInternetEnv).toBe('internal')
+    expect(settings.config.value.agentModel).toBe('claude-sonnet-4')
+    expect(settings.config.value.agentMaxTurns).toBe(25)
+
+    // 显式清空网络环境切海外版并清除已存 Key
+    mockedRequest.mockResolvedValueOnce({
+      ...fullConfig,
+      hasAgentApiKey: false,
+      agentApiKeySource: 'none',
+      agentInternetEnv: '',
+      agentModel: 'claude-opus-4',
+    })
+    const ok = await settings.update({
+      clearAgentApiKey: true,
+      agentInternetEnv: '',
+      agentModel: 'claude-opus-4',
+      agentMaxTurns: null,
+    })
+    expect(ok).toBe(true)
+    expect(mockedRequest).toHaveBeenLastCalledWith('/api/v1/setup-config', {
+      method: 'PUT',
+      body: JSON.stringify({
+        clearAgentApiKey: true,
+        agentInternetEnv: '',
+        agentModel: 'claude-opus-4',
+        agentMaxTurns: null,
+      }),
+    })
+    expect(settings.config.value.hasAgentApiKey).toBe(false)
+    expect(settings.config.value.agentApiKeyMask).toBeUndefined()
+    expect(settings.config.value.agentInternetEnv).toBe('')
+    expect(settings.config.value.agentModel).toBe('claude-opus-4')
+    expect(settings.config.value.agentMaxTurns).toBeUndefined()
+    expect(
+      startupFieldsChanged(
+        settings.savedConfig.value as SetupConfig,
+        settings.config.value as SetupConfig,
+      ),
+    ).toEqual([])
+  })
 })

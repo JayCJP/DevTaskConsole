@@ -4,12 +4,13 @@ import type { ChannelState } from '@devtask/shared'
 vi.mock('../api/client', () => ({ apiRequest: vi.fn() }))
 
 import { apiRequest } from '../api/client'
+import { formatAgentChannelSummary, hasChannelWarning } from '../utils/channels'
 import { useChannelStatus } from './useChannelStatus'
 
 const mockedRequest = vi.mocked(apiRequest)
 
-/** 构造 6 通道齐全的响应。 */
-function response(fetchedAt: string, stale: boolean) {
+/** 构造 7 通道齐全的响应。 */
+function response(fetchedAt: string, stale: boolean, agentOverride?: Partial<ChannelState>) {
   const channel: ChannelState = { fetchedAt, ok: true, stale: false }
   return {
     channels: {
@@ -19,6 +20,18 @@ function response(fetchedAt: string, stale: boolean) {
       codebuddy: channel,
       crons: channel,
       localHarness: channel,
+      agent: {
+        fetchedAt,
+        ok: true,
+        stale: false,
+        meta: {
+          configured: true,
+          source: 'settings' as const,
+          model: 'claude-sonnet-4',
+          internetEnv: 'internal',
+        },
+        ...agentOverride,
+      },
     },
     fetchedAt,
     stale,
@@ -30,7 +43,7 @@ beforeEach(() => {
 })
 
 describe('useChannelStatus', () => {
-  it('loads cached channels from the dedicated endpoint and builds six ordered rows', async () => {
+  it('loads cached channels from the dedicated endpoint and builds seven ordered rows including agent metadata', async () => {
     mockedRequest.mockResolvedValue(response('2026-01-01T00:00:00.000Z', true))
     const status = useChannelStatus()
     await status.load()
@@ -43,8 +56,64 @@ describe('useChannelStatus', () => {
       'codebuddy',
       'crons',
       'localHarness',
+      'agent',
     ])
+    expect(status.channelRows.value[6]?.label).toBe('小熊 Agent')
+    expect(status.channels.value.agent?.meta).toEqual({
+      configured: true,
+      source: 'settings',
+      model: 'claude-sonnet-4',
+      internetEnv: 'internal',
+    })
     expect(status.stale.value).toBe(true)
+    expect(status.channelUnavailable.value).toBe(false)
+  })
+
+  it('flags channelUnavailable and topbar hasChannelWarning when the 7th agent channel is not ready', async () => {
+    mockedRequest.mockResolvedValue(
+      response('2026-01-01T00:00:00.000Z', false, {
+        ok: false,
+        error: '小熊 Agent 未配置 CODEBUDDY_API_KEY。',
+        meta: { configured: false, source: 'none', internetEnv: 'internal' },
+      }),
+    )
+    const status = useChannelStatus()
+    await status.load()
+
+    expect(status.channelUnavailable.value).toBe(true)
+    expect(hasChannelWarning(status.channels.value, false)).toBe(true)
+
+    // 所有 7 条通道均就绪时顶栏告警解除
+    mockedRequest.mockResolvedValue(response('2026-01-01T00:05:00.000Z', false))
+    await status.load()
+    expect(status.channelUnavailable.value).toBe(false)
+    expect(hasChannelWarning(status.channels.value, false)).toBe(false)
+  })
+
+  it('formats agent channel summary with source, model, and network environment', () => {
+    expect(
+      formatAgentChannelSummary({
+        fetchedAt: '2026-01-01T00:00:00.000Z',
+        ok: true,
+        stale: false,
+        meta: {
+          configured: true,
+          source: 'env',
+          model: 'claude-opus-4',
+          internetEnv: '',
+        },
+      }),
+    ).toBe('来源：环境变量 · 模型：claude-opus-4 · 海外版')
+
+    expect(
+      formatAgentChannelSummary({
+        fetchedAt: '2026-01-01T00:00:00.000Z',
+        ok: false,
+        stale: false,
+        error: '小熊 Agent 未配置 CODEBUDDY_API_KEY。',
+        meta: { configured: false, source: 'none', internetEnv: 'internal' },
+      }),
+    ).toContain('未配置')
   })
 
   it('forces re-probe via refresh=1 and clears stale', async () => {

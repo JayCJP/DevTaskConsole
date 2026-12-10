@@ -1,23 +1,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
-import { setupConfigSchema } from '@devtask/shared'
+import { setupConfigSchema, setupConfigUpdateSchema } from '@devtask/shared'
 import { z } from 'zod'
 import type { AppSettingsStore } from '../settings/app-settings-store.js'
+import { AGENT_SETTING_KEYS, resolveAgentConfig } from '../settings/agent-config.js'
 import { invalidParameters } from './support.js'
 import { tokenMatches } from '../security/token-store.js'
-
-/**
- * PUT setup-config 请求体：只接受可编辑字段，不含 password/initialized。
- * 全部字段可选，便于设置页只提交变更项做合并更新。
- */
-const setupConfigUpdateSchema = z.object({
-  mcpConfigPath: z.string().trim().min(1).max(1000).optional(),
-  tapdWorkspaceId: z.number().int().positive().optional(),
-  workspacesRoot: z.string().trim().min(1).max(1000).optional(),
-  devtaskSourceRoot: z.string().trim().min(1).max(1000).optional(),
-  tapdOwner: z.string().trim().min(1).max(100).optional(),
-  cacheDirectory: z.string().trim().max(1000).optional(),
-  storyLauncher: z.enum(['app-hc', 'herdr', 'spawn']).optional(),
-})
 
 /** 改密码请求体：须提供旧密码与新密码。 */
 const changePasswordSchema = z.object({
@@ -45,6 +32,8 @@ export interface SetupRouteDeps {
    * 生产路径不注入，改从配置表实时读取。
    */
   injectedToken?: string
+  /** 小熊 Agent 配置变更后的通知回调，用于立即刷新 agent 通道状态缓存 */
+  onAgentConfigChanged?: () => void
 }
 
 /**
@@ -109,6 +98,17 @@ async function readPublicConfig(deps: SetupRouteDeps): Promise<Record<string, un
       if (value === undefined || value === '') continue
       result[key] = key === 'tapdWorkspaceId' ? Number(value) : value
     }
+    const [agent, rawAgentModel] = await Promise.all([
+      resolveAgentConfig(deps.appSettings),
+      deps.appSettings.get(AGENT_SETTING_KEYS.model),
+    ])
+    // API Key 永不以明文回传前端，只返回可用标记、脱敏摘要与来源
+    result.hasAgentApiKey = agent.hasApiKey
+    result.agentApiKeySource = agent.apiKeySource
+    if (agent.apiKeyMask) result.agentApiKeyMask = agent.apiKeyMask
+    result.agentInternetEnv = agent.internetEnv
+    if (rawAgentModel?.trim()) result.agentModel = rawAgentModel.trim()
+    if (agent.storedMaxTurns !== undefined) result.agentMaxTurns = agent.storedMaxTurns
     return result
   } catch {
     return { password: '' }
@@ -173,13 +173,48 @@ export function registerSetupRoutes(app: FastifyInstance, deps: SetupRouteDeps):
   app.put('/api/v1/setup-config', async (request, reply) => {
     const parsed = setupConfigUpdateSchema.safeParse(request.body)
     if (!parsed.success) return invalidParameters(reply)
+    const {
+      agentApiKey,
+      clearAgentApiKey,
+      agentInternetEnv,
+      agentModel,
+      agentMaxTurns,
+      ...standardFields
+    } = parsed.data
+    if (clearAgentApiKey && agentApiKey && agentApiKey.length > 0) {
+      return invalidParameters(reply)
+    }
     if (!(await requireCurrentToken(request, reply, deps))) return reply
 
     try {
-      for (const [key, value] of Object.entries(parsed.data)) {
+      for (const [key, value] of Object.entries(standardFields)) {
         if (value === undefined) continue
         await deps.appSettings.set(key, String(value))
       }
+      let agentTouched = false
+      if (clearAgentApiKey) {
+        await deps.appSettings.set(AGENT_SETTING_KEYS.apiKey, '')
+        agentTouched = true
+      } else if (agentApiKey) {
+        await deps.appSettings.set(AGENT_SETTING_KEYS.apiKey, agentApiKey)
+        agentTouched = true
+      }
+      if (agentInternetEnv !== undefined) {
+        await deps.appSettings.set(AGENT_SETTING_KEYS.internetEnv, agentInternetEnv)
+        agentTouched = true
+      }
+      if (agentModel !== undefined) {
+        await deps.appSettings.set(AGENT_SETTING_KEYS.model, agentModel)
+        agentTouched = true
+      }
+      if (agentMaxTurns !== undefined) {
+        await deps.appSettings.set(
+          AGENT_SETTING_KEYS.maxTurns,
+          agentMaxTurns === null ? '' : String(agentMaxTurns),
+        )
+        agentTouched = true
+      }
+      if (agentTouched) deps.onAgentConfigChanged?.()
       return await readPublicConfig(deps)
     } catch (error) {
       request.log.error(
