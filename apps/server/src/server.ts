@@ -4,7 +4,12 @@ import multipart from '@fastify/multipart'
 import { existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { loginRequestSchema, type BoardResponse, type Snapshot } from '@devtask/shared'
+import {
+  loginRequestSchema,
+  type BoardResponse,
+  type Snapshot,
+  type StoryContextCardListResponse,
+} from '@devtask/shared'
 import {
   buildCronFacts,
   buildPageData,
@@ -15,6 +20,7 @@ import {
   type PageKind,
 } from './aggregator/snapshot.js'
 import { buildBoard } from './aggregator/board.js'
+import { buildStoryContextCards } from './aggregator/story-context-cards.js'
 import { DevOpsAdapter } from './integrations/devops.js'
 import { GitLabAdapter } from './integrations/gitlab.js'
 import { TapdAdapter } from './integrations/tapd.js'
@@ -57,6 +63,7 @@ import { registerPageDataRoutes } from './routes/page-data.js'
 import { registerStoryRoutes } from './routes/stories.js'
 import { StoryWorkspaceUnavailableError } from './routes/errors.js'
 import { registerChannelsRoutes } from './routes/channels.js'
+import { registerAgentCardRoutes } from './routes/agent-cards.js'
 import { invalidateCachedChannel, loadChannelStatus } from './aggregator/channel-status.js'
 import { restoreCronOwners } from './services/cron-recovery.js'
 import { initializeStorage } from './storage/database.js'
@@ -81,6 +88,8 @@ export interface ServerOptions {
     includeReleased: boolean,
     force?: boolean,
   ) => Promise<BoardResponse>
+  /** 需求上下文卡实时聚合 provider；测试可注入替身，默认每次请求实时组装 */
+  storyContextCardsProvider?: () => Promise<StoryContextCardListResponse>
   /** 只读定时任务事实的构建器，测试时可注入替身 */
   cronFactsProvider?: () => Promise<CronFacts>
   /** 6 通道状态 provider；测试可注入替身，默认走 8 小时内存缓存 */
@@ -284,13 +293,14 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   // 业务读取端统一的配置视图：底层读写 app_settings，忽略旧 JSON（Q17=B）；
   // options.settingsStore 仅为兼容既有测试签名保留，不再参与配置读取。
   const settings = createConsoleSettingsView(appSettings)
+  const tapdSourceStore = new TapdSourceStore(dataDirectory)
   const tapd =
     options.tapdAdapter ??
     new TapdAdapter(mcpClientRegistry, {
       // 缺陷计数统一按系统默认处理人，源数据落 tapd_source；
       // 看板 URL 的 ?owner= 只决定需求查询范围，不改变计数归属。
       tapdOwner: async () => (await settings.get()).tapdOwner,
-      tapdSourceStore: new TapdSourceStore(dataDirectory),
+      tapdSourceStore,
     })
   const workspaceInitializer =
     options.workspaceInitializer ??
@@ -378,7 +388,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
             bindings: workspaceBindings,
             workspaces: () => workspaceBindings.listWorkspaceSummaries(),
             // 看板 bug 数直接读 tapd_source 父行，保证与源数据一致
-            tapdSource: new TapdSourceStore(dataDirectory),
+            tapdSource: tapdSourceStore,
           },
           { includeReleased, force },
         )),
@@ -405,6 +415,21 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   const scheduledTasks = options.scheduledTaskClient ?? new ScheduledTaskClient(codeBuddyApi)
   const cronExecutions =
     options.cronExecutionReader ?? new CronExecutionReader(workspacesRoot, scheduledTasks)
+  // 需求上下文卡 provider：每次请求实时组装，不设派生缓存（ADR-0006）；单飞仅做并发去重
+  const storyContextCardsProvider = createSingleFlight(
+    options.storyContextCardsProvider ??
+      (() =>
+        buildStoryContextCards({
+          workspacesRoot,
+          tapdSourceStore,
+          workspaceBindingStore: workspaceBindings,
+          storyStore: storyIndex,
+          cronMappingStore: cronMappings,
+          storyServiceSupervisor,
+          codeBuddyApi,
+          scheduledTaskClient: scheduledTasks,
+        })),
+  )
 
   // 定时任务与服务生命周期路由共享同一套端口解析
   registerCronRoutes(app, {
@@ -462,6 +487,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   // 页面级接口走按页构建的 provider，只挑本页字段；/api/v1/snapshot 仍走全量聚合器
   registerPageDataRoutes(app, { pageDataProvider })
   registerChannelsRoutes(app, { channelStatusProvider })
+  registerAgentCardRoutes(app, { listCards: storyContextCardsProvider })
   // 空工作区从 0 到 1：创建最小 Story 骨架，供实例页启动 CodeBuddy 后用 /start 补全
   registerStoryRoutes(app, {
     workspacesRoot,

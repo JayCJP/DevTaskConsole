@@ -1157,6 +1157,106 @@ export const loginRequestSchema = z.object({
   token: z.string().min(1),
 })
 
+/**
+ * 需求上下文卡的 4 种绑定形态。
+ * - full_story：完整需求（TAPD + 工作区/本地 Story）
+ * - tapd_unbound：尚未创建工作区的 TAPD 需求源数据
+ * - bound_no_story：已绑定 TAPD 但尚未创建 story-info.json 的工作区
+ * - workspace_only：未绑定 TAPD 的纯本地工作区（或纯本地 Story）
+ */
+export const cardBindingKindSchema = z.enum([
+  'full_story',
+  'tapd_unbound',
+  'workspace_only',
+  'bound_no_story',
+])
+
+/** 需求上下文卡中的 TAPD 父子层级标识 */
+export const storyContextCardTapdHierarchySchema = z.enum(['parent', 'child', 'standalone'])
+
+/** 父需求上下文卡附带的子需求摘要 */
+export const storyContextCardTapdChildSummarySchema = z.object({
+  tapdStoryId: z.string(),
+  title: z.string(),
+  status: z.string(),
+})
+
+/** 需求上下文卡维度 1：TAPD 需求源数据 */
+export const storyContextCardTapdSchema = z.object({
+  tapdStoryId: z.string(),
+  title: z.string(),
+  status: z.string(),
+  iterationName: z.string(),
+  owner: z.string(),
+  priority: z.string(),
+  bugNew: z.number().int().nonnegative(),
+  bugReopened: z.number().int().nonnegative(),
+  hierarchy: storyContextCardTapdHierarchySchema,
+  parentTapdStoryId: z.string().optional(),
+  childrenSummary: z.array(storyContextCardTapdChildSummarySchema).optional(),
+})
+
+/** 需求上下文卡中的工作区项目与分支 */
+export const storyContextCardRepoSchema = z.object({
+  name: z.string(),
+  branch: z.string(),
+  dirty: z.boolean().optional(),
+})
+
+/** 需求上下文卡维度 2：工作区本地路径、项目分支与缺失项目 */
+export const storyContextCardWorkspaceSchema = z.object({
+  name: z.string(),
+  localPath: z.string(),
+  repos: z.array(storyContextCardRepoSchema),
+  missingProjects: z.array(z.string()),
+})
+
+/** 需求上下文卡维度 3：本地需求（story-info.json）阶段与 Harness 活跃状态 */
+export const storyContextCardStorySchema = z.object({
+  storyId: z.string(),
+  mode: z.enum(['run', 'fixbugs']),
+  phase: z.number().int().min(0).max(6),
+  harnessActive: z.boolean(),
+})
+
+/** 需求上下文卡维度 4：本地实例状态、端口与活跃 Job 数 */
+export const storyContextCardInstanceSchema = z.object({
+  status: z.enum(['running', 'stopped', 'error']),
+  port: z.number().int().positive().optional(),
+  activeJobs: z.number().int().nonnegative(),
+})
+
+/** 需求上下文卡维度 5：定时巡检摘要 */
+export const storyContextCardCronSchema = z.object({
+  taskId: z.string(),
+  name: z.string(),
+  schedule: z.string(),
+  enabled: z.boolean(),
+  mode: cronModeSchema,
+})
+
+/**
+ * 需求上下文卡（Story Context Card）：
+ * 面向小熊 Agent 的 5 维实时快照结构，逻辑键采用
+ * `tapd:<tapdStoryId>` / `story:<storyId>` / `ws:<workspaceName>`。
+ */
+export const storyContextCardSchema = z.object({
+  cardId: z.string().min(1),
+  kind: cardBindingKindSchema,
+  tapd: storyContextCardTapdSchema.optional(),
+  workspace: storyContextCardWorkspaceSchema.optional(),
+  story: storyContextCardStorySchema.optional(),
+  instance: storyContextCardInstanceSchema.optional(),
+  crons: z.array(storyContextCardCronSchema),
+  snapshotAt: z.string().datetime(),
+})
+
+/** 需求上下文卡实时列表响应 */
+export const storyContextCardListResponseSchema = z.object({
+  cards: z.array(storyContextCardSchema),
+  snapshotAt: z.string().datetime(),
+})
+
 export type ChannelMeta = z.infer<typeof channelMetaSchema>
 export type ChannelState = z.infer<typeof channelStateSchema>
 export type AgentApiKeySource = z.infer<typeof agentApiKeySourceSchema>
@@ -1513,3 +1613,16 @@ export type BoardStory = z.infer<typeof boardStorySchema>
 export type BoardChildStory = z.infer<typeof boardChildStorySchema>
 export type BoardResponse = z.infer<typeof boardResponseSchema>
 export type LoginRequest = z.infer<typeof loginRequestSchema>
+export type CardBindingKind = z.infer<typeof cardBindingKindSchema>
+export type StoryContextCardTapdHierarchy = z.infer<typeof storyContextCardTapdHierarchySchema>
+export type StoryContextCardTapdChildSummary = z.infer<
+  typeof storyContextCardTapdChildSummarySchema
+>
+export type StoryContextCardTapd = z.infer<typeof storyContextCardTapdSchema>
+export type StoryContextCardRepo = z.infer<typeof storyContextCardRepoSchema>
+export type StoryContextCardWorkspace = z.infer<typeof storyContextCardWorkspaceSchema>
+export type StoryContextCardStory = z.infer<typeof storyContextCardStorySchema>
+export type StoryContextCardInstance = z.infer<typeof storyContextCardInstanceSchema>
+export type StoryContextCardCron = z.infer<typeof storyContextCardCronSchema>
+export type StoryContextCard = z.infer<typeof storyContextCardSchema>
+export type StoryContextCardListResponse = z.infer<typeof storyContextCardListResponseSchema>
