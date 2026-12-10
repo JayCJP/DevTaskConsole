@@ -44,7 +44,7 @@ describe('database adapter', () => {
     expect(existsSync(join(first, 'devtask.db'))).toBe(true)
     expect(existsSync(join(second, 'devtask.db'))).toBe(true)
 
-    // 7 张新表都应建好；跨库写入互不干扰
+    // 全部新表都应建好；跨库写入互不干扰
     firstDb.exec("INSERT INTO meta (key, value) VALUES ('marker', 'first')")
     expect(secondDb.prepare('SELECT value FROM meta WHERE key = ?').get('marker')).toBeUndefined()
     for (const table of [
@@ -56,6 +56,8 @@ describe('database adapter', () => {
       'application_mappings',
       'meta',
       'app_settings',
+      'agent_sessions',
+      'agent_messages',
     ]) {
       expect(() => firstDb.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get(), table).not.toThrow()
     }
@@ -75,6 +77,8 @@ describe('database adapter', () => {
         'application_mappings',
         'meta',
         'app_settings',
+        'agent_sessions',
+        'agent_messages',
       ].sort(),
     )
 
@@ -115,6 +119,58 @@ describe('database adapter', () => {
     ).not.toThrow()
     expect(() => firstDb.exec('SELECT owner_verified_at FROM cron_mappings LIMIT 1')).toThrow()
     expect(() => firstDb.exec('SELECT error FROM story_services LIMIT 1')).toThrow()
+
+    // 小熊 Agent 会话与消息表形状及约束：含 JSON 列、状态枚举约束与查询索引，不建跨业务表物理外键
+    const sessionColumns = firstDb
+      .prepare("SELECT name FROM pragma_table_info('agent_sessions')")
+      .all() as Array<{ name: string }>
+    expect(sessionColumns.map((column) => column.name)).toEqual([
+      'id',
+      'title',
+      'model',
+      'sdk_session_id',
+      'pinned_card_ids_json',
+      'status',
+      'created_at',
+      'updated_at',
+    ])
+    const messageColumns = firstDb
+      .prepare("SELECT name FROM pragma_table_info('agent_messages')")
+      .all() as Array<{ name: string }>
+    expect(messageColumns.map((column) => column.name)).toEqual([
+      'id',
+      'session_id',
+      'role',
+      'content',
+      'cited_cards_json',
+      'tool_calls_json',
+      'status',
+      'created_at',
+    ])
+    expect(
+      firstDb
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_agent_sessions_updated_at'",
+        )
+        .get(),
+    ).toEqual({ 1: 1 })
+    expect(
+      firstDb
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_agent_messages_session_created'",
+        )
+        .get(),
+    ).toEqual({ 1: 1 })
+    expect(() =>
+      firstDb.exec(
+        "INSERT INTO agent_sessions (id, title, model, status, created_at, updated_at) VALUES ('s-bad', 't', 'm', 'invalid', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+      ),
+    ).toThrow()
+    expect(() =>
+      firstDb.exec(
+        "INSERT INTO agent_messages (id, session_id, role, content, status, created_at) VALUES ('m-bad', 's1', 'system', 'hi', 'done', '2026-01-01T00:00:00.000Z')",
+      ),
+    ).toThrow()
   })
 
   it('adds bugs_json to a legacy tapd_source table idempotently', async () => {

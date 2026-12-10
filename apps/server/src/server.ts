@@ -64,9 +64,11 @@ import { registerStoryRoutes } from './routes/stories.js'
 import { StoryWorkspaceUnavailableError } from './routes/errors.js'
 import { registerChannelsRoutes } from './routes/channels.js'
 import { registerAgentCardRoutes } from './routes/agent-cards.js'
+import { registerAgentSessionRoutes } from './routes/agent-sessions.js'
 import { loadChannelStatus } from './aggregator/channel-status.js'
 import { restoreCronOwners } from './services/cron-recovery.js'
 import { initializeStorage } from './storage/database.js'
+import { AgentSessionStore } from './storage/agent-sessions-store.js'
 import { StoryStore } from './storage/stories-store.js'
 import { TapdSourceStore } from './storage/tapd-source-store.js'
 
@@ -128,6 +130,8 @@ export interface ServerOptions {
   settingsStore?: SettingsStore
   /** 全局配置表存储；测试可注入隔离实例以控制 initialized/password */
   appSettingsStore?: AppSettingsStore
+  /** 小熊 Agent 会话与消息存储；测试可注入临时目录实例 */
+  agentSessionStore?: AgentSessionStore
 }
 
 /**
@@ -290,6 +294,18 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     options.workspaceBindingStore ?? new WorkspaceBindingStore(dataDirectory)
   // 全局配置表：认证、setup/status 路由与所有配置读取端共用的唯一真源
   const appSettings = options.appSettingsStore ?? new AppSettingsStore(dataDirectory)
+  const agentSessions = options.agentSessionStore ?? new AgentSessionStore(dataDirectory)
+  // 启动恢复扫描：将上次重启残留为 streaming / awaiting_approval 的会话与未完成消息标记为 aborted，防止幽灵锁
+  const agentRecovery = agentSessions.recoverInterruptedSessions()
+  if (agentRecovery.recoveredSessionIds.length || agentRecovery.recoveredMessageIds.length) {
+    app.log.info(
+      {
+        recoveredSessions: agentRecovery.recoveredSessionIds.length,
+        recoveredMessages: agentRecovery.recoveredMessageIds.length,
+      },
+      'Recovered interrupted Bear Agent sessions on startup',
+    )
+  }
   // 业务读取端统一的配置视图：底层读写 app_settings，忽略旧 JSON（Q17=B）；
   // options.settingsStore 仅为兼容既有测试签名保留，不再参与配置读取。
   const settings = createConsoleSettingsView(appSettings)
@@ -480,6 +496,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   registerPageDataRoutes(app, { pageDataProvider })
   registerChannelsRoutes(app, { channelStatusProvider })
   registerAgentCardRoutes(app, { listCards: storyContextCardsProvider })
+  registerAgentSessionRoutes(app, { sessions: agentSessions, appSettings })
   // 空工作区从 0 到 1：创建最小 Story 骨架，供实例页启动 CodeBuddy 后用 /start 补全
   registerStoryRoutes(app, {
     workspacesRoot,

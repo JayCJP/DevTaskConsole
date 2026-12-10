@@ -62,10 +62,10 @@ export interface LegacyBackupResult {
 }
 
 /**
- * 建表语句全集：按数据源各一张表的最终 8 表结构（含全局配置表 app_settings）。
+ * 建表语句全集：按数据源各一张表的 10 表结构（含全局配置表 app_settings 与小熊 Agent 会话/消息表）。
  *
- * 所有表幂等创建；跨数据源只用逻辑外键（见 docs/数据库结构重构方案.md），
- * 唯一物理外键是 `tapd_source.parent_tapd_story_id` 的自关联。
+ * 所有表幂等创建；跨业务表只用逻辑关联（ADR-0004），
+ * 仅保留同域父子从属声明（`tapd_source.parent_tapd_story_id`、`agent_messages.session_id`）。
  * 常量在模块加载时构造，不接触数据库。
  */
 const SCHEMA_STATEMENTS = [
@@ -149,6 +149,33 @@ const SCHEMA_STATEMENTS = [
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   )`,
+
+  // 小熊 Agent 会话：保存多会话元信息、SDK 续聊 ID、钉住的卡片逻辑 ID 与运行态
+  `CREATE TABLE IF NOT EXISTS agent_sessions (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    model TEXT NOT NULL,
+    sdk_session_id TEXT,
+    pinned_card_ids_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('idle','streaming','awaiting_approval','aborted')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  'CREATE INDEX IF NOT EXISTS idx_agent_sessions_updated_at ON agent_sessions(updated_at DESC)',
+
+  // 小熊 Agent 消息：强从属 agent_sessions（删除会话时事务内显式级联清理）；
+  // cited_cards_json 中仅存 tapdStoryId / storyId / workspaceName 逻辑关联，不建跨业务表物理外键（ADR-0004）
+  `CREATE TABLE IF NOT EXISTS agent_messages (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('user','assistant')),
+    content TEXT NOT NULL,
+    cited_cards_json TEXT NOT NULL DEFAULT '[]',
+    tool_calls_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'done' CHECK (status IN ('done','streaming','awaiting_approval','aborted')),
+    created_at TEXT NOT NULL
+  )`,
+  'CREATE INDEX IF NOT EXISTS idx_agent_messages_session_created ON agent_messages(session_id, created_at)',
 ] as const
 
 /**
