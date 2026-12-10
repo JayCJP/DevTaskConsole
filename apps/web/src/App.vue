@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
+  ChatDotRound,
   DArrowLeft,
   DArrowRight,
   Grid,
@@ -37,6 +38,7 @@ const icons = {
   instances: Monitor,
   crons: Timer,
   releases: Promotion,
+  agent: ChatDotRound,
 }
 const token = ref('')
 const authenticated = ref(false)
