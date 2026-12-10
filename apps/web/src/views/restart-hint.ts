@@ -4,7 +4,6 @@ import type { SetupConfig } from '@devtask/shared'
 export const startupFieldKeys = [
   'mcpConfigPath',
   'workspacesRoot',
-  'devtaskSourceRoot',
   'cacheDirectory',
   'storyLauncher',
 ] as const
@@ -13,7 +12,6 @@ export const startupFieldKeys = [
 export const startupFieldLabels: Record<(typeof startupFieldKeys)[number], string> = {
   mcpConfigPath: 'mcp.json 路径',
   workspacesRoot: '工作区根目录',
-  devtaskSourceRoot: '候选项目根目录',
   cacheDirectory: '缓存目录',
   storyLauncher: '进程托管方式',
 }

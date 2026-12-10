@@ -1,12 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-vi.mock('../api/client', () => ({ apiRequest: vi.fn() }))
+vi.mock('../api/client', () => ({ apiRequest: vi.fn(), saveConsoleToken: vi.fn() }))
 
-import { apiRequest } from '../api/client'
+import { apiRequest, saveConsoleToken } from '../api/client'
 import { startupFieldsChanged } from '../views/restart-hint'
 import type { SetupConfig } from '@devtask/shared'
 
 const mockedRequest = vi.mocked(apiRequest)
+const mockedSaveToken = vi.mocked(saveConsoleToken)
 const fullConfig = {
   mcpConfigPath: 'D:\\mcp.json',
   tapdWorkspaceId: 123,
@@ -27,6 +28,7 @@ async function createSettings() {
 beforeEach(() => {
   vi.resetModules()
   mockedRequest.mockReset()
+  mockedSaveToken.mockReset()
 })
 
 describe('useConsoleSettings 新配置接口', () => {
@@ -62,14 +64,17 @@ describe('useConsoleSettings 新配置接口', () => {
       body: JSON.stringify({ oldPassword: 'old', newPassword: 'new' }),
     })
     expect(mockedRequest).toHaveBeenCalledTimes(1)
+    // 新密码即新 token，改密成功后本地令牌必须同步，否则当前会话业务请求全部 401
+    expect(mockedSaveToken).toHaveBeenCalledWith('new')
   })
 
-  it('改密码失败时返回 false 并记录错误，不刷新配置', async () => {
+  it('改密码失败时返回 false 并记录错误，不刷新令牌', async () => {
     mockedRequest.mockRejectedValueOnce(new Error('旧密码错误'))
     const settings = await createSettings()
     await expect(settings.changePassword('bad', 'new')).resolves.toBe(false)
     expect(settings.error.value).toBe('旧密码错误')
     expect(mockedRequest).toHaveBeenCalledTimes(1)
+    expect(mockedSaveToken).not.toHaveBeenCalled()
   })
 
   it('未初始化时 GET 返回空对象也能安全解析', async () => {

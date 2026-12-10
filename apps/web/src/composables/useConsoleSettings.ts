@@ -1,7 +1,7 @@
 import { ref } from 'vue'
 import { setupConfigSchema, type SetupConfig } from '@devtask/shared'
 import type { ConsoleSettings } from '@devtask/shared'
-import { apiRequest } from '../api/client'
+import { apiRequest, saveConsoleToken } from '../api/client'
 
 /**
  * 本次页面会话的启动配置快照。
@@ -110,6 +110,9 @@ export function useConsoleSettings() {
 
   /**
    * 修改登录密码：服务端校验旧密码与当前 token 一致后写入新密码。
+   * 新密码即新的访问凭据，成功后用 saveConsoleToken 同步本地令牌，
+   * 当前会话后续请求继续携带新 token，不再出现「提示重新登录却仍在登录态」的 401。
+   * 失败分支不触碰本地令牌，旧 token 仍有效。
    * @param oldPassword 当前密码
    * @param newPassword 新密码
    * @returns 是否修改成功
@@ -121,6 +124,7 @@ export function useConsoleSettings() {
         method: 'POST',
         body: JSON.stringify({ oldPassword, newPassword }),
       })
+      saveConsoleToken(newPassword)
       return true
     } catch (cause) {
       error.value = cause instanceof Error ? cause.message : '密码修改失败。'
