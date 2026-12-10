@@ -4,17 +4,24 @@
  * 从 ConsolePage.vue 拆分而来，共享状态由 ConsoleShell 通过 provide 下发。
  * 展示数据源通道状态，并承载控制台可编辑配置（源仓库根目录 / TAPD 处理人 / 缓存目录）。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import type { SetupConfig, StoryLauncher } from '@devtask/shared'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { useChannelStatus } from '../composables/useChannelStatus'
+import { startupFieldsChanged } from './restart-hint'
 
+const router = useRouter()
 const {
   codebuddyChannelView,
   describeChannelError,
   settings,
+  settingsConfig,
+  settingsSavedConfig,
   settingsSaving,
   settingsError,
   saveSettings,
+  changePassword,
   actionToasts,
 } = useConsoleContext()
 
@@ -52,6 +59,14 @@ const tapdOwnerDraft = ref('')
 /** 缓存数据目录草稿 */
 const cacheDirectoryDraft = ref('')
 
+/** 启动期字段草稿：改动后需重启服务生效 */
+const startupDraft = reactive({
+  mcpConfigPath: '',
+  tapdWorkspaceId: '',
+  workspacesRoot: '',
+  storyLauncher: 'app-hc' as StoryLauncher,
+})
+
 // 后端配置加载完成后同步到表单草稿；保存成功后 settings 更新也会同步回来
 watch(
   settings,
@@ -63,13 +78,41 @@ watch(
   { immediate: true },
 )
 
+// 完整配置加载后同步启动期字段草稿
+watch(
+  settingsConfig,
+  (value) => {
+    startupDraft.mcpConfigPath = value.mcpConfigPath ?? ''
+    startupDraft.tapdWorkspaceId = value.tapdWorkspaceId ? String(value.tapdWorkspaceId) : ''
+    startupDraft.workspacesRoot = value.workspacesRoot ?? ''
+    startupDraft.storyLauncher = value.storyLauncher ?? 'app-hc'
+  },
+  { immediate: true },
+)
+
 /** 是否有未保存的修改 */
 const settingsDirty = computed(
   () =>
     sourceRootDraft.value.trim() !== (settings.value.devtaskSourceRoot ?? '') ||
     tapdOwnerDraft.value.trim() !== (settings.value.tapdOwner ?? '') ||
-    cacheDirectoryDraft.value.trim() !== (settings.value.cacheDirectory ?? ''),
+    cacheDirectoryDraft.value.trim() !== (settings.value.cacheDirectory ?? '') ||
+    startupDraft.mcpConfigPath.trim() !== (settingsConfig.value.mcpConfigPath ?? '') ||
+    startupDraft.tapdWorkspaceId.trim() !==
+      (settingsConfig.value.tapdWorkspaceId ? String(settingsConfig.value.tapdWorkspaceId) : '') ||
+    startupDraft.workspacesRoot.trim() !== (settingsConfig.value.workspacesRoot ?? '') ||
+    startupDraft.storyLauncher !== (settingsConfig.value.storyLauncher ?? 'app-hc'),
 )
+
+/**
+ * 顶部重启提示横幅的字段列表。
+ * 只在「已保存的配置」相对启动时快照发生改动时展示，直到后端重启。
+ */
+const restartRequiredFields = computed(() => {
+  const before = settingsSavedConfig.value
+  const after = settingsConfig.value
+  if (!before.mcpConfigPath && !before.workspacesRoot) return []
+  return startupFieldsChanged(before as SetupConfig, after as SetupConfig)
+})
 
 /**
  * 保存配置草稿到后端。
@@ -80,11 +123,17 @@ async function onSaveSettings(): Promise<void> {
   // 保存前判断是否改动缓存目录：该配置需重启服务，合并进一条提示，避免双重 toast
   const cacheDirectoryChanged =
     cacheDirectoryDraft.value.trim() !== (settings.value.cacheDirectory ?? '')
+  const workspaceId = Number(startupDraft.tapdWorkspaceId.trim())
   try {
     const ok = await saveSettings({
       devtaskSourceRoot: sourceRootDraft.value.trim(),
       tapdOwner: tapdOwnerDraft.value.trim(),
       cacheDirectory: cacheDirectoryDraft.value.trim(),
+      mcpConfigPath: startupDraft.mcpConfigPath.trim(),
+      tapdWorkspaceId:
+        Number.isSafeInteger(workspaceId) && workspaceId > 0 ? workspaceId : undefined,
+      workspacesRoot: startupDraft.workspacesRoot.trim(),
+      storyLauncher: startupDraft.storyLauncher,
     })
     if (ok) {
       actionToasts.notify(
@@ -101,10 +150,65 @@ async function onSaveSettings(): Promise<void> {
     )
   }
 }
+
+/**
+ * 跳转初始化页重新配置；from=settings 让初始化页保存后回到设置页。
+ * @returns 无返回值
+ */
+function goToSetup(): void {
+  void router.push('/setup?from=settings')
+}
+
+/** 当前密码草稿 */
+const oldPasswordDraft = ref('')
+/** 新密码草稿 */
+const newPasswordDraft = ref('')
+/** 密码修改中 */
+const passwordSaving = ref(false)
+
+/**
+ * 修改登录密码：校验当前密码后写入新密码，成功后清空草稿。
+ * @returns Promise<void>
+ */
+async function onChangePassword(): Promise<void> {
+  if (!oldPasswordDraft.value || !newPasswordDraft.value) return
+  passwordSaving.value = true
+  try {
+    const ok = await changePassword(oldPasswordDraft.value, newPasswordDraft.value)
+    if (ok) {
+      oldPasswordDraft.value = ''
+      newPasswordDraft.value = ''
+      actionToasts.notify('密码已修改，请使用新密码登录。', 'success')
+    } else {
+      actionToasts.notify(settingsError.value || '密码修改失败。', 'error')
+    }
+  } catch (error) {
+    actionToasts.notify(
+      `密码修改失败：${error instanceof Error ? error.message : String(error)}`,
+      'error',
+    )
+  } finally {
+    passwordSaving.value = false
+  }
+}
 </script>
 
 <template>
   <div class="tool-grid">
+    <div v-if="restartRequiredFields.length > 0" class="restart-banner" role="status">
+      以下配置需重启服务后生效：{{ restartRequiredFields.join('、') }}。
+    </div>
+
+    <section class="surface">
+      <div class="section-heading">
+        <div>
+          <h2>初始化配置</h2>
+          <p>重新进入初始化页可修改全部配置；保存后将回到本页。</p>
+        </div>
+        <el-button @click="goToSetup">重新初始化</el-button>
+      </div>
+    </section>
+
     <section class="surface">
       <div class="section-heading">
         <div>
@@ -178,7 +282,7 @@ async function onSaveSettings(): Promise<void> {
       <div class="section-heading">
         <div>
           <h2>控制台配置</h2>
-          <p>配置保存在本地；源仓库根目录与处理人保存后立即生效</p>
+          <p>配置保存在配置表；标记「需重启」的字段保存后必须重启后端服务才生效</p>
         </div>
         <el-button
           type="primary"
@@ -213,8 +317,61 @@ async function onSaveSettings(): Promise<void> {
             快照缓存文件的存放目录。此配置需重启后端服务后生效；留空则回退默认数据目录。</small
           >
         </label>
+        <label class="settings-field">
+          <span>mcp.json 路径 <em class="restart-mark">（需重启）</em></span>
+          <el-input v-model="startupDraft.mcpConfigPath" placeholder="例如 D:\mcp.json" />
+        </label>
+        <label class="settings-field">
+          <span>TAPD 项目 id</span>
+          <el-input v-model="startupDraft.tapdWorkspaceId" placeholder="正整数" />
+        </label>
+        <label class="settings-field">
+          <span>工作区根目录 <em class="restart-mark">（需重启）</em></span>
+          <el-input v-model="startupDraft.workspacesRoot" placeholder="例如 D:\workspaces" />
+        </label>
+        <label class="settings-field">
+          <span>进程托管方式 <em class="restart-mark">（需重启）</em></span>
+          <el-select v-model="startupDraft.storyLauncher">
+            <el-option label="app-hc（默认）" value="app-hc" />
+            <el-option label="herdr" value="herdr" />
+            <el-option label="spawn" value="spawn" />
+          </el-select>
+        </label>
       </div>
       <p v-if="settingsError" class="mapping-footnote">配置读取失败：{{ settingsError }}</p>
+    </section>
+
+    <section class="surface">
+      <h2>修改登录密码</h2>
+      <p class="muted">需先校验当前密码；修改后请用新密码重新登录。</p>
+      <div class="settings-fields">
+        <label class="settings-field">
+          <span>当前密码</span>
+          <el-input
+            v-model="oldPasswordDraft"
+            type="password"
+            show-password
+            autocomplete="current-password"
+          />
+        </label>
+        <label class="settings-field">
+          <span>新密码</span>
+          <el-input
+            v-model="newPasswordDraft"
+            type="password"
+            show-password
+            autocomplete="new-password"
+          />
+        </label>
+      </div>
+      <el-button
+        type="primary"
+        class="password-submit"
+        :loading="passwordSaving"
+        :disabled="!oldPasswordDraft || !newPasswordDraft"
+        @click="onChangePassword"
+        >修改密码</el-button
+      >
     </section>
 
     <section class="surface">
