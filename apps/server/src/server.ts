@@ -47,6 +47,7 @@ import { registerDevOpsRoutes } from './routes/devops.js'
 import { registerGitLabRoutes } from './routes/gitlab.js'
 import { registerWorkspaceRoutes } from './routes/workspaces.js'
 import { registerSettingsRoutes } from './routes/settings.js'
+import { registerSetupRoutes } from './routes/setup.js'
 import { registerBoardRoutes } from './routes/board.js'
 import { registerApplicationMappingRoutes } from './routes/application-mappings.js'
 import { registerSnapshotRoutes } from './routes/snapshot.js'
@@ -139,6 +140,8 @@ function isSetupWhitelisted(method: string, urlWithQuery: string): boolean {
   const path = urlWithQuery.split('?')[0]
   if (path === '/api/auth/login') return true
   if (path === '/api/v1/setup-status') return method === 'GET'
+  // setup-config 读取在未初始化时返回空配置（初始化页预填用），需由路由内部做初始化后的 token 校验
+  if (path === '/api/v1/setup-config') return method === 'GET'
   if (path === '/api/v1/setup') return method === 'POST'
   return (path === '/api/v1/health' || path === '/api/v1/channels') && method === 'GET'
 }
@@ -434,6 +437,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     applicationMappings,
   })
   registerSettingsRoutes(app, { settings })
+  // 初始化状态与配置读写：与认证钩子共用同一 appSettings 实例，
+  // 写入后认证钩子下次请求即可实时读到新密码/initialized。
+  registerSetupRoutes(app, { appSettings, injectedToken: options.token })
   registerBoardRoutes(app, { boardProvider, settings })
   registerApplicationMappingRoutes(app, { mappings: applicationMappings })
   registerSnapshotRoutes(app, { snapshotProvider })
