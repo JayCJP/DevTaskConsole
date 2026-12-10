@@ -4,12 +4,13 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BoardResponse } from '@devtask/shared'
 import { buildServer } from './server.js'
-import { SettingsStore } from './settings/settings-store.js'
+import { AppSettingsStore } from './settings/app-settings-store.js'
+import { resetDatabaseForTests } from './storage/database.js'
 
 const token = 'c'.repeat(64)
 let dataDirectory: string
 let repositoriesRoot: string
-let settingsStore: SettingsStore
+let appSettingsStore: AppSettingsStore
 
 /**
  * 构造最小合法的看板响应，供注入的 boardProvider 使用。
@@ -31,23 +32,29 @@ beforeEach(async () => {
   dataDirectory = await mkdtemp(join(tmpdir(), 'devtask-settings-api-'))
   repositoriesRoot = await mkdtemp(join(tmpdir(), 'devtask-source-root-'))
   await mkdir(join(repositoriesRoot, 'project-a', '.git'), { recursive: true })
-  settingsStore = new SettingsStore(dataDirectory)
+  appSettingsStore = new AppSettingsStore(dataDirectory)
 })
 
 afterEach(async () => {
+  resetDatabaseForTests()
   await rm(dataDirectory, { recursive: true, force: true })
   await rm(repositoriesRoot, { recursive: true, force: true })
 })
 
 /**
- * 构造携带临时配置存储的 server。
+ * 构造携带隔离配置存储的 server。
  * @returns server 实例
  */
 function createServer() {
-  return buildServer({ token, logger: false, settingsStore })
+  return buildServer({
+    token,
+    logger: false,
+    dataDirectory,
+    appSettingsStore,
+  })
 }
 
-describe('console settings API', () => {
+describe('console settings API（底层统一为 app_settings）', () => {
   it('returns empty settings initially', async () => {
     const server = createServer()
     try {
@@ -83,7 +90,7 @@ describe('console settings API', () => {
       await first.close()
     }
 
-    // 用同一数据目录重建 server，验证配置从磁盘恢复
+    // 用同一数据目录重建 server，验证配置从 DB 恢复
     const second = createServer()
     try {
       const get = await second.inject({
@@ -113,7 +120,7 @@ describe('console settings API', () => {
   })
 
   it('uses the configured source root for repository candidates', async () => {
-    await settingsStore.update({ devtaskSourceRoot: repositoriesRoot })
+    await appSettingsStore.set('devtaskSourceRoot', repositoriesRoot)
     const server = createServer()
     try {
       const response = await server.inject({
@@ -131,7 +138,7 @@ describe('console settings API', () => {
   })
 
   it('scans candidates live when refresh=1', async () => {
-    await settingsStore.update({ devtaskSourceRoot: repositoriesRoot })
+    await appSettingsStore.set('devtaskSourceRoot', repositoriesRoot)
     const server = createServer()
     try {
       const response = await server.inject({
@@ -147,12 +154,18 @@ describe('console settings API', () => {
   })
 
   it('uses the configured TAPD owner for board requests without an explicit owner', async () => {
-    await settingsStore.update({ tapdOwner: '配置处理人' })
+    await appSettingsStore.set('tapdOwner', '配置处理人')
     const boardProvider = vi.fn(async () => ({
       ...makeBoardResponse(),
       owner: '配置处理人',
     }))
-    const server = buildServer({ token, logger: false, settingsStore, boardProvider })
+    const server = buildServer({
+      token,
+      logger: false,
+      dataDirectory,
+      appSettingsStore,
+      boardProvider,
+    })
     try {
       const response = await server.inject({
         method: 'GET',

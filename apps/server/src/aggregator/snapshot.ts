@@ -29,6 +29,7 @@ import { GitLabAdapter } from '../integrations/gitlab.js'
 import { TapdAdapter, mergeTapdEnrichment } from '../integrations/tapd.js'
 import { TapdSourceStore } from '../storage/tapd-source-store.js'
 import { SettingsStore } from '../settings/settings-store.js'
+import { AppSettingsStore, resolveConfigSync } from '../settings/app-settings-store.js'
 import { mcpClientRegistry } from '../integrations/mcp-client.js'
 import { WorkspaceBindingStore } from '../workspaces/bindings.js'
 import { readLocalHarness, type StoryIndexWriter } from './local-harness.js'
@@ -106,12 +107,17 @@ const CONNECTIVITY_TTL_MS = 8 * 60 * 60 * 1000
 let connectivityMemory: { at: number; value: ConnectivitySegment } | undefined
 
 /**
- * 解析工作区扫描根目录。
- * 优先级：显式环境变量 → Windows 下的 D:\test-branch（新工作区目录）→ 历史目录 D:\test-blanch。
+ * 解析工作区扫描根目录（启动期读取，改动后需重启服务生效）。
+ *
+ * 优先级：app_settings.workspacesRoot → 环境变量 DEVTASK_WORKSPACES_ROOT →
+ * Windows 下的 D:\test-branch（新工作区目录）→ 历史目录 D:\test-blanch。
+ * 环境变量退化为首次预填默认值；测试可注入隔离的 store 控制配置来源。
+ * @param store 全局配置表 store；缺省时按默认数据目录构造
  * @returns 工作区扫描根目录绝对路径
  */
-export function getWorkspacesRoot(): string {
-  if (process.env.DEVTASK_WORKSPACES_ROOT) return process.env.DEVTASK_WORKSPACES_ROOT
+export function getWorkspacesRoot(store: AppSettingsStore = new AppSettingsStore()): string {
+  const configured = resolveConfigSync('workspacesRoot', process.env.DEVTASK_WORKSPACES_ROOT, store)
+  if (configured) return configured
   if (process.platform === 'win32') {
     return existsSync('D:\\test-branch') ? 'D:\\test-branch' : 'D:\\test-blanch'
   }

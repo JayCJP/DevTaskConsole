@@ -1,12 +1,12 @@
 import type { FastifyInstance } from 'fastify'
 import { consoleSettingsUpdateSchema } from '@devtask/shared'
-import type { SettingsStore } from '../settings/settings-store.js'
+import type { ConsoleSettingsView } from '../settings/console-settings-adapter.js'
 import { invalidParameters } from './support.js'
 
 /** 设置路由依赖 */
 export interface SettingsRouteDeps {
-  /** 控制台配置存储 */
-  settings: SettingsStore
+  /** 控制台配置视图（底层为 app_settings，旧路由在此转发） */
+  settings: ConsoleSettingsView
 }
 
 /**
@@ -22,8 +22,8 @@ export function registerSettingsRoutes(app: FastifyInstance, deps: SettingsRoute
     timestamp: new Date().toISOString(),
   }))
 
-  // 控制台可编辑配置：GET 读取、PUT 合并更新。配置文件固定留在数据目录，
-  // 缓存目录等配置只影响下一次相关请求；cacheDirectory 变更需重启服务生效。
+  // 控制台可编辑配置：GET 读取、PUT 合并更新。底层统一为 app_settings 表，
+  // 路由保留仅为兼容存量调用方（前端已改用 /api/v1/setup-config）。
   app.get('/api/v1/settings', async (request, reply) => {
     try {
       return await deps.settings.get()
