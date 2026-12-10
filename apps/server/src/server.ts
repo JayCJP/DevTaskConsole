@@ -442,6 +442,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     initializer: workspaceInitializer,
     gitLab,
     applicationMappings,
+    supervisor: storyServiceSupervisor,
   })
   registerSettingsRoutes(app, { settings })
   // 初始化状态与配置读写：与认证钩子共用同一 appSettings 实例，

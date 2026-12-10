@@ -806,7 +806,7 @@ async function copySummarizedProjects(): Promise<void> {
         :closable="false"
         show-icon
         title="删除后不可恢复"
-        description="将执行 git worktree remove 并删除工作区目录；不会删除本地分支，也不会删除远程分支。"
+        description="将执行 git worktree remove 并删除工作区目录，同时停止并清理该工作区绑定的 Story 服务注册；不会删除本地分支，也不会删除远程分支。"
       />
       <div class="detail-grid">
         <span>工作区</span><strong>{{ workspacePendingDelete.name }}</strong> <span>目录</span

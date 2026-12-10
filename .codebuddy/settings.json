@@ -20,5 +20,8 @@
         ]
       }
     ]
+  },
+  "permissions": {
+    "additionalDirectories": []
   }
 }

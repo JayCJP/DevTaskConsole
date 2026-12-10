@@ -261,11 +261,19 @@ export function useBoardStories(initialOwner = defaultBoardOwner) {
     unbindingStoryId.value = storyId
     rowErrors.value = { ...rowErrors.value, [storyId]: '' }
     try {
-      await apiRequest(`/api/v1/workspace-bindings/${encodeURIComponent(storyId)}`, {
+      const result = await apiRequest(`/api/v1/workspace-bindings/${encodeURIComponent(storyId)}`, {
         method: 'DELETE',
       })
       // 解绑只清空关联字段，就地更新即可，无需重拉 TAPD
       applyBindingLocally(storyId, '')
+      // 服务端联动清理服务注册失败时只告警、不解绑回滚，这里把告警展示到对应行
+      const warnings = (result as { warnings?: unknown })?.warnings
+      if (Array.isArray(warnings) && warnings.length > 0) {
+        rowErrors.value = {
+          ...rowErrors.value,
+          [storyId]: `已解绑，但关联服务清理失败：${warnings.join('；')}`,
+        }
+      }
     } catch (cause) {
       rowErrors.value = {
         ...rowErrors.value,

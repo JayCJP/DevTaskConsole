@@ -12,6 +12,7 @@ import type { TapdAdapter } from '../integrations/tapd.js'
 import type { ApplicationMappingStore } from '../integrations/application-mappings.js'
 import type { GitLabAdapter } from '../integrations/gitlab.js'
 import type { ConsoleSettingsView } from '../settings/console-settings-adapter.js'
+import type { StoryServiceSupervisor } from '../services/story-service-supervisor.js'
 import {
   deleteWorkspace,
   listWorkspaces,
@@ -53,6 +54,8 @@ export interface WorkspaceRouteDeps {
   gitLab: GitLabAdapter
   /** 应用映射；创建合并请求时解析项目 */
   applicationMappings: ApplicationMappingStore
+  /** Story 服务监督器；删除工作区/解绑时联动停止并删除关联服务注册 */
+  supervisor: Pick<StoryServiceSupervisor, 'get' | 'stop' | 'remove'>
 }
 
 /**
@@ -84,6 +87,64 @@ async function persistWorkspaceScan(
     request.log.error(
       { code: 'WORKSPACE_SCAN_PERSIST_FAILED', error },
       'Unable to persist workspace scan results',
+    )
+  }
+}
+
+/**
+ * 查询工作区绑定的 Story ID。必须在删除 workspaces 表行之前调用，否则绑定信息已丢失。
+ * 查询失败只记警告、不阻断工作区删除主流程。
+ * @param deps 工作区路由依赖
+ * @param workspaceName 工作区名
+ * @param warnings 告警收集数组，失败时追加说明
+ * @returns 绑定的 Story ID；未绑定或查询失败时返回 undefined
+ */
+async function resolveBoundStoryId(
+  deps: WorkspaceRouteDeps,
+  workspaceName: string,
+  warnings: string[],
+): Promise<string | undefined> {
+  try {
+    const binding = await deps.bindings.findByWorkspace(workspaceName)
+    return binding?.tapdStoryId
+  } catch (error) {
+    warnings.push(
+      `查询工作区绑定失败，关联服务注册可能残留：${error instanceof Error ? error.message : String(error)}`,
+    )
+    return undefined
+  }
+}
+
+/**
+ * 联动清理绑定 Story 的服务注册：先停止服务，再删除注册行。
+ * 任一步失败都只记警告、不抛出，保证删除工作区/解绑主操作不被阻断。
+ * @param deps 工作区路由依赖
+ * @param storyId Story 标识
+ * @param warnings 告警收集数组，失败时追加说明
+ * @param logs 操作日志数组，成功时追加说明
+ * @returns 无返回值
+ */
+async function cleanupBoundService(
+  deps: WorkspaceRouteDeps,
+  storyId: string,
+  warnings: string[],
+  logs: string[],
+): Promise<void> {
+  try {
+    const service = await deps.supervisor.get(storyId)
+    if (!service) {
+      logs.push(`Story ${storyId} 无服务注册，无需清理。`)
+      return
+    }
+    if (service.status !== 'stopped') {
+      await deps.supervisor.stop(storyId)
+      logs.push(`已停止 Story ${storyId} 的服务。`)
+    }
+    await deps.supervisor.remove(storyId)
+    logs.push(`已删除 Story ${storyId} 的服务注册。`)
+  } catch (error) {
+    warnings.push(
+      `关联服务清理失败（${error instanceof Error ? error.message : String(error)}），服务注册已保留，请手动停止/删除。`,
     )
   }
 }
@@ -159,7 +220,16 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
       })
     }
     try {
+      // 查询结果与告警先收集，待 deleteWorkspace 返回后统一并入结果
+      const lookupWarnings: string[] = []
+      // 绑定查询必须在删表前完成，否则 tapd_story_id 已随行删除
+      const storyId = await resolveBoundStoryId(deps, params.data.name, lookupWarnings)
       const result = await deleteWorkspace(deps.workspacesRoot, params.data.name)
+      result.warnings.push(...lookupWarnings)
+      // 物理删除完成后联动停止并清理关联服务注册；失败只告警，不回滚已删的工作区
+      if (storyId) {
+        await cleanupBoundService(deps, storyId, result.warnings, result.logs)
+      }
       // 目录已删除，定点清理 DB 行，避免工作区列表残留
       await deps.bindings.deleteWorkspaceByName(params.data.name)
       return result
@@ -287,7 +357,11 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
     if (!params.success) return invalidParameters(reply)
     try {
       const bindings = await deps.bindings.remove(params.data.tapdStoryId)
-      return bindings
+      // 解绑后联动停止并清理该需求关联的服务注册；失败只告警，不回滚已解绑的绑定
+      const warnings: string[] = []
+      const logs: string[] = []
+      await cleanupBoundService(deps, params.data.tapdStoryId, warnings, logs)
+      return { bindings, warnings, logs }
     } catch (error) {
       request.log.error(
         { code: 'WORKSPACE_BINDING_DELETE_FAILED' },
