@@ -3,7 +3,7 @@
  * board 页面视图。
  * 从 ConsolePage.vue 拆分而来，共享状态由 ConsoleShell 通过 provide 下发。
  */
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { phaseLabel, phaseTag } from '../utils/phase-labels'
 
@@ -13,24 +13,28 @@ const ctx = useConsoleContext()
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const board = ctx.board as any
 const {
+  loadBoardContext,
   boardStatusTag,
   boardErrorHint,
   openRequirement,
   activeWorkflows,
   goCrons,
-  refreshSegments,
+  refreshCurrentPage,
   refreshWorkspacesAndBoard,
-  cronDispatches,
   actionToasts,
 } = ctx
 
 /** Story 状态刷新进行中（重扫本地数据，不查 TAPD） */
 const storyRefreshing = ref(false)
 
+/** 打开看板页即加载行渲染所需的流水线与活跃流程上下文 */
+onMounted(() => {
+  void loadBoardContext()
+})
+
 /**
  * 刷新 Story 状态：一次同步所有本地数据，不查询 TAPD。
  * - local 段快照：工作区扫描 + Harness 阶段 / 活跃流程 + 收件箱条目；
- * - 定时任务派发（收件箱的 cron 轮次数据）；
  * - 本地工作区列表，并同步看板工作区下拉选项（新建工作区后立即可见）。
  * 顶栏全局刷新已移除，此按钮承担看板及跨页本地状态的刷新入口；
  * TAPD 数据由「刷新 TAPD」按钮单独负责。
@@ -40,11 +44,7 @@ async function refreshStoryState(): Promise<void> {
   if (storyRefreshing.value) return
   storyRefreshing.value = true
   try {
-    await Promise.all([
-      refreshSegments(['local']),
-      cronDispatches.refresh(),
-      refreshWorkspacesAndBoard(),
-    ])
+    await Promise.all([refreshCurrentPage(), refreshWorkspacesAndBoard(true)])
     actionToasts.notify('Story 状态已刷新。', 'success')
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error)
@@ -63,7 +63,7 @@ async function refreshStoryState(): Promise<void> {
  */
 async function openManualDialog(): Promise<void> {
   try {
-    await refreshWorkspacesAndBoard()
+    await refreshWorkspacesAndBoard(true)
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error)
     actionToasts.notify(`工作区列表刷新失败：${reason}`, 'error')

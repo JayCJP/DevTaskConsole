@@ -35,7 +35,9 @@ export interface CronRecoveryResult {
  */
 export async function restoreCronOwners(deps: CronRecoveryDeps): Promise<CronRecoveryResult> {
   const result: CronRecoveryResult = { restored: [], skipped: [], failed: [] }
-  const mappings = (await deps.mappings.list()).filter((mapping) => mapping.pausedByServiceStop === true)
+  const mappings = (await deps.mappings.list()).filter(
+    (mapping) => mapping.pausedByServiceStop === true,
+  )
 
   for (const mapping of mappings) {
     const service = await deps.supervisor.inspect(mapping.storyId)
@@ -55,14 +57,13 @@ export async function restoreCronOwners(deps: CronRecoveryDeps): Promise<CronRec
         enabled: true,
         ownerSessionId: mapping.ownerSessionId,
       })
-      await deps.mappings.update(mapping.taskId, {
-        pausedByServiceStop: false,
-        ownerVerifiedAt: new Date().toISOString(),
-      })
+      await deps.mappings.update(mapping.taskId, { pausedByServiceStop: false })
       result.restored.push(mapping.taskId)
     } catch (error) {
       result.failed.push(mapping.taskId)
-      deps.log?.(`恢复 ${mapping.taskId} 失败：${error instanceof Error ? error.message : 'unknown error'}`)
+      deps.log?.(
+        `恢复 ${mapping.taskId} 失败：${error instanceof Error ? error.message : 'unknown error'}`,
+      )
     }
   }
   return result

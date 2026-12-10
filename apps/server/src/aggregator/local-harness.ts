@@ -2,6 +2,25 @@ import { access, readdir, readFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { HarnessActive, HarnessBug, OpenQuestion, Requirement } from '@devtask/shared'
 
+/**
+ * Story 本地索引写入器：`readLocalHarness` 扫描完成后把需求写入索引。
+ *
+ * 仅声明 store 需要的最小接口，便于测试注入替身；`StoryStore` 可直接满足。
+ * 因为每次快照都会触发扫描，写入方必须做幂等 upsert。
+ */
+export interface StoryIndexWriter {
+  /** 幂等写入一批 Story 索引（storyId 已存在时更新） */
+  upsertMany(
+    rows: Array<{
+      storyId: string
+      title: string
+      tapdStoryId?: string
+      mode?: 'run' | 'fixbugs'
+      phase?: number
+    }>,
+  ): Promise<unknown>
+}
+
 interface LocalHarnessResult {
   requirements: Requirement[]
   harnessBugs: HarnessBug[]
@@ -157,6 +176,7 @@ const maximumDepth = 4
 export async function readLocalHarness(
   workspacesRoot: string,
   workspaceTapdIds?: Map<string, string>,
+  storyIndex?: StoryIndexWriter,
 ): Promise<LocalHarnessResult> {
   const requirements = new Map<string, Requirement>()
   const harnessBugs: HarnessBug[] = []
@@ -193,6 +213,24 @@ export async function readLocalHarness(
       notices,
       workspaceTapdIds,
     )
+  }
+
+  // 扫描结果回写 stories 索引：每次快照都会扫描，写入方必须幂等 upsert；
+  // 索引是派生数据，写失败只记非错误提示，不能让本地通道因此被判为不健康。
+  if (storyIndex) {
+    try {
+      await storyIndex.upsertMany(
+        [...requirements.values()].map((requirement) => ({
+          storyId: requirement.storyId,
+          title: requirement.title,
+          ...(requirement.tapdStoryId ? { tapdStoryId: requirement.tapdStoryId } : {}),
+          ...(requirement.mode ? { mode: requirement.mode } : {}),
+          ...(requirement.phase !== undefined ? { phase: requirement.phase } : {}),
+        })),
+      )
+    } catch (error) {
+      notices.push(`写入 stories 索引失败：${messageOf(error)}`)
+    }
   }
 
   return {
@@ -397,6 +435,7 @@ async function readPlans(
       requirements.set(storyId, {
         storyId,
         title,
+        ...(info?.mode ? { mode: info.mode } : {}),
         ...(state?.status ? { status: state.status } : {}),
         ...(phase !== undefined ? { phase } : {}),
         workspacePath: toWorkspacePath(root, workflowDirectory),

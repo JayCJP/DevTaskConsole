@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { defaultTapdOwner, type BoardResponse } from '@devtask/shared'
-import type { SettingsStore } from '../settings/settings-store.js'
+import type { ConsoleSettingsView } from '../settings/console-settings-adapter.js'
 import { invalidParameters } from './support.js'
 
 /** 看板路由依赖 */
@@ -12,8 +12,8 @@ export interface BoardRouteDeps {
     includeReleased: boolean,
     force?: boolean,
   ) => Promise<BoardResponse>
-  /** 控制台配置；缺省处理人从此读取 */
-  settings: SettingsStore
+  /** 控制台配置视图（底层为 app_settings）；缺省处理人从此读取 */
+  settings: ConsoleSettingsView
 }
 
 /** 看板查询参数 */

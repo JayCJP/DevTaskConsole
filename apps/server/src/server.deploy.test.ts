@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildServer } from './server.js'
 import { DevOpsAdapter } from './integrations/devops.js'
-import { AuditLog } from './services/audit-log.js'
+import { resetDatabaseForTests } from './storage/database.js'
 
 const accessToken = 'c'.repeat(64)
 let server: ReturnType<typeof buildServer> | undefined
@@ -13,6 +13,7 @@ let dataDirectory: string | undefined
 afterEach(async () => {
   await server?.close()
   server = undefined
+  resetDatabaseForTests()
   if (dataDirectory) await rm(dataDirectory, { recursive: true, force: true })
   dataDirectory = undefined
 })
@@ -62,16 +63,14 @@ function devOpsStub() {
 /** 创建带桩的测试服务器 */
 async function makeApp(phase: number | undefined, stub = devOpsStub()) {
   dataDirectory = await mkdtemp(join(tmpdir(), 'devtask-deploy-'))
-  const audit = new AuditLog(dataDirectory)
   const app = buildServer({
     token: accessToken,
     logger: false,
     devOpsAdapter: stub.adapter,
-    auditLog: audit,
     snapshotProvider: async () => snapshotWithPhase(phase),
   })
   server = app
-  return { app, audit, ...stub }
+  return { app, ...stub }
 }
 
 describe('batch deploy API', () => {
@@ -111,8 +110,8 @@ describe('batch deploy API', () => {
     expect(deployMultiple).not.toHaveBeenCalled()
   })
 
-  it('accepts supported envs, passes urls through and records audit', async () => {
-    const { app, audit, deployMultiple } = await makeApp(undefined)
+  it('accepts supported envs and passes urls through', async () => {
+    const { app, deployMultiple } = await makeApp(undefined)
 
     const response = await app.inject({
       method: 'POST',
@@ -138,7 +137,6 @@ describe('batch deploy API', () => {
       force: '0',
       timeout: 300,
     })
-    expect((await audit.list()).some((entry) => entry.action === 'deploy.multiple')).toBe(true)
   })
 
   it('maps expired DevOps session to 403', async () => {

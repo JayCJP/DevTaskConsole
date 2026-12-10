@@ -11,3 +11,6 @@ graphify-out
 .git-msg.tmp
 .husky/_/
 docs/mockups
+
+# 测试报告产物（不入库）
+apps/server/baseline-*.json

@@ -20,7 +20,7 @@ export interface CronRealtimeSource {
  * 用实时任务覆盖本地文件事实，得到最终对外展示的定时任务列表。
  *
  * 合并规则（逐字段）：
- * - 归属信息（storyId/workspacePath/storyTitle/mode/ownerSessionId/ownerVerifiedAt）以本地文件与映射为准；
+ * - 归属信息（storyId/workspacePath/storyTitle/mode/ownerSessionId）以本地文件与映射为准；
  * - 运行期事实（cron/enabled/nextRun/lastFiredAt/expiresAt）以实时数据为准，实时数据缺省时回落到本地；
  * - 本地存在但实时没返回的任务原样保留（服务未运行或任务归属其它 Story）。
  *
@@ -48,7 +48,6 @@ export function mergeCronFacts(
       const workspacePath = base?.workspacePath ?? source.workspacePath
       const mode = base?.mode ?? mapping?.mode
       const ownerSessionId = base?.ownerSessionId ?? mapping?.ownerSessionId
-      const ownerVerifiedAt = base?.ownerVerifiedAt ?? mapping?.ownerVerifiedAt
       const sessionId = remote.sessionId ?? base?.sessionId
       const promptFirstLine = base?.promptFirstLine ?? firstLine(remote.prompt)
       const mergedTask: Cron = {
@@ -65,7 +64,6 @@ export function mergeCronFacts(
         ...(mode ? { mode } : {}),
         ...(ownerSessionId ? { ownerSessionId } : {}),
         ...(sessionId ? { sessionId } : {}),
-        ...(ownerVerifiedAt ? { ownerVerifiedAt } : {}),
         ...(promptFirstLine ? { promptFirstLine } : {}),
         ...(remote.durable !== undefined
           ? { durable: remote.durable }

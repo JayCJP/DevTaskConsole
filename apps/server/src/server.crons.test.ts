@@ -5,9 +5,8 @@ import { join } from 'node:path'
 import type { CronExecutionPage, Snapshot } from '@devtask/shared'
 import type { CronFacts } from './aggregator/snapshot.js'
 import { buildServer } from './server.js'
-import { AuditLog } from './services/audit-log.js'
-import { CronDispatchStore } from './services/cron-dispatch.js'
 import { CronMappingStore } from './aggregator/cron-data.js'
+import { resetDatabaseForTests } from './storage/database.js'
 import { CodeBuddyApi, CodeBuddyApiError } from './services/codebuddy-api.js'
 import {
   StoryServiceRemoveError,
@@ -21,7 +20,10 @@ let server: ReturnType<typeof buildServer> | undefined
 let dataDirectory: string | undefined
 
 afterEach(async () => {
+  // 先关闭 server 让其 onClose 队列冲刷完毕，再关闭 SQLite 单例并删除临时目录；
+  // 反序会让后台写入落在已关闭的连接上，制造间歇性的状态错位
   await server?.close()
+  resetDatabaseForTests()
   server = undefined
   if (dataDirectory) await rm(dataDirectory, { recursive: true, force: true })
   dataDirectory = undefined
@@ -225,17 +227,23 @@ async function buildApp(
   supervisor: ReturnType<typeof stubSupervisor>
   client: ReturnType<typeof stubClient>
   mappings: CronMappingStore
-  audit: AuditLog
 }> {
+  // 同一用例内二次 buildApp 时先关闭上一个 app，避免其 onClose 队列与连接悬空
+  if (server) {
+    await server.close()
+    server = undefined
+  }
   dataDirectory = await mkdtemp(join(tmpdir(), 'devtask-cron-routes-'))
   const supervisor = options.supervisor ?? stubSupervisor()
   const client = options.client ?? stubClient()
   const mappings = new CronMappingStore(dataDirectory)
-  const audit = new AuditLog(dataDirectory)
   const snapshotProvider = options.snapshotProvider ?? (async () => snapshot())
   const app = buildServer({
     token: accessToken,
     logger: false,
+    // 让 server 内部的 initializer / 缓存等默认 store 也使用本用例的临时目录，
+    // 避免并行 worker 争用共享的默认数据目录（database is locked）
+    dataDirectory,
     snapshotProvider,
     // cron 路由只读本地事实：默认用同一份快照桩顶替真实工作区扫描；
     // 显式注入时可让事实层与快照不一致，复现页面可见但写入 404 的场景
@@ -245,13 +253,11 @@ async function buildApp(
     storyServiceSupervisor: supervisor.supervisor,
     scheduledTaskClient: client.client,
     cronMappingStore: mappings,
-    cronDispatchStore: new CronDispatchStore(dataDirectory),
-    auditLog: audit,
     ...(options.executions ? { cronExecutionReader: options.executions } : {}),
     ...(options.api ? { codeBuddyApi: options.api } : {}),
   })
   server = app
-  return { app, supervisor, client, mappings, audit }
+  return { app, supervisor, client, mappings }
 }
 
 /** 带令牌的请求头 */
@@ -271,8 +277,8 @@ describe('cron control API', () => {
     expect(client.create).not.toHaveBeenCalled()
   })
 
-  it('创建任务时把端口取自 Story 服务并写入审计', async () => {
-    const { app, client, audit } = await buildApp()
+  it('创建任务时把端口取自 Story 服务', async () => {
+    const { app, client } = await buildApp()
     const response = await app.inject({
       method: 'POST',
       url: '/api/v1/crons',
@@ -299,8 +305,6 @@ describe('cron control API', () => {
         ownerSessionId: 'session-a',
       }),
     )
-    const entries = await audit.list()
-    expect(entries[0]?.action).toBe('cron.create')
   })
 
   it('未绑定任务启用和编辑时自动绑定 Story 实例 session', async () => {
@@ -368,8 +372,8 @@ describe('cron control API', () => {
     expect(client.listSessionIds).toHaveBeenCalled()
   })
 
-  it('启停只透传 enabled 并记录为 toggle 审计，可通过撤销回滚', async () => {
-    const { app, client, audit } = await buildApp()
+  it('启停只透传 enabled', async () => {
+    const { app, client } = await buildApp()
     const toggled = await app.inject({
       method: 'PATCH',
       url: '/api/v1/crons/task-1',
@@ -381,29 +385,6 @@ describe('cron control API', () => {
       enabled: false,
       ownerSessionId: 'session-a',
     })
-
-    const [entry] = await audit.list()
-    expect(entry?.action).toBe('cron.toggle')
-    expect(entry?.reversible).toBe(true)
-
-    const undo = await app.inject({
-      method: 'POST',
-      url: `/api/v1/audit/${entry?.id}/undo`,
-      headers,
-    })
-    expect(undo.statusCode).toBe(200)
-    expect(client.update).toHaveBeenLastCalledWith(servicePort, 'task-1', {
-      enabled: true,
-      ownerSessionId: 'session-a',
-    })
-
-    const again = await app.inject({
-      method: 'POST',
-      url: `/api/v1/audit/${entry?.id}/undo`,
-      headers,
-    })
-    expect(again.statusCode).toBe(409)
-    expect(again.json()).toMatchObject({ error: { code: 'AUDIT_ALREADY_UNDONE' } })
   })
 
   it('快照可见但事实层没有的任务仍可启停（消除展示可见写入 404）', async () => {
@@ -415,7 +396,7 @@ describe('cron control API', () => {
       requirements: [],
       workspaces: [],
     }
-    const { app, client, audit } = await buildApp({
+    const { app, client } = await buildApp({
       cronFactsProvider: async () => emptyFacts,
       snapshotProvider: async () => snapshot(),
     })
@@ -431,8 +412,6 @@ describe('cron control API', () => {
       enabled: false,
       ownerSessionId: 'session-a',
     })
-    const [entry] = await audit.list()
-    expect(entry?.action).toBe('cron.toggle')
   })
 
   it('快照兜底任务归属的服务未登记时返回 409 且不调用上游', async () => {
@@ -561,8 +540,8 @@ describe('cron control API', () => {
     })
   })
 
-  it('删除任务时清理本地映射与轮次登记并标记不可撤销', async () => {
-    const { app, client, audit, mappings } = await buildApp()
+  it('删除任务时清理本地映射与轮次登记', async () => {
+    const { app, client, mappings } = await buildApp()
     await mappings.save({
       taskId: 'task-1',
       storyId: 'STORY-1',
@@ -577,17 +556,6 @@ describe('cron control API', () => {
     expect(response.statusCode).toBe(204)
     expect(client.remove).toHaveBeenCalledWith(servicePort, 'task-1', 'session-a')
     expect(await mappings.find('task-1')).toBeUndefined()
-    const [entry] = await audit.list()
-    expect(entry?.action).toBe('cron.delete')
-    expect(entry?.reversible).toBe(false)
-
-    const undo = await app.inject({
-      method: 'POST',
-      url: `/api/v1/audit/${entry?.id}/undo`,
-      headers,
-    })
-    expect(undo.statusCode).toBe(409)
-    expect(undo.json()).toMatchObject({ error: { code: 'AUDIT_NOT_REVERSIBLE' } })
   })
 
   it('执行记录优先使用 API，并通过查询参数分页', async () => {
@@ -623,14 +591,14 @@ describe('cron control API', () => {
     )
   })
 
-  it('派发轮次会创建 Job 并阻断重复派发', async () => {
+  it('派发直接创建实时 Job，不再依赖未归档轮次阻断重复派发', async () => {
     const request = vi.fn().mockResolvedValue({ id: 'job-1', sessionId: 'session-a' })
     const { app } = await buildApp({ api: { request } as unknown as CodeBuddyApi })
     const first = await app.inject({
       method: 'POST',
       url: '/api/v1/crons/task-1/dispatch',
       headers,
-      payload: { label: '第一轮' },
+      payload: {},
     })
     expect(first.statusCode).toBe(201)
     expect(request).toHaveBeenCalledWith(
@@ -641,16 +609,18 @@ describe('cron control API', () => {
         prompt: '/start fixbugs STORY-1',
       }),
     )
-    expect(first.json()).toMatchObject({ taskId: 'task-1', state: 'open', jobId: 'job-1' })
+    expect(first.json()).toMatchObject({ taskId: 'task-1', storyId: 'STORY-1', jobId: 'job-1' })
+    expect(first.json()).not.toHaveProperty('roundId')
 
+    // 派发轮次不入库：重复派发不再被站点状态阻断，由实时 Job 列表呈现
     const second = await app.inject({
       method: 'POST',
       url: '/api/v1/crons/task-1/dispatch',
       headers,
       payload: {},
     })
-    expect(second.statusCode).toBe(409)
-    expect(second.json()).toMatchObject({ error: { code: 'CRON_DISPATCH_CONFLICT' } })
+    expect(second.statusCode).toBe(201)
+    expect(request).toHaveBeenCalledTimes(2)
   })
 
   it('停服前暂停关联任务，删映射要求已停止', async () => {
@@ -691,50 +661,20 @@ describe('cron control API', () => {
     expect(rejected.json()).toMatchObject({ error: { code: 'STORY_SERVICE_REMOVE_FAILED' } })
   })
 
-  it('归档轮次先校验归属：别的任务的 roundId 不会被误归档', async () => {
-    const request = vi.fn().mockResolvedValue({ id: 'job-1' })
-    const { app, audit } = await buildApp({ api: { request } as unknown as CodeBuddyApi })
-    const dispatched = await app.inject({
-      method: 'POST',
-      url: '/api/v1/crons/task-1/dispatch',
-      headers,
-      payload: {},
-    })
-    expect(dispatched.statusCode).toBe(201)
-    const roundId = dispatched.json<{ roundId: string }>().roundId
-
-    // 用错误的任务 ID 归档：必须 404，且轮次仍是 open（可以原样再次归档）
-    const wrongTask = await app.inject({
-      method: 'POST',
-      url: `/api/v1/crons/task-2/dispatches/${roundId}/archive`,
-      headers,
-      payload: { outcome: 'succeeded' },
-    })
-    expect(wrongTask.statusCode).toBe(404)
-    expect((await audit.list()).some((entry) => entry.action === 'cron.dispatch.archive')).toBe(
-      false,
-    )
+  it('派发轮次列表与归档接口已移除，状态改由实时 Job 提供', async () => {
+    const { app } = await buildApp()
+    const list = await app.inject({ method: 'GET', url: '/api/v1/crons/dispatches', headers })
+    expect(list.statusCode).toBe(404)
+    expect(list.json().error).toBeDefined()
 
     const archived = await app.inject({
       method: 'POST',
-      url: `/api/v1/crons/task-1/dispatches/${roundId}/archive`,
+      url: '/api/v1/crons/task-1/dispatches/round-1/archive',
       headers,
       payload: { outcome: 'succeeded' },
     })
-    expect(archived.statusCode).toBe(200)
-    expect(archived.json()).toMatchObject({ roundId, state: 'archived', outcome: 'succeeded' })
-    const [entry] = await audit.list()
-    expect(entry?.action).toBe('cron.dispatch.archive')
-    expect(entry?.reversible).toBe(false)
-
-    const again = await app.inject({
-      method: 'POST',
-      url: `/api/v1/crons/task-1/dispatches/${roundId}/archive`,
-      headers,
-      payload: { outcome: 'failed' },
-    })
-    expect(again.statusCode).toBe(409)
-    expect(again.json()).toMatchObject({ error: { code: 'CRON_DISPATCH_ALREADY_ARCHIVED' } })
+    expect(archived.statusCode).toBe(404)
+    expect(archived.json().error).toBeDefined()
   })
 
   it('更新任务时若本地映射不存在则新建，缺一半配置时明确拒绝', async () => {
@@ -785,7 +725,8 @@ describe('cron control API', () => {
     })
     expect(stopped.statusCode).toBe(200)
     expect(stopped.json()).toMatchObject({ pausedTasks: [] })
-    expect((await mappings.find('task-1'))?.pausedByServiceStop).toBeUndefined()
+    // 非 nullable 列：未因停服暂停时为 false，不再是 undefined 三态
+    expect((await mappings.find('task-1'))?.pausedByServiceStop).toBe(false)
   })
 
   it('停服失败时把刚暂停的任务恢复回去', async () => {

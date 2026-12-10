@@ -7,14 +7,16 @@ import { DevOpsAdapter } from './integrations/devops.js'
 import { GitLabAdapter } from './integrations/gitlab.js'
 import { WorkspaceInitializer } from './workspaces/initializer.js'
 import { StoryServiceSupervisor } from './services/story-service-supervisor.js'
-import { AuditLog } from './services/audit-log.js'
 import { CronMappingStore } from './aggregator/cron-data.js'
+import { resetDatabaseForTests } from './storage/database.js'
 
 const accessToken = 'c'.repeat(64)
 let server: ReturnType<typeof buildServer> | undefined
 let dataDirectory: string | undefined
 
 afterEach(async () => {
+  // 关闭 SQLite 单例后再删除临时目录，避免 Windows 上 db-wal/shm 文件被占用
+  resetDatabaseForTests()
   await server?.close()
   server = undefined
   if (dataDirectory) await rm(dataDirectory, { recursive: true, force: true })
@@ -28,8 +30,6 @@ describe('read-only integration API', () => {
       token: accessToken,
       logger: false,
       cronMappingStore: new CronMappingStore(dataDirectory),
-      // 审计流水必须落在临时目录，避免测试写入真实数据目录
-      auditLog: new AuditLog(dataDirectory),
       snapshotProvider: async () => ({
         snapshotAt: '2026-01-01T00:00:00.000Z',
         channels: {},
@@ -86,6 +86,7 @@ describe('read-only integration API', () => {
       storyId: 'STORY-1',
       ownerSessionId: 'owner-1',
       mode: 'query_only',
+      pausedByServiceStop: false,
     })
     expect(mismatch.statusCode).toBe(404)
   })
@@ -111,14 +112,16 @@ describe('read-only integration API', () => {
   it('validates project search inputs and returns only mapped merge request fields', async () => {
     const adapter = new GitLabAdapter()
     adapter.findProjects = async (search) => [{ id: 5, pathWithNamespace: `group/${search}` }]
-    adapter.listMergeRequests = async (_projectId, sourceBranch) => [{
-      projectId: 5,
-      id: '10',
-      title: 'Update login flow',
-      sourceBranch,
-      targetBranch: 'dev',
-      state: 'opened',
-    }]
+    adapter.listMergeRequests = async (_projectId, sourceBranch) => [
+      {
+        projectId: 5,
+        id: '10',
+        title: 'Update login flow',
+        sourceBranch,
+        targetBranch: 'dev',
+        state: 'opened',
+      },
+    ]
     adapter.getMergeRequestDetails = async (projectId, iid) => ({
       approvals: { approved: true, approvedBy: ['Reviewer'] },
       changesCount: 2,
@@ -150,14 +153,16 @@ describe('read-only integration API', () => {
 
     expect(invalid.statusCode).toBe(400)
     expect(projects.json()).toEqual([{ id: 5, pathWithNamespace: 'group/console' }])
-    expect(mergeRequests.json()).toEqual([{
-      projectId: 5,
-      id: '10',
-      title: 'Update login flow',
-      sourceBranch: 'feat/workspace',
-      targetBranch: 'dev',
-      state: 'opened',
-    }])
+    expect(mergeRequests.json()).toEqual([
+      {
+        projectId: 5,
+        id: '10',
+        title: 'Update login flow',
+        sourceBranch: 'feat/workspace',
+        targetBranch: 'dev',
+        state: 'opened',
+      },
+    ])
     expect(mergeRequestDetails.json()).toEqual({
       approvals: { approved: true, approvedBy: ['Reviewer'] },
       changesCount: 2,
@@ -179,8 +184,12 @@ describe('read-only integration API', () => {
     }
     initializer.preview = async () => ({ logs: ['DryRun preview'], exitCode: 0 })
     initializer.start = async () => job
-    initializer.getJob = async (id) => id === job.id ? job : undefined
-    const app = buildServer({ token: accessToken, logger: false, workspaceInitializer: initializer })
+    initializer.getJob = async (id) => (id === job.id ? job : undefined)
+    const app = buildServer({
+      token: accessToken,
+      logger: false,
+      workspaceInitializer: initializer,
+    })
     server = app
 
     const unauthorized = await app.inject({
@@ -209,7 +218,11 @@ describe('read-only integration API', () => {
     expect(unauthorized.statusCode).toBe(401)
     expect(preview.json()).toEqual({ logs: ['DryRun preview'], exitCode: 0 })
     expect(started.statusCode).toBe(202)
-    expect(status.json()).toMatchObject({ id: job.id, status: 'running', logs: ['Starting worktree stage.'] })
+    expect(status.json()).toMatchObject({
+      id: job.id,
+      status: 'running',
+      logs: ['Starting worktree stage.'],
+    })
   })
 
   it('starts a Story service only for the workspace associated by the server snapshot', async () => {
@@ -238,7 +251,9 @@ describe('read-only integration API', () => {
       snapshotProvider: async () => ({
         snapshotAt: '2026-01-01T00:00:00.000Z',
         channels: {},
-        requirements: [{ storyId: 'STORY-1', title: 'Requirement', workspacePath: 'work-one\\repo-a' }],
+        requirements: [
+          { storyId: 'STORY-1', title: 'Requirement', workspacePath: 'work-one\\repo-a' },
+        ],
         bugs: [],
         harnessBugs: [],
         openQuestions: [],
@@ -274,7 +289,11 @@ describe('read-only integration API', () => {
   })
 
   it('rejects invalid workspace names before scanning or executing the initializer', async () => {
-    const app = buildServer({ token: accessToken, logger: false, workspaceInitializer: new WorkspaceInitializer() })
+    const app = buildServer({
+      token: accessToken,
+      logger: false,
+      workspaceInitializer: new WorkspaceInitializer(),
+    })
     server = app
 
     const response = await app.inject({

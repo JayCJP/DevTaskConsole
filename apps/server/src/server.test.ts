@@ -34,7 +34,8 @@ afterEach(async () => {
 
 describe('control panel API authentication', () => {
   it('rejects protected API requests without a token', async () => {
-    const response = await server.inject({ method: 'GET', url: '/api/v1/health' })
+    // health 属白名单（未初始化也要可达），改用受保护的 snapshot 验证 401
+    const response = await server.inject({ method: 'GET', url: '/api/v1/snapshot' })
     expect(response.statusCode).toBe(401)
   })
 

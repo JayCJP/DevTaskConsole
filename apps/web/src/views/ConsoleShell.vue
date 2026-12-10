@@ -1,12 +1,11 @@
 <script setup lang="ts">
 /**
  * 控制台壳层视图。
- * 作为所有页面路由的父级，只创建一次：持有跨页共享状态（需求详情抽屉、审计抽屉、提示条），
+ * 作为所有页面路由的父级，只创建一次：持有跨页共享状态（需求详情抽屉、提示条），
  * 通过 provide 下发给各子页面，因此切换路由不会丢失抽屉状态或停止全局轮询。
  */
 import { useConsole } from '../composables/useConsole'
 import { provideConsoleContext } from '../composables/useConsoleContext'
-import AuditTrailDrawer from '../components/AuditTrailDrawer.vue'
 import RequirementDetailDrawer from '../components/RequirementDetailDrawer.vue'
 import ActionToasts from '../components/ActionToasts.vue'
 
@@ -16,7 +15,8 @@ provideConsoleContext(ctx)
 
 const {
   pageHeading,
-  store,
+  snapshotError,
+  pageSnapshotAt,
   refreshCurrentPage,
   selectedRequirement,
   detailOpen,
@@ -24,17 +24,9 @@ const {
   selectedHarnessBugs,
   selectedQuestions,
   tapdAvailable,
-  auditOpen,
-  auditEntries,
-  auditLoading,
-  auditError,
-  auditUndoingId,
-  refreshAuditTrail,
-  undoAuditEntry,
   actionToastItems,
   cronNotices,
   dismissActionToast,
-  undoCronAction,
   dismissCronNotice,
 } = ctx
 </script>
@@ -46,17 +38,17 @@ const {
         <h1>{{ pageHeading }}</h1>
       </div>
       <div class="heading-actions">
-        <span v-if="store.snapshot" class="freshness"
-          >快照 {{ new Date(store.snapshot.snapshotAt).toLocaleTimeString() }}</span
+        <span v-if="pageSnapshotAt" class="freshness"
+          >快照 {{ new Date(pageSnapshotAt).toLocaleTimeString() }}</span
         >
       </div>
     </div>
 
-    <div v-if="store.error" class="notice notice-warning" role="status">
+    <div v-if="snapshotError" class="notice notice-warning" role="status">
       <span class="notice-symbol">!</span>
       <div>
         <strong>数据暂不可用</strong>
-        <p>{{ store.error }}</p>
+        <p>{{ snapshotError }}</p>
         <p>此页只聚合展示上游系统状态，不会替代它们执行操作；修复上方原因后可重试。</p>
       </div>
       <el-button text @click="refreshCurrentPage()">重试</el-button>
@@ -76,23 +68,11 @@ const {
     :tapd-available="tapdAvailable"
   />
 
-  <!-- 操作审计抽屉：白名单动作可撤销 -->
-  <AuditTrailDrawer
-    v-model="auditOpen"
-    :entries="auditEntries"
-    :loading="auditLoading"
-    :error="auditError"
-    :undoing-id="auditUndoingId"
-    @refresh="refreshAuditTrail()"
-    @undo="undoAuditEntry($event)"
-  />
-
-  <!-- 撤销提示条：不打断流程，超时自动消失 -->
+  <!-- 短时提示条：不打断流程，超时自动消失 -->
   <ActionToasts
     :action-toast-items="actionToastItems"
     :cron-notices="cronNotices"
     @dismiss-action-toast="dismissActionToast($event)"
-    @undo-cron-action="undoCronAction($event)"
     @dismiss-cron-notice="dismissCronNotice($event)"
   />
 </template>

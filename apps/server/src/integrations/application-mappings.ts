@@ -1,8 +1,10 @@
-import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
-import { applicationMappingSchema, defaultDevOpsGroup, type ApplicationMapping } from '@devtask/shared'
+import {
+  applicationMappingSchema,
+  defaultDevOpsGroup,
+  type ApplicationMapping,
+} from '@devtask/shared'
 import { getDataDirectory } from '../security/token-store.js'
+import { getDatabase } from '../storage/database.js'
 
 /**
  * 某个仓库在外部系统中的实际身份。
@@ -28,9 +30,11 @@ export interface ApplicationIdentity {
  * @returns 是否等价于默认身份
  */
 export function isDefaultApplicationMapping(mapping: ApplicationMapping): boolean {
-  return mapping.gitlabProjectId === undefined
-    && mapping.devopsApp === mapping.repoName
-    && mapping.devopsGroup === defaultDevOpsGroup
+  return (
+    mapping.gitlabProjectId === undefined &&
+    mapping.devopsApp === mapping.repoName &&
+    mapping.devopsGroup === defaultDevOpsGroup
+  )
 }
 
 /**
@@ -54,41 +58,61 @@ export function expandApplicationIdentities(
       devopsApp,
       devopsGroup,
       explicit: mapping !== undefined,
-      ...(mapping?.gitlabProjectId !== undefined ? { gitlabProjectId: mapping.gitlabProjectId } : {}),
+      ...(mapping?.gitlabProjectId !== undefined
+        ? { gitlabProjectId: mapping.gitlabProjectId }
+        : {}),
     }
   })
 }
 
-/** 只保存“名称不一致”的人工映射的本地存储 */
+/** application_mappings 表的一行（列名 snake_case，读出时还原为应用领域字段） */
+interface ApplicationMappingRow {
+  repo_name: string
+  gitlab_project_id: number | null
+  devops_app: string | null
+  devops_group: string | null
+}
+
+/**
+ * 把数据库行还原为应用领域映射对象；空列映射为 undefined，保持 public 返回值形状。
+ * @param row 数据库行
+ * @returns 应用领域映射对象
+ */
+function rowToMapping(row: ApplicationMappingRow): ApplicationMapping {
+  return {
+    repoName: row.repo_name,
+    ...(row.gitlab_project_id === null ? {} : { gitlabProjectId: row.gitlab_project_id }),
+    ...(row.devops_app === null ? {} : { devopsApp: row.devops_app }),
+    ...(row.devops_group === null ? {} : { devopsGroup: row.devops_group }),
+  }
+}
+
+/** 只保存“名称不一致”的人工映射的本地存储，记录落在共享 SQLite 的 application_mappings 表 */
 export class ApplicationMappingStore {
-  private readonly filePath: string
+  private readonly dataDirectory: string
   private queue: Promise<void> = Promise.resolve()
 
+  /**
+   * @param dataDirectory 本地数据目录，默认使用控制台的私有数据目录
+   */
   constructor(dataDirectory = getDataDirectory()) {
-    this.filePath = join(dataDirectory, 'application-mappings.json')
+    this.dataDirectory = dataDirectory
   }
 
   /**
-   * 读取全部差异映射。
-   * @returns 映射数组；文件不存在时返回空数组
+   * 读取全部差异映射（按仓库名排序）。
+   * 数据库行经 zod 校验后返回，保证 public 返回值形状与文件版一致。
+   * @returns 映射数组；表为空时返回空数组
    */
   async list(): Promise<ApplicationMapping[]> {
-    let contents: string
-    try {
-      contents = await readFile(this.filePath, 'utf8')
-    } catch (error) {
-      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return []
-      throw error
-    }
-    let value: unknown
-    try {
-      value = JSON.parse(contents) as unknown
-    } catch (error) {
-      throw new Error('Application mapping file contains invalid JSON.', { cause: error })
-    }
-    const parsed = applicationMappingSchema.array().safeParse(value)
-    if (!parsed.success) throw new Error('Application mapping file has an invalid shape.', { cause: parsed.error })
-    ensureUniqueRepositories(parsed.data)
+    const rows = getDatabase(this.dataDirectory)
+      .prepare(
+        'SELECT repo_name, gitlab_project_id, devops_app, devops_group FROM application_mappings ORDER BY repo_name',
+      )
+      .all() as unknown as ApplicationMappingRow[]
+    const parsed = applicationMappingSchema.array().safeParse(rows.map(rowToMapping))
+    if (!parsed.success)
+      throw new Error('Application mapping file has an invalid shape.', { cause: parsed.error })
     return parsed.data
   }
 
@@ -103,12 +127,29 @@ export class ApplicationMappingStore {
     if (!parsed.success) throw new Error('Application mapping parameters are invalid.')
     const mapping = parsed.data
     return this.serialize(async () => {
-      const current = await this.list()
-      const remaining = current.filter((item) => item.repoName !== mapping.repoName)
-      const next = (isDefaultApplicationMapping(mapping) ? remaining : [...remaining, mapping])
-        .sort((left, right) => left.repoName.localeCompare(right.repoName))
-      await this.write(next)
-      return next
+      const database = getDatabase(this.dataDirectory)
+      if (isDefaultApplicationMapping(mapping)) {
+        database
+          .prepare('DELETE FROM application_mappings WHERE repo_name = ?')
+          .run(mapping.repoName)
+      } else {
+        database
+          .prepare(
+            `INSERT INTO application_mappings (repo_name, gitlab_project_id, devops_app, devops_group)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(repo_name) DO UPDATE SET
+               gitlab_project_id = excluded.gitlab_project_id,
+               devops_app = excluded.devops_app,
+               devops_group = excluded.devops_group`,
+          )
+          .run(
+            mapping.repoName,
+            mapping.gitlabProjectId ?? null,
+            mapping.devopsApp ?? null,
+            mapping.devopsGroup ?? null,
+          )
+      }
+      return this.list()
     })
   }
 
@@ -119,13 +160,18 @@ export class ApplicationMappingStore {
    */
   async remove(repoName: string): Promise<ApplicationMapping[]> {
     return this.serialize(async () => {
-      const current = await this.list()
-      const next = current.filter((mapping) => mapping.repoName !== repoName)
-      if (next.length !== current.length) await this.write(next)
-      return next
+      getDatabase(this.dataDirectory)
+        .prepare('DELETE FROM application_mappings WHERE repo_name = ?')
+        .run(repoName)
+      return this.list()
     })
   }
 
+  /**
+   * 串行化写操作，避免并发请求互相覆盖。
+   * @param operation 待执行的写操作
+   * @returns 操作结果
+   */
   private async serialize<T>(operation: () => Promise<T>): Promise<T> {
     const previous = this.queue
     let release: () => void = () => {}
@@ -138,29 +184,5 @@ export class ApplicationMappingStore {
     } finally {
       release()
     }
-  }
-
-  private async write(mappings: ApplicationMapping[]): Promise<void> {
-    const directory = dirname(this.filePath)
-    await mkdir(directory, { recursive: true })
-    const temporaryPath = `${this.filePath}.${randomUUID()}.tmp`
-    await writeFile(temporaryPath, `${JSON.stringify(mappings, null, 2)}\n`, {
-      encoding: 'utf8',
-      mode: 0o600,
-    })
-    await rename(temporaryPath, this.filePath)
-  }
-}
-
-/**
- * 校验映射文件中没有重复的仓库记录。
- * @param mappings 映射列表
- * @throws Error 存在重复仓库名
- */
-function ensureUniqueRepositories(mappings: ApplicationMapping[]): void {
-  const seen = new Set<string>()
-  for (const mapping of mappings) {
-    if (seen.has(mapping.repoName)) throw new Error('Application mapping file contains duplicate repository names.')
-    seen.add(mapping.repoName)
   }
 }

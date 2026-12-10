@@ -15,6 +15,7 @@ import {
   type BuildEnvironment,
   type BuildEnvironmentSpec,
   type ConsoleSettings,
+  type SetupConfig,
   defaultTapdOwner,
   defaultTapdWorkspaceId,
   jobSchema,
@@ -44,12 +45,11 @@ import { z } from 'zod'
 import { useRoute, useRouter } from 'vue-router'
 import type { UploadFile } from 'element-plus'
 import { ApiError, apiRequest, readConsoleToken } from '../api/client'
-import { useAuditTrail } from '../composables/useAuditTrail'
 import { defaultBoardOwner, useBoardStories } from '../composables/useBoardStories'
 import { useCronActions } from '../composables/useCronActions'
-import { useCronDispatches, type DispatchOutcome } from '../composables/useCronDispatches'
 import { useCronExecutions } from '../composables/useCronExecutions'
 import { useActionToasts } from '../composables/useActionToasts'
+import { useChannelStatus } from '../composables/useChannelStatus'
 import { useConsoleSettings } from '../composables/useConsoleSettings'
 import {
   buildInboxAnswerText,
@@ -57,11 +57,11 @@ import {
   useInboxAnswers,
 } from '../composables/useInboxAnswers'
 import { useJobExtras } from '../composables/useJobExtras'
+import { usePageData } from '../composables/usePageData'
 import { useServiceLifecycle, type StoryServiceInfo } from '../composables/useServiceLifecycle'
 import { useStoryUpload, type UploadedAsset } from '../composables/useStoryUpload'
 import { useConsoleStore } from '../stores/console'
 import { buildMappingRows } from '../utils/application-mapping'
-import { CHANNEL_CATALOG } from '../utils/channels'
 import { copyToClipboard } from '../utils/clipboard'
 import { formatRelativeTime, formatTime } from '../utils/format-time'
 import { isJobReadyForReply, needsRespawnBeforeReply } from '../utils/job-respawn'
@@ -73,41 +73,35 @@ export function useConsole() {
   const route = useRoute()
   const router = useRouter()
   const store = useConsoleStore()
+  /** 页面级数据：各页面挂载后只拉自己的接口，壳层不再拉全量快照 */
+  const pageData = usePageData()
   /** 控制台可编辑配置（源根目录 / TAPD 处理人 / 缓存目录） */
   const consoleSettings = useConsoleSettings()
   /** 看板：TAPD 需求 × 本地工作区绑定 */
   const board = reactive(useBoardStories())
   const selectedRequirement = ref<Requirement | null>(null)
-  const selectedBugs = computed(
-    () =>
-      store.snapshot?.bugs.filter((bug) => bug.storyId === selectedRequirement.value?.storyId) ??
-      [],
+  /** 详情抽屉数据来自 /pages/stories/:id/detail，已按 storyId 过滤 */
+  const selectedBugs = computed(() => pageData.detailBugs.value)
+  const selectedHarnessBugs = computed(() => pageData.detailHarnessBugs.value)
+  const selectedQuestions = computed(() =>
+    pageData.detailOpenQuestions.value.filter(
+      (question) =>
+        // 需求详情抽屉只展示未确认的待确认项；已确认/非正式确认不再展示
+        question.state !== 'confirmed' && question.state !== 'confirmed_informal',
+    ),
   )
-  const selectedHarnessBugs = computed(
-    () =>
-      store.snapshot?.harnessBugs.filter(
-        (bug) => bug.storyId === selectedRequirement.value?.storyId,
-      ) ?? [],
-  )
-  const selectedQuestions = computed(
-    () =>
-      store.snapshot?.openQuestions.filter(
-        (question) =>
-          question.storyId === selectedRequirement.value?.storyId &&
-          // 需求详情抽屉只展示未确认的待确认项；已确认/非正式确认不再展示
-          question.state !== 'confirmed' &&
-          question.state !== 'confirmed_informal',
-      ) ?? [],
-  )
-  const tapdAvailable = computed(() => store.snapshot?.channels.tapd?.ok ?? false)
-  /** 快照是否已至少加载过一次；模板通过它区分「尚未加载」与「加载完成但无数据」 */
-  const snapshotLoaded = computed(() => store.loaded)
-  /** 快照请求进行中标记（模板内不直接读 store 的 ref 属性） */
-  const snapshotLoading = computed(() => store.loading)
+  /** TAPD 通道可用性读独立通道接口，不再依赖全量快照的 channels 段 */
+  const channelStatus = useChannelStatus()
+  const tapdAvailable = computed(() => channelStatus.channels.value.tapd?.ok ?? false)
+  /** 页面数据是否至少加载过一次；模板通过它区分「尚未加载」与「加载完成但无数据」 */
+  const snapshotLoaded = computed(() => pageData.loaded.value)
+  /** 页面数据错误；ConsoleShell 用它展示重试横幅 */
+  const snapshotError = computed(() => pageData.error.value)
 
   /**
-   * 触发一次快照刷新，供模板按钮调用。
-   * @param force 是否跳过服务端 TAPD 增强字段缓存（手动刷新/重新检测时传 true）
+   * 兼容旧调用点的全量快照刷新：仅 tools 页的「重新检测」仍需要连通性全量重建。
+   * 其它页面均通过页面级接口刷新，不再走这里。
+   * @param force 是否强制重建服务端快照
    * @returns Promise<void>
    */
   async function refreshSnapshot(force = false): Promise<void> {
@@ -115,46 +109,43 @@ export function useConsole() {
   }
 
   /**
-   * 按段刷新快照：只重建指定段，其余段复用服务端缓存。
-   * pipeline / inbox 的数据来自 local 段与 runtime 段，传 ['local'] 即可刷新它们而避开 TAPD/连通性。
-   * @param segments 需要重建的段，如 ['local']
-   * @returns Promise<void>
-   */
-  async function refreshSegments(segments: Array<'local' | 'tapd'>): Promise<void> {
-    await store.refreshSegments(segments)
-  }
-
-  /**
    * 刷新当前路由页面的数据——「来自哪里就刷新哪里」。
-   * 各页数据源不同：inbox 只需 local 段；其它页复用各自的独立接口；tools 需重检测连通性。
+   * 各页都重新调用自己的页面级接口（force=1），tools 页仍走全量快照以重测连通性。
    * @returns Promise<void>
    */
   async function refreshCurrentPage(): Promise<void> {
     const current = page.value
     if (current === 'inbox') {
-      // 两页核心数据均由 local 段（工作区扫描/harness）生成，runtime 段每次请求实时拉
-      await refreshSegments(['local'])
+      await Promise.all([pageData.loadInbox(true), refreshWorkspacesAndBoard(true)])
       return
     }
     if (current === 'board') {
-      await board.load(true)
+      await Promise.all([
+        board.load(true),
+        pageData.loadInbox(true),
+        pageData.loadReleaseGate(true),
+      ])
       return
     }
     if (current === 'workspaces') {
-      await Promise.all([refreshWorkspacesAndBoard(), refreshRepositoryCandidates()])
+      await Promise.all([refreshWorkspacesAndBoard(true), refreshRepositoryCandidates()])
       return
     }
     if (current === 'instances') {
-      await refreshStoryServices()
+      await Promise.all([pageData.loadInstances(true), refreshStoryServices()])
       return
     }
     if (current === 'crons') {
-      // 自动修复模板要用 Story 服务的 cwd 拼 plans 绝对路径；
-      // 该状态原先只在实例页加载，直接深链进定时页时为空，这里按同口径补拉。
-      await Promise.all([cronDispatches.refresh(), refreshStoryServices()])
+      // 自动修复模板要用 Story 服务的 cwd 拼 plans 绝对路径；同时重拉定时页与编辑器所需的需求数据。
+      await Promise.all([
+        pageData.loadCrons(true),
+        pageData.loadInbox(true),
+        refreshStoryServices(),
+      ])
       return
     }
     if (current === 'releases') {
+      await pageData.loadReleaseGate(true)
       await prepareReleasePage()
       return
     }
@@ -352,7 +343,8 @@ export function useConsole() {
 
   const lifecycle = useServiceLifecycle({
     onChange: async () => {
-      await store.refresh()
+      // 服务状态变化影响实例列表与详情上下文，重新拉实例页数据
+      await pageData.loadInstances(true)
     },
   })
   /** Story ID → 服务状态（模板沿用既有命名） */
@@ -445,17 +437,11 @@ export function useConsole() {
   const cronQuery = ref('')
   /** 定时任务状态筛选 */
   const cronStatusFilter = ref<'all' | 'enabled' | 'paused' | 'attention'>('all')
-  /** 派发轮次：用于展示未归档轮次并提供归档入口 */
-  // cron 写操作会改变本地任务/轮次，发 force 让服务端重建 local 段；runtime 本就实时
-  const cronDispatches = useCronDispatches(async () => {
-    await store.refresh(true)
-  })
-  /** 定时任务写操作：乐观更新、失败回滚与撤销提示 */
+  /** 定时任务写操作：乐观更新、失败回滚与成功提示 */
   const cronActions = useCronActions({
-    // 写操作会改变任务与轮次状态，两者都要刷新
+    // 写操作会改变任务状态，强制重拉定时页数据
     onRefresh: async () => {
-      await store.refresh(true)
-      await cronDispatches.refresh()
+      await pageData.loadCrons(true)
     },
     onError: (message: string) => {
       cronError.value = message
@@ -475,12 +461,6 @@ export function useConsole() {
   const cronSaving = ref(false)
   /** 编辑保存错误 */
   const cronEditorError = ref('')
-  /** 审计抽屉开关 */
-  const auditOpen = ref(false)
-  /** 审计流水与撤销 */
-  const auditTrail = useAuditTrail(async () => {
-    await store.refresh(true)
-  })
   /* 组合式函数返回的 ref 需要顶层绑定，模板才会自动解包 */
   /** 执行记录列表 */
   const cronExecutionRows = cronExecutions.executions
@@ -494,18 +474,10 @@ export function useConsole() {
   const cronExecutionsWarning = cronExecutions.warning
   /** 执行记录是否还有下一页 */
   const cronExecutionsHasMore = cronExecutions.hasMore
-  /** 撤销提示条 */
+  /** 成功提示条 */
   const cronNotices = cronActions.notices
   /** 正在处理的任务 ID */
   const cronBusyTaskId = cronActions.busyTaskId
-  /** 审计条目 */
-  const auditEntries = auditTrail.entries
-  /** 审计加载中 */
-  const auditLoading = auditTrail.loading
-  /** 审计错误 */
-  const auditError = auditTrail.error
-  /** 正在撤销的审计条目 */
-  const auditUndoingId = auditTrail.undoingId
 
   /**
    * 按任务与过滤条件加载执行记录（模板调用的薄封装）。
@@ -529,33 +501,7 @@ export function useConsole() {
   }
 
   /**
-   * 刷新审计流水（模板调用的薄封装）。
-   * @returns Promise<void>
-   */
-  async function refreshAuditTrail(): Promise<void> {
-    await auditTrail.refresh()
-  }
-
-  /**
-   * 撤销一条审计动作（模板调用的薄封装）。
-   * @param id 审计条目 ID
-   * @returns Promise<void>
-   */
-  async function undoAuditEntry(id: string): Promise<void> {
-    await auditTrail.undo(id)
-  }
-
-  /**
-   * 撤销定时任务动作（撤销提示条调用）。
-   * @param auditId 审计条目 ID
-   * @returns Promise<void>
-   */
-  async function undoCronAction(auditId: string): Promise<void> {
-    await cronActions.undo(auditId)
-  }
-
-  /**
-   * 关闭一条撤销提示。
+   * 关闭一条定时任务成功提示。
    * @param id 提示 ID
    */
   function dismissCronNotice(id: string): void {
@@ -583,7 +529,7 @@ export function useConsole() {
 
   const page = computed(() => String(route.meta.page ?? 'inbox'))
   const requirements = computed(() => {
-    const rows = store.snapshot?.requirements ?? []
+    const rows = pageData.inboxRequirements.value
     const query = search.value.trim().toLocaleLowerCase()
     return query
       ? rows.filter(
@@ -593,7 +539,7 @@ export function useConsole() {
         )
       : rows
   })
-  const inbox = computed(() => store.snapshot?.inbox ?? [])
+  const inbox = computed(() => pageData.inboxItems.value)
 
   /** 收件箱中同一 Story 的待决策事项 */
   interface InboxStoryGroup {
@@ -637,7 +583,7 @@ export function useConsole() {
 
   const inboxGroups = computed<InboxWorkspaceGroup[]>(() => {
     const titles = new Map(
-      (store.snapshot?.requirements ?? []).map((requirement) => [
+      pageData.inboxRequirements.value.map((requirement) => [
         requirement.storyId,
         requirement.title,
       ]),
@@ -722,12 +668,15 @@ export function useConsole() {
 
   /**
    * 建议稿索引：以 `storyId:questionId` 为键，值为建议稿文本。
-   * 来源与看板「需求待确认项」一致（store.snapshot.openQuestions），只取有 resolution 的条目。
+   * 来源为收件箱页与需求详情接口返回的待确认项（均来自 local 段），只取有 resolution 的条目。
    * 收件箱 open_question 事项的 id 形如 `question:<storyId>:<questionId>:<标题指纹>`，据此关联。
    */
   const questionSuggestions = computed<Map<string, string>>(() => {
     const map = new Map<string, string>()
-    for (const question of store.snapshot?.openQuestions ?? []) {
+    for (const question of [
+      ...pageData.inboxOpenQuestions.value,
+      ...pageData.detailOpenQuestions.value,
+    ]) {
       if (question.resolution?.trim()) {
         map.set(`${question.storyId}:${question.id}`, question.resolution)
       }
@@ -833,19 +782,17 @@ export function useConsole() {
 
   /** 定时任务列表：快照事实 + 本地乐观覆盖（覆盖仅用于写操作期间的即时反馈） */
   const crons = computed<Cron[]>(() =>
-    (store.snapshot?.crons ?? []).map((cron) => {
+    pageData.cronsTasks.value.map((cron) => {
       const override = cronActions.overrides.value[cron.id]
       return override ? { ...cron, ...override } : cron
     }),
   )
-  const jobs = computed(() => [...(store.snapshot?.jobs ?? []), ...storyJobs.value])
+  const jobs = computed(() => [...pageData.instancesJobs.value, ...storyJobs.value])
   const storyServiceRequirements = computed(() =>
     requirements.value.filter((requirement) => requirement.workspacePath),
   )
   /** 工作区流水线视图：一个工作区一条流水线，最多一个 Story */
-  const workspacePipelines = computed<WorkspacePipeline[]>(
-    () => store.snapshot?.workspacePipelines ?? [],
-  )
+  const workspacePipelines = computed<WorkspacePipeline[]>(() => pageData.workspacePipelines.value)
   /** 已被工作区流水线认领的定时任务 ID，用于兜底展示未归属任务 */
   const assignedCronIds = computed(
     () =>
@@ -860,15 +807,8 @@ export function useConsole() {
   const unassignedCrons = computed<Cron[]>(() =>
     crons.value.filter((cron) => !assignedCronIds.value.has(cron.id)),
   )
-  const activeWorkflows = computed(() => store.snapshot?.harnessActive ?? [])
-  /**
-   * 已知数据通道的展示顺序与中文名。
-   * 快照里完全没有该 key 时仍然要列出来并标注「未检测」，
-   * 否则用户看到的是一句兜底话，而不是「哪条通道没接」。
-   */
+  const activeWorkflows = computed(() => pageData.harnessActive.value)
   /* ------------------------- 通道状态展示（看板 / 连接与配置共用） ------------------------- */
-
-  const channelCatalog = CHANNEL_CATALOG
 
   /**
    * 把上游原始报错翻译成「谁出的问题 + 可能原因 + 该做什么」。
@@ -938,25 +878,6 @@ export function useConsole() {
       : { tone: 'tag-warning', label: 'TAPD 不可用' }
   })
 
-  const channelRows = computed(() => {
-    const present = store.snapshot?.channels ?? {}
-    const known = channelCatalog.map((entry) => ({
-      key: entry.key,
-      label: entry.label,
-      purpose: entry.purpose,
-      channel: (
-        present as Record<
-          string,
-          { ok: boolean; error?: string; fetchedAt?: string; stale?: boolean } | undefined
-        >
-      )[entry.key],
-    }))
-    const extra = Object.entries(present)
-      .filter(([key]) => !channelCatalog.some((entry) => entry.key === key))
-      .map(([key, channel]) => ({ key, label: key, purpose: '', channel }))
-    return [...known, ...extra]
-  })
-
   /**
    * 解析 CodeBuddy 通道的展示信息。
    * 后端把 CLI 版本或安装提示统一放在 channel.error 字段中承载：
@@ -971,11 +892,6 @@ export function useConsole() {
     const text = installUrl ? raw.replace(installUrl, '').trim() : raw
     return { text, installUrl }
   }
-
-  /** 任一已知通道不可用或尚未检测 */
-  const channelUnavailable = computed(() =>
-    channelRows.value.some((row) => !row.channel || !row.channel.ok),
-  )
 
   /**
    * 取某个 Story 关联的实例列表：快照聚合的实例与本地新拉的实例合并后按 storyId 过滤。
@@ -1326,8 +1242,8 @@ export function useConsole() {
           ...(sources ? { sources } : {}),
         }),
       })
-      // 重建 local 段：readPlans 扫描到新目录，实例卡片自动出现
-      await store.refresh(true)
+      // 重新拉实例页数据：readPlans 扫描到新目录，实例卡片自动出现
+      await pageData.loadInstances(true)
       // 创建完成后退出创建态并自动聚焦新 Story，右侧切换为实例操作面板
       selectedEmptyGroupKey.value = ''
       selectedStoryId.value = storyId
@@ -1393,7 +1309,7 @@ export function useConsole() {
       .flatMap((group) => group.stories)
       .find((requirement) => requirement.storyId === selectedStoryId.value)
     if (grouped) return grouped
-    return store.snapshot?.requirements.find((row) => row.storyId === selectedStoryId.value)
+    return pageData.inboxRequirements.value.find((row) => row.storyId === selectedStoryId.value)
   })
 
   /** 当前 Story 的服务登记（未启动时缺省） */
@@ -1463,17 +1379,35 @@ export function useConsole() {
   })
 
   /**
-   * 判断定时页某个工作区的 Story 服务是否已启动。
-   * 定时任务的全部写操作都经该 Story 的服务执行，服务未启动时必须禁用；
-   * 没有 Story 的分组（仅未归属任务）无从判断服务，按可操作处理，避免误锁只读任务。
+   * 判断定时页某个工作区是否具备任务操作条件。
+   * 定时任务的全部写操作都经该 Story 的服务执行；服务需 running，且该 Story 必须已有会话
+   * （后端 resolveSessionId 需要服务下有会话，否则提交时才报「没有可用会话」）。
+   * 没有 Story 的分组（仅未归属任务）无从判断，按可操作处理，避免误锁只读任务。
    * @param group 定时页工作区分组
-   * @returns 服务就绪返回 true
+   * @returns 服务与会话均就绪返回 true
    */
   function isCronGroupServiceReady(group: CronGroup): boolean {
     if (!group.stories.length) return true
-    return group.stories.some(
+    return group.stories.some((story) => {
+      const storyId = story.requirement.storyId
+      if (storyServices.value[storyId]?.status !== 'running') return false
+      return jobsByStory(storyId).some((job) => Boolean(job.sessionId))
+    })
+  }
+
+  /**
+   * 定时页工作区不可操作的具体原因，供界面在按钮旁提示；可操作时返回空串。
+   * @param group 定时页工作区分组
+   * @returns 中文原因文案，可操作为空串
+   */
+  function cronGroupBlockReason(group: CronGroup): string {
+    if (!group.stories.length || isCronGroupServiceReady(group)) return ''
+    const anyRunning = group.stories.some(
       (story) => storyServices.value[story.requirement.storyId]?.status === 'running',
     )
+    return anyRunning
+      ? '该 Story 尚无会话，请先在实例页创建轮次后再操作定时任务'
+      : '服务未启动，任务操作已禁用 · 请在实例页启动该 Story 的服务'
   }
 
   /** 定时页是否一条任务都没有（用于空态提示） */
@@ -1576,13 +1510,12 @@ export function useConsole() {
     page.value === 'tools' ? '连接与配置' : String(route.meta.title ?? 'DevTask'),
   )
 
+  // 页面级数据到达后初始化各页的配套状态（Story 服务、发布页 DevOps 只读数据等）。
+  // 依赖 requirements.length：路由切换时立即触发一次，数据到达后再触发一次，
+  // 让 refreshStoryServices 能拿到 Story 列表。
   watch(
-    [page, () => store.snapshot?.requirements.length],
+    [page, () => pageData.inboxRequirements.value.length],
     ([value]) => {
-      if (value === 'workspaces') {
-        void refreshRepositoryCandidates()
-        void refreshWorkspacesAndBoard()
-      }
       if (value === 'instances') void refreshStoryServices()
       // 定时页新建弹层的自动修复模板依赖 Story 服务 cwd 推导 plans 目录
       if (value === 'crons') void refreshStoryServices()
@@ -1593,8 +1526,7 @@ export function useConsole() {
   )
 
   // 看板以 TAPD 需求为数据元，与其他页面的本地快照分开拉取。
-  // 单独监听 page：若放进上面同时依赖 requirements.length 的 watch，首次快照到达时
-  // requirements.length 变化会再次触发，导致刷新页面重复请求看板接口。
+  // 单独监听 page：避免页面数据到达时重复请求看板接口。
   watch(
     page,
     (value) => {
@@ -1603,9 +1535,9 @@ export function useConsole() {
     { immediate: true },
   )
 
-  // 刷新页面或直接进入深链接时，确保快照至少拉取一次，避免首屏空数据
   onMounted(() => {
-    void store.ensureLoaded()
+    // 通道状态仅供详情页文案使用，命中 8 小时缓存时开销极小
+    void channelStatus.load()
     // 加载可编辑配置并同步默认处理人到看板。
     // 配置是异步的，看板首次请求可能已用默认 owner 发出；值变化时重新拉取，保证展示与配置一致。
     void consoleSettings.load().then(() => {
@@ -1616,8 +1548,6 @@ export function useConsole() {
         if (configured !== defaultBoardOwner) void board.load(true)
       }
     })
-    // 派发轮次决定能否再次派发，进入页面就要拿到
-    void cronDispatches.refresh()
     // 运行期监督事件由后端巡检产生，页面按固定间隔拉取
     lifecycle.startEventPolling()
     // 多个实例并行时状态会变化，实例页按 3 分钟轮询刷新；后台标签页不发起请求
@@ -1629,7 +1559,7 @@ export function useConsole() {
 
   watch([page, () => route.query.storyId], ([value, storyId]) => {
     if (value !== 'board' || typeof storyId !== 'string') return
-    const requirement = store.snapshot?.requirements.find((row) => row.storyId === storyId)
+    const requirement = pageData.inboxRequirements.value.find((row) => row.storyId === storyId)
     if (requirement) openRequirement(requirement)
   })
 
@@ -1659,8 +1589,19 @@ export function useConsole() {
     inboxAnswers.flushPending()
   })
 
-  function openRequirement(requirement: Requirement): void {
+  /**
+   * 打开需求详情抽屉：按选中 Story ID 加载对应的详情接口数据。
+   * @param requirement 选中的需求
+   * @returns Promise<void>，加载失败由 pageData.error 呈现
+   */
+  async function openRequirement(requirement: Requirement): Promise<void> {
     selectedRequirement.value = requirement
+    try {
+      await pageData.loadDetail(requirement.storyId)
+    } catch (cause) {
+      // loadDetail 内部已吞错并写入 pageData.error，此处仅作防御性兜底，避免 unhandled rejection
+      console.error('[console] 加载需求详情失败', cause)
+    }
   }
 
   /**
@@ -1719,7 +1660,7 @@ export function useConsole() {
 
   /** 新建弹层对应的 Story 与 TAPD 上下文；处理人统一取当前项目配置，与巡检口径一致 */
   const editorRequirement = computed(() => {
-    const requirement = store.snapshot?.requirements.find(
+    const requirement = pageData.inboxRequirements.value.find(
       (item) => item.storyId === editorStoryId.value,
     )
     if (!requirement) return null
@@ -1773,8 +1714,7 @@ export function useConsole() {
           }),
         },
       )
-      await store.refresh(true)
-      await cronDispatches.refresh()
+      await pageData.loadCrons(true)
       cronEditorOpen.value = false
       // 上游创建成功但缺少归属配置时必须告知用户，否则任务会静默地没有 owner
       if (created?.warnings?.length) cronError.value = created.warnings.join('；')
@@ -1822,36 +1762,6 @@ export function useConsole() {
   }
 
   /**
-   * 读取任务当前未归档的派发轮次。
-   * @param taskId 任务 ID
-   * @returns 未归档轮次；没有时返回 undefined
-   */
-  function openDispatchOf(
-    taskId: string,
-  ): { roundId: string; createdAt: string; label?: string } | undefined {
-    const round = cronDispatches.openRoundOf(taskId)
-    if (!round) return undefined
-    return {
-      roundId: round.roundId,
-      createdAt: round.createdAt,
-      ...(round.label ? { label: round.label } : {}),
-    }
-  }
-
-  /**
-   * 归档派发轮次；归档成功后该任务才能再次派发。
-   * @param cron 任务
-   * @param outcome 归档终态
-   * @returns Promise<void>
-   */
-  async function archiveCronRound(cron: Cron, outcome: DispatchOutcome): Promise<void> {
-    const round = cronDispatches.openRoundOf(cron.id)
-    if (!round) return
-    const ok = await cronDispatches.archive(cron.id, round.roundId, outcome)
-    cronError.value = ok ? '' : cronDispatches.error.value
-  }
-
-  /**
    * 删除任务（组件内已二次确认）。
    * @param cron 任务
    * @returns Promise<void>
@@ -1868,15 +1778,6 @@ export function useConsole() {
    */
   async function copyText(text: string): Promise<void> {
     await copyToClipboard(text)
-  }
-
-  /**
-   * 打开审计抽屉并刷新流水。
-   * @returns Promise<void>
-   */
-  async function openAuditTrail(): Promise<void> {
-    auditOpen.value = true
-    await auditTrail.refresh()
   }
 
   /**
@@ -2687,9 +2588,11 @@ export function useConsole() {
     // board.load() 内部已 try/catch，失败仅写 board.error 由界面自证，不阻断其它刷新。
     await board.load(true)
     const results = await Promise.allSettled([
-      store.refresh(true),
-      // 此处 board 已由上方 board.load(true) 刷新，无需再同步下拉，只需工作区列表本身
-      refreshWorkspaces(),
+      // 工作区变化影响页面数据，按当前页重新加载对应接口
+      refreshCurrentPage(),
+      // 此处 board 已由上方 board.load(true) 刷新，无需再同步下拉，只需工作区列表本身；
+      // 工作区刚创建/绑定，目录已变化，强制重扫写库
+      refreshWorkspaces(true),
       loadApplicationMappings(),
     ])
     const failed = results.filter(
@@ -2732,6 +2635,8 @@ export function useConsole() {
           await applyPendingWorkspaceBinding()
           // 工作区初始化改了本地扫描结果，统一刷新快照、工作区列表与发布页映射
           await refreshAfterWorkspaceChange()
+          // 创建完成后自动关闭弹窗，避免用户误以为仍在提交中而手动关闭
+          closeCreateDialog()
         }
         // failed / interrupted 等其它终态：仅更新 workspaceJob，不触发刷新（沿用原行为）
       } catch (cause) {
@@ -2780,13 +2685,19 @@ export function useConsole() {
 
   /**
    * 拉取工作区列表（含每个工作区包含的项目及其分支）。
+   *
+   * 常规读走 DB 派生数据；force=true 时后端重扫磁盘并同步写库，
+   * 用于用户显式刷新或工作区目录刚发生变化的场景。
+   * @param force 是否强制重扫磁盘并同步 DB
    * @returns Promise<boolean> 是否拉取成功；失败信息同时写入 workspacesError
    */
-  async function refreshWorkspaces(): Promise<boolean> {
+  async function refreshWorkspaces(force = false): Promise<boolean> {
     workspacesLoading.value = true
     workspacesError.value = ''
     try {
-      const result: unknown = await apiRequest('/api/v1/workspaces')
+      const result: unknown = await apiRequest(
+        force ? '/api/v1/workspaces?refresh=1' : '/api/v1/workspaces',
+      )
       workspaces.value = workspaceSummarySchema.array().parse(result)
       // 抽屉打开时同步刷新详情，避免删除/新建后展示旧数据
       const current = selectedWorkspace.value
@@ -2809,14 +2720,15 @@ export function useConsole() {
    * 发布页/看板的「刷新」按钮都要走这里：看板「选择本地工作区」下拉的数据源是
    * board.workspaces，与发布页的 workspaces 相互独立。只刷 workspaces 会导致
    * 新建工作区在看板下拉中不可见、无法绑定 TAPD。
-   * refreshWorkspaces() 走 /api/v1/workspaces（纯 listWorkspaces，零 TAPD 请求），
+   * refreshWorkspaces() 默认走 DB（零 TAPD 请求），force=true 时重扫磁盘并写库；
    * 成功后把同一份结果注入 board.setWorkspaces；失败时保持旧值不动，避免用旧数据
    * 冒充「已刷新」。TAPD 数据由看板「刷新 TAPD」按钮单独负责。
+   * @param force 是否强制重扫磁盘并同步 DB
    * @returns Promise<void>，永不 reject
    */
-  async function refreshWorkspacesAndBoard(): Promise<void> {
+  async function refreshWorkspacesAndBoard(force = false): Promise<void> {
     // 用返回值判断成败，不读 workspacesError：并发刷新时该 ref 可能被其它请求清空
-    const ok = await refreshWorkspaces()
+    const ok = await refreshWorkspaces(force)
     if (ok) board.setWorkspaces(workspaces.value)
   }
 
@@ -2937,8 +2849,8 @@ export function useConsole() {
       )
       deleteResult.value = workspaceDeleteResultSchema.parse(result)
       if (selectedWorkspace.value?.name === workspace.name) selectedWorkspace.value = null
-      // 删除后同步看板下拉，避免已删除的工作区仍可被选择
-      await refreshWorkspacesAndBoard()
+      // 删除后同步看板下拉，避免已删除的工作区仍可被选择；强制重扫确认目录状态
+      await refreshWorkspacesAndBoard(true)
     } catch (cause) {
       deleteError.value = cause instanceof Error ? cause.message : '工作区删除失败。'
     } finally {
@@ -3027,13 +2939,13 @@ export function useConsole() {
   ]
   /** 当前选中的构建环境 */
   const selectedBuildEnv = ref<BuildEnvironment>('dev')
-  /** DevOps 数据是否连接：取统一快照的通道状态 */
-  const devopsOk = computed(() => store.snapshot?.channels.devops?.ok ?? false)
+  /** DevOps 数据是否连接：取发布门控页接口的通道状态 */
+  const devopsOk = computed(() => pageData.devopsChannel.value?.ok ?? false)
   /**
    * 当前是否处于 Harness Phase 4-6 门控区间：该区间发布写操作硬禁用，由发布助手负责。
    */
   const releaseGatePhase = computed<number | undefined>(() => {
-    const phases = (store.snapshot?.harnessActive ?? [])
+    const phases = pageData.harnessActive.value
       .map((active) => active.phase)
       .filter((phase): phase is number => typeof phase === 'number' && phase >= 4 && phase <= 6)
     return phases.length ? Math.min(...phases) : undefined
@@ -3046,7 +2958,7 @@ export function useConsole() {
       return `Harness 正在执行 Phase ${releaseGatePhase.value}，由发布助手负责；此阶段禁止触发构建与创建 MR。`
     }
     if (!devopsOk.value)
-      return 'DevOps 通道不可用，无法触发构建或创建 MR；请到「连接与配置」检查会话。'
+      return 'DevOps 通道不可用：构建与创建 MR 已禁用，工作区管理不受影响；请到「连接与配置」检查会话。'
     return ''
   })
 
@@ -3472,7 +3384,7 @@ export function useConsole() {
    * @param patch 要保存的配置字段
    * @returns 是否保存成功
    */
-  async function saveSettings(patch: ConsoleSettings): Promise<boolean> {
+  async function saveSettings(patch: ConsoleSettings | Partial<SetupConfig>): Promise<boolean> {
     const before = consoleSettings.settings.value
     const ok = await consoleSettings.update(patch)
     if (!ok) return false
@@ -3506,9 +3418,16 @@ export function useConsole() {
     selectedQuestions,
     tapdAvailable,
     snapshotLoaded,
-    snapshotLoading,
+    snapshotError,
+    /** 页面级加载动作，供各页面 onMounted 调用 */
+    loadInbox: pageData.loadInbox,
+    loadInstances: pageData.loadInstances,
+    loadCrons: pageData.loadCrons,
+    loadReleaseGate: pageData.loadReleaseGate,
+    loadBoardContext: pageData.loadBoardContext,
+    loadDetail: pageData.loadDetail,
+    pageSnapshotAt: pageData.snapshotAt,
     refreshSnapshot,
-    refreshSegments,
     refreshCurrentPage,
     detailOpen,
     search,
@@ -3609,7 +3528,6 @@ export function useConsole() {
     cronError,
     cronQuery,
     cronStatusFilter,
-    cronDispatches,
     cronActions,
     cronExecutions,
     expandedCronId,
@@ -3618,8 +3536,6 @@ export function useConsole() {
     editorStoryId,
     cronSaving,
     cronEditorError,
-    auditOpen,
-    auditTrail,
     cronExecutionRows,
     cronExecutionsLoading,
     cronExecutionsError,
@@ -3628,15 +3544,8 @@ export function useConsole() {
     cronExecutionsHasMore,
     cronNotices,
     cronBusyTaskId,
-    auditEntries,
-    auditLoading,
-    auditError,
-    auditUndoingId,
     loadCronExecutions,
     loadMoreCronExecutions,
-    refreshAuditTrail,
-    undoAuditEntry,
-    undoCronAction,
     dismissCronNotice,
     jobStreamController,
     jobsPollTimer,
@@ -3668,9 +3577,7 @@ export function useConsole() {
     describeChannelError,
     boardErrorHint,
     boardStatusTag,
-    channelRows,
     codebuddyChannelView,
-    channelUnavailable,
     jobsByStory,
     isMainSessionSelected,
     hasSelectedJob,
@@ -3709,6 +3616,7 @@ export function useConsole() {
     currentJobSession,
     cronGroupsEmpty,
     isCronGroupServiceReady,
+    cronGroupBlockReason,
     activeCronCount,
     pausedCronCount,
     cronNeedsAttention,
@@ -3731,11 +3639,8 @@ export function useConsole() {
     toggleCronExecutions,
     renewCron,
     dispatchCron,
-    openDispatchOf,
-    archiveCronRound,
     removeCron,
     copyText,
-    openAuditTrail,
     focusStory,
     startStoryService,
     stopStoryService,
@@ -3826,9 +3731,12 @@ export function useConsole() {
     prepareReleasePage,
     formatWorkspaceTime,
     settings: consoleSettings.settings,
+    settingsConfig: consoleSettings.config,
+    settingsSavedConfig: consoleSettings.savedConfig,
     settingsLoading: consoleSettings.loading,
     settingsSaving: consoleSettings.saving,
     settingsError: consoleSettings.error,
     saveSettings,
+    changePassword: consoleSettings.changePassword,
   }
 }

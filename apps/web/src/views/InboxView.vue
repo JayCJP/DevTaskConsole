@@ -3,13 +3,15 @@
  * inbox 页面视图。
  * 从 ConsolePage.vue 拆分而来，共享状态由 ConsoleShell 通过 provide 下发。
  */
-import { ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { boldPartsOf } from '../composables/useInboxAnswers'
 
 const {
-  refreshSegments,
-  cronDispatches,
+  loadInbox,
+  snapshotLoaded,
+  snapshotError,
+  refreshCurrentPage,
   refreshWorkspacesAndBoard,
   actionToasts,
   inbox,
@@ -17,7 +19,6 @@ const {
   jobs,
   storyAnswerCount,
   inboxReasonOf,
-  store,
   inboxGroups,
   copyStoryAnswers,
   inboxExpandedId,
@@ -31,20 +32,21 @@ const {
 /** Story 状态刷新进行中（重扫本地数据，不查 TAPD） */
 const storyRefreshing = ref(false)
 
+/** 打开收件箱页即加载本页数据（不等壳层快照） */
+onMounted(() => {
+  void loadInbox()
+})
+
 /**
  * 刷新 Story 状态：一次同步所有本地数据，不查询 TAPD。
- * 与看板页同款实现——重扫 local 段快照、定时任务派发、本地工作区列表 + 看板工作区选项。
+ * 与看板页同款实现——重扫 local 段快照、本地工作区列表 + 看板工作区选项。
  * @returns Promise<void>
  */
 async function refreshStoryState(): Promise<void> {
   if (storyRefreshing.value) return
   storyRefreshing.value = true
   try {
-    await Promise.all([
-      refreshSegments(['local']),
-      cronDispatches.refresh(),
-      refreshWorkspacesAndBoard(),
-    ])
+    await Promise.all([refreshCurrentPage(), refreshWorkspacesAndBoard(true)])
     actionToasts.notify('Story 状态已刷新。', 'success')
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error)
@@ -220,13 +222,15 @@ async function refreshStoryState(): Promise<void> {
         </div>
       </section>
     </div>
-    <div v-else-if="!store.loaded" class="empty-compact">正在加载快照…</div>
+    <div v-else-if="!snapshotLoaded" class="empty-compact">正在加载数据…</div>
     <div v-else class="empty-state">
       <span class="empty-icon">✓</span
-      ><strong>{{ store.error ? '连接数据源后显示待决策事项' : '现在没有需要你决策的事' }}</strong>
+      ><strong>{{
+        snapshotError ? '连接数据源后显示待决策事项' : '现在没有需要你决策的事'
+      }}</strong>
       <p>
         {{
-          store.error
+          snapshotError
             ? '请先完成连接自检，或检查后端数据聚合器。'
             : '新出现的阻塞项、待确认项和失败构建会集中显示在这里。'
         }}

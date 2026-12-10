@@ -4,11 +4,12 @@
  * 合并了原工作区页的全部能力：工作区管理、详情抽屉、源系统映射、新建/删除工作区。
  * 共享状态由 ConsoleShell 通过 provide 下发。
  */
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { copyToClipboard } from '../utils/clipboard'
 
 const {
+  loadReleaseGate,
   // 发布门控与环境
   releaseGatePhase,
   buildBlockReason,
@@ -160,8 +161,13 @@ const deployHint = computed(() => {
  * @returns Promise<void>
  */
 async function refreshAll(): Promise<void> {
-  await Promise.all([refreshWorkspacesAndBoard(), refreshRepositoryCandidates()])
+  await Promise.all([refreshWorkspacesAndBoard(true), refreshRepositoryCandidates()])
 }
+
+/** 打开发布页即加载门控数据（工作区列表由 refreshAll 的 watch 链路加载） */
+onMounted(() => {
+  void loadReleaseGate()
+})
 
 /** 汇总项目弹窗是否打开 */
 const summarizeDialogOpen = ref(false)

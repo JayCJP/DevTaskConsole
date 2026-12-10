@@ -4,8 +4,12 @@ import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { snapshotSchema } from '@devtask/shared'
 import { buildSnapshot, buildSnapshotResult } from './snapshot.js'
-import { makeCacheEntry } from './snapshot-cache.fixture.js'
+import { AppSettingsStore } from '../settings/app-settings-store.js'
 import { CronMappingStore } from './cron-data.js'
+import { resetDatabaseForTests } from '../storage/database.js'
+import { TapdSourceStore } from '../storage/tapd-source-store.js'
+import { mcpClientRegistry } from '../integrations/mcp-client.js'
+import { listWorkspaces } from '../workspaces/registry.js'
 
 // 必须在被测模块加载前隔离数据目录：
 // snapshot.ts 里的 StoryServiceSupervisor 是模块级单例，构造时就读取 DEVTASK_DATA_DIR，
@@ -21,6 +25,9 @@ const previousConfigPath = process.env.DEVTASK_MCP_CONFIG
 const previousDataDirectory = process.env.DEVTASK_DATA_DIR
 
 afterEach(async () => {
+  vi.restoreAllMocks()
+  // 关闭 SQLite 单例后再删除临时目录，避免 Windows 上 db-wal/shm 文件被占用
+  resetDatabaseForTests()
   if (workspacesRoot) await rm(workspacesRoot, { recursive: true, force: true })
   if (dataDirectory) await rm(dataDirectory, { recursive: true, force: true })
   if (previousConfigPath === undefined) delete process.env.DEVTASK_MCP_CONFIG
@@ -55,7 +62,9 @@ describe('snapshot channel status', () => {
     workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-snapshot-'))
     process.env.DEVTASK_MCP_CONFIG = join(workspacesRoot, 'missing-mcp.json')
 
-    const snapshot = await buildSnapshot(workspacesRoot)
+    const snapshot = await buildSnapshot(workspacesRoot, {
+      workspaceSummaries: () => listWorkspaces(workspacesRoot!),
+    })
 
     expect(snapshot.channels.localHarness).toMatchObject({ ok: true, stale: false })
     expect(snapshot.channels.gitlab).toMatchObject({
@@ -111,7 +120,9 @@ describe('snapshot channel status', () => {
       }),
     )
 
-    const snapshot = await buildSnapshot(workspacesRoot)
+    const snapshot = await buildSnapshot(workspacesRoot, {
+      workspaceSummaries: () => listWorkspaces(workspacesRoot!),
+    })
 
     expect(snapshot.inbox).toEqual([
       expect.objectContaining({
@@ -172,7 +183,9 @@ describe('snapshot channel status', () => {
       }),
     )
 
-    const snapshot = await buildSnapshot(workspacesRoot)
+    const snapshot = await buildSnapshot(workspacesRoot, {
+      workspaceSummaries: () => listWorkspaces(workspacesRoot!),
+    })
 
     expect(snapshot.workspacePipelines?.[0]?.story?.requirement.storyId).toBe('STORY-PRIMARY')
     // 一个工作区只认 folders[0] 的 Story：repo-b 的 Story 不进入收件箱
@@ -218,7 +231,9 @@ describe('snapshot channel status', () => {
       mode: 'query_only',
     })
 
-    const snapshot = await buildSnapshot(workspacesRoot)
+    const snapshot = await buildSnapshot(workspacesRoot, {
+      workspaceSummaries: () => listWorkspaces(workspacesRoot!),
+    })
 
     expect(snapshot.crons).toEqual([
       expect.objectContaining({
@@ -233,46 +248,144 @@ describe('snapshot channel status', () => {
   })
 })
 
-describe('snapshot segment refresh', () => {
-  it('rebuilds only local and reuses cached tapd when segments=[local]', async () => {
-    workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-snapshot-segments-'))
-    // 无 MCP 配置：即使误触发 TAPD 也不会打真实上游
-    process.env.DEVTASK_MCP_CONFIG = join(workspacesRoot, 'missing-mcp.json')
-    // 用真实 fixture 的 workspacesRoot，避免缓存段因根目录不匹配被忽略
-    const cached = makeCacheEntry({ workspacesRoot })
+describe('snapshot TAPD segment read path', () => {
+  /** 构造一个带 TAPD 映射的本地 Story，并让 MCP listTools 通过、callTool 记录调用 */
+  async function prepareMappedStory(): Promise<{ dataCalls: string[] }> {
+    workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-snapshot-tapd-'))
+    // 复用 vi.hoisted 设置的数据目录：snapshot.ts 的模块级 TapdSourceStore 在导入时绑定该目录
+    dataDirectory = process.env.DEVTASK_DATA_DIR
+    const storyDirectory = join(workspacesRoot, 'feature-tapd', '.codebuddy', 'plans', 'STORY-TAPD')
+    await mkdir(storyDirectory, { recursive: true })
+    await writeFile(
+      join(storyDirectory, 'story-info.json'),
+      JSON.stringify({
+        storyId: 'STORY-TAPD',
+        title: '本地需求',
+        sources: { storyIdInTapd: '8822' },
+      }),
+    )
+    const dataCalls: string[] = []
+    const requiredTools = ['get_stories_or_tasks', 'get_related_bugs', 'get_bug', 'get_iterations']
+    vi.spyOn(mcpClientRegistry, 'listTools').mockResolvedValue({
+      tools: requiredTools.map((name) => ({
+        name,
+        inputSchema: { type: 'object' as const, properties: {} },
+      })),
+    })
+    vi.spyOn(mcpClientRegistry, 'callTool').mockImplementation(async (_serverName, name) => {
+      dataCalls.push(name)
+      throw new Error(`unexpected MCP data call: ${name}`)
+    })
+    return { dataCalls }
+  }
 
-    const result = await buildSnapshotResult(workspacesRoot, {
-      segments: ['local'],
-      cachedLocal: cached.segments.local,
-      cachedTapd: cached.segments.tapd,
+  it('reads the TAPD segment from tapd_source without calling any MCP data tool when not forced', async () => {
+    const { dataCalls } = await prepareMappedStory()
+    await new TapdSourceStore(dataDirectory).upsert({
+      tapdStoryId: '8822',
+      title: 'DB 标题',
+      status: 'status_4',
+      bugNew: 3,
+      bugReopened: 1,
+      bugsJson: [{ id: 'bug-1', status: 'new', currentOwner: '蔡杰鹏;' }],
+      fetchedAt: '2026-01-01T00:00:00.000Z',
     })
 
-    // local 被重建，tapd 复用缓存（这是 pipeline/inbox 刷新不触达 TAPD 的关键）
-    expect(result.rebuilt.local).toBe(true)
-    expect(result.rebuilt.tapd).toBe(false)
-    // 返回的 TAPD 通道 fetchedAt 仍是缓存里的时间戳，证实复用而非重拉
-    expect(result.snapshot.channels.tapd.fetchedAt).toBe(cached.segments.tapd.channel.fetchedAt)
-    // 复用段如实标记为 stale
-    expect(result.segments.tapd.channel.stale).toBe(true)
+    const result = await buildSnapshotResult(workspacesRoot, {
+      workspaceSummaries: () => listWorkspaces(workspacesRoot!),
+    })
+
+    expect(dataCalls).toEqual([])
+    expect(result.segments.tapd.enrichment['8822']).toMatchObject({
+      enrichment: { title: 'DB 标题', status: 'status_4', bugNew: 3, bugReopened: 1 },
+      bugs: [{ id: 'bug-1', status: 'new', currentOwner: '蔡杰鹏;' }],
+    })
+    expect(result.snapshot.requirements[0]).toMatchObject({ title: 'DB 标题', bugNew: 3 })
   })
 
-  it('rebuilds only tapd and reuses cached local when segments=[tapd]', async () => {
-    workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-snapshot-segments-'))
-    process.env.DEVTASK_MCP_CONFIG = join(workspacesRoot, 'missing-mcp.json')
-    const cached = makeCacheEntry({ workspacesRoot })
+  it('passes force to the TAPD segment so a manual refresh goes back to MCP', async () => {
+    const { dataCalls } = await prepareMappedStory()
+
+    await buildSnapshotResult(workspacesRoot, {
+      force: true,
+      workspaceSummaries: () => listWorkspaces(workspacesRoot!),
+    })
+
+    // force 分支应打 MCP 取数工具（本测试里 callTool 抛错，段会被捕获但调用已发生）
+    expect(dataCalls).toContain('get_stories_or_tasks')
+  })
+
+  it('counts TAPD bugs by the owner configured in app_settings, not the legacy JSON', async () => {
+    // 复用映射 Story 与隔离数据目录，随后覆盖 MCP 桩为真实响应以走 force 计数路径
+    await prepareMappedStory()
+    // setup 页改处理人后写 DB；旧 JSON 若有值也不应影响快照缺陷计数
+    await new AppSettingsStore(dataDirectory).set('tapdOwner', '新处理人')
+
+    const responses: Record<string, unknown> = {
+      get_stories_or_tasks: {
+        data: [
+          {
+            Story: {
+              id: '8822',
+              name: '本地需求',
+              status: 'status_4',
+              priority_label: 'High',
+              owner: '新处理人',
+            },
+          },
+        ],
+        count: 1,
+      },
+      get_related_bugs: {
+        data: [
+          { story_id: '8822', bug_id: 'bug-mine' },
+          { story_id: '8822', bug_id: 'bug-other' },
+        ],
+      },
+      get_bug: {
+        data: [
+          { Bug: { id: 'bug-mine', title: '我的缺陷', status: 'new', current_owner: '新处理人;' } },
+          { Bug: { id: 'bug-other', title: '他人缺陷', status: 'new', current_owner: '其他人;' } },
+        ],
+        count: 2,
+      },
+    }
+    vi.spyOn(mcpClientRegistry, 'callTool').mockImplementation(async (_serverName, name) => ({
+      isError: false,
+      content: [{ type: 'text', text: JSON.stringify(responses[name]) }],
+    }))
 
     const result = await buildSnapshotResult(workspacesRoot, {
-      segments: ['tapd'],
-      cachedLocal: cached.segments.local,
-      cachedTapd: cached.segments.tapd,
+      force: true,
+      // 传空通道覆盖以跳过 checkConnection 的 listTools 探测，不影响 TAPD 计数路径
+      channels: {},
+      workspaceSummaries: () => listWorkspaces(workspacesRoot!),
     })
 
-    expect(result.rebuilt.local).toBe(false)
-    // TAPD 无 MCP 配置时会回退到缓存段（仍标记 rebuilt=false 的语义由 build 决定）
-    expect(result.segments.local.channel.stale).toBe(true)
-    expect(result.segments.local).toEqual({
-      ...cached.segments.local,
-      channel: { ...cached.segments.local.channel, stale: true },
+    // 缺陷计数按新处理人：只统计 current_owner 命中的 1 条，而非 defaultTapdOwner 或旧 JSON 处理人
+    expect(result.segments.tapd.enrichment['8822']?.enrichment.bugNew).toBe(1)
+  })
+})
+
+describe('snapshot is assembled live on every request', () => {
+  it('reassembles both segments on every call, with no cached-segment reuse', async () => {
+    workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-snapshot-live-'))
+    // 无 MCP 配置：不会打真实 TAPD 上游
+    process.env.DEVTASK_MCP_CONFIG = join(workspacesRoot, 'missing-mcp.json')
+
+    const first = await buildSnapshotResult(workspacesRoot, {
+      workspaceSummaries: () => listWorkspaces(workspacesRoot!),
     })
+    const second = await buildSnapshotResult(workspacesRoot, {
+      workspaceSummaries: () => listWorkspaces(workspacesRoot!),
+    })
+
+    // 每次请求都实时组装两段：不再有按段复用或恒真 rebuilt 占位
+    expect(first.segments.local.channel.stale).toBe(false)
+    expect(first.segments.tapd.channel.stale).toBe(false)
+    expect(second.segments.local.channel.stale).toBe(false)
+    expect(second.segments.tapd.channel.stale).toBe(false)
+    // 两段都重新抓取，snapshotAt 反映本次组装时间
+    expect(second.snapshot.snapshotAt >= first.snapshot.snapshotAt).toBe(true)
   })
 })

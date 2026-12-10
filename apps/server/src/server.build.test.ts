@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildServer } from './server.js'
 import { DevOpsAdapter } from './integrations/devops.js'
-import { AuditLog } from './services/audit-log.js'
+import { resetDatabaseForTests } from './storage/database.js'
 
 const accessToken = 'b'.repeat(64)
 let server: ReturnType<typeof buildServer> | undefined
@@ -13,6 +13,7 @@ let dataDirectory: string | undefined
 afterEach(async () => {
   await server?.close()
   server = undefined
+  resetDatabaseForTests()
   if (dataDirectory) await rm(dataDirectory, { recursive: true, force: true })
   dataDirectory = undefined
 })
@@ -71,7 +72,6 @@ describe('trigger build API', () => {
       token: accessToken,
       logger: false,
       devOpsAdapter: adapter,
-      auditLog: new AuditLog(dataDirectory),
       snapshotProvider: async () => snapshotWithPhase(5),
     })
     server = app
@@ -95,7 +95,6 @@ describe('trigger build API', () => {
       token: accessToken,
       logger: false,
       devOpsAdapter: adapter,
-      auditLog: new AuditLog(dataDirectory),
       snapshotProvider: async () => {
         throw new Error('snapshot unavailable')
       },
@@ -118,12 +117,10 @@ describe('trigger build API', () => {
   it('uses fixed dev mapping and sends env only for dev', async () => {
     dataDirectory = await mkdtemp(join(tmpdir(), 'devtask-build-dev-'))
     const { adapter, triggerBuild } = devOpsStub()
-    const audit = new AuditLog(dataDirectory)
     const app = buildServer({
       token: accessToken,
       logger: false,
       devOpsAdapter: adapter,
-      auditLog: audit,
       snapshotProvider: async () => snapshotWithPhase(),
     })
     server = app
@@ -149,7 +146,6 @@ describe('trigger build API', () => {
       buildOther: 'dev',
       env: 'dev',
     })
-    expect((await audit.list()).some((entry) => entry.action === 'build.trigger')).toBe(true)
   })
 
   it('uses fixed prod mapping: build_other=build, branch=origin/master, no env field', async () => {
@@ -159,7 +155,6 @@ describe('trigger build API', () => {
       token: accessToken,
       logger: false,
       devOpsAdapter: adapter,
-      auditLog: new AuditLog(dataDirectory),
       snapshotProvider: async () => snapshotWithPhase(),
     })
     server = app

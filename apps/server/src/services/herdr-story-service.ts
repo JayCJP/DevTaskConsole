@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { killProcessTree } from './story-service-supervisor.js'
+import { AppSettingsStore, resolveConfigSync } from '../settings/app-settings-store.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -217,6 +218,26 @@ export function resolveStoryServiceLauncher(
 ): StoryServiceLauncher {
   const value = (env[HERDR_LAUNCHER_ENV] ?? '').trim().toLowerCase()
   return value === 'herdr' ? 'herdr' : value === 'spawn' ? 'spawn' : 'app-hc'
+}
+
+/**
+ * 从全局配置表解析 Story 服务进程托管方式（启动期读取，改动后需重启服务生效）。
+ *
+ * 优先级：app_settings.storyLauncher → 环境变量 DEVTASK_STORY_LAUNCHER → 默认 app-hc。
+ * 配置表值为空或非法时回退环境变量。store 缺省时按默认数据目录构造，测试可注入隔离实例。
+ * @param env 环境变量表，测试可注入
+ * @param store 全局配置表 store
+ * @returns 选定的托管方式
+ */
+export function resolveStoryServiceLauncherFromConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  store: AppSettingsStore = new AppSettingsStore(),
+): StoryServiceLauncher {
+  const configured = resolveConfigSync('storyLauncher', undefined, store)
+  if (configured === 'herdr' || configured === 'spawn' || configured === 'app-hc') {
+    return configured
+  }
+  return resolveStoryServiceLauncher(env)
 }
 
 /**

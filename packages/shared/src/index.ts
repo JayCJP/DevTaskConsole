@@ -364,6 +364,43 @@ export const consoleSettingsUpdateSchema = consoleSettingsSchema
  */
 export const consoleSettingsFileSchema = consoleSettingsSchema.passthrough()
 
+/**
+ * Story 进程托管方式枚举：app-hc（默认）/ herdr / spawn。
+ * 启动期读取，改动后需重启服务生效。
+ */
+export const storyLauncherSchema = z.enum(['app-hc', 'herdr', 'spawn'])
+
+/**
+ * 初始化配置表单 schema：首次启动一次性填完并写入 app_settings 表。
+ * - password：登录密码，非空（明文存储，由 Q13 明确选择）
+ * - mcpConfigPath：mcp.json 路径，非空
+ * - tapdWorkspaceId：TAPD 项目 id，正整数
+ * - workspacesRoot / devtaskSourceRoot：工作区与候选项目扫描根目录，非空
+ * - tapdOwner：TAPD 处理人，非空
+ * - cacheDirectory：缓存目录，选填
+ * - storyLauncher：进程托管方式，缺省 app-hc
+ */
+export const setupConfigSchema = z.object({
+  password: z.string().min(1).max(500),
+  mcpConfigPath: z.string().trim().min(1).max(1000),
+  tapdWorkspaceId: z.number().int().positive(),
+  workspacesRoot: z.string().trim().min(1).max(1000),
+  devtaskSourceRoot: z.string().trim().min(1).max(1000),
+  tapdOwner: z.string().trim().min(1).max(100),
+  cacheDirectory: z.string().trim().max(1000).optional(),
+  storyLauncher: storyLauncherSchema.default('app-hc'),
+})
+
+/** 初始化状态响应 schema：initialized 由配置表 initialized=1 判定。 */
+export const setupStatusSchema = z.object({
+  initialized: z.boolean(),
+})
+
+/** 重置密码结果 schema：reset 表示 password 与 initialized 是否已清除。 */
+export const resetPasswordResultSchema = z.object({
+  reset: z.boolean(),
+})
+
 export const requirementSchema = z.object({
   storyId: z.string(),
   tapdStoryId: z.string().optional(),
@@ -375,6 +412,8 @@ export const requirementSchema = z.object({
   owner: z.string().optional(),
   iterationName: z.string().optional(),
   phase: z.number().int().min(0).max(6).optional(),
+  /** Harness 启动模式（run/fixbugs），由 story-info.json 声明 */
+  mode: z.enum(['run', 'fixbugs']).optional(),
   bugNew: z.number().int().nonnegative().optional(),
   bugReopened: z.number().int().nonnegative().optional(),
   workspacePath: z.string().optional(),
@@ -600,8 +639,6 @@ export const cronSchema = z.object({
   sessionId: z.string().optional(),
   promptFirstLine: z.string().optional(),
   expiresAt: z.string().datetime().optional(),
-  /** owner session 最近一次校验通过的时间；缺省表示尚未校验 */
-  ownerVerifiedAt: z.string().datetime().optional(),
   /** 是否跨 session 持久化 */
   durable: z.boolean().optional(),
   /** 是否循环执行 */
@@ -651,88 +688,17 @@ export const cronOwnerRequestSchema = z.object({
   verify: z.boolean().optional(),
 })
 
-/** 派发修复轮次请求：把任务派发到独立的 StoryRound Job */
+/**
+ * 派发请求：把定时任务派发到独立的 StoryRound Job。
+ * 派发是实时动作，不产生站点私有轮次状态；同名任务的重复派发由实时 Job 列表体现。
+ */
 export const cronDispatchRequestSchema = z.object({
-  /** 轮次备注，用于在站点登记表里区分多轮派发 */
-  label: z.string().trim().min(1).max(200).optional(),
   /**
    * 派发使用的提示词。
    * 缺省使用 `/start fixbugs <storyId>`：这是站点能确认语义的最小指令；
    * 不把定时任务 prompt 的首行当作完整指令，避免拼出半截上下文。
    */
   prompt: z.string().trim().min(1).max(40_000).optional(),
-})
-
-/** 归档派发轮次请求 */
-export const cronDispatchArchiveRequestSchema = z.object({
-  /** 轮次终态 */
-  outcome: z.enum(['succeeded', 'failed', 'stopped']),
-})
-
-/** 站点登记的派发轮次 */
-export const cronDispatchSchema = z.object({
-  /** 站点生成的轮次 ID */
-  roundId: z.string(),
-  taskId: z.string(),
-  storyId: z.string(),
-  /** 派发时使用的 owner session */
-  ownerSessionId: z.string().optional(),
-  /** CodeBuddy Job ID */
-  jobId: z.string().optional(),
-  /** 轮次状态：open 表示未归档，archived 表示终态归档 */
-  state: z.enum(['open', 'archived']),
-  /** 轮次终态：succeeded / failed / stopped；未归档时缺省 */
-  outcome: z.enum(['succeeded', 'failed', 'stopped']).optional(),
-  label: z.string().optional(),
-  createdAt: z.string().datetime(),
-  updatedAt: z.string().datetime(),
-})
-
-/** 审计条目的动作类型；只登记站点发起、且可解释的写操作 */
-export const auditActionSchema = z.enum([
-  'cron.create',
-  'cron.update',
-  'cron.toggle',
-  'cron.delete',
-  'cron.renew',
-  'cron.owner',
-  'cron.dispatch',
-  'cron.dispatch.archive',
-  'cron.executions.delete',
-  'service.stop',
-  'service.remove',
-  'workspace.initialize.resume',
-  'build.trigger',
-  'deploy.multiple',
-  'story.create',
-])
-
-/**
- * 审计流水条目。
- * before/after 只保存与动作相关的字段快照，不保存 prompt 全文与 session 内容。
- */
-export const auditEntrySchema = z.object({
-  id: z.string(),
-  action: auditActionSchema,
-  /** 动作目标标识，例如 taskId 或 storyId */
-  target: z.string(),
-  /** 关联 Story；无法归属时缺省 */
-  storyId: z.string().optional(),
-  /** 动作前状态快照 */
-  before: z.record(z.string(), z.unknown()).optional(),
-  /** 动作后状态快照 */
-  after: z.record(z.string(), z.unknown()).optional(),
-  /** 是否可撤销；删除类动作不可撤销 */
-  reversible: z.boolean(),
-  /** 是否已经被撤销 */
-  undone: z.boolean(),
-  /** 撤销时间 */
-  undoneAt: z.string().datetime().optional(),
-  /** 操作结果：succeeded 表示动作已生效，failed 表示上游失败未生效 */
-  result: z.enum(['succeeded', 'failed']),
-  /** 失败原因摘要 */
-  error: z.string().optional(),
-  createdAt: z.string().datetime(),
 })
 
 /** Story 服务运行期监督事件 */
@@ -1140,6 +1106,14 @@ export type RepositoryCandidate = z.infer<typeof repositoryCandidateSchema>
 export type ConsoleSettings = z.infer<typeof consoleSettingsSchema>
 export type ConsoleSettingsUpdate = z.infer<typeof consoleSettingsUpdateSchema>
 export type ConsoleSettingsFile = z.infer<typeof consoleSettingsFileSchema>
+/** 初始化配置（写入 app_settings 表前的表单形状） */
+export type SetupConfig = z.infer<typeof setupConfigSchema>
+/** 初始化状态响应 */
+export type SetupStatus = z.infer<typeof setupStatusSchema>
+/** 重置密码结果 */
+export type ResetPasswordResult = z.infer<typeof resetPasswordResultSchema>
+/** Story 进程托管方式 */
+export type StoryLauncher = z.infer<typeof storyLauncherSchema>
 export type ApplicationMapping = z.infer<typeof applicationMappingSchema>
 export type WorkspaceInitializationRequest = z.infer<typeof workspaceInitializationRequestSchema>
 export type WorkspaceInitializationJob = z.infer<typeof workspaceInitializationJobSchema>
@@ -1177,10 +1151,6 @@ export type CronCreateRequest = z.infer<typeof cronCreateRequestSchema>
 export type CronUpdateRequest = z.infer<typeof cronUpdateRequestSchema>
 export type CronOwnerRequest = z.infer<typeof cronOwnerRequestSchema>
 export type CronDispatchRequest = z.infer<typeof cronDispatchRequestSchema>
-export type CronDispatchArchiveRequest = z.infer<typeof cronDispatchArchiveRequestSchema>
-export type CronDispatch = z.infer<typeof cronDispatchSchema>
-export type AuditAction = z.infer<typeof auditActionSchema>
-export type AuditEntry = z.infer<typeof auditEntrySchema>
 export type ServiceEvent = z.infer<typeof serviceEventSchema>
 export type DeployFact = z.infer<typeof deployFactSchema>
 export type MergeRequestDiffSummary = z.infer<typeof mergeRequestDiffSummarySchema>

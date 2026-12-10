@@ -2,9 +2,8 @@ import { access, mkdir, open } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
-import { defaultTapdWorkspaceId } from '@devtask/shared'
+import { defaultTapdWorkspaceId, type WorkspaceSummary } from '@devtask/shared'
 import { listWorkspaces } from '../workspaces/registry.js'
-import type { AuditLog } from '../services/audit-log.js'
 import { invalidParameters } from './support.js'
 
 /**
@@ -70,13 +69,13 @@ export const storyCreateResultSchema = z.object({
 export interface StoryRouteDeps {
   /** 工作区根目录（由 ServerOptions 注入或 getWorkspacesRoot 推导） */
   workspacesRoot: string
-  /** 审计流水 */
-  audit: AuditLog
   /**
    * 可选的 TAPD 需求反查器：入参为工作区名，返回该工作区已绑定的 TAPD 需求。
    * 仅在请求未携带 `sources.storyIdInTapd` 时使用，用于补全身份卡。
    */
   resolveWorkspaceBinding?: (workspaceName: string) => Promise<WorkspaceBindingSource | undefined>
+  /** 工作区列表读取器（常规走 DB）；未注入时回退扫盘，兼容既有测试 */
+  workspaces?: () => Promise<WorkspaceSummary[]>
 }
 
 /** 工作区绑定表提供的最小字段，用于补全 Story 身份卡 */
@@ -189,7 +188,9 @@ export function registerStoryRoutes(app: FastifyInstance, deps: StoryRouteDeps):
     const input = parsed.data
 
     // 2) 工作区定位：锚点固定为声明顺序中的第一个项目
-    const workspaces = await listWorkspaces(deps.workspacesRoot)
+    const workspaces = deps.workspaces
+      ? await deps.workspaces()
+      : await listWorkspaces(deps.workspacesRoot)
     const workspace = workspaces.find((item) => item.name === input.workspaceName)
     if (!workspace) {
       return reply.code(404).send({
@@ -266,19 +267,6 @@ export function registerStoryRoutes(app: FastifyInstance, deps: StoryRouteDeps):
         await handle.close()
       }
 
-      await deps.audit.record({
-        action: 'story.create',
-        target: `${input.workspaceName}/${input.storyId}`,
-        storyId: input.storyId,
-        reversible: false,
-        result: 'succeeded',
-        after: {
-          storyId: input.storyId,
-          title: input.title,
-          workspaceName: input.workspaceName,
-          projectRoot,
-        },
-      })
       return reply.code(201).send({
         storyId: input.storyId,
         title: input.title,
@@ -294,17 +282,6 @@ export function registerStoryRoutes(app: FastifyInstance, deps: StoryRouteDeps):
           error: { code: 'STORY_ALREADY_EXISTS', message: 'Story 已被其他请求创建。' },
         })
       }
-      // 审计失败不能掩盖主错误
-      await deps.audit
-        .record({
-          action: 'story.create',
-          target: `${input.workspaceName}/${input.storyId}`,
-          storyId: input.storyId,
-          reversible: false,
-          result: 'failed',
-          error: error instanceof Error ? error.message : 'write failed',
-        })
-        .catch(() => undefined)
       request.log.error({ err: error }, 'Create story failed')
       return reply.code(503).send({
         error: {

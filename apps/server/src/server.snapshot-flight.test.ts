@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Snapshot } from '@devtask/shared'
 import { buildServer } from './server.js'
+import { resetDatabaseForTests } from './storage/database.js'
 import { StoryServiceSupervisor } from './services/story-service-supervisor.js'
 import { WorkspaceInitializer } from './workspaces/initializer.js'
 
@@ -33,6 +34,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await server?.close()
+  // 先关闭 DB 单例再删临时目录，否则 Windows 上 WAL 文件仍被占用会导致 EBUSY
+  resetDatabaseForTests()
   await rm(dataDirectory, { recursive: true, force: true })
 })
 
@@ -101,9 +104,8 @@ describe('snapshot single flight', () => {
     expect(provider).toHaveBeenCalledTimes(2)
   })
 
-  it('passes segment filters through so pipeline/inbox can refresh without TAPD', async () => {
-    // segments=local 表示只重扫本地段、复用 TAPD 缓存，供 pipeline/inbox 页使用
-    const provider = vi.fn(async (_force?: boolean, _segments?: string[]) => emptySnapshot)
+  it('ignores the legacy segments query parameter', async () => {
+    const provider = vi.fn(async (_force?: boolean) => emptySnapshot)
     server = buildServer({
       token,
       logger: false,
@@ -112,57 +114,14 @@ describe('snapshot single flight', () => {
       storyServiceSupervisor: new StoryServiceSupervisor({ dataDirectory }),
     })
 
-    await server.inject({ method: 'GET', url: '/api/v1/snapshot?segments=local', headers })
-
-    expect(provider).toHaveBeenCalledWith(false, ['local'])
-  })
-
-  it('rejects unknown segment names', async () => {
-    const provider = vi.fn(async () => emptySnapshot)
-    server = buildServer({
-      token,
-      logger: false,
-      snapshotProvider: provider,
-      workspaceInitializer: new WorkspaceInitializer({ dataDirectory }),
-      storyServiceSupervisor: new StoryServiceSupervisor({ dataDirectory }),
+    // segments 已下线：旧的按段参数不再解析、校验或透传给 provider
+    const response = await server.inject({
+      method: 'GET',
+      url: '/api/v1/snapshot?segments=tapd,unknown',
+      headers,
     })
-
-    const response = await server.inject({ method: 'GET', url: '/api/v1/snapshot?segments=tapd,unknown', headers })
-
-    expect(response.statusCode).toBe(400)
-    expect(provider).not.toHaveBeenCalled()
-  })
-
-  it('lets refresh=1 override segments so manual refresh still rebuilds everything', async () => {
-    const provider = vi.fn(async () => emptySnapshot)
-    server = buildServer({
-      token,
-      logger: false,
-      snapshotProvider: provider,
-      workspaceInitializer: new WorkspaceInitializer({ dataDirectory }),
-      storyServiceSupervisor: new StoryServiceSupervisor({ dataDirectory }),
-    })
-
-    // force 与 segments 同时出现：force 优先（buildSnapshotResult 里 forceLocal/forceTapd 均为 true）
-    await server.inject({ method: 'GET', url: '/api/v1/snapshot?refresh=1&segments=local', headers })
-
-    expect(provider).toHaveBeenCalledWith(true, ['local'])
-  })
-
-  it('treats an empty segments value as a normal request', async () => {
-    const provider = vi.fn(async () => emptySnapshot)
-    server = buildServer({
-      token,
-      logger: false,
-      snapshotProvider: provider,
-      workspaceInitializer: new WorkspaceInitializer({ dataDirectory }),
-      storyServiceSupervisor: new StoryServiceSupervisor({ dataDirectory }),
-    })
-
-    const response = await server.inject({ method: 'GET', url: '/api/v1/snapshot?segments=', headers })
 
     expect(response.statusCode).toBe(200)
-    // 空字符串被当作无 segments，只传 force，保持旧调用形态
     expect(provider).toHaveBeenCalledWith(false)
   })
 })

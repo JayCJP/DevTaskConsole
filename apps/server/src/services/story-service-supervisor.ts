@@ -1,10 +1,10 @@
-import { randomUUID } from 'node:crypto'
 import { spawn as spawnProcess, type ChildProcess } from 'node:child_process'
-import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises'
+import { realpath } from 'node:fs/promises'
 import { createServer } from 'node:net'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { isAbsolute, relative, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { getDataDirectory } from '../security/token-store.js'
+import { getDatabase, isUniqueConstraintError, withTransaction } from '../storage/database.js'
 
 /**
  * Story 服务状态。
@@ -21,6 +21,10 @@ export interface StoryService {
   pid?: number | string
   status: StoryServiceStatus
   updatedAt: string
+  /**
+   * 失败原因仅在内存/当前返回值中给出，不写入 story_services（表已无 error 列）。
+   * 重新读取注册表时不会带回该字段。
+   */
   error?: string
 }
 
@@ -37,6 +41,26 @@ export class StoryServiceRemoveError extends Error {
   constructor(message: string) {
     super(message)
     this.name = 'StoryServiceRemoveError'
+  }
+}
+
+/** story_services 表的一行（列名 snake_case，读出时还原领域对象） */
+interface StoryServiceRow {
+  story_id: string
+  port: number
+  cwd: string
+  pid_kind: 'number' | 'string' | null
+  pid_number: number | null
+  pid_string: string | null
+  status: StoryServiceStatus
+  updated_at: string
+}
+
+/** 端口被其他 Story 占用时的领域错误（由 SQLite UNIQUE 约束映射而来） */
+export class StoryServicePortConflictError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'StoryServicePortConflictError'
   }
 }
 
@@ -58,7 +82,7 @@ interface StoryServiceSupervisorOptions {
 }
 
 export class StoryServiceSupervisor {
-  private readonly filePath: string
+  private readonly dataDirectory: string
   private readonly portStart: number
   private readonly portEnd: number
   private readonly launch: (cwd: string, port: number, storyId: string) => Promise<number | string>
@@ -72,7 +96,7 @@ export class StoryServiceSupervisor {
   private queue: Promise<void> = Promise.resolve()
 
   constructor(options: StoryServiceSupervisorOptions = {}) {
-    this.filePath = join(options.dataDirectory ?? getDataDirectory(), 'story-services.json')
+    this.dataDirectory = options.dataDirectory ?? getDataDirectory()
     this.portStart = options.portStart ?? 60200
     this.portEnd = options.portEnd ?? 65535
     if (
@@ -203,16 +227,9 @@ export class StoryServiceSupervisor {
           `Port ${service.port} is still in use; keeping the mapping.`,
         )
       }
-      const next = services.filter((item) => item.storyId !== storyId)
-      const directory = dirname(this.filePath)
-      await mkdir(directory, { recursive: true })
-      const temporaryPath = `${this.filePath}.${randomUUID()}.tmp`
-      await writeFile(temporaryPath, `${JSON.stringify(next, null, 2)}\n`, {
-        encoding: 'utf8',
-        mode: 0o600,
-      })
-      await rename(temporaryPath, this.filePath)
-      services.splice(0, services.length, ...next)
+      getDatabase(this.dataDirectory)
+        .prepare('DELETE FROM story_services WHERE story_id = ?')
+        .run(storyId)
       return service
     })
   }
@@ -240,15 +257,17 @@ export class StoryServiceSupervisor {
       if (service.status === 'stopped') return service
       const healthy = await this.isHealthy(service.port)
       const status: StoryServiceStatus = healthy ? 'running' : 'failed'
+      // 失败原因随返回值透出给调用方，但不写入注册表（表无 error 列）
       const error = healthy ? undefined : 'CodeBuddy service is not responding to health checks.'
-      if (service.status === status && service.error === error) return service
+      if (service.status === status) {
+        return { ...service, ...(error ? { error } : {}) }
+      }
       const updated: StoryService = {
         ...service,
         status,
         updatedAt: new Date().toISOString(),
         ...(error ? { error } : {}),
       }
-      if (healthy) delete updated.error
       await this.upsert(services, updated)
       return updated
     })
@@ -372,47 +391,73 @@ export class StoryServiceSupervisor {
     )
   }
 
+  /**
+   * 从共享 SQLite 的 story_services 表读取全部登记（按 storyId 排序）。
+   * pid 的三列按 kind 无损还原为数字 PID 或字符串 address；error 不入库，读取时不带回。
+   * @returns 领域服务对象数组；表为空时返回空数组
+   */
   private async readRegistry(): Promise<StoryService[]> {
-    let contents: string
+    const rows = getDatabase(this.dataDirectory)
+      .prepare(
+        `SELECT story_id, port, cwd, pid_kind, pid_number, pid_string, status, updated_at
+         FROM story_services ORDER BY story_id`,
+      )
+      .all() as unknown as StoryServiceRow[]
+    return rows.map(rowToStoryService)
+  }
+
+  /**
+   * 写入或覆盖一条服务登记。端口唯一性由数据库 UNIQUE 约束保证，
+   * 冲突时映射为 StoryServicePortConflictError，不透传原始 SQLite 错误。
+   * @param current 当前登记列表（保留参数以维持内部调用形态）
+   * @param service 待写入的服务登记
+   */
+  private async upsert(_current: StoryService[], service: StoryService): Promise<void> {
+    const pidNumber = typeof service.pid === 'number' ? service.pid : null
+    const pidString = typeof service.pid === 'string' ? service.pid : null
+    const pidKind = service.pid === undefined ? null : typeof service.pid
     try {
-      contents = await readFile(this.filePath, 'utf8')
+      withTransaction((database) => {
+        // 同一 story 重复登记是编辑：先删除旧行，再由唯一约束校验端口是否被占用。
+        database.prepare('DELETE FROM story_services WHERE story_id = ?').run(service.storyId)
+        database
+          .prepare(
+            `INSERT INTO story_services
+             (story_id, port, cwd, pid_kind, pid_number, pid_string, status, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            service.storyId,
+            service.port,
+            service.cwd,
+            pidKind,
+            pidNumber,
+            pidString,
+            service.status,
+            service.updatedAt,
+          )
+      }, this.dataDirectory)
     } catch (error) {
-      if (isNodeError(error, 'ENOENT')) return []
+      if (isUniqueConstraintError(error)) {
+        const conflict = new StoryServicePortConflictError(
+          `Port ${service.port} is already used by another Story service.`,
+        )
+        conflict.cause = error
+        throw conflict
+      }
       throw error
     }
-    let value: unknown
-    try {
-      value = JSON.parse(contents) as unknown
-    } catch (error) {
-      throw new Error('Story service registry contains invalid JSON.', { cause: error })
-    }
-    if (!Array.isArray(value) || !value.every(isStoryService)) {
-      throw new Error('Story service registry has an invalid shape.')
-    }
-    const storyIds = new Set(value.map((service) => service.storyId))
-    const ports = new Set(value.map((service) => service.port))
-    if (storyIds.size !== value.length || ports.size !== value.length) {
-      throw new Error('Story service registry contains duplicate IDs or ports.')
-    }
-    return value
   }
 
-  private async upsert(current: StoryService[], service: StoryService): Promise<void> {
-    const next = [...current.filter((item) => item.storyId !== service.storyId), service].sort(
-      (left, right) => left.storyId.localeCompare(right.storyId),
-    )
-    const directory = dirname(this.filePath)
-    await mkdir(directory, { recursive: true })
-    const temporaryPath = `${this.filePath}.${randomUUID()}.tmp`
-    await writeFile(temporaryPath, `${JSON.stringify(next, null, 2)}\n`, {
-      encoding: 'utf8',
-      mode: 0o600,
-    })
-    await rename(temporaryPath, this.filePath)
-    current.splice(0, current.length, ...next)
-  }
-
+  /**
+   * 恢复失败时只落 failed 状态与日志，错误原因不再持久化（story_services 无 error 列）。
+   * @param storyId Story 标识
+   * @param error 恢复失败原因
+   * @returns Promise<void>
+   */
   private async markFailed(storyId: string, error: unknown): Promise<void> {
+    const reason = error instanceof Error ? error.message : 'CodeBuddy service recovery failed.'
+    console.warn(`[StoryServiceSupervisor] 恢复 Story ${storyId} 失败：${reason}`)
     await this.serialize(async () => {
       const services = await this.readRegistry()
       const service = services.find((item) => item.storyId === storyId)
@@ -421,7 +466,6 @@ export class StoryServiceSupervisor {
         ...service,
         status: 'failed',
         updatedAt: new Date().toISOString(),
-        error: error instanceof Error ? error.message : 'CodeBuddy service recovery failed.',
       })
     })
   }
@@ -535,21 +579,26 @@ async function checkHealth(port: number): Promise<boolean> {
   return false
 }
 
-function isStoryService(value: unknown): value is StoryService {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
-  const item = value as Record<string, unknown>
-  return (
-    typeof item.storyId === 'string' &&
-    Number.isInteger(item.port) &&
-    typeof item.cwd === 'string' &&
-    (item.pid === undefined || Number.isInteger(item.pid) || typeof item.pid === 'string') &&
-    (item.status === 'starting' ||
-      item.status === 'running' ||
-      item.status === 'failed' ||
-      item.status === 'stopped') &&
-    typeof item.updatedAt === 'string' &&
-    (item.error === undefined || typeof item.error === 'string')
-  )
+/**
+ * 把 story_services 表的一行还原为领域服务对象，pid 按 kind 分列无损还原。
+ * @param row 数据库行
+ * @returns 领域服务对象
+ */
+function rowToStoryService(row: StoryServiceRow): StoryService {
+  const pid =
+    row.pid_kind === 'number' && row.pid_number !== null
+      ? row.pid_number
+      : row.pid_kind === 'string' && row.pid_string !== null
+        ? row.pid_string
+        : undefined
+  return {
+    storyId: row.story_id,
+    port: row.port,
+    cwd: row.cwd,
+    ...(pid === undefined ? {} : { pid }),
+    status: row.status,
+    updatedAt: row.updated_at,
+  }
 }
 
 /**
@@ -583,8 +632,4 @@ export async function killProcessTree(pid: number): Promise<void> {
     })
     child.once('close', () => resolvePromise())
   })
-}
-
-function isNodeError(error: unknown, code: string): error is NodeJS.ErrnoException {
-  return error instanceof Error && 'code' in error && error.code === code
 }

@@ -1827,6 +1827,23 @@
   color: var(--muted);
   line-height: 1.6;
 }
+/* 启动期字段被修改且未重启时的持续提示横幅 */
+.restart-banner {
+  background: color-mix(in srgb, var(--warning, #d89614) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning, #d89614) 45%, transparent);
+  color: var(--text);
+  border-radius: 10px;
+  padding: 12px 16px;
+  line-height: 1.6;
+}
+.restart-mark {
+  color: var(--warning, #d89614);
+  font-style: normal;
+  font-weight: 400;
+}
+.password-submit {
+  margin-top: 18px;
+}
 .detail-grid {
   display: grid;
   grid-template-columns: 90px 1fr;

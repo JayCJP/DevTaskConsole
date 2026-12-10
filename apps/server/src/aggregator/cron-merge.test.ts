@@ -13,7 +13,6 @@ function localCron(): Cron {
     enabled: true,
     mode: 'query_only',
     ownerSessionId: 'session-a',
-    ownerVerifiedAt: '2026-01-01T00:00:00.000Z',
     promptFirstLine: '检查缺陷',
   }
 }
@@ -22,11 +21,20 @@ describe('mergeCronFacts', () => {
   it('用实时字段覆盖运行期事实，同时保留本地归属信息', () => {
     const merged = mergeCronFacts(
       [localCron()],
-      [{
-        storyId: 'STORY-1',
-        workspacePath: 'work-one/repo-a',
-        tasks: [{ id: 'task-1', cron: '15,45 * * * *', enabled: false, nextRun: '2026-02-01T00:00:00.000Z' }],
-      }],
+      [
+        {
+          storyId: 'STORY-1',
+          workspacePath: 'work-one/repo-a',
+          tasks: [
+            {
+              id: 'task-1',
+              cron: '15,45 * * * *',
+              enabled: false,
+              nextRun: '2026-02-01T00:00:00.000Z',
+            },
+          ],
+        },
+      ],
       [],
     )
 
@@ -42,6 +50,8 @@ describe('mergeCronFacts', () => {
       promptFirstLine: '检查缺陷',
     })
     expect(merged[0]?.nextRun).toBe('2026-02-01T00:00:00.000Z')
+    // cron_mappings 已无 owner_verified_at 列，合并结果不再携带该字段
+    expect(merged[0]).not.toHaveProperty('ownerVerifiedAt')
   })
 
   it('实时数据缺失字段时回落到本地值', () => {
@@ -59,11 +69,13 @@ describe('mergeCronFacts', () => {
   it('本地没有的实时任务追加在末尾，并用服务所属 Story 补齐归属', () => {
     const merged = mergeCronFacts(
       [localCron()],
-      [{
-        storyId: 'STORY-1',
-        workspacePath: 'work-one/repo-a',
-        tasks: [{ id: 'task-new', cron: '7 */4 * * *', prompt: '第一行\n第二行' }],
-      }],
+      [
+        {
+          storyId: 'STORY-1',
+          workspacePath: 'work-one/repo-a',
+          tasks: [{ id: 'task-new', cron: '7 */4 * * *', prompt: '第一行\n第二行' }],
+        },
+      ],
       [{ taskId: 'task-new', storyId: 'STORY-1', ownerSessionId: 'session-b', mode: 'query_fix' }],
     )
 

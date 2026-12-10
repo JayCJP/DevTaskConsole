@@ -3,18 +3,20 @@
  * crons 页面视图。
  * 从 ConsolePage.vue 拆分而来，共享状态由 ConsoleShell 通过 provide 下发。
  */
+import { onMounted } from 'vue'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import CronTaskRow from '../components/CronTaskRow.vue'
 import CronExecutionList from '../components/CronExecutionList.vue'
 import CronEditorDialog from '../components/CronEditorDialog.vue'
 const {
+  loadCrons,
+  loadInbox,
   crons,
   activeCronCount,
   pausedCronCount,
   attentionCronCount,
   filteredCronCount,
   cronError,
-  openAuditTrail,
   cronQuery,
   cronStatusFilter,
   cronHasActiveFilters,
@@ -22,13 +24,11 @@ const {
   visibleCronGroups,
   cronBusyTaskId,
   expandedCronId,
-  openDispatchOf,
   toggleCron,
   openCronEditor,
   toggleCronExecutions,
   renewCron,
   dispatchCron,
-  archiveCronRound,
   removeCron,
   cronExecutionRows,
   cronExecutionsLoading,
@@ -41,7 +41,9 @@ const {
   copyText,
   openCronCreator,
   cronGroupsEmpty,
+  snapshotLoaded,
   isCronGroupServiceReady,
+  cronGroupBlockReason,
   cronEditorOpen,
   editingCron,
   editorRequirement,
@@ -51,6 +53,11 @@ const {
   cronEditorError,
   submitCronEditor,
 } = useConsoleContext()
+
+/** 打开定时页即加载本页数据；编辑器模板需要需求骨架，故同时加载收件箱页的需求数据 */
+onMounted(() => {
+  void Promise.all([loadCrons(), loadInbox()])
+})
 </script>
 
 <template>
@@ -60,7 +67,6 @@ const {
         <h2>任务调度</h2>
         <p>按工作区查看任务；实例自动绑定，执行记录在卡片内查看。</p>
       </div>
-      <el-button @click="openAuditTrail">操作审计</el-button>
     </div>
     <div class="cron-overview" aria-label="定时任务概览">
       <div>
@@ -110,8 +116,8 @@ const {
             ><code>{{ group.path }}</code></small
           >
         </div>
-        <span v-if="!isCronGroupServiceReady(group)" class="cron-service-warning" role="status">
-          服务未启动，任务操作已禁用 · 请在实例页启动该 Story 的服务
+        <span v-if="cronGroupBlockReason(group)" class="cron-service-warning" role="status">
+          {{ cronGroupBlockReason(group) }}
         </span>
       </div>
       <article class="project-block">
@@ -131,13 +137,11 @@ const {
           :cron="cron"
           :busy="cronBusyTaskId === cron.id"
           :expanded="expandedCronId === cron.id"
-          :open-round="openDispatchOf(cron.id)"
           @toggle="toggleCron(cron, $event)"
           @edit="openCronEditor(cron)"
           @executions="toggleCronExecutions(cron)"
           @renew="renewCron(cron)"
           @dispatch="dispatchCron(cron)"
-          @archive="archiveCronRound(cron, $event)"
           @remove="removeCron(cron)"
         >
           <template #executions>
@@ -178,14 +182,12 @@ const {
             :cron="cron"
             :busy="cronBusyTaskId === cron.id"
             :expanded="expandedCronId === cron.id"
-            :open-round="openDispatchOf(cron.id)"
             :service-ready="isCronGroupServiceReady(group)"
             @toggle="toggleCron(cron, $event)"
             @edit="openCronEditor(cron)"
             @executions="toggleCronExecutions(cron)"
             @renew="renewCron(cron)"
             @dispatch="dispatchCron(cron)"
-            @archive="archiveCronRound(cron, $event)"
             @remove="removeCron(cron)"
           >
             <template #executions>
@@ -213,13 +215,11 @@ const {
           :cron="cron"
           :busy="cronBusyTaskId === cron.id"
           :expanded="expandedCronId === cron.id"
-          :open-round="openDispatchOf(cron.id)"
           @toggle="toggleCron(cron, $event)"
           @edit="openCronEditor(cron)"
           @executions="toggleCronExecutions(cron)"
           @renew="renewCron(cron)"
           @dispatch="dispatchCron(cron)"
-          @archive="archiveCronRound(cron, $event)"
           @remove="removeCron(cron)"
         >
           <template #executions>
@@ -239,7 +239,8 @@ const {
         </CronTaskRow>
       </template>
     </div>
-    <div v-if="cronGroupsEmpty && !visibleCronGroups.length" class="empty-state">
+    <div v-if="!snapshotLoaded" class="empty-compact">正在加载数据…</div>
+    <div v-else-if="cronGroupsEmpty && !visibleCronGroups.length" class="empty-state">
       <strong>暂无定时任务</strong>
       <p>
         检查需求工作区中的 .codebuddy/scheduled_tasks.json，或在 Story 行点击「新建任务」通过 API

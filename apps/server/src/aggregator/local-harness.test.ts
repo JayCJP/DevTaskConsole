@@ -207,6 +207,55 @@ describe('local harness TAPD fallback', () => {
     expect(result.requirements[0]?.tapdStoryId).toBeUndefined()
   })
 
+  it('upserts discovered stories into an injected index writer', async () => {
+    root = await mkdtemp(join(tmpdir(), 'devtask-harness-'))
+    const storyDirectory = join(root, 'feature-x', 'repo-a', '.codebuddy', 'plans', 'STORY-IDX')
+    await writeStoryFiles(storyDirectory, {
+      'story-info.json': {
+        storyId: 'STORY-IDX',
+        title: '索引写入测试',
+        mode: 'run',
+        initialPhase: 2,
+        sources: { storyIdInTapd: '555' },
+      },
+    })
+    const written: Array<Array<{ storyId: string; title: string; tapdStoryId?: string }>> = []
+    const index = {
+      upsertMany: async (rows: Array<{ storyId: string; title: string; tapdStoryId?: string }>) => {
+        written.push(rows)
+      },
+    }
+
+    await readLocalHarness(root, undefined, index)
+
+    expect(written).toHaveLength(1)
+    expect(written[0]).toEqual([
+      expect.objectContaining({
+        storyId: 'STORY-IDX',
+        title: '索引写入测试',
+        tapdStoryId: '555',
+      }),
+    ])
+  })
+
+  it('does not fail scanning when the index writer throws', async () => {
+    root = await mkdtemp(join(tmpdir(), 'devtask-harness-'))
+    const storyDirectory = join(root, 'feature-x', 'repo-a', '.codebuddy', 'plans', 'STORY-IDX2')
+    await writeStoryFiles(storyDirectory, {
+      'story-info.json': { storyId: 'STORY-IDX2', title: '索引失败测试' },
+    })
+    const index = {
+      upsertMany: async () => {
+        throw new Error('DB unavailable')
+      },
+    }
+
+    const result = await readLocalHarness(root, undefined, index)
+
+    expect(result.errors).toEqual([])
+    expect(result.requirements).toHaveLength(1)
+  })
+
   it('treats a workspace named with a leading ".." as a normal folder', async () => {
     // `..foo` 是合法子目录名，不能被越界判断误伤，否则兜底会静默失效
     root = await mkdtemp(join(tmpdir(), 'devtask-harness-'))

@@ -1,11 +1,18 @@
-import { defaultTapdWorkspaceId, type Bug, type Requirement, type TapdStory } from '@devtask/shared'
+import {
+  defaultTapdOwner,
+  defaultTapdWorkspaceId,
+  type Bug,
+  type Requirement,
+  type TapdStory,
+} from '@devtask/shared'
 import { McpConnectError, mcpClientRegistry, type McpClientRegistry } from './mcp-client.js'
+import type { TapdSourceInput, TapdSourceRow } from '../storage/tapd-source-store.js'
 
 const requiredReadTools = ['get_stories_or_tasks', 'get_related_bugs', 'get_bug', 'get_iterations']
 type ToolListing = Awaited<ReturnType<McpClientRegistry['listTools']>>
 type ToolResult = Awaited<ReturnType<McpClientRegistry['callTool']>>
 const tapdWorkspaceId = defaultTapdWorkspaceId
-const storyFields = 'id,name,status,priority_label,owner,iteration_id,iteration_name'
+const storyFields = 'id,name,status,priority_label,owner,iteration_id,iteration_name,parent_id'
 /**
  * 按处理人列需求时额外需要的字段：
  * - created：创建时间
@@ -16,15 +23,16 @@ const ownedStoryFields = `${storyFields},created,parent_id,ancestor_id,children_
 const defaultStoryUrlTemplate = 'https://www.tapd.cn/38260062/prong/stories/view/{id}'
 const bugFields = 'id,title,status,current_owner,created,module,description'
 
-/** TAPD 需求增强字段的缓存时长：60 秒内的重复快照复用上次结果，手动刷新可穿透 */
-const enrichmentTtlMs = 60_000
-
 /** `aggregate()` 的返回结果 */
 export interface TapdAggregateResult {
   requirements: Requirement[]
   bugs: Bug[]
-  /** 本次结果中最早一条缓存的时间（ISO 时间字符串）；全部来自实时请求时缺省 */
-  cachedAt?: string
+  /**
+   * 本次实时拉取的 TAPD 原始增强字段（tapdStoryId → 增强字段与缺陷明细）。
+   *
+   * 不持久化、不跨请求复用；仅供快照组装层在同一请求内合并且回读 bug 计数。
+   */
+  raw?: Map<string, TapdStoryCacheEntry>
 }
 
 /** TAPD 侧返回、可缓存到需求上的增强字段 */
@@ -46,7 +54,8 @@ export interface TapdStoryCacheEntry {
 
 /**
  * 看板父子需求行：父需求一行，折叠其子需求。
- * tapdUrl 指向父需求；bugNew/bugReopened 为父+子范围内关联到看板 owner 的缺陷数。
+ * tapdUrl 指向父需求；bugNew/bugReopened 为直接关联该父 TAPD 需求、
+ * 且处理人为系统默认处理人的缺陷数（子需求 bugs 不汇总到父行）。
  */
 export interface TapdParentStory extends TapdStory {
   /** 折叠在其下的子需求（自身为父、无子时为空数组） */
@@ -55,7 +64,7 @@ export interface TapdParentStory extends TapdStory {
   isParentRow: boolean
   /** 父需求详情链接（父行指向自身） */
   parentTapdUrl: string
-  /** 关联到看板 owner 的新增/重开缺陷数（父子汇总去重） */
+  /** 直接关联本需求、处理人为系统默认处理人的新增/重开缺陷数（不汇总子需求） */
   bugNew?: number
   bugReopened?: number
 }
@@ -70,7 +79,7 @@ interface RelatedBug {
  *
  * 始终以传入的本地需求为骨架，只对带 `tapdStoryId` 的需求叠加 TAPD 字段，
  * 因此本地新增/删除需求立即生效，不会被旧的 TAPD 数组覆盖。
- * 该函数是纯函数——`aggregate()` 与快照磁盘缓存命中时的重组共用同一套合并语义。
+ * 该函数是纯函数——每次实时拉取的增强字段都走同一套合并语义。
  *
  * @param requirements 本地需求骨架
  * @param enrichment tapdStoryId → 原始增强字段与缺陷
@@ -106,27 +115,111 @@ interface StoryDetails {
   priority?: string
   owner?: string
   iterationName?: string
+  /** TAPD parent_id；'0' 或缺省表示自身即父需求 */
+  parentId?: string
+}
+
+/** TAPD 源数据写入器（最小接口，便于测试注入替身） */
+export interface TapdSourceWriter {
+  upsertMany(rows: TapdSourceInput[]): Promise<unknown>
+}
+
+/** TAPD 源数据读取器（最小接口，非 force 读路径只依赖 list） */
+export interface TapdSourceReader {
+  list?: () => Promise<TapdSourceRow[]>
+}
+
+/** TapdAdapter 构造选项 */
+export interface TapdAdapterOptions {
+  /**
+   * 缺陷计数归属口径（系统默认处理人）。
+   * 可以是固定值，也可以是每次拉取时读取配置的回调；缺省回退到 `defaultTapdOwner`。
+   */
+  tapdOwner?: string | (() => string | undefined | Promise<string | undefined>)
+  /**
+   * TAPD 源数据存储：force 时写入，非 force 时读取。
+   * 同时满足读写最小接口的实例即可注入（生产为 `TapdSourceStore`）。
+   */
+  tapdSourceStore?: TapdSourceWriter & TapdSourceReader
+}
+
+/** aggregate 的调用选项 */
+export interface TapdAggregateOptions {
+  /** 手动刷新：force 时打 MCP 并重算落库；非 force 时完全从 tapd_source 读取 */
+  force?: boolean
+}
+
+/** 每条需求的缺陷计数（按 new / reopened 拆分） */
+interface BugCounts {
+  bugNew: number
+  bugReopened: number
+}
+
+/**
+ * 按默认处理人口径统计每条需求直接关联的缺陷数。
+ * 只统计直接关联该需求 ID 的 bugs，不含子需求；处理人用默认处理人判定。
+ *
+ * @param bugs 已按 new|reopened 过滤的缺陷列表
+ * @param bugIdsByStory storyId → 直接关联的 bugId 集合
+ * @param storyIds 需要统计的需求 ID
+ * @param defaultOwner 系统默认处理人
+ * @returns storyId → 缺陷计数
+ */
+function countBugsByDefaultOwner(
+  bugs: TapdBug[],
+  bugIdsByStory: Map<string, Set<string>>,
+  storyIds: string[],
+  defaultOwner: string,
+): Map<string, BugCounts> {
+  const result = new Map<string, BugCounts>()
+  for (const storyId of storyIds) {
+    const ids = bugIdsByStory.get(storyId)
+    const matching = ids
+      ? bugs.filter((bug) => ids.has(bug.id) && hasOwnerMatch(bug.currentOwner, defaultOwner))
+      : []
+    result.set(storyId, {
+      bugNew: matching.filter((bug) => bug.status === 'new').length,
+      bugReopened: matching.filter((bug) => bug.status === 'reopened').length,
+    })
+  }
+  return result
 }
 
 export class TapdAdapter {
   /** TAPD 需求状态码到中文名的映射缓存，避免每次查询需求都重复拉取 */
   private storyStatusLabels?: Promise<Map<string, string>>
-  /**
-   * 需求增强字段的按 Story 缓存。
-   *
-   * 只缓存 TAPD 侧返回的字段（标题/状态/负责人/迭代/缺陷数与其缺陷明细），
-   * 合并时仍以调用方传入的当前本地需求为骨架，因此本地新增或删除需求会立即生效，
-   * 不会出现「本地改了却被旧数组覆盖」的不同步。
-   */
-  private readonly enrichmentCache = new Map<string, {
-    at: number
-    enrichment: StoryEnrichment
-    bugs: Array<Omit<Bug, 'storyId'>>
-  }>()
 
   constructor(
     private readonly tools: Pick<McpClientRegistry, 'listTools' | 'callTool'> = mcpClientRegistry,
+    private readonly options: TapdAdapterOptions = {},
   ) {}
+
+  /**
+   * 读取系统默认处理人（缺陷计数归属口径）。
+   * 回调形式每次拉取时读取，使控制台配置的变更立即生效；缺省回退到共享常量。
+   * @returns 默认处理人姓名
+   */
+  private async resolveDefaultOwner(): Promise<string> {
+    const configured = this.options.tapdOwner
+    const value = typeof configured === 'function' ? await configured() : configured
+    return value?.trim() || defaultTapdOwner
+  }
+
+  /**
+   * 把本次拉取的 TAPD 源数据幂等写入 `tapd_source`（每行一个需求）。
+   * 写入失败不影响 TAPD 查询本身——源数据落库是增强能力，不是看板/快照的前置条件。
+   * @param rows TAPD 源数据行
+   */
+  private async persistSource(rows: TapdSourceInput[]): Promise<void> {
+    if (!this.options.tapdSourceStore || !rows.length) return
+    try {
+      await this.options.tapdSourceStore.upsertMany(rows)
+    } catch (error) {
+      console.error(
+        `[tapd] failed to persist tapd_source: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
 
   async checkConnection(): Promise<boolean> {
     let listing: ToolListing
@@ -138,8 +231,8 @@ export class TapdAdapter {
       // 只透出 MCP 客户端已脱敏的启动错误（含 429 限流、子进程输出等），避免转发未净化的原始错误
       const reason = error instanceof McpConnectError ? describeError(error) : ''
       throw new Error(
-        `TAPD MCP connection failed${codeDetail}${reason ? `: ${reason}` : ''}. `
-        + 'Check its local command and configuration.',
+        `TAPD MCP connection failed${codeDetail}${reason ? `: ${reason}` : ''}. ` +
+          'Check its local command and configuration.',
         { cause: error },
       )
     }
@@ -155,16 +248,17 @@ export class TapdAdapter {
   /**
    * 用 TAPD 数据增强本地需求，并返回按 Story 关联的缺陷。
    *
-   * TAPD 侧字段按 Story 缓存 60 秒（`options.force` 可强制穿透），
    * 合并时始终以传入的本地需求为骨架，因此本地改动立刻生效。
+   * 非 force 时完全从 `tapd_source` 读取（零 MCP 调用）；force 时实时拉取全部
+   * storyIds 并回写源数据。结果只活到本次请求结束，不做任何内存缓存。
    *
    * @param requirements 当前本地 Harness 需求
-   * @param options.force 是否忽略缓存重新拉取 TAPD
-   * @returns 增强后的需求与匹配到的缺陷
+   * @param options 调用选项；force=true 时走 MCP 刷新，否则读 DB
+   * @returns 增强后的需求、缺陷与本次使用的原始增强字段
    */
   async aggregate(
     requirements: Requirement[],
-    options: { force?: boolean } = {},
+    options: TapdAggregateOptions = {},
   ): Promise<TapdAggregateResult> {
     const mappedRequirements = requirements.filter(
       (requirement): requirement is Requirement & { tapdStoryId: string } =>
@@ -181,61 +275,55 @@ export class TapdAdapter {
       harnessStoriesByTapdId.set(requirement.tapdStoryId, requirement.storyId)
     }
 
-    const now = Date.now()
-    const staleStoryIds = storyIds.filter((storyId) =>
-      options.force === true || !this.isEnrichmentFresh(storyId, now))
-    if (staleStoryIds.length) {
-      const fetched = await this.fetchEnrichment(staleStoryIds)
-      for (const [storyId, entry] of fetched) {
-        this.enrichmentCache.set(storyId, { at: now, ...entry })
-      }
-    }
-
-    // 从内存缓存取出原始增强字段，统一走纯函数合并——与快照缓存命中时的重组共用同一套语义
-    const raw = this.exportRawEnrichment(storyIds)
+    // 非 force：从 tapd_source 组装 raw，绝不触达 MCP。
+    // 需求字段与计数来自源数据列，bugs 明细来自 bugs_json；两种口径不可混用。
+    const raw =
+      options.force === true
+        ? await this.fetchEnrichment(storyIds)
+        : await this.loadEnrichmentFromSource(storyIds)
     const merged = mergeTapdEnrichment(requirements, raw)
-    const cacheTimes: number[] = []
-    // 本次刚拉取过的 ID 不算“复用缓存”，否则会把新鲜数据误标成 stale
-    const fetchedStoryIds = new Set(staleStoryIds)
-    for (const storyId of raw.keys()) {
-      if (!fetchedStoryIds.has(storyId)) {
-        const entry = this.enrichmentCache.get(storyId)
-        if (entry) cacheTimes.push(entry.at)
-      }
-    }
     return {
       requirements: merged.requirements,
       bugs: merged.bugs,
-      // 有任一需求复用了缓存，就按最早的那次时间标注
-      ...(cacheTimes.length ? { cachedAt: new Date(Math.min(...cacheTimes)).toISOString() } : {}),
+      raw,
     }
   }
 
   /**
-   * 导出指定 Story 的 TAPD 原始增强字段（不含 `at`），供快照磁盘缓存持久化。
-   * 只导出当前内存缓存中确实存在的条目；未缓存的请求 ID 会被忽略。
+   * 从 tapd_source 读取指定需求的增强字段与缺陷明细（非 force 读路径）。
    *
-   * @param storyIds 需要导出的 TAPD Story ID 列表
-   * @returns tapdStoryId → 原始增强字段与缺陷
+   * 不调用任何 MCP 工具、不写库、不刷新 fetched_at。源数据缺失的 ID 不出现在结果里，
+   * 合并层会保留本地需求骨架。bugs_json 为已按需求自身 owner 过滤的明细，
+   * bugNew/bugReopened 为按默认处理人口径统计的计数，两者保持各自口径。
+   *
+   * @param storyIds 需要读取的 TAPD 需求 ID
+   * @returns 需求 ID 到增强字段和缺陷明细的映射
    */
-  exportRawEnrichment(storyIds: string[]): Map<string, TapdStoryCacheEntry> {
+  private async loadEnrichmentFromSource(
+    storyIds: string[],
+  ): Promise<Map<string, TapdStoryCacheEntry>> {
     const result = new Map<string, TapdStoryCacheEntry>()
-    for (const storyId of storyIds) {
-      const cached = this.enrichmentCache.get(storyId)
-      if (cached) result.set(storyId, { enrichment: cached.enrichment, bugs: cached.bugs })
+    const store = this.options.tapdSourceStore
+    if (!store?.list) return result
+    const rows = await store.list()
+    const wanted = new Set(storyIds)
+    for (const row of rows) {
+      if (!wanted.has(row.tapdStoryId)) continue
+      const enrichment: StoryEnrichment = {
+        ...(row.title ? { title: row.title } : {}),
+        ...(row.status ? { status: row.status } : {}),
+        ...(row.priority ? { priority: row.priority } : {}),
+        ...(row.owner ? { owner: row.owner } : {}),
+        ...(row.iterationName ? { iterationName: row.iterationName } : {}),
+        bugNew: row.bugNew,
+        bugReopened: row.bugReopened,
+      }
+      result.set(row.tapdStoryId, {
+        enrichment,
+        bugs: row.bugsJson ?? [],
+      })
     }
     return result
-  }
-
-  /**
-   * 判断某个 TAPD 需求的增强字段缓存是否仍然有效。
-   * @param storyId TAPD 需求 ID
-   * @param now 当前时间戳
-   * @returns 是否在 TTL 内
-   */
-  private isEnrichmentFresh(storyId: string, now: number): boolean {
-    const cached = this.enrichmentCache.get(storyId)
-    return cached !== undefined && now - cached.at < enrichmentTtlMs
   }
 
   /**
@@ -268,13 +356,20 @@ export class TapdAdapter {
       throw new Error(`TAPD did not return requested Stories: ${missingStoryIds.join(', ')}.`)
     }
     const relatedBugs = parseRelatedBugs(relatedResponse, storyIds)
-    const iterationIds = [...new Set(stories.flatMap((story) =>
-      story.iterationId && !story.iterationName ? [story.iterationId] : []))]
+    const iterationIds = [
+      ...new Set(
+        stories.flatMap((story) =>
+          story.iterationId && !story.iterationName ? [story.iterationId] : [],
+        ),
+      ),
+    ]
     if (iterationIds.length) {
-      const iterations = parseIterations(await this.callJsonTool('get_iterations', {
-        workspace_id: tapdWorkspaceId,
-        options: { id: iterationIds.join(','), limit: 200, fields: 'id,name' },
-      }))
+      const iterations = parseIterations(
+        await this.callJsonTool('get_iterations', {
+          workspace_id: tapdWorkspaceId,
+          options: { id: iterationIds.join(','), limit: 200, fields: 'id,name' },
+        }),
+      )
       const iterationNames = new Map(iterations.map((iteration) => [iteration.id, iteration.name]))
       for (const story of stories) {
         if (!story.iterationName && story.iterationId) {
@@ -284,15 +379,18 @@ export class TapdAdapter {
     }
     const bugIds = [...new Set(relatedBugs.map((bug) => bug.bugId))]
     const bugs = bugIds.length
-      ? parseBugResponse(await this.callJsonTool('get_bug', {
-          workspace_id: tapdWorkspaceId,
-          options: {
-            id: bugIds.join(','),
-            status: 'new|reopened',
-            limit: 200,
-            fields: bugFields,
-          },
-        }), new Set(bugIds))
+      ? parseBugResponse(
+          await this.callJsonTool('get_bug', {
+            workspace_id: tapdWorkspaceId,
+            options: {
+              id: bugIds.join(','),
+              status: 'new|reopened',
+              limit: 200,
+              fields: bugFields,
+            },
+          }),
+          new Set(bugIds),
+        )
       : []
 
     const storyById = new Map(stories.map((story) => [story.storyId, story]))
@@ -305,32 +403,32 @@ export class TapdAdapter {
     }
     const bugsById = new Map(bugs.map((bug) => [bug.id, bug]))
 
-    const result = new Map<string, { enrichment: StoryEnrichment; bugs: Array<Omit<Bug, 'storyId'>> }>()
+    // bug 计数按系统默认处理人口径统计（只统计直接关联本需求的 bugs，不汇总子需求）；
+    // bugs 明细仍按需求自己的 owner 过滤，保持快照缺陷列表的既有语义。
+    const defaultOwner = await this.resolveDefaultOwner()
+    const counts = countBugsByDefaultOwner(bugs, relatedByStory, storyIds, defaultOwner)
+    const fetchedAtForSource = new Date().toISOString()
+    const result = new Map<
+      string,
+      { enrichment: StoryEnrichment; bugs: Array<Omit<Bug, 'storyId'>> }
+    >()
+    const sourceRows: TapdSourceInput[] = []
     for (const storyId of storyIds) {
       const story = storyById.get(storyId)
       const bugIdsForStory = relatedByStory.get(storyId)
       const matchingBugs = bugIds.length
-        ? bugs.filter((bug) =>
-            bugIdsForStory?.has(bug.id) === true && hasOwnerMatch(bug.currentOwner, story?.owner))
+        ? bugs.filter(
+            (bug) =>
+              bugIdsForStory?.has(bug.id) === true && hasOwnerMatch(bug.currentOwner, story?.owner),
+          )
         : []
-      result.set(storyId, {
-        enrichment: {
-          ...(story?.title ? { title: story.title } : {}),
-          ...(story?.status ? { status: story.status } : {}),
-          ...(story?.priority ? { priority: story.priority } : {}),
-          ...(story?.owner ? { owner: story.owner } : {}),
-          ...(story?.iterationName ? { iterationName: story.iterationName } : {}),
-          ...(story?.owner
-            ? {
-                bugNew: matchingBugs.filter((bug) => bug.status === 'new').length,
-                bugReopened: matchingBugs.filter((bug) => bug.status === 'reopened').length,
-              }
-            : {}),
-        },
-        bugs: matchingBugs.flatMap((bug) => {
-          const detail = bugsById.get(bug.id)
-          return detail
-            ? [{
+      const count = counts.get(storyId) ?? { bugNew: 0, bugReopened: 0 }
+      // bugs 明细口径（需求自身 owner）与计数口径（默认 owner）不同，分别存储不可混用。
+      const bugDetails: Array<Omit<Bug, 'storyId'>> = matchingBugs.flatMap((bug) => {
+        const detail = bugsById.get(bug.id)
+        return detail
+          ? [
+              {
                 id: detail.id,
                 status: detail.status,
                 currentOwner: detail.currentOwner,
@@ -338,32 +436,72 @@ export class TapdAdapter {
                 ...(detail.created ? { created: detail.created } : {}),
                 ...(detail.module ? { module: detail.module } : {}),
                 ...(detail.description ? { description: detail.description } : {}),
-              }]
-            : []
-        }),
+              },
+            ]
+          : []
+      })
+      sourceRows.push({
+        tapdStoryId: storyId,
+        ...(story?.parentId ? { parentTapdStoryId: story.parentId } : {}),
+        ...(story?.title ? { title: story.title } : {}),
+        ...(story?.status ? { status: story.status } : {}),
+        ...(story?.priority ? { priority: story.priority } : {}),
+        ...(story?.owner ? { owner: story.owner } : {}),
+        ...(story?.iterationName ? { iterationName: story.iterationName } : {}),
+        bugNew: count.bugNew,
+        bugReopened: count.bugReopened,
+        bugsJson: bugDetails,
+        fetchedAt: fetchedAtForSource,
+      })
+      result.set(storyId, {
+        enrichment: {
+          ...(story?.title ? { title: story.title } : {}),
+          ...(story?.status ? { status: story.status } : {}),
+          ...(story?.priority ? { priority: story.priority } : {}),
+          ...(story?.owner ? { owner: story.owner } : {}),
+          ...(story?.iterationName ? { iterationName: story.iterationName } : {}),
+          bugNew: count.bugNew,
+          bugReopened: count.bugReopened,
+        },
+        bugs: bugDetails,
       })
     }
+    await this.persistSource(sourceRows)
     return result
   }
 
-  async enrichRequirements(requirements: Requirement[]): Promise<Requirement[]> {
-    return (await this.aggregate(requirements)).requirements
+  /**
+   * 用 TAPD 数据增强本地需求（仅返回需求，不返回缺陷）。
+   * @param requirements 本地需求
+   * @param options 调用选项；force=true 时走 MCP 刷新，否则读 DB
+   * @returns 增强后的需求
+   */
+  async enrichRequirements(
+    requirements: Requirement[],
+    options: TapdAggregateOptions = {},
+  ): Promise<Requirement[]> {
+    return (await this.aggregate(requirements, options)).requirements
   }
 
   /**
    * 按处理人查询 TAPD 需求，作为看板的数据元。
-   * 只读查询，不按标题或仓库名做本地猜测。
+   * 非 force 时完全从 `tapd_source` 读取并本地重建父子聚合，不打 MCP、不刷 fetched_at；
+   * force 时才从 MCP 重算并落库。父子关系新鲜度取决于上次手动刷新。
    *
    * 除扁平子需求列表（`stories`）外，额外返回按父需求聚合的 `parentStories`：
    * 每个父需求一行（tapdUrl 指向父），子需求折叠在 `children` 中，
-   * 且父行汇总其「父 + 全部子」范围内关联到当前处理人本人的新增/重开缺陷数。
-   * 批量取父、父子聚合失败时降级为「每个子需求自身即父行」，不阻断看板。
+   * 父行的新增/重开缺陷数只统计直接关联该父 TAPD 需求、
+   * 且处理人为系统默认处理人（settings.tapdOwner）的 bugs，不汇总子需求。
    *
    * @param owner TAPD 处理人姓名，例如“蔡杰鹏”
+   * @param options 调用选项；force=true 时走 MCP 刷新，否则读 DB
    * @returns 扁平需求列表、父子聚合列表与 TAPD 详情链接模板
    * @throws Error 处理人为空、MCP 未配置或响应结构非法
    */
-  async listOwnedStories(owner: string): Promise<{
+  async listOwnedStories(
+    owner: string,
+    options: { force?: boolean } = {},
+  ): Promise<{
     stories: TapdStory[]
     /** 父子聚合行；未提供时看板降级为扁平 stories */
     parentStories?: TapdParentStory[]
@@ -371,6 +509,7 @@ export class TapdAdapter {
   }> {
     const normalizedOwner = owner.trim()
     if (!normalizedOwner) throw new Error('TAPD 处理人不能为空。')
+    if (options.force !== true) return this.loadOwnedStoriesFromSource(normalizedOwner)
     const value = await this.callJsonTool('get_stories_or_tasks', {
       workspace_id: tapdWorkspaceId,
       options: {
@@ -386,36 +525,40 @@ export class TapdAdapter {
     const { stories, parentIds } = rows.reduce<{
       stories: Array<TapdStory & { parentId?: string }>
       parentIds: Set<string>
-    }>((acc, row) => {
-      const fields = unwrapEntity(row, 'Story')
-      const storyId = requiredText(fields.id, 'story id')
-      const title = optionalText(fields.name) ?? storyId
-      const status = optionalText(fields.status)
-      const statusLabel = status ? statusLabels.get(status) : undefined
-      const storyOwner = optionalText(fields.owner)
-      const iterationName = optionalText(fields.iteration_name)
-      const priority = optionalText(fields.priority_label)
-      const createdAt = optionalText(fields.created)
-      const parentId = optionalText(fields.parent_id)
-      if (parentId && parentId !== '0') acc.parentIds.add(parentId)
-      acc.stories.push({
-        storyId,
-        title,
-        tapdUrl: urlTemplate.replace('{id}', storyId),
-        ...(status ? { status } : {}),
-        ...(statusLabel ? { statusLabel } : {}),
-        ...(storyOwner ? { owner: storyOwner } : {}),
-        ...(iterationName ? { iterationName } : {}),
-        ...(priority ? { priority } : {}),
-        ...(createdAt ? { createdAt } : {}),
-        ...(parentId && parentId !== '0' ? { parentId } : {}),
-      })
-      return acc
-    }, { stories: [], parentIds: new Set<string>() })
+    }>(
+      (acc, row) => {
+        const fields = unwrapEntity(row, 'Story')
+        const storyId = requiredText(fields.id, 'story id')
+        const title = optionalText(fields.name) ?? storyId
+        const status = optionalText(fields.status)
+        const statusLabel = status ? statusLabels.get(status) : undefined
+        const storyOwner = optionalText(fields.owner)
+        const iterationName = optionalText(fields.iteration_name)
+        const priority = optionalText(fields.priority_label)
+        const createdAt = optionalText(fields.created)
+        const parentId = optionalText(fields.parent_id)
+        if (parentId && parentId !== '0') acc.parentIds.add(parentId)
+        acc.stories.push({
+          storyId,
+          title,
+          tapdUrl: urlTemplate.replace('{id}', storyId),
+          ...(status ? { status } : {}),
+          ...(statusLabel ? { statusLabel } : {}),
+          ...(storyOwner ? { owner: storyOwner } : {}),
+          ...(iterationName ? { iterationName } : {}),
+          ...(priority ? { priority } : {}),
+          ...(createdAt ? { createdAt } : {}),
+          ...(parentId && parentId !== '0' ? { parentId } : {}),
+        })
+        return acc
+      },
+      { stories: [], parentIds: new Set<string>() },
+    )
 
+    let parentDetails = new Map<string, TapdStory>()
     let parentStories: TapdParentStory[]
     try {
-      const parentDetails = await this.fetchParents([...parentIds], urlTemplate, statusLabels)
+      parentDetails = await this.fetchParents([...parentIds], urlTemplate, statusLabels)
       parentStories = this.groupByParent(stories, parentDetails, urlTemplate)
     } catch {
       // 父子分组失败时每个需求自身作为父行，保证看板仍可用
@@ -426,15 +569,114 @@ export class TapdAdapter {
         parentTapdUrl: story.tapdUrl,
       }))
     }
-    // bug 计数是展示增强：失败时保留已分组的父子结构，仅不显示计数
+    // 缺陷计数与源数据落库：按系统默认处理人口径，只统计直接关联本需求的 bugs。
+    // 父行只用自己的计数，不把子需求的 bugs 汇总到父行。
     try {
-      await this.attachBoardBugs(parentStories, normalizedOwner)
+      const countedIds = [...new Set([...stories.map((story) => story.storyId), ...parentIds])]
+      const ownersByStory = new Map<string, string>()
+      for (const story of [...stories, ...parentDetails.values()]) {
+        if (story.owner) ownersByStory.set(story.storyId, story.owner)
+      }
+      const { counts, detailsByStory } = await this.loadBoardBugCounts(countedIds, ownersByStory)
+      const sourceRows: TapdSourceInput[] = []
+      const seen = new Set<string>()
+      for (const story of [...stories, ...parentDetails.values()]) {
+        if (seen.has(story.storyId)) continue
+        seen.add(story.storyId)
+        const count = counts.get(story.storyId) ?? { bugNew: 0, bugReopened: 0 }
+        const parentId = (story as TapdStory & { parentId?: string }).parentId
+        sourceRows.push({
+          tapdStoryId: story.storyId,
+          ...(parentId ? { parentTapdStoryId: parentId } : {}),
+          ...(story.title ? { title: story.title } : {}),
+          ...(story.status ? { status: story.status } : {}),
+          ...('priority' in story && typeof story.priority === 'string' && story.priority
+            ? { priority: story.priority }
+            : {}),
+          ...(story.owner ? { owner: story.owner } : {}),
+          ...(story.iterationName ? { iterationName: story.iterationName } : {}),
+          bugNew: count.bugNew,
+          bugReopened: count.bugReopened,
+          // 明细与计数口径分离：force 刷新时一并写入，避免清空已有 bugs_json
+          bugsJson: detailsByStory.get(story.storyId) ?? [],
+          fetchedAt: new Date().toISOString(),
+        })
+      }
+      await this.persistSource(sourceRows)
+      applyBoardBugCounts(parentStories, counts)
     } catch {
-      // 忽略计数失败，父子分组与父链接仍然有效
+      // 忽略计数落库失败，父子分组与父链接仍然有效
     }
     // stories 对外保持 TapdStory[] 形态（去掉内部使用的 parentId 附加字段）
     const publicStories: TapdStory[] = stories.map(({ parentId: _parentId, ...story }) => story)
     return { stories: publicStories, parentStories, urlTemplate }
+  }
+
+  /**
+   * 从 tapd_source 重建看板父子需求行（非 force 读路径）。
+   *
+   * 完全不打 MCP、不写库、不刷新 fetched_at。利用 parent_tapd_story_id 自关联列分组：
+   * 每个有父的行折叠到父行下，无父的行自身即父行；父详情缺失时用父 ID 兜底。
+   * 缺陷计数直接取源数据的 bug_new / bug_reopened，不为子需求做父子汇总；
+   * URL 模板用缺省模板（DB 未存模板），状态直接展示状态码原值。
+   *
+   * 只展示当前查询处理人负责的行（owner 可能是 `蔡杰鹏;` 分号形式，用精确匹配）；
+   * 命中子需求的父行即使 owner 是别人也保留，避免父子聚合被拆散。
+   *
+   * @param owner 当前查询的 TAPD 处理人姓名
+   * @returns 扁平需求列表、父子聚合行与缺省 URL 模板
+   */
+  private async loadOwnedStoriesFromSource(owner: string): Promise<{
+    stories: TapdStory[]
+    parentStories: TapdParentStory[]
+    urlTemplate: string
+  }> {
+    const store = this.options.tapdSourceStore
+    const allRows = store?.list ? await store.list() : []
+    // 命中处理人的行 + 其子需求指向的父行（父行 owner 可能属于别人，仍需用于分组展示）
+    const includedIds = new Set<string>()
+    for (const row of allRows) {
+      if (row.owner && hasOwnerMatch(row.owner, owner)) {
+        includedIds.add(row.tapdStoryId)
+        if (row.parentTapdStoryId) includedIds.add(row.parentTapdStoryId)
+      }
+    }
+    const rows = allRows.filter((row) => includedIds.has(row.tapdStoryId))
+    const stories: Array<TapdStory & { parentId?: string }> = rows.map((row) => ({
+      storyId: row.tapdStoryId,
+      title: row.title ?? row.tapdStoryId,
+      tapdUrl: defaultStoryUrlTemplate.replace('{id}', row.tapdStoryId),
+      ...(row.status ? { status: row.status } : {}),
+      ...(row.owner ? { owner: row.owner } : {}),
+      ...(row.iterationName ? { iterationName: row.iterationName } : {}),
+      ...(row.priority ? { priority: row.priority } : {}),
+      ...(row.parentTapdStoryId ? { parentId: row.parentTapdStoryId } : {}),
+    }))
+    const parentDetails = new Map<string, TapdStory>()
+    for (const row of rows) {
+      if (row.parentTapdStoryId) continue
+      parentDetails.set(row.tapdStoryId, {
+        storyId: row.tapdStoryId,
+        title: row.title ?? row.tapdStoryId,
+        tapdUrl: defaultStoryUrlTemplate.replace('{id}', row.tapdStoryId),
+        ...(row.status ? { status: row.status } : {}),
+        ...(row.owner ? { owner: row.owner } : {}),
+        ...(row.iterationName ? { iterationName: row.iterationName } : {}),
+      })
+    }
+    const parentStories = this.groupByParent(stories, parentDetails, defaultStoryUrlTemplate)
+    const counts = new Map<string, BugCounts>(
+      rows.map((row) => [
+        row.tapdStoryId,
+        {
+          bugNew: row.bugNew,
+          bugReopened: row.bugReopened,
+        },
+      ]),
+    )
+    applyBoardBugCounts(parentStories, counts)
+    const publicStories: TapdStory[] = stories.map(({ parentId: _parentId, ...story }) => story)
+    return { stories: publicStories, parentStories, urlTemplate: defaultStoryUrlTemplate }
   }
 
   /**
@@ -457,7 +699,9 @@ export class TapdAdapter {
         },
       })
       const rows = getDataRows(value, 'get_stories_or_tasks')
-      const parentId = rows.length ? optionalText(unwrapEntity(rows[0], 'Story').parent_id) : undefined
+      const parentId = rows.length
+        ? optionalText(unwrapEntity(rows[0], 'Story').parent_id)
+        : undefined
       return parentId && parentId !== '0' ? parentId : storyId
     } catch {
       return storyId
@@ -502,7 +746,9 @@ export class TapdAdapter {
           ...(status ? { status } : {}),
           ...(status ? { statusLabel: statusLabels.get(status) } : {}),
           ...(optionalText(f.owner) ? { owner: optionalText(f.owner) } : {}),
-          ...(optionalText(f.iteration_name) ? { iterationName: optionalText(f.iteration_name) } : {}),
+          ...(optionalText(f.iteration_name)
+            ? { iterationName: optionalText(f.iteration_name) }
+            : {}),
         })
       }
     }
@@ -543,33 +789,46 @@ export class TapdAdapter {
   }
 
   /**
-   * 为父行附加「关联到看板 owner 本人」的新增/重开缺陷数。
-   * 查询范围为父需求 + 其全部子需求 ID（对齐 cron-prompt 的主+子约定），
-   * 但归属判定仍使用当前处理人，而不是父需求 leader。
+   * 按 TAPD 需求 ID 列表加载缺陷计数（系统默认处理人口径）。
    *
-   * @param parents 父行列表（原地写入 bugNew/bugReopened）
-   * @param owner 看板处理人（如“蔡杰鹏”）
+   * 查询范围严格是传入的 ID 列表——调用方决定传父 ID 还是子 ID，
+   * 本方法只统计直接关联每个 ID 的 bugs，不做父子汇总。
+   *
+   * @param storyIds 需要计数的 TAPD 需求 ID
+   * @returns storyId → 缺陷计数（未出现在结果中的 ID 视为 0）
    */
-  private async attachBoardBugs(parents: TapdParentStory[], owner: string): Promise<void> {
+  private async loadBoardBugCounts(
+    storyIds: string[],
+    ownersByStory: Map<string, string> = new Map(),
+  ): Promise<{
+    counts: Map<string, BugCounts>
+    /** storyId → 按需求自身 owner 过滤的缺陷明细，与计数口径分离 */
+    detailsByStory: Map<string, Array<Omit<Bug, 'storyId'>>>
+  }> {
+    const counts = new Map<string, BugCounts>(
+      storyIds.map((storyId) => [storyId, { bugNew: 0, bugReopened: 0 }]),
+    )
+    const detailsByStory = new Map<string, Array<Omit<Bug, 'storyId'>>>()
+    if (!storyIds.length) return { counts, detailsByStory }
     const relatedValue = await this.callJsonTool('get_related_bugs', {
       workspace_id: tapdWorkspaceId,
-      options: { story_id: parents.map(toBoardQueryIds).join(',') },
+      options: { story_id: storyIds.join(',') },
     })
     const bugsByStory = new Map<string, Set<string>>()
     const allBugIds = new Set<string>()
     for (const row of getDataRows(relatedValue, 'get_related_bugs')) {
-      const f = unwrapEntity(row, 'Bug')
-      const bugId = requiredText(f.bug_id ?? f.id, 'related bug id')
-      const storyId = optionalText(f.story_id)
-      if (!storyId) continue
+      const fields = unwrapEntity(row, 'Bug')
+      const bugId = requiredText(fields.bug_id ?? fields.id, 'related bug id')
+      const storyId = optionalText(fields.story_id)
+      if (!storyId || !storyIds.includes(storyId)) continue
       const set = bugsByStory.get(storyId) ?? new Set<string>()
       set.add(bugId)
       bugsByStory.set(storyId, set)
       allBugIds.add(bugId)
     }
-    if (!allBugIds.size) return
+    if (!allBugIds.size) return { counts, detailsByStory }
     const bugIds = [...allBugIds]
-    const fetched = new Map<string, TapdBug>()
+    const fetched: TapdBug[] = []
     // get_bug 每次 limit 200；按 100 切片避免截断
     for (let i = 0; i < bugIds.length; i += 100) {
       const slice = bugIds.slice(i, i + 100)
@@ -582,29 +841,30 @@ export class TapdAdapter {
           fields: bugFields,
         },
       })
-      for (const bug of parseBoardBugResponse(value, new Set(slice))) {
-        fetched.set(bug.id, bug)
-      }
+      fetched.push(...parseBoardBugResponse(value, new Set(slice)))
     }
-    for (const parent of parents) {
-      const ids = [parent.storyId, ...parent.children.map((c) => c.storyId)]
-      const seen = new Set<string>()
-      let bugNew = 0
-      let bugReopened = 0
-      for (const storyId of ids) {
-        for (const bugId of bugsByStory.get(storyId) ?? []) {
-          if (seen.has(bugId)) continue
-          const bug = fetched.get(bugId)
-          if (!bug || !hasOwnerMatch(bug.currentOwner, owner)) continue
-          seen.add(bugId)
-          if (bug.status === 'new') bugNew += 1
-          else if (bug.status === 'reopened') bugReopened += 1
-        }
-      }
-      if (bugNew || bugReopened) {
-        parent.bugNew = bugNew
-        parent.bugReopened = bugReopened
-      }
+    const defaultOwner = await this.resolveDefaultOwner()
+    for (const storyId of storyIds) {
+      const ids = bugsByStory.get(storyId)
+      const storyOwner = ownersByStory.get(storyId)
+      detailsByStory.set(
+        storyId,
+        fetched
+          .filter((bug) => ids?.has(bug.id) === true && hasOwnerMatch(bug.currentOwner, storyOwner))
+          .map((bug) => ({
+            id: bug.id,
+            status: bug.status,
+            currentOwner: bug.currentOwner,
+            ...(bug.title ? { title: bug.title } : {}),
+            ...(bug.created ? { created: bug.created } : {}),
+            ...(bug.module ? { module: bug.module } : {}),
+            ...(bug.description ? { description: bug.description } : {}),
+          })),
+      )
+    }
+    return {
+      counts: countBugsByDefaultOwner(fetched, bugsByStory, storyIds, defaultOwner),
+      detailsByStory,
     }
   }
 
@@ -616,7 +876,9 @@ export class TapdAdapter {
   private loadStoryStatusLabels(): Promise<Map<string, string>> {
     this.storyStatusLabels ??= (async () => {
       try {
-        const types = await this.callJsonTool('get_workitem_types', { workspace_id: tapdWorkspaceId })
+        const types = await this.callJsonTool('get_workitem_types', {
+          workspace_id: tapdWorkspaceId,
+        })
         const workitemTypeId = readStoryWorkitemTypeId(types)
         if (!workitemTypeId) return new Map<string, string>()
         const value = await this.callJsonTool('get_workflows_status_map', {
@@ -641,11 +903,12 @@ export class TapdAdapter {
       throw new Error(`TAPD ${name} request failed${code ? ` (${code})` : ''}.`, { cause: error })
     }
     if (!result) throw new Error('TAPD MCP is not configured.')
-    if (isRecord(result) && result.isError === true) throw new Error(`TAPD ${name} returned an error.`)
+    if (isRecord(result) && result.isError === true)
+      throw new Error(`TAPD ${name} returned an error.`)
     const content = isRecord(result) && Array.isArray(result.content) ? result.content : []
     const text = content
       .filter((block) => isRecord(block) && block.type === 'text' && typeof block.text === 'string')
-      .map((block) => isRecord(block) && typeof block.text === 'string' ? block.text : '')
+      .map((block) => (isRecord(block) && typeof block.text === 'string' ? block.text : ''))
       .join('\n')
     if (!text) throw new Error(`TAPD ${name} returned no data.`)
     try {
@@ -673,12 +936,21 @@ function parseStories(value: unknown): StoryDetails[] {
     const storyId = requiredText(fields.id, 'story id')
     return {
       storyId,
-      ...(optionalText(fields.iteration_id) ? { iterationId: optionalText(fields.iteration_id) } : {}),
+      ...(optionalText(fields.iteration_id)
+        ? { iterationId: optionalText(fields.iteration_id) }
+        : {}),
       ...(optionalText(fields.name) ? { title: optionalText(fields.name) } : {}),
       ...(optionalText(fields.status) ? { status: optionalText(fields.status) } : {}),
-      ...(optionalText(fields.priority_label) ? { priority: optionalText(fields.priority_label) } : {}),
+      ...(optionalText(fields.priority_label)
+        ? { priority: optionalText(fields.priority_label) }
+        : {}),
       ...(optionalText(fields.owner) ? { owner: optionalText(fields.owner) } : {}),
-      ...(optionalText(fields.iteration_name) ? { iterationName: optionalText(fields.iteration_name) } : {}),
+      ...(optionalText(fields.iteration_name)
+        ? { iterationName: optionalText(fields.iteration_name) }
+        : {}),
+      ...(optionalText(fields.parent_id) && optionalText(fields.parent_id) !== '0'
+        ? { parentId: optionalText(fields.parent_id) }
+        : {}),
     }
   })
 }
@@ -715,7 +987,9 @@ function parseBoardBugResponse(value: unknown, expectedBugIds: Set<string>): Tap
   const count = parseCount(value.count)
   if (count === undefined) throw new Error('TAPD get_bug returned an invalid count.')
   if (count > value.data.length) {
-    throw new Error(`TAPD get_bug response was truncated (${value.data.length} of ${count} records).`)
+    throw new Error(
+      `TAPD get_bug response was truncated (${value.data.length} of ${count} records).`,
+    )
   }
   const bugs: TapdBug[] = []
   for (const row of value.data) {
@@ -753,7 +1027,9 @@ function parseBugResponse(value: unknown, expectedBugIds: Set<string>): TapdBug[
   const count = parseCount(value.count)
   if (count === undefined) throw new Error('TAPD get_bug returned an invalid count.')
   if (count > value.data.length) {
-    throw new Error(`TAPD get_bug response was truncated (${value.data.length} of ${count} records).`)
+    throw new Error(
+      `TAPD get_bug response was truncated (${value.data.length} of ${count} records).`,
+    )
   }
   const parsedBugs = value.data.map((row) => {
     const fields = unwrapEntity(row, 'Bug')
@@ -770,7 +1046,9 @@ function parseBugResponse(value: unknown, expectedBugIds: Set<string>): TapdBug[
       ...(optionalText(fields.title) ? { title: optionalText(fields.title) } : {}),
       ...(optionalText(fields.created) ? { created: optionalText(fields.created) } : {}),
       ...(optionalText(fields.module) ? { module: optionalText(fields.module) } : {}),
-      ...(optionalText(fields.description) ? { description: optionalText(fields.description) } : {}),
+      ...(optionalText(fields.description)
+        ? { description: optionalText(fields.description) }
+        : {}),
     }
   })
   const unexpectedBug = parsedBugs.find((bug) => !expectedBugIds.has(bug.id))
@@ -790,7 +1068,9 @@ function getDataRows(value: unknown, toolName: string): Record<string, unknown>[
     const count = parseCount(value.count)
     if (count === undefined) throw new Error(`TAPD ${toolName} returned an invalid count.`)
     if (count > rows.length) {
-      throw new Error(`TAPD ${toolName} response was truncated (${rows.length} of ${count} records).`)
+      throw new Error(
+        `TAPD ${toolName} response was truncated (${rows.length} of ${count} records).`,
+      )
     }
   }
   return rows
@@ -801,9 +1081,37 @@ function unwrapEntity(value: Record<string, unknown>, entity: string): Record<st
   return isRecord(nested) ? nested : value
 }
 
+/**
+ * 判断 TAPD 处理人字段中是否包含目标处理人。
+ *
+ * TAPD 的 current_owner / owner 可能是分号分隔的多人字段（如 `蔡杰鹏;`、`张三;李四;`），
+ * 按 `;` 拆分并 trim 后与目标姓名做不区分大小写的**相等**比较，避免
+ * `蔡杰鹏test`、`张三;蔡杰鹏test` 这类包含目标子串的姓名被误判为同一人。
+ *
+ * @param currentOwner TAPD 返回的处理人字段（可能分号分隔）
+ * @param storyOwner 目标处理人姓名（settings.tapdOwner 或需求自身 owner）
+ * @returns 任一处理人与目标姓名完全相等时返回 true
+ */
 function hasOwnerMatch(currentOwner: string, storyOwner?: string): boolean {
   const normalizedOwner = storyOwner?.trim().toLocaleLowerCase()
-  return Boolean(normalizedOwner && currentOwner.toLocaleLowerCase().includes(normalizedOwner))
+  if (!normalizedOwner) return false
+  return currentOwner
+    .split(';')
+    .map((owner) => owner.trim().toLocaleLowerCase())
+    .some((owner) => owner === normalizedOwner)
+}
+
+/**
+ * 把计数结果写回看板父行：父行只取自己 ID 的计数，不把子需求 bugs 汇总进来。
+ * @param parents 看板父行列表（原地写入 bugNew/bugReopened）
+ * @param counts storyId → 缺陷计数
+ */
+function applyBoardBugCounts(parents: TapdParentStory[], counts: Map<string, BugCounts>): void {
+  for (const parent of parents) {
+    const count = counts.get(parent.storyId) ?? { bugNew: 0, bugReopened: 0 }
+    parent.bugNew = count.bugNew
+    parent.bugReopened = count.bugReopened
+  }
 }
 
 /**
@@ -838,15 +1146,6 @@ function groupChildrenByParent(
     groups.set(story.parentId, list)
   }
   return groups
-}
-
-/**
- * 生成一次 get_related_bugs 查询用的「父 + 全部子」ID 串。
- * @param parent 看板父行
- * @returns 逗号拼接的 TAPD 需求 ID
- */
-function toBoardQueryIds(parent: TapdParentStory): string {
-  return [parent.storyId, ...parent.children.map((child) => child.storyId)].join(',')
 }
 
 /**
@@ -958,10 +1257,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function safeErrorCode(error: unknown): string | undefined {
   if (
-    error instanceof Error
-    && 'code' in error
-    && typeof error.code === 'string'
-    && /^[A-Z0-9_]+$/.test(error.code)
+    error instanceof Error &&
+    'code' in error &&
+    typeof error.code === 'string' &&
+    /^[A-Z0-9_]+$/.test(error.code)
   ) {
     return error.code
   }

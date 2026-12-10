@@ -3,6 +3,7 @@ import type {
   WorkspaceMergeRequestCreateRequest,
   WorkspaceMergeRequestCreateResult,
   WorkspaceProject,
+  WorkspaceSummary,
 } from '@devtask/shared'
 import { resolveProjectIdByName } from '../aggregator/release-data.js'
 import {
@@ -24,6 +25,8 @@ export interface WorkspaceMergeRequestDeps {
   gitlab: WorkspaceMergeRequestGitLab
   /** 差异映射存储：仓库名与 GitLab 项目 ID 不一致时以它为准 */
   mappings: Pick<ApplicationMappingStore, 'list'>
+  /** 工作区列表读取器（常规走 DB）；未注入时回退到扫盘，兼容旧测试调用 */
+  workspaces?: () => Promise<WorkspaceSummary[]>
 }
 
 /**
@@ -43,7 +46,9 @@ export async function createWorkspaceMergeRequests(
   input: WorkspaceMergeRequestCreateRequest,
   deps: WorkspaceMergeRequestDeps,
 ): Promise<WorkspaceMergeRequestCreateResult> {
-  const workspaces = await listWorkspaces(workspacesRoot)
+  const workspaces = deps.workspaces
+    ? await deps.workspaces()
+    : await listWorkspaces(workspacesRoot)
   const workspace = workspaces.find((item) => item.name === workspaceName)
   if (!workspace) throw new WorkspaceNotFoundError(`工作区不存在：${workspaceName}`)
 
@@ -58,25 +63,27 @@ export async function createWorkspaceMergeRequests(
   /** 同一仓库名在一次批量创建里只解析一次 GitLab 项目 ID */
   const projectIdCache = new Map<string, number | undefined>()
 
-  const items = await Promise.all(requestedNames.map(async (name): Promise<WorkspaceMergeRequestCreateItem> => {
-    const project = projectByName.get(name)
-    if (!project) {
-      return {
-        project: name,
-        targetBranch: input.targetBranch,
-        status: 'failed',
-        message: '该工作区下没有此项目。',
+  const items = await Promise.all(
+    requestedNames.map(async (name): Promise<WorkspaceMergeRequestCreateItem> => {
+      const project = projectByName.get(name)
+      if (!project) {
+        return {
+          project: name,
+          targetBranch: input.targetBranch,
+          status: 'failed',
+          message: '该工作区下没有此项目。',
+        }
       }
-    }
-    return createProjectMergeRequest(
-      workspace.name,
-      project,
-      input.targetBranch,
-      identityByRepo.get(project.name),
-      deps.gitlab,
-      projectIdCache,
-    )
-  }))
+      return createProjectMergeRequest(
+        workspace.name,
+        project,
+        input.targetBranch,
+        identityByRepo.get(project.name),
+        deps.gitlab,
+        projectIdCache,
+      )
+    }),
+  )
 
   return { workspace: workspace.name, targetBranch: input.targetBranch, items }
 }
@@ -102,16 +109,26 @@ async function createProjectMergeRequest(
 ): Promise<WorkspaceMergeRequestCreateItem> {
   const sourceBranch = project.branch
   if (!sourceBranch) {
-    return failedItem(project.name, targetBranch, '读取不到项目当前分支，请确认目录是有效的 git 检出。')
+    return failedItem(
+      project.name,
+      targetBranch,
+      '读取不到项目当前分支，请确认目录是有效的 git 检出。',
+    )
   }
   if (sourceBranch === targetBranch) {
-    return failedItem(project.name, targetBranch, `源分支与目标分支相同（${targetBranch}），无需创建。`, sourceBranch)
+    return failedItem(
+      project.name,
+      targetBranch,
+      `源分支与目标分支相同（${targetBranch}），无需创建。`,
+      sourceBranch,
+    )
   }
 
   let gitlabProjectId: number | undefined
   try {
-    gitlabProjectId = identity?.gitlabProjectId
-      ?? await resolveProjectIdByName(gitlab, project.name, projectIdCache)
+    gitlabProjectId =
+      identity?.gitlabProjectId ??
+      (await resolveProjectIdByName(gitlab, project.name, projectIdCache))
   } catch (error) {
     return failedItem(project.name, targetBranch, messageOf(error), sourceBranch)
   }
@@ -195,8 +212,10 @@ async function findOpenMergeRequest(
 ): Promise<GitLabMergeRequest | undefined> {
   try {
     const mergeRequests = await gitlab.listMergeRequests(projectId, sourceBranch)
-    return mergeRequests.find((mergeRequest) =>
-      mergeRequest.state === 'opened' && mergeRequest.targetBranch === targetBranch)
+    return mergeRequests.find(
+      (mergeRequest) =>
+        mergeRequest.state === 'opened' && mergeRequest.targetBranch === targetBranch,
+    )
   } catch {
     return undefined
   }
