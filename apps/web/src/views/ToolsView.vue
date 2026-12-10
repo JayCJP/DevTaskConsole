@@ -178,7 +178,7 @@ async function onChangePassword(): Promise<void> {
     if (ok) {
       oldPasswordDraft.value = ''
       newPasswordDraft.value = ''
-      actionToasts.notify('密码已修改，请使用新密码登录。', 'success')
+      actionToasts.notify('密码已修改，当前会话已自动更新。', 'success')
     } else {
       actionToasts.notify(settingsError.value || '密码修改失败。', 'error')
     }

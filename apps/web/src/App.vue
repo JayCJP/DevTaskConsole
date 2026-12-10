@@ -15,18 +15,13 @@ import {
   SwitchButton,
   Timer,
 } from '@element-plus/icons-vue'
-import {
-  ApiError,
-  apiRequest,
-  clearConsoleToken,
-  readConsoleToken,
-  saveConsoleToken,
-} from './api/client'
+import { apiRequest, clearConsoleToken, saveConsoleToken } from './api/client'
 import { navItems } from './router'
 import { useChannelStatus } from './composables/useChannelStatus'
 import { useConsoleStore } from './stores/console'
 import { hasChannelWarning } from './utils/channels'
 import { useSetupStatus } from './composables/useSetupStatus'
+import { useSessionValidation } from './composables/useSessionValidation'
 import { shouldRevalidateAfterSetup } from './utils/setup-session'
 
 const router = useRouter()
@@ -108,24 +103,15 @@ async function login(): Promise<void> {
 
 /**
  * 刷新页面后恢复登录态。
- * 只校验令牌有效性，不拉全量快照；数据由各页面挂载后按页面级接口加载。
+ * 用需要 token 校验的 setup-config 判定会话有效性：只有接口成功才置 authenticated，
+ * 避免残留的旧 token（改密/重置后）凭无校验的 health 接口误入主界面。
+ * 401 时清理本地令牌，落到登录页；其他错误保留令牌，由页面接口自行报错。
  * @returns Promise<void>
  */
 async function validateSession(): Promise<void> {
-  const savedToken = readConsoleToken()
-  if (!savedToken) return
-  authenticated.value = true
-  try {
-    await apiRequest('/api/v1/health')
-  } catch (cause) {
-    if (cause instanceof ApiError && cause.status === 401) {
-      clearConsoleToken()
-      authenticated.value = false
-      return
-    }
-    store.error = cause instanceof Error ? cause.message : 'The console API is unavailable.'
-  }
-  // 健康检查保留，但不再在壳层拉全量快照：各页面 onMounted 自行加载所需数据
+  const valid = await useSessionValidation()
+  // 只有服务端确认令牌有效才进入主界面；401（令牌已失效）会由 composable 清除本地令牌
+  authenticated.value = valid
 }
 
 function openCommand(): void {
@@ -248,7 +234,7 @@ async function guardSetup(): Promise<void> {
 
 // 完成初始化后从 /setup 进入业务页时，onMounted 的启动守卫早已提前返回、
 // 没有恢复登录态；SetupView 已同步写入本地 token，这里重新校验让会话无感生效。
-// validateSession 幂等，重复调用只会把 authenticated 置为 true。
+// validateSession 幂等，重复调用只会依据服务端校验结果刷新 authenticated。
 watch(
   () => route.path,
   (toPath, fromPath) => {
