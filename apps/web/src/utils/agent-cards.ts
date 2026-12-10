@@ -17,11 +17,14 @@ export interface AgentModelOption {
   badge?: string
 }
 
-/** 内置常用模型选项；若当前会话配置了自定义模型则自动并入列表 */
+/** 内置常用模型选项；`'auto'` 由账号默认模型决定，若当前会话配置了自定义模型则自动并入列表 */
 export const AGENT_MODEL_OPTIONS: readonly AgentModelOption[] = [
-  { id: 'claude-sonnet-4', label: 'Claude Sonnet 4', badge: '默认' },
-  { id: 'claude-opus-4', label: 'Claude Opus 4', badge: '深度' },
-  { id: 'deepseek-v3', label: 'DeepSeek V3', badge: '快速' },
+  { id: 'auto', label: '账号默认模型', badge: '自动' },
+  { id: 'glm-5.3', label: 'GLM-5.3', badge: '推荐' },
+  { id: 'hy4std', label: '混元 4 标准版', badge: '国内' },
+  { id: 'minimax-m4', label: 'MiniMax M4', badge: '国内' },
+  { id: 'deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash', badge: '快速' },
+  { id: 'kimi-k3.1-pro-hi', label: 'Kimi K3.1 Pro', badge: '推理' },
 ]
 
 /** 跨页跳转 `/agent` 预附着卡片的路由查询参数 */

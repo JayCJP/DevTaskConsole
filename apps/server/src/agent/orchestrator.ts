@@ -662,7 +662,7 @@ export class AgentOrchestrator {
   async setActiveModel(sessionId: string, model: string): Promise<void> {
     const activeTurn = this.activeTurns.get(sessionId)
     if (!activeTurn?.handle) return
-    await activeTurn.handle.setModel(model)
+    await activeTurn.handle.setModel(model === 'auto' ? undefined : model)
   }
 
   /**
@@ -699,6 +699,9 @@ export class AgentOrchestrator {
 
     let assistantText = ''
     let stepStreamedText = ''
+    let currentStreamMessageId: string | undefined
+    let lastAssistantStepText = ''
+    const emittedTextByMessageId = new Map<string, string>()
     let hasProducedOutput = false
     let capturedSdkSessionId: string | undefined
     let errorCode: string | undefined
@@ -723,7 +726,7 @@ export class AgentOrchestrator {
         cwd: this.deps.workspacesRoot,
         apiKey: prepared.apiKey,
         internetEnv: prepared.internetEnv,
-        ...(prepared.model ? { model: prepared.model } : {}),
+        ...(prepared.model && prepared.model !== 'auto' ? { model: prepared.model } : {}),
         maxTurns: prepared.maxTurns,
         ...(resumeSessionId ? { resumeSessionId } : {}),
         ...(resolvedMcpServers && Object.keys(resolvedMcpServers).length > 0
@@ -757,6 +760,9 @@ export class AgentOrchestrator {
         if (msg.type === 'stream_event') {
           if (msg.event.type === 'message_start') {
             stepStreamedText = ''
+            const startMsg = (msg.event as { message?: { id?: string } }).message
+            currentStreamMessageId =
+              typeof startMsg?.id === 'string' && startMsg.id ? startMsg.id : undefined
           } else if (
             msg.event.type === 'content_block_delta' &&
             msg.event.delta.type === 'text_delta'
@@ -765,6 +771,9 @@ export class AgentOrchestrator {
             if (delta) {
               hasProducedOutput = true
               stepStreamedText += delta
+              if (currentStreamMessageId) {
+                emittedTextByMessageId.set(currentStreamMessageId, stepStreamedText)
+              }
               assistantText += delta
               emit({
                 type: 'text_delta',
@@ -793,21 +802,50 @@ export class AgentOrchestrator {
               await this.recordToolUseStart(activeTurn, block)
             }
           }
-          if (fullBlockText && stepStreamedText.length === 0) {
-            hasProducedOutput = true
-            assistantText += fullBlockText
-            emit({
-              type: 'text_delta',
-              sessionId,
-              messageId: assistantMessage.id,
-              delta: fullBlockText,
-            })
+          if (fullBlockText) {
+            const msgId =
+              typeof (msg.message as { id?: string }).id === 'string'
+                ? (msg.message as { id?: string }).id
+                : undefined
+            const alreadyForMsg = msgId ? (emittedTextByMessageId.get(msgId) ?? '') : ''
+            let deltaToEmit = ''
+
+            if (alreadyForMsg) {
+              if (fullBlockText.startsWith(alreadyForMsg)) {
+                deltaToEmit = fullBlockText.slice(alreadyForMsg.length)
+              }
+            } else if (stepStreamedText.length > 0) {
+              if (fullBlockText.startsWith(stepStreamedText)) {
+                deltaToEmit = fullBlockText.slice(stepStreamedText.length)
+              } else if (!stepStreamedText.includes(fullBlockText)) {
+                deltaToEmit = fullBlockText
+              }
+            } else if (fullBlockText !== lastAssistantStepText) {
+              deltaToEmit = fullBlockText
+            }
+
+            if (deltaToEmit) {
+              hasProducedOutput = true
+              assistantText += deltaToEmit
+              emit({
+                type: 'text_delta',
+                sessionId,
+                messageId: assistantMessage.id,
+                delta: deltaToEmit,
+              })
+            }
+            if (msgId) emittedTextByMessageId.set(msgId, fullBlockText)
+            lastAssistantStepText = fullBlockText
           }
           stepStreamedText = ''
+          currentStreamMessageId = undefined
           continue
         }
 
         if (msg.type === 'user' && Array.isArray(msg.message.content)) {
+          lastAssistantStepText = ''
+          stepStreamedText = ''
+          currentStreamMessageId = undefined
           for (const block of msg.message.content) {
             if (block.type === 'tool_result') {
               hasProducedOutput = true

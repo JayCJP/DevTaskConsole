@@ -1345,4 +1345,142 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
       await app.close()
     }
   })
+
+  it('omits model option for auto default and deduplicates streamed text followed by repeated assistant messages', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const appSettings = new AppSettingsStore(dataDirectory)
+    await appSettings.set('agentApiKey', 'cb-auto-dedup-key')
+
+    let receivedModel: string | undefined = 'sentinel'
+    const fakeRuntime: AgentSdkRuntime = {
+      startQuery(request): AgentSdkQueryHandle {
+        receivedModel = request.model
+        return {
+          async interrupt() {},
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-start',
+              session_id: 'sdk-dedup',
+              parent_tool_use_id: null,
+              event: {
+                type: 'message_start',
+                message: {
+                  id: 'msg-dup-1',
+                  type: 'message',
+                  role: 'assistant',
+                  content: [],
+                  model: 'glm-5.3',
+                  stop_reason: null,
+                  stop_sequence: null,
+                  usage: { input_tokens: 1, output_tokens: 0 },
+                },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-delta-1',
+              session_id: 'sdk-dedup',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_delta',
+                index: 0,
+                delta: { type: 'text_delta', text: '当前共有 ' },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-delta-2',
+              session_id: 'sdk-dedup',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_delta',
+                index: 0,
+                delta: { type: 'text_delta', text: '0 张卡片。' },
+              },
+            }
+            const fullAssistantMsg = {
+              type: 'assistant' as const,
+              uuid: 'asst-dup-1',
+              session_id: 'sdk-dedup',
+              parent_tool_use_id: null,
+              message: {
+                id: 'msg-dup-1',
+                type: 'message' as const,
+                role: 'assistant' as const,
+                content: [{ type: 'text' as const, text: '当前共有 0 张卡片。' }],
+                model: 'glm-5.3',
+                stop_reason: 'end_turn' as const,
+                stop_sequence: null,
+                usage: { input_tokens: 1, output_tokens: 5 },
+              },
+            }
+            yield fullAssistantMsg
+            yield { ...fullAssistantMsg, uuid: 'asst-dup-2' }
+            yield {
+              type: 'result',
+              subtype: 'success',
+              uuid: 'res-dedup',
+              session_id: 'sdk-dedup',
+              duration_ms: 10,
+              duration_api_ms: 8,
+              is_error: false,
+              num_turns: 1,
+              result: '当前共有 0 张卡片。',
+              total_cost_usd: 0,
+              usage: { input_tokens: 1, output_tokens: 5 },
+              permission_denials: [],
+            }
+          },
+        }
+      },
+    }
+
+    const app = buildServer({
+      token: TOKEN,
+      logger: false,
+      dataDirectory,
+      agentRuntime: fakeRuntime,
+    })
+
+    try {
+      const baseUrl = await startLoopback(app)
+      const session = agentSessionSchema.parse(
+        await (
+          await fetch(`${baseUrl}/api/v1/agent/sessions`, {
+            method: 'POST',
+            headers: authHeaders({ 'content-type': 'application/json' }),
+            body: JSON.stringify({ title: '自动模型与去重验证' }),
+          })
+        ).json(),
+      )
+      expect(session.model).toBe('auto')
+
+      const sseRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}/messages`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ content: '测试自动模型与去重' }),
+      })
+      const events = await readSseEvents(sseRes)
+      const streamedText = events
+        .filter((e): e is Extract<AgentSseEvent, { type: 'text_delta' }> => e.type === 'text_delta')
+        .map((e) => e.delta)
+        .join('')
+
+      expect(receivedModel).toBeUndefined()
+      expect(streamedText).toBe('当前共有 0 张卡片。')
+
+      const detail = agentSessionDetailSchema.parse(
+        await (
+          await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}`, {
+            headers: authHeaders(),
+          })
+        ).json(),
+      )
+      expect(detail.messages[1]?.content).toBe('当前共有 0 张卡片。')
+    } finally {
+      await app.close()
+    }
+  })
 })
