@@ -7,6 +7,7 @@ const views: Record<string, () => Promise<unknown>> = {
   instances: () => import('../views/InstancesView.vue'),
   crons: () => import('../views/CronsView.vue'),
   releases: () => import('../views/ReleasesView.vue'),
+  agent: () => import('../views/AgentView.vue'),
   tools: () => import('../views/ToolsView.vue'),
 }
 
@@ -17,6 +18,7 @@ export const navItems = [
   { path: '/instances', title: '实例', shortcut: 'g c', icon: 'instances' },
   { path: '/crons', title: '定时', shortcut: 'g t', icon: 'crons' },
   { path: '/releases', title: '发布', shortcut: 'g r', icon: 'releases' },
+  { path: '/agent', title: '小熊 Agent', shortcut: 'g a', icon: 'agent' },
 ] as const
 
 /**
