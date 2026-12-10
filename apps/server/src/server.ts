@@ -281,12 +281,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     options.workspaceBindingStore ?? new WorkspaceBindingStore(dataDirectory)
   // 全局配置表：认证、setup/status 路由与所有配置读取端共用的唯一真源
   const appSettings = options.appSettingsStore ?? new AppSettingsStore(dataDirectory)
-  // 业务读取端统一的配置视图：底层读写 app_settings；旧 JSON store 仅在未配置时回退，
-  // 保证「DB 有值就用 DB 值」，同时兼容依赖 settingsStore 注入的存量测试。
-  const settings =
-    options.settingsStore !== undefined
-      ? createConsoleSettingsView(appSettings, options.settingsStore)
-      : createConsoleSettingsView(appSettings)
+  // 业务读取端统一的配置视图：底层读写 app_settings，忽略旧 JSON（Q17=B）；
+  // options.settingsStore 仅为兼容既有测试签名保留，不再参与配置读取。
+  const settings = createConsoleSettingsView(appSettings)
   const tapd =
     options.tapdAdapter ??
     new TapdAdapter(mcpClientRegistry, {

@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { snapshotSchema } from '@devtask/shared'
 import { buildSnapshot, buildSnapshotResult } from './snapshot.js'
+import { AppSettingsStore } from '../settings/app-settings-store.js'
 import { CronMappingStore } from './cron-data.js'
 import { resetDatabaseForTests } from '../storage/database.js'
 import { TapdSourceStore } from '../storage/tapd-source-store.js'
@@ -312,6 +313,57 @@ describe('snapshot TAPD segment read path', () => {
 
     // force 分支应打 MCP 取数工具（本测试里 callTool 抛错，段会被捕获但调用已发生）
     expect(dataCalls).toContain('get_stories_or_tasks')
+  })
+
+  it('counts TAPD bugs by the owner configured in app_settings, not the legacy JSON', async () => {
+    // 复用映射 Story 与隔离数据目录，随后覆盖 MCP 桩为真实响应以走 force 计数路径
+    await prepareMappedStory()
+    // setup 页改处理人后写 DB；旧 JSON 若有值也不应影响快照缺陷计数
+    await new AppSettingsStore(dataDirectory).set('tapdOwner', '新处理人')
+
+    const responses: Record<string, unknown> = {
+      get_stories_or_tasks: {
+        data: [
+          {
+            Story: {
+              id: '8822',
+              name: '本地需求',
+              status: 'status_4',
+              priority_label: 'High',
+              owner: '新处理人',
+            },
+          },
+        ],
+        count: 1,
+      },
+      get_related_bugs: {
+        data: [
+          { story_id: '8822', bug_id: 'bug-mine' },
+          { story_id: '8822', bug_id: 'bug-other' },
+        ],
+      },
+      get_bug: {
+        data: [
+          { Bug: { id: 'bug-mine', title: '我的缺陷', status: 'new', current_owner: '新处理人;' } },
+          { Bug: { id: 'bug-other', title: '他人缺陷', status: 'new', current_owner: '其他人;' } },
+        ],
+        count: 2,
+      },
+    }
+    vi.spyOn(mcpClientRegistry, 'callTool').mockImplementation(async (_serverName, name) => ({
+      isError: false,
+      content: [{ type: 'text', text: JSON.stringify(responses[name]) }],
+    }))
+
+    const result = await buildSnapshotResult(workspacesRoot, {
+      force: true,
+      // 传空通道覆盖以跳过 checkConnection 的 listTools 探测，不影响 TAPD 计数路径
+      channels: {},
+      workspaceSummaries: () => listWorkspaces(workspacesRoot!),
+    })
+
+    // 缺陷计数按新处理人：只统计 current_owner 命中的 1 条，而非 defaultTapdOwner 或旧 JSON 处理人
+    expect(result.segments.tapd.enrichment['8822']?.enrichment.bugNew).toBe(1)
   })
 })
 

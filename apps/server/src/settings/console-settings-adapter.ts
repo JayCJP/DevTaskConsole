@@ -1,6 +1,5 @@
 import type { ConsoleSettings, ConsoleSettingsFile } from '@devtask/shared'
 import type { AppSettingsStore } from './app-settings-store.js'
-import type { SettingsStore } from './settings-store.js'
 
 /**
  * 业务读取端使用的控制台配置视图。
@@ -17,44 +16,36 @@ export interface ConsoleSettingsView {
   update(patch: ConsoleSettings): Promise<ConsoleSettingsFile>
 }
 
-/** 旧 JSON 配置中的可编辑字段，与 app_settings 键同名 */
+/** app_settings 中的可编辑配置键，与旧 console-settings.json 字段同名 */
 const SETTING_KEYS = ['devtaskSourceRoot', 'tapdOwner', 'cacheDirectory'] as const
 
 /**
- * 创建以 app_settings 为唯一写入源的配置视图。
+ * 创建以 app_settings 为唯一来源的配置视图。
  *
- * 读取时优先取配置表的值；配置表没有该键时回退到传入的旧 JSON store（兼容尚未
- * 重新初始化的存量环境），从而保证“DB 有值就用 DB 值”，且不破坏依赖注入的测试。
- * 配置表空字符串视为“未设置”，仍回退旧配置。
+ * Q17=B：忽略旧 console-settings.json、不迁移、全部重填。配置表无值（键不存在或空串）
+ * 即视为未配置，返回对象不含该键；绝不回退到旧 JSON 值。
+ * 注入 AppSettingsStore 仅用于测试隔离数据目录。
  *
  * @param appSettings 全局配置表 store
- * @param legacy 可选的旧 JSON 配置 store，仅在配置表无对应键时作为回退
  * @returns 配置视图
  */
-export function createConsoleSettingsView(
-  appSettings: AppSettingsStore,
-  legacy?: SettingsStore,
-): ConsoleSettingsView {
-  /** 组装读取结果：配置表优先，缺失键回退旧配置 */
+export function createConsoleSettingsView(appSettings: AppSettingsStore): ConsoleSettingsView {
+  /** 组装读取结果：只取 app_settings 中的非空值 */
   const read = async (): Promise<ConsoleSettingsFile> => {
-    const legacyValues = legacy ? await legacy.get() : {}
     const result: ConsoleSettingsFile = {}
     for (const key of SETTING_KEYS) {
       const value = await appSettings.get(key)
-      const effective = value !== undefined && value !== '' ? value : legacyValues[key]
-      if (effective !== undefined && effective !== '') result[key] = effective
+      if (value !== undefined && value !== '') result[key] = value
     }
     return result
   }
 
-  /** 同步读取：配置表有值时使用，否则读旧配置的同步结果 */
+  /** 同步读取：只取 app_settings 中的非空值 */
   const readSync = (): ConsoleSettingsFile => {
-    const fallback = legacy?.getSync() ?? {}
     const result: ConsoleSettingsFile = {}
     for (const key of SETTING_KEYS) {
       const value = appSettings.getSync(key)
-      const effective = value !== undefined && value !== '' ? value : fallback[key]
-      if (effective !== undefined && effective !== '') result[key] = effective
+      if (value !== undefined && value !== '') result[key] = value
     }
     return result
   }
