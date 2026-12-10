@@ -4,6 +4,13 @@ import type { ConsoleSettings } from '@devtask/shared'
 import { apiRequest } from '../api/client'
 
 /**
+ * 本次页面会话的启动配置快照。
+ * 模块级变量在 SPA 路由切换/组件重建时保留，整页刷新时随模块重新加载而清空，
+ * 正好满足「改配置后横幅出现、刷新页面后横幅消失」的语义。
+ */
+let startupConfigSnapshot: Partial<SetupConfig> | undefined
+
+/**
  * 控制台配置与密码的加载/保存。
  * 读写走新的 /api/v1/setup-config，改密码走 /api/v1/change-password；
  * 旧 /api/v1/settings 仅在后端兼容存量测试，前端不再调用，避免两套配置并存。
@@ -14,8 +21,12 @@ export function useConsoleSettings() {
   const settings = ref<Partial<SetupConfig>>({})
   /** 完整的初始化配置（含启动期字段，密码永远为空） */
   const config = ref<Partial<SetupConfig>>({})
-  /** 最近一次从后端读取/保存成功的配置快照，用于判断重启生效字段是否被改动 */
-  const savedConfig = ref<Partial<SetupConfig>>({})
+  /**
+   * 本次会话启动时的配置快照，用于判断重启生效字段是否被改动。
+   * 从模块级快照初始化，同一次页面会话内多次 load()/update() 都不会覆盖它；
+   * 整页刷新后模块重新加载，快照随之更新为当前值，横幅消失。
+   */
+  const savedConfig = ref<Partial<SetupConfig>>(startupConfigSnapshot ?? {})
   const loading = ref(false)
   const saving = ref(false)
   const error = ref('')
@@ -35,7 +46,13 @@ export function useConsoleSettings() {
     void _password
     const parsed = setupConfigSchema.partial().parse(publicConfig)
     config.value = parsed
-    savedConfig.value = { ...parsed }
+    // 启动快照只捕获一次：后续 load/update 只改 config，保留改动前的字段用于重启提示。
+    // storyLauncher 有默认值 'app-hc'，空配置经 schema 解析后也会带该键，
+    // 因此用必填的 mcpConfigPath 判断"已初始化"，避免空响应提前固化快照。
+    if (!startupConfigSnapshot && parsed.mcpConfigPath !== undefined) {
+      startupConfigSnapshot = { ...parsed }
+      savedConfig.value = { ...startupConfigSnapshot }
+    }
     settings.value = {
       devtaskSourceRoot: parsed.devtaskSourceRoot,
       tapdOwner: parsed.tapdOwner,

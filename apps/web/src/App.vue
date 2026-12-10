@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   DArrowLeft,
@@ -27,6 +27,7 @@ import { useChannelStatus } from './composables/useChannelStatus'
 import { useConsoleStore } from './stores/console'
 import { hasChannelWarning } from './utils/channels'
 import { useSetupStatus } from './composables/useSetupStatus'
+import { shouldRevalidateAfterSetup } from './utils/setup-session'
 
 const router = useRouter()
 const route = useRoute()
@@ -244,6 +245,16 @@ async function guardSetup(): Promise<void> {
   void channelStatus.load()
   void validateSession()
 }
+
+// 完成初始化后从 /setup 进入业务页时，onMounted 的启动守卫早已提前返回、
+// 没有恢复登录态；SetupView 已同步写入本地 token，这里重新校验让会话无感生效。
+// validateSession 幂等，重复调用只会把 authenticated 置为 true。
+watch(
+  () => route.path,
+  (toPath, fromPath) => {
+    if (shouldRevalidateAfterSetup(fromPath, toPath)) void validateSession()
+  },
+)
 
 onMounted(() => {
   applyTheme(darkMode.value)
