@@ -6,10 +6,12 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   loginRequestSchema,
+  type AgentToolRiskLevel,
   type BoardResponse,
   type Snapshot,
   type StoryContextCardListResponse,
 } from '@devtask/shared'
+import type { McpServerConfig } from '@tencent-ai/agent-sdk'
 import {
   buildCronFacts,
   buildPageData,
@@ -69,6 +71,8 @@ import { invalidateCachedChannel, loadChannelStatus } from './aggregator/channel
 import { restoreCronOwners } from './services/cron-recovery.js'
 import { initializeStorage } from './storage/database.js'
 import { AgentSessionStore } from './storage/agent-sessions-store.js'
+import { AgentOrchestrator } from './agent/orchestrator.js'
+import { createDefaultAgentSdkRuntime, type AgentSdkRuntime } from './agent/runtime.js'
 import { StoryStore } from './storage/stories-store.js'
 import { TapdSourceStore } from './storage/tapd-source-store.js'
 
@@ -132,6 +136,14 @@ export interface ServerOptions {
   appSettingsStore?: AppSettingsStore
   /** 小熊 Agent 会话与消息存储；测试可注入临时目录实例 */
   agentSessionStore?: AgentSessionStore
+  /** 小熊 Agent 外部 SDK 运行时接缝；测试可注入内存假实现 */
+  agentRuntime?: AgentSdkRuntime
+  /** 注入小熊 Agent 的进程内 MCP 服务器集合（供 Ticket 05 挂载 `devtask` MCP Server） */
+  agentMcpServers?: Record<string, McpServerConfig>
+  /** 小熊 Agent 自定义工具风险覆盖映射（供 Ticket 05 声明业务工具风险分级） */
+  agentToolRisks?: Readonly<Record<string, AgentToolRiskLevel>>
+  /** 小熊 Agent 人工审批超时时间（毫秒）；未设置默认 5 分钟 */
+  agentApprovalTimeoutMs?: number
 }
 
 /**
@@ -446,6 +458,21 @@ export function buildServer(options: ServerOptions): FastifyInstance {
           scheduledTaskClient: scheduledTasks,
         })),
   )
+  const agentOrchestrator = new AgentOrchestrator({
+    sessions: agentSessions,
+    appSettings,
+    workspacesRoot,
+    listStoryContextCards: storyContextCardsProvider,
+    runtime: options.agentRuntime ?? createDefaultAgentSdkRuntime(),
+    ...(options.agentMcpServers ? { mcpServers: options.agentMcpServers } : {}),
+    ...(options.agentToolRisks ? { toolRisks: options.agentToolRisks } : {}),
+    ...(options.agentApprovalTimeoutMs !== undefined
+      ? { approvalTimeoutMs: options.agentApprovalTimeoutMs }
+      : {}),
+  })
+  app.addHook('onClose', async () => {
+    await agentOrchestrator.shutdown()
+  })
 
   // 定时任务与服务生命周期路由共享同一套端口解析
   registerCronRoutes(app, {
@@ -504,7 +531,11 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   registerPageDataRoutes(app, { pageDataProvider })
   registerChannelsRoutes(app, { channelStatusProvider })
   registerAgentCardRoutes(app, { listCards: storyContextCardsProvider })
-  registerAgentSessionRoutes(app, { sessions: agentSessions, appSettings })
+  registerAgentSessionRoutes(app, {
+    sessions: agentSessions,
+    appSettings,
+    orchestrator: agentOrchestrator,
+  })
   // 空工作区从 0 到 1：创建最小 Story 骨架，供实例页启动 CodeBuddy 后用 /start 补全
   registerStoryRoutes(app, {
     workspacesRoot,
