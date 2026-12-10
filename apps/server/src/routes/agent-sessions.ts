@@ -15,6 +15,7 @@ import {
   AgentSessionBusyError,
   type AgentOrchestrator,
 } from '../agent/orchestrator.js'
+import { resolveAgentConfig } from '../settings/agent-config.js'
 import type { AppSettingsStore } from '../settings/app-settings-store.js'
 import {
   AgentSessionNotFoundError,
@@ -67,23 +68,19 @@ export interface AgentSessionRouteDeps {
 }
 
 /**
- * 解析新建会话的默认模型：优先读取 `app_settings.agentModel`，为空时回退内置默认模型。
- * @param appSettings 全局配置表存储
- * @returns 生效的默认模型名称
- */
-async function resolveDefaultAgentModel(appSettings: AppSettingsStore): Promise<string> {
-  const configured = (await appSettings.get('agentModel'))?.trim()
-  return configured || defaultAgentModel
-}
-
-/**
  * 将单条 SSE 事件按标准 `event` + `data` 帧写入已劫持的响应流。
  * @param reply Fastify 响应对象
  * @param event 强类型 SSE 事件
+ * @returns 写入成功返回 true；流已结束或写入异常返回 false
  */
-function writeSseEvent(reply: FastifyReply, event: AgentSseEvent): void {
-  if (reply.raw.writableEnded || reply.raw.destroyed) return
-  reply.raw.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+function writeSseEvent(reply: FastifyReply, event: AgentSseEvent): boolean {
+  if (reply.raw.writableEnded || reply.raw.destroyed) return false
+  try {
+    reply.raw.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -106,7 +103,8 @@ export function registerAgentSessionRoutes(
     const parsed = agentSessionCreateRequestSchema.safeParse(rawBody)
     if (!parsed.success) return invalidParameters(reply)
 
-    const model = parsed.data.model ?? (await resolveDefaultAgentModel(deps.appSettings))
+    const model =
+      parsed.data.model ?? (await resolveAgentConfig(deps.appSettings)).model ?? defaultAgentModel
     const session = await deps.sessions.createSession({
       ...(parsed.data.title ? { title: parsed.data.title } : {}),
       model,
@@ -189,20 +187,26 @@ export function registerAgentSessionRoutes(
     })
     reply.raw.flushHeaders()
 
+    let clientClosed = false
     const onClientClose = (): void => {
-      if (!reply.raw.writableEnded) {
-        void deps.orchestrator
-          .abortSession(params.data.sessionId, '客户端连接已断开')
-          .catch(() => {})
-      }
+      clientClosed = true
+      deps.orchestrator.detachStream(params.data.sessionId)
     }
     reply.raw.once('close', onClientClose)
 
     try {
-      await deps.orchestrator.runTurn(prepared, (event) => writeSseEvent(reply, event))
+      await deps.orchestrator.runTurn(prepared, (event) => {
+        if (clientClosed) return
+        if (!writeSseEvent(reply, event)) {
+          clientClosed = true
+          deps.orchestrator.detachStream(params.data.sessionId)
+        }
+      })
     } finally {
       reply.raw.off('close', onClientClose)
-      if (!reply.raw.writableEnded) reply.raw.end()
+      if (!clientClosed && !reply.raw.writableEnded && !reply.raw.destroyed) {
+        reply.raw.end()
+      }
     }
   })
 

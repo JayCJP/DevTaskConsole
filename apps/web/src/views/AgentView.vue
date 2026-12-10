@@ -32,6 +32,7 @@ import {
   cardToRequirement,
   computeApprovalRemainingSec,
   formatAgentTimestamp,
+  resolveLiveContextCard,
   type AgentPreattachQuery,
   type DisplayableContextCard,
 } from '../utils/agent-cards'
@@ -187,8 +188,20 @@ async function commitRename(session: AgentSession): Promise<void> {
   await agent.renameSession(session.id, nextTitle)
 }
 
-function openCardDetailDrawer(card: DisplayableContextCard): void {
-  void consoleCtx.openRequirement(cardToRequirement(card))
+async function openCardDetailDrawer(card: DisplayableContextCard): Promise<void> {
+  const initialLive = resolveLiveContextCard(card, agent.cards.value)
+  const initialReq = cardToRequirement(initialLive)
+  const openPromise = consoleCtx.openRequirement(initialReq)
+  await agent.refreshCards()
+  const latestLive = resolveLiveContextCard(card, agent.cards.value)
+  if (
+    consoleCtx.selectedRequirement.value &&
+    consoleCtx.selectedRequirement.value.storyId === initialReq.storyId &&
+    latestLive !== initialLive
+  ) {
+    consoleCtx.selectedRequirement.value = cardToRequirement(latestLive)
+  }
+  await openPromise
 }
 
 function focusInspectorCard(cardId: string): void {

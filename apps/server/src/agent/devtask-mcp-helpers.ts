@@ -189,17 +189,17 @@ export async function cleanupBoundService(
   try {
     const service = await supervisor.get(storyId)
     if (!service) {
-      logs.push(`Story ${storyId} 无服务注册，无需清理。`)
+      logs.push(`Story ${storyId} 无实例注册，无需清理。`)
       return
     }
     if (service.status !== 'stopped') {
       await supervisor.stop(storyId)
-      logs.push(`已停止 Story ${storyId} 的服务。`)
+      logs.push(`已停止 Story ${storyId} 的实例。`)
     }
     await supervisor.remove(storyId)
-    logs.push(`已删除 Story ${storyId} 的服务注册。`)
+    logs.push(`已删除 Story ${storyId} 的实例注册。`)
   } catch (error) {
-    warnings.push(`关联服务清理失败（${messageOf(error)}），服务注册已保留，请手动停止/删除。`)
+    warnings.push(`关联实例清理失败（${messageOf(error)}），实例注册已保留，请手动停止/删除。`)
   }
 }
 
@@ -222,7 +222,7 @@ export async function pauseOwnedCronTasks(
   if (!reachable) {
     return {
       paused: [],
-      warnings: ['服务不在运行态，无法暂停其定时任务；这些任务可能仍会按原计划触发。'],
+      warnings: ['实例不在运行态，无法暂停其定时巡检；这些定时巡检可能仍会按原计划触发。'],
     }
   }
 
@@ -325,7 +325,7 @@ export async function locateCronTask(
   if (!cron) {
     throw new McpToolDomainError(
       'CRON_TASK_NOT_FOUND',
-      `定时任务 ${taskId} 不存在或不在任何已登记工作区中。`,
+      `定时巡检 ${taskId} 不存在或不在任何已登记工作区中。`,
     )
   }
   const directory = cron.workspacePath
@@ -369,13 +369,13 @@ export async function requireRunningService(
   if (!service) {
     throw new McpToolDomainError(
       'STORY_SERVICE_NOT_STARTED',
-      `Story ${storyId} 尚未登记 CodeBuddy 服务，请先启动实例再操作定时巡检。`,
+      `Story ${storyId} 尚未登记实例，请先启动实例再操作定时巡检。`,
     )
   }
   if (service.status !== 'running') {
     throw new McpToolDomainError(
       'STORY_SERVICE_UNAVAILABLE',
-      service.error ?? `Story ${storyId} 的 CodeBuddy 服务当前不可用（状态 ${service.status}）。`,
+      service.error ?? `Story ${storyId} 的实例当前不可用（状态 ${service.status}）。`,
     )
   }
   return service

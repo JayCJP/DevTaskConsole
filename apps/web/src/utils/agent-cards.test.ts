@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest'
-import type { Requirement, StoryContextCard } from '@devtask/shared'
+import type { AgentCitedCard, Requirement, StoryContextCard } from '@devtask/shared'
 import {
   cardKindLabel,
   cardShortId,
   cardTitle,
+  cardToRequirement,
   computeApprovalRemainingSec,
   extractAgentSseEvents,
   requirementToAgentRouteQuery,
+  resolveLiveContextCard,
   resolvePreattachedCardId,
 } from './agent-cards'
 
@@ -120,6 +122,79 @@ describe('agent-cards 工具函数', () => {
       'ws:local-hotfix',
     )
     expect(resolvePreattachedCardId(sampleCards, { cardId: 'tapd:unknown' })).toBeUndefined()
+  })
+
+  it('workspace_only 需求通过详情抽屉交给小熊时生成 ws:<workspaceName> 并准确匹配实时卡片', () => {
+    const wsOnlyReq = cardToRequirement(sampleCards[1]!)
+    const wsOnlyQuery = requirementToAgentRouteQuery(wsOnlyReq)
+    expect(wsOnlyQuery).toEqual({
+      cardId: 'ws:local-hotfix',
+      storyId: 'local-hotfix',
+      workspaceName: 'local-hotfix',
+    })
+    expect(resolvePreattachedCardId(sampleCards, wsOnlyQuery)).toBe('ws:local-hotfix')
+
+    // 即使只传入未命中的 story:local-hotfix 与 storyId，也能回退匹配 ws:local-hotfix
+    expect(
+      resolvePreattachedCardId(sampleCards, {
+        cardId: 'story:local-hotfix',
+        storyId: 'local-hotfix',
+      }),
+    ).toBe('ws:local-hotfix')
+
+    // 带工作区子目录路径的 TAPD 需求同时透传 workspaceName（取首段工作区名）
+    const tapdWithWs: Requirement = {
+      storyId: 'story-1098412',
+      tapdStoryId: '1138260062001098412',
+      title: '直播间连麦弱网重连优化',
+      workspacePath: 'story-1098412-rtc/vzan-live-web',
+    }
+    expect(requirementToAgentRouteQuery(tapdWithWs)).toEqual({
+      cardId: 'tapd:1138260062001098412',
+      storyId: 'story-1098412',
+      workspaceName: 'story-1098412-rtc',
+    })
+  })
+
+  it('从历史消息固化卡片打开详情抽屉时优先解析实时卡片最新字段，缺失时降级回退快照', () => {
+    const frozenSnapshot: AgentCitedCard = {
+      ...sampleCards[0]!,
+      tapd: {
+        ...sampleCards[0]!.tapd!,
+        owner: '旧处理人',
+        bugNew: 0,
+        bugReopened: 0,
+      },
+      story: {
+        ...sampleCards[0]!.story!,
+        phase: 1,
+      },
+      workspace: undefined,
+      snapshotAt: '2026-12-09T08:00:00.000Z',
+    }
+
+    const resolved = resolveLiveContextCard(frozenSnapshot, sampleCards)
+    const req = cardToRequirement(resolved)
+    expect(req.phase).toBe(3)
+    expect(req.owner).toBe('蔡杰鹏')
+    expect(req.workspacePath).toBe('story-1098412-rtc')
+    expect(req.bugNew).toBe(2)
+    expect(req.bugReopened).toBe(1)
+
+    // 当卡片已从实时列表中消失时，安全降级返回历史固化快照
+    const deletedCard: AgentCitedCard = {
+      cardId: 'ws:deleted-ws',
+      kind: 'workspace_only',
+      workspace: {
+        name: 'deleted-ws',
+        localPath: 'D:/workspaces/deleted-ws',
+        repos: [],
+        missingProjects: [],
+      },
+      crons: [],
+      snapshotAt: '2026-12-09T08:00:00.000Z',
+    }
+    expect(resolveLiveContextCard(deletedCard, sampleCards)).toBe(deletedCard)
   })
 
   it('跨分片边界解析 SSE 帧（支持 CRLF 与不完整尾部保留）并校验契约', () => {

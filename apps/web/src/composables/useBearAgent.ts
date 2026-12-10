@@ -78,6 +78,8 @@ export function useBearAgent() {
 
   /** 卡片加载前收到的路由预填参数，卡片就绪后自动补做匹配 */
   let pendingPreattachQuery: AgentPreattachQuery | undefined
+  /** 页面卸载后置为 true，避免断开本地 SSE 时误将服务端存活会话标为 aborted */
+  let disposed = false
 
   const activeSession = computed<AgentSession | undefined>(() =>
     sessions.value.find((item) => item.id === activeSessionId.value),
@@ -373,6 +375,9 @@ export function useBearAgent() {
    * @returns Promise<void>
    */
   async function selectSession(sessionId: string): Promise<void> {
+    if (activeSessionId.value !== sessionId) {
+      stagedCardIds.value = []
+    }
     activeSessionId.value = sessionId
     if (busySessionIds.value[sessionId]) return
     try {
@@ -411,6 +416,7 @@ export function useBearAgent() {
       const created = agentSessionSchema.parse(raw)
       sessions.value = [created, ...sessions.value.filter((item) => item.id !== created.id)]
       activeSessionId.value = created.id
+      stagedCardIds.value = []
       setSessionMessages(created.id, [])
       return created
     } catch (cause) {
@@ -503,6 +509,7 @@ export function useBearAgent() {
           await selectSession(nextSession.id)
         } else {
           activeSessionId.value = ''
+          stagedCardIds.value = []
         }
       }
       return true
@@ -523,6 +530,9 @@ export function useBearAgent() {
     const content = (customText ?? draftText.value).trim()
     if (!content) return
 
+    const cardIds = [...stagedCardIds.value]
+    const citedSnapshots = stagedCards.value as AgentCitedCard[]
+
     let targetSessionId = activeSessionId.value
     if (!targetSessionId) {
       const created = await createSession()
@@ -531,8 +541,6 @@ export function useBearAgent() {
     }
     if (isSessionBusy(targetSessionId)) return
 
-    const cardIds = [...stagedCardIds.value]
-    const citedSnapshots = stagedCards.value as AgentCitedCard[]
     const previousDraft = draftText.value
     const previousSession = sessions.value.find((item) => item.id === targetSessionId)
     const previousMessages = [...(messagesBySession.value[targetSessionId] ?? [])]
@@ -608,8 +616,15 @@ export function useBearAgent() {
         setSessionMessages(targetSessionId, previousMessages)
         if (previousSession) upsertSession(previousSession)
         if (usingDraft) draftText.value = previousDraft
+        if (activeSessionId.value === targetSessionId && cardIds.length > 0) {
+          stagedCardIds.value = cardIds
+        }
         error.value = message
         return
+      }
+
+      if (activeSessionId.value === targetSessionId) {
+        stagedCardIds.value = []
       }
 
       if (!response.body) {
@@ -666,7 +681,7 @@ export function useBearAgent() {
       }
     } catch (cause) {
       if (controller.signal.aborted) {
-        if (!receivedTerminalEvent) {
+        if (!disposed && !receivedTerminalEvent) {
           applySseEvent(targetSessionId, userIdRef, assistantIdRef, {
             type: 'turn_aborted',
             sessionId: targetSessionId,
@@ -676,6 +691,9 @@ export function useBearAgent() {
         setSessionMessages(targetSessionId, previousMessages)
         if (previousSession) upsertSession(previousSession)
         if (usingDraft) draftText.value = previousDraft
+        if (activeSessionId.value === targetSessionId && cardIds.length > 0) {
+          stagedCardIds.value = cardIds
+        }
         error.value = cause instanceof Error ? cause.message : '发送消息失败。'
       }
     } finally {
@@ -801,8 +819,9 @@ export function useBearAgent() {
     }
   }
 
-  /** 卸载页面时中止全部本地未完成流控制器 */
+  /** 卸载页面时仅断开本地 SSE 读流，不触发服务端中断（后台轮次与待审批继续保持存活） */
   function dispose(): void {
+    disposed = true
     for (const controller of streamControllers.values()) {
       controller.abort()
     }
@@ -860,10 +879,8 @@ export function useBearAgent() {
   async function initialize(preattachQuery?: AgentPreattachQuery): Promise<void> {
     loading.value = true
     error.value = ''
-    if (preattachQuery) pendingPreattachQuery = preattachQuery
     try {
       await Promise.all([refreshCards(), refreshSessions()])
-      if (preattachQuery) applyRoutePreattach(preattachQuery)
       if (sessions.value.length > 0) {
         const targetId =
           activeSessionId.value && sessions.value.some((s) => s.id === activeSessionId.value)
@@ -873,6 +890,7 @@ export function useBearAgent() {
       } else {
         await createSession()
       }
+      if (preattachQuery) applyRoutePreattach(preattachQuery)
     } catch (cause) {
       error.value = cause instanceof Error ? cause.message : '初始化小熊 Agent 失败。'
     } finally {

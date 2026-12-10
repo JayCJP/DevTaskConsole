@@ -615,12 +615,12 @@ export async function buildStoryContextCards(
  * 严格遵循 ADR-0006 每次实时组装，不读取派生缓存；按入参顺序返回去重后的命中卡片，
  * 不存在的 cardId（如工作区已被删除）静默跳过而不抛错。
  * @param cardIds 目标卡片逻辑 ID 列表
- * @param deps 聚合所需的存储与服务依赖
+ * @param source 聚合依赖或单飞实时卡片提供器
  * @returns 按请求顺序排列的最新卡片快照列表
  */
 export async function loadStoryContextCardsByIds(
   cardIds: readonly string[],
-  deps: StoryContextCardDeps,
+  source: StoryContextCardDeps | (() => Promise<StoryContextCardListResponse>),
 ): Promise<StoryContextCard[]> {
   if (cardIds.length === 0) return []
   const uniqueIds: string[] = []
@@ -632,7 +632,8 @@ export async function loadStoryContextCardsByIds(
   }
   if (uniqueIds.length === 0) return []
 
-  const { cards } = await buildStoryContextCards(deps)
+  const { cards } =
+    typeof source === 'function' ? await source() : await buildStoryContextCards(source)
   const byId = new Map(cards.map((card) => [card.cardId, card]))
   const matched: StoryContextCard[] = []
   for (const id of uniqueIds) {

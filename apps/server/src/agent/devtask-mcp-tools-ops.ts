@@ -484,7 +484,7 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
         const prompt = args.prompt ?? `/start fixbugs ${storyId}`
         const result = await deps.codeBuddyApi.request(service.port, '/api/v1/jobs', 'POST', {
           prompt,
-          name: `定时任务派发 · ${located.cron.storyTitle ?? storyId}`,
+          name: `定时巡检派发 · ${located.cron.storyTitle ?? storyId}`,
           cwd: service.cwd,
         })
         const record = extractJob(result)

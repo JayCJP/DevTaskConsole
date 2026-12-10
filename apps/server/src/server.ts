@@ -22,7 +22,10 @@ import {
   type PageKind,
 } from './aggregator/snapshot.js'
 import { buildBoard } from './aggregator/board.js'
-import { buildStoryContextCards } from './aggregator/story-context-cards.js'
+import {
+  buildStoryContextCards,
+  loadStoryContextCardsByIds,
+} from './aggregator/story-context-cards.js'
 import { DevOpsAdapter } from './integrations/devops.js'
 import { GitLabAdapter } from './integrations/gitlab.js'
 import { TapdAdapter } from './integrations/tapd.js'
@@ -500,7 +503,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     sessions: agentSessions,
     appSettings,
     workspacesRoot,
-    listStoryContextCards: storyContextCardsProvider,
+    loadStoryContextCardsByIds: (cardIds) =>
+      loadStoryContextCardsByIds(cardIds, storyContextCardsProvider),
     runtime: options.agentRuntime ?? createDefaultAgentSdkRuntime(),
     mcpServers: agentMcpServers,
     toolRisks: agentToolRisks,

@@ -20,7 +20,6 @@ import type {
   AgentToolCall,
   AgentToolRiskLevel,
   StoryContextCard,
-  StoryContextCardListResponse,
 } from '@devtask/shared'
 import type { AppSettingsStore } from '../settings/app-settings-store.js'
 import { resolveAgentConfig } from '../settings/agent-config.js'
@@ -89,8 +88,8 @@ export interface AgentOrchestratorDeps {
   appSettings: AppSettingsStore
   /** 工作区根目录（作为 SDK `cwd`） */
   workspacesRoot: string
-  /** 实时组装全部需求上下文卡的提供器（每次发消息按需实时拉取） */
-  listStoryContextCards: () => Promise<StoryContextCardListResponse>
+  /** 按 cardIds 实时拉取去重后的最新需求上下文卡快照（每次发消息按需实时组装） */
+  loadStoryContextCardsByIds: (cardIds: readonly string[]) => Promise<StoryContextCard[]>
   /** 外部 SDK 运行时接缝 */
   runtime: AgentSdkRuntime
   /** 注入给 SDK 的 MCP 服务器集合，或按轮次创建新实例的工厂（避免并发会话共用同一 McpServer 连接冲突） */
@@ -162,29 +161,6 @@ interface QueryAttemptOutcome {
   errorMessage?: string
   hasProducedOutput: boolean
   assistantText: string
-}
-
-/**
- * 从实时卡片列表中按请求顺序挑选去重后的目标卡片，缺失 ID 静默跳过。
- * @param cardIds 请求引用的卡片 ID 列表
- * @param allCards 实时聚合的全量卡片列表
- * @returns 命中的最新卡片快照数组
- */
-function pickCardsByIds(
-  cardIds: readonly string[],
-  allCards: readonly StoryContextCard[],
-): StoryContextCard[] {
-  if (cardIds.length === 0) return []
-  const byId = new Map(allCards.map((card) => [card.cardId, card]))
-  const seen = new Set<string>()
-  const picked: StoryContextCard[] = []
-  for (const id of cardIds) {
-    if (!id || seen.has(id)) continue
-    seen.add(id)
-    const card = byId.get(id)
-    if (card) picked.push(card)
-  }
-  return picked
 }
 
 /**
@@ -369,11 +345,8 @@ export class AgentOrchestrator {
     this.activeTurns.set(sessionId, activeTurn)
 
     try {
-      let citedCards: StoryContextCard[] = []
-      if (input.cardIds.length > 0) {
-        const snapshot = await this.deps.listStoryContextCards()
-        citedCards = pickCardsByIds(input.cardIds, snapshot.cards)
-      }
+      const citedCards =
+        input.cardIds.length > 0 ? await this.deps.loadStoryContextCardsByIds(input.cardIds) : []
 
       const userMessage = await this.deps.sessions.appendMessage(sessionId, {
         role: 'user',
@@ -429,6 +402,10 @@ export class AgentOrchestrator {
   async runTurn(prepared: PreparedAgentTurn, emit: AgentSseEmitter): Promise<void> {
     const { activeTurn, sessionId, assistantMessage } = prepared
     activeTurn.emit = emit
+    // 所有推送统一经由 activeTurn.emit 转发，客户端 SSE 断开调用 detachStream 后即可无副作用静默丢弃
+    const safeEmit: AgentSseEmitter = (event) => {
+      activeTurn.emit?.(event)
+    }
 
     let assistantText = ''
     let finalSession: AgentSession | undefined
@@ -441,7 +418,7 @@ export class AgentOrchestrator {
         prepared,
         prompt: primaryPrompt,
         resumeSessionId: prepared.resumeSessionId,
-        emit,
+        emit: safeEmit,
       })
       assistantText = outcome.assistantText
 
@@ -462,13 +439,13 @@ export class AgentOrchestrator {
           prepared,
           prompt: fallbackPrompt,
           resumeSessionId: undefined,
-          emit,
+          emit: safeEmit,
         })
         assistantText = outcome.assistantText
       }
 
       if (activeTurn.aborted) {
-        await this.finalizeAbortedTurn(activeTurn, assistantText, emit)
+        await this.finalizeAbortedTurn(activeTurn, assistantText, safeEmit)
         return
       }
 
@@ -483,7 +460,7 @@ export class AgentOrchestrator {
           status: 'idle',
           ...(outcome.sdkSessionId ? { sdkSessionId: outcome.sdkSessionId } : {}),
         })
-        emit({
+        safeEmit({
           type: 'turn_error',
           sessionId,
           messageId: assistantMessage.id,
@@ -513,7 +490,7 @@ export class AgentOrchestrator {
         })) ?? (await this.deps.sessions.getSession(sessionId))
 
       if (finalSession) {
-        emit({
+        safeEmit({
           type: 'turn_done',
           sessionId,
           userMessage: prepared.userMessage,
@@ -523,7 +500,7 @@ export class AgentOrchestrator {
       }
     } catch (error) {
       if (activeTurn.aborted) {
-        await this.finalizeAbortedTurn(activeTurn, assistantText, emit)
+        await this.finalizeAbortedTurn(activeTurn, assistantText, safeEmit)
       } else {
         const message = error instanceof Error ? error.message : String(error)
         const persistedToolCalls = [...activeTurn.toolCalls.values()]
@@ -535,7 +512,7 @@ export class AgentOrchestrator {
         const updatedSession = await this.deps.sessions.updateSession(sessionId, {
           status: 'idle',
         })
-        emit({
+        safeEmit({
           type: 'turn_error',
           sessionId,
           messageId: assistantMessage.id,
@@ -546,9 +523,23 @@ export class AgentOrchestrator {
         })
       }
     } finally {
+      activeTurn.emit = undefined
       this.cancelSessionPendingApprovals(sessionId, '本轮对话已结束')
       this.activeTurns.delete(sessionId)
       activeTurn.resolveDone()
+    }
+  }
+
+  /**
+   * 仅解绑已断开的客户端 SSE 输出流，不中断活跃轮次与待审批 `canUseTool` 挂起态。
+   * 用于页面切走或浏览器刷新导致 HTTP 连接断开时，保留后台轮次与审批可继续完成。
+   *
+   * @param sessionId 目标会话 ID
+   */
+  detachStream(sessionId: string): void {
+    const activeTurn = this.activeTurns.get(sessionId)
+    if (activeTurn) {
+      activeTurn.emit = undefined
     }
   }
 

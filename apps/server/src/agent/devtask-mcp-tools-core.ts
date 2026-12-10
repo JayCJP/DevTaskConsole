@@ -420,7 +420,7 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
           boundStoryId = (await deps.workspaceBindings.findByWorkspace(args.workspaceName))
             ?.tapdStoryId
         } catch (error) {
-          lookupWarnings.push(`查询工作区绑定失败，关联服务注册可能残留：${messageOf(error)}`)
+          lookupWarnings.push(`查询工作区绑定失败，关联实例注册可能残留：${messageOf(error)}`)
         }
         const result = await deleteWorkspace(deps.workspacesRoot, args.workspaceName)
         result.warnings.push(...lookupWarnings)

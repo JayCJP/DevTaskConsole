@@ -88,26 +88,91 @@ export function cardToRequirement(card: DisplayableContextCard): Requirement {
 }
 
 /**
+ * 从相对或绝对工作区路径中提取工作区目录名（供 `ws:<workspaceName>` 路由匹配使用）。
+ * @param workspacePath 需求上的 workspacePath 字段
+ * @returns 提取的工作区名称；无法提取时返回 undefined
+ */
+function extractWorkspaceName(workspacePath: string | undefined): string | undefined {
+  const trimmed = workspacePath?.trim()
+  if (!trimmed) return undefined
+  const unified = trimmed.replaceAll('\\', '/')
+  const segments = unified.split('/').filter(Boolean)
+  if (segments.length === 0) return undefined
+  const isAbsolutePath = unified.startsWith('/') || /^[A-Za-z]:\//.test(unified)
+  return isAbsolutePath ? segments[segments.length - 1] : segments[0]
+}
+
+/**
+ * 将历史消息中的固化需求上下文卡解析为最新实时卡片快照；若卡片已不存在则安全降级返回原快照。
+ * 用于点击历史引用卡片打开「实时详情抽屉」时，确保抽屉头部的阶段、处理人、工作区与缺陷数反映实时状态。
+ * @param card 历史固化或当前需求上下文卡
+ * @param liveCards 当前实时拉取的全量需求上下文卡列表
+ * @returns 命中的最新实时卡片，或未命中时回退原卡片
+ */
+export function resolveLiveContextCard(
+  card: DisplayableContextCard,
+  liveCards: readonly StoryContextCard[],
+): DisplayableContextCard {
+  const byCardId = liveCards.find((live) => live.cardId === card.cardId)
+  if (byCardId) return byCardId
+
+  const tapdStoryId = card.tapd?.tapdStoryId
+  if (tapdStoryId) {
+    const byTapd = liveCards.find((live) => live.tapd?.tapdStoryId === tapdStoryId)
+    if (byTapd) return byTapd
+  }
+
+  const storyId = card.story?.storyId
+  if (storyId) {
+    const byStory = liveCards.find((live) => live.story?.storyId === storyId)
+    if (byStory) return byStory
+  }
+
+  const workspaceName = card.workspace?.name
+  if (workspaceName) {
+    const byWorkspace = liveCards.find((live) => live.workspace?.name === workspaceName)
+    if (byWorkspace) return byWorkspace
+  }
+
+  return card
+}
+
+/**
  * 从 Requirement 构造跳转 `/agent` 的预填查询参数。
- * 优先按 `tapd:<tapdStoryId>` 定位（与后端 `buildStoryContextCards` 主键一致），同时保留 `storyId` 兜底。
+ * 优先按 `tapd:<tapdStoryId>` 定位（与后端 `buildStoryContextCards` 主键一致），
+ * 纯本地工作区无 TAPD 且 `storyId` 与工作区名一致时优先使用 `ws:<workspaceName>`，同时透传 `workspaceName` 兜底。
  * @param requirement 需求详情抽屉当前需求
  * @returns 路由 query 对象
  */
 export function requirementToAgentRouteQuery(requirement: Requirement): {
   cardId: string
   storyId: string
+  workspaceName?: string
 } {
   const tapdId = requirement.tapdStoryId?.trim()
-  const cardId = tapdId ? `tapd:${tapdId}` : `story:${requirement.storyId}`
+  const workspacePath = requirement.workspacePath?.trim()
+  const workspaceName = extractWorkspaceName(workspacePath)
+  const isWorkspaceOnly = Boolean(
+    !tapdId &&
+    workspaceName &&
+    (requirement.storyId === workspacePath || requirement.storyId === workspaceName),
+  )
+  const cardId = tapdId
+    ? `tapd:${tapdId}`
+    : isWorkspaceOnly
+      ? `ws:${workspaceName}`
+      : `story:${requirement.storyId}`
   return {
     cardId,
     storyId: requirement.storyId,
+    ...(workspaceName ? { workspaceName } : {}),
   }
 }
 
 /**
  * 根据路由查询参数在实时卡片列表中定位待预附着的 `cardId`。
  * 支持精确 `cardId`、`tapdStoryId`、`storyId`（含已绑定到 `tapd:*` 的本地 Story）与 `workspaceName`。
+ * 当 `story:*` / `tapd:*` 均未命中时，也会回退按 `ws:<workspaceName>` / `ws:<storyId>` 匹配纯本地工作区卡片。
  * @param cards 实时需求上下文卡列表
  * @param query 路由预填参数
  * @returns 命中的 `cardId`，未命中返回 undefined
@@ -147,6 +212,13 @@ export function resolvePreattachedCardId(
       (card) => card.workspace?.name === workspaceName || card.cardId === `ws:${workspaceName}`,
     )
     if (byWorkspace) return byWorkspace.cardId
+  }
+
+  if (storyId) {
+    const byWorkspaceFallback = cards.find(
+      (card) => card.workspace?.name === storyId || card.cardId === `ws:${storyId}`,
+    )
+    if (byWorkspaceFallback) return byWorkspaceFallback.cardId
   }
 
   return undefined

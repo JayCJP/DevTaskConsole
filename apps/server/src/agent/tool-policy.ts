@@ -7,98 +7,73 @@ export const DEVTASK_MCP_PREFIX = 'mcp__devtask__'
 /** 自动放行的原生只读工具白名单 */
 const NATIVE_READ_AUTO_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS'])
 
-/** 自动放行的 `devtask` 业务只读工具名集合（不含 `mcp__devtask__` 前缀） */
-const DEVTASK_READ_AUTO_TOOLS = new Set([
-  'list_story_context_cards',
-  'get_story_context_cards',
-  'get_story_context_card',
-  'list_tapd_stories',
-  'get_tapd_board',
-  'get_tapd_story',
-  'tapd_list_stories',
-  'tapd_get_board',
-  'list_workspaces',
-  'get_workspace',
-  'list_workspace_candidates',
-  'list_repository_candidates',
-  'get_workspace_init_job',
-  'workspace_list',
-  'workspace_list_candidates',
-  'list_instances',
-  'list_story_services',
-  'get_instance_status',
-  'get_story_service',
-  'list_service_events',
-  'instance_list',
-  'instance_events',
-  'list_crons',
-  'list_cron_executions',
-  'get_cron_executions',
-  'cron_list',
-  'cron_executions',
-  'list_gitlab_projects',
-  'find_gitlab_projects',
-  'list_gitlab_merge_requests',
-  'get_gitlab_merge_request',
-  'get_gitlab_merge_request_diff',
-  'gitlab_find_projects',
-  'gitlab_list_mrs',
-  'gitlab_get_mr',
-  'gitlab_get_mr_diff',
-  'list_devops_groups',
-  'get_devops_groups',
-  'list_devops_applications',
-  'get_devops_applications',
-  'list_devops_branches',
-  'get_devops_branches',
-  'list_devops_builds',
-  'get_devops_builds',
-  'devops_list_groups',
-  'devops_list_apps',
-  'devops_list_branches',
-  'devops_list_builds',
-])
+/**
+ * 进程内 `devtask` MCP 工具的权威风险分级映射（短名 → 风险等级）。
+ *
+ * 与 `classifyAgentTool` 协作：
+ * - `read_auto` / `local_low` 自动放行；
+ * - `confirm_required` 经 `canUseTool` 挂起人工确认卡片后方可执行。
+ */
+export const DEVTASK_MCP_TOOL_RISKS: Readonly<Record<string, AgentToolRiskLevel>> = Object.freeze({
+  // 需求上下文卡 & 数据刷新
+  list_story_context_cards: 'read_auto',
+  get_story_context_card: 'read_auto',
+  refresh_workspaces: 'local_low',
+  refresh_channels: 'local_low',
 
-/** 自动放行的 `devtask` 低风险本地工具名集合（不含 `mcp__devtask__` 前缀） */
-const DEVTASK_LOCAL_LOW_TOOLS = new Set([
-  'start_instance',
-  'start_story_service',
-  'instance_start',
-  'preview_workspace_init',
-  'preview_workspace_initialization',
-  'workspace_preview_init',
-  'refresh_workspaces',
-  'refresh_channels',
-  'refresh_data',
-  'workspace_refresh',
-  'channels_refresh',
-])
+  // TAPD 需求查询
+  get_tapd_board: 'read_auto',
+  list_tapd_stories: 'read_auto',
+  get_tapd_story: 'read_auto',
 
-/** 已知需确认的 `devtask` 写/外部副作用工具名集合（便于识别未带前缀的调用来源） */
-const DEVTASK_CONFIRM_TOOLS = new Set([
-  'init_workspace',
-  'initialize_workspace',
-  'remove_workspace_project',
-  'delete_workspace',
-  'bind_workspace',
-  'unbind_workspace',
-  'create_story',
-  'stop_instance',
-  'stop_story_service',
-  'remove_instance',
-  'remove_story_service',
-  'create_cron',
-  'update_cron',
-  'delete_cron',
-  'renew_cron',
-  'dispatch_cron',
-  'create_workspace_merge_requests',
-  'gitlab_create_workspace_mrs',
-  'trigger_devops_build',
-  'devops_trigger_build',
-  'deploy_devops_multiple',
-  'devops_deploy_multiple',
-])
+  // 工作区管理与绑定
+  list_workspaces: 'read_auto',
+  list_workspace_candidates: 'read_auto',
+  get_workspace_init_job: 'read_auto',
+  preview_workspace_init: 'local_low',
+  init_workspace: 'confirm_required',
+  remove_workspace_project: 'confirm_required',
+  delete_workspace: 'confirm_required',
+  bind_workspace: 'confirm_required',
+  unbind_workspace: 'confirm_required',
+
+  // 实例生命周期与健康事件（严禁暴露实例内部 Job 工具）
+  list_instances: 'read_auto',
+  get_instance_status: 'read_auto',
+  list_service_events: 'read_auto',
+  start_instance: 'local_low',
+  stop_instance: 'confirm_required',
+  remove_instance: 'confirm_required',
+
+  // 定时巡检查询与管理派发
+  list_crons: 'read_auto',
+  list_cron_executions: 'read_auto',
+  create_cron: 'confirm_required',
+  update_cron: 'confirm_required',
+  delete_cron: 'confirm_required',
+  renew_cron: 'confirm_required',
+  dispatch_cron: 'confirm_required',
+
+  // GitLab 现有查询与按工作区批量建 MR（严禁扩展 merge/approve/comment/pipeline/branch）
+  find_gitlab_projects: 'read_auto',
+  list_gitlab_merge_requests: 'read_auto',
+  get_gitlab_merge_request: 'read_auto',
+  get_gitlab_merge_request_diff: 'read_auto',
+  create_workspace_merge_requests: 'confirm_required',
+
+  // DevOps 现有查询与受控构建/白名单批量部署
+  list_devops_groups: 'read_auto',
+  list_devops_applications: 'read_auto',
+  list_devops_branches: 'read_auto',
+  list_devops_builds: 'read_auto',
+  trigger_devops_build: 'confirm_required',
+  deploy_devops_multiple: 'confirm_required',
+})
+
+/** 已注册的全部 `devtask` MCP 工具短名只读列表 */
+export const DEVTASK_MCP_TOOL_NAMES: readonly string[] = Object.freeze(
+  Object.keys(DEVTASK_MCP_TOOL_RISKS),
+)
 
 /** 工具风险分类结果 */
 export interface AgentToolClassification {
@@ -128,8 +103,8 @@ export function stripDevtaskMcpPrefix(toolName: string): {
 /**
  * 统一判定小熊 Agent 工具的来源、风险分级与是否需要人工审批。
  *
- * 默认采取 fail-closed 策略：任何未命中只读/低风险白名单的工具均要求人工确认。
- * Ticket 05 可通过 `customRisks` 传入精确的工具风险映射覆盖或扩展默认清单。
+ * 默认采取 fail-closed 策略：任何未命中原生只读白名单或 `DEVTASK_MCP_TOOL_RISKS` 低风险项的工具均要求人工确认。
+ * 可通过 `customRisks` 传入精确的工具风险映射覆盖或扩展默认清单。
  *
  * @param toolName SDK 传入的工具名（原生名或 `mcp__devtask__<name>`）
  * @param customRisks 可选的自定义工具风险映射（同时匹配原名与去前缀短名）
@@ -141,7 +116,12 @@ export function classifyAgentTool(
 ): AgentToolClassification {
   const { shortName, hasDevtaskPrefix } = stripDevtaskMcpPrefix(toolName)
 
-  const customRisk = customRisks?.[toolName] ?? customRisks?.[shortName]
+  const customRisk =
+    customRisks && Object.hasOwn(customRisks, toolName)
+      ? customRisks[toolName]
+      : customRisks && Object.hasOwn(customRisks, shortName)
+        ? customRisks[shortName]
+        : undefined
   if (customRisk) {
     const source: AgentToolSource =
       hasDevtaskPrefix || (customRisk !== 'native_confirm' && !NATIVE_READ_AUTO_TOOLS.has(toolName))
@@ -158,15 +138,18 @@ export function classifyAgentTool(
     return { source: 'native', risk: 'read_auto', requiresApproval: false }
   }
 
-  if (DEVTASK_READ_AUTO_TOOLS.has(shortName)) {
-    return { source: 'devtask_mcp', risk: 'read_auto', requiresApproval: false }
+  const devtaskRisk = Object.hasOwn(DEVTASK_MCP_TOOL_RISKS, shortName)
+    ? DEVTASK_MCP_TOOL_RISKS[shortName]
+    : undefined
+  if (devtaskRisk) {
+    return {
+      source: 'devtask_mcp',
+      risk: devtaskRisk,
+      requiresApproval: devtaskRisk === 'confirm_required' || devtaskRisk === 'native_confirm',
+    }
   }
 
-  if (DEVTASK_LOCAL_LOW_TOOLS.has(shortName)) {
-    return { source: 'devtask_mcp', risk: 'local_low', requiresApproval: false }
-  }
-
-  if (hasDevtaskPrefix || DEVTASK_CONFIRM_TOOLS.has(shortName)) {
+  if (hasDevtaskPrefix) {
     return { source: 'devtask_mcp', risk: 'confirm_required', requiresApproval: true }
   }
 

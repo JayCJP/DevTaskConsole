@@ -18,8 +18,11 @@ import { getDatabase, resetDatabaseForTests } from './storage/database.js'
 
 const TOKEN = 'test-agent-session-token'
 const directories: string[] = []
+const originalModel = process.env.CODEBUDDY_MODEL
 
 afterEach(async () => {
+  if (originalModel === undefined) delete process.env.CODEBUDDY_MODEL
+  else process.env.CODEBUDDY_MODEL = originalModel
   resetDatabaseForTests()
   for (const directory of directories.splice(0)) {
     await rm(directory, { recursive: true, force: true })
@@ -38,6 +41,7 @@ function authHeaders(extra?: Record<string, string>): Record<string, string> {
 
 describe('Bear Agent sessions API', () => {
   it('requires authentication and creates/lists sessions ordered by updatedAt desc with default model', async () => {
+    delete process.env.CODEBUDDY_MODEL
     const dataDirectory = await createTempDataDirectory()
     const app = buildServer({ token: TOKEN, logger: false, dataDirectory })
 
@@ -90,6 +94,39 @@ describe('Bear Agent sessions API', () => {
       expect(listed.statusCode).toBe(200)
       const parsedList = agentSessionListResponseSchema.parse(listed.json())
       expect(parsedList.sessions.map((item) => item.id)).toEqual([second.id, first.id])
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('falls back to CODEBUDDY_MODEL env when app_settings.agentModel is unset and prioritizes app_settings.agentModel', async () => {
+    process.env.CODEBUDDY_MODEL = 'deepseek-v3'
+    const dataDirectory = await createTempDataDirectory()
+    const app = buildServer({ token: TOKEN, logger: false, dataDirectory })
+
+    try {
+      const envFallbackRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/agent/sessions',
+        headers: authHeaders(),
+        payload: { title: '环境变量默认模型' },
+      })
+      expect(envFallbackRes.statusCode).toBe(201)
+      const envSession = agentSessionSchema.parse(envFallbackRes.json())
+      expect(envSession.model).toBe('deepseek-v3')
+
+      const appSettings = new AppSettingsStore(dataDirectory)
+      await appSettings.set('agentModel', 'claude-opus-4')
+
+      const settingsOverrideRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/agent/sessions',
+        headers: authHeaders(),
+        payload: { title: '配置表覆盖模型' },
+      })
+      expect(settingsOverrideRes.statusCode).toBe(201)
+      const settingsSession = agentSessionSchema.parse(settingsOverrideRes.json())
+      expect(settingsSession.model).toBe('claude-opus-4')
     } finally {
       await app.close()
     }

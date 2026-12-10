@@ -297,6 +297,7 @@ describe('useBearAgent — SSE 流式对话与错误回滚', () => {
     })
 
     expect(agent.draftText.value).toBe('')
+    expect(agent.stagedCardIds.value).toEqual([])
     expect(agent.isBusy.value).toBe(false)
     expect(agent.activeMessages.value).toHaveLength(2)
     expect(agent.activeMessages.value[0]?.id).toBe('msg-u1')
@@ -310,10 +311,94 @@ describe('useBearAgent — SSE 流式对话与错误回滚', () => {
     expect(agent.activeSession.value?.pinnedCardIds).toEqual([card.cardId])
   })
 
-  it('未配置 API Key 返回 503 时回滚乐观消息并保留错误提示与草稿', async () => {
+  it('发送被接受后清空 stagedCardIds 避免后续轮次重复附着，切换或新建会话时也清空 stagedCardIds', async () => {
+    const card = makeCard()
+    const sess1 = makeSession({ id: 'sess-1', title: '会话 1', pinnedCardIds: [] })
+    const sess2 = makeSession({ id: 'sess-2', title: '会话 2', pinnedCardIds: [] })
+    const sess3 = makeSession({ id: 'sess-3', title: '新会话 3', pinnedCardIds: [] })
+
+    mockedApiRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      if (path === '/api/v1/agent/cards') return { cards: [card], snapshotAt: nowIso }
+      if (path === '/api/v1/agent/sessions' && method === 'GET') {
+        return { sessions: [sess1, sess2] }
+      }
+      if (path === '/api/v1/agent/sessions/sess-1' && method === 'GET') {
+        return { ...sess1, messages: [] }
+      }
+      if (path === '/api/v1/agent/sessions/sess-2' && method === 'GET') {
+        return { ...sess2, messages: [] }
+      }
+      if (path === '/api/v1/agent/sessions' && method === 'POST') return sess3
+      throw new Error(`Unexpected ${method} ${path}`)
+    })
+
+    const fetchBodies: Array<{ content: string; cardIds: string[] }> = []
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { content: string; cardIds: string[] }
+      fetchBodies.push(body)
+      return createSseResponse([
+        encodeSseEvent({
+          type: 'turn_done',
+          sessionId: 'sess-1',
+          userMessage: {
+            id: `u-${fetchBodies.length}`,
+            sessionId: 'sess-1',
+            role: 'user',
+            content: body.content,
+            citedCards: body.cardIds.length > 0 ? [card] : [],
+            toolCalls: [],
+            status: 'done',
+            createdAt: nowIso,
+          },
+          assistantMessage: {
+            id: `a-${fetchBodies.length}`,
+            sessionId: 'sess-1',
+            role: 'assistant',
+            content: '已处理',
+            citedCards: [],
+            toolCalls: [],
+            status: 'done',
+            createdAt: nowIso,
+          },
+          session: { ...sess1, pinnedCardIds: [card.cardId], status: 'idle' },
+        }),
+      ])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const agent = useBearAgent()
+    await agent.initialize()
+
+    // 1. 暂存卡片后发送第一轮，发送被接受后 stagedCardIds 清空，第二轮不再重复携带
+    agent.stageCard(card.cardId)
+    expect(agent.stagedCardIds.value).toEqual([card.cardId])
+    await agent.sendMessage('第一轮消息')
+    expect(agent.stagedCardIds.value).toEqual([])
+    expect(fetchBodies[0]).toEqual({ content: '第一轮消息', cardIds: [card.cardId] })
+
+    await agent.sendMessage('第二轮消息')
+    expect(fetchBodies[1]).toEqual({ content: '第二轮消息', cardIds: [] })
+
+    // 2. 切换会话清空 stagedCardIds
+    agent.stageCard(card.cardId)
+    expect(agent.stagedCardIds.value).toEqual([card.cardId])
+    await agent.selectSession('sess-2')
+    expect(agent.stagedCardIds.value).toEqual([])
+
+    // 3. 新建会话清空 stagedCardIds
+    agent.stageCard(card.cardId)
+    expect(agent.stagedCardIds.value).toEqual([card.cardId])
+    await agent.createSession()
+    expect(agent.activeSessionId.value).toBe('sess-3')
+    expect(agent.stagedCardIds.value).toEqual([])
+  })
+
+  it('未配置 API Key 返回 503 时回滚乐观消息并保留错误提示、草稿与已暂存卡片', async () => {
+    const card = makeCard()
     const sess = makeSession({ pinnedCardIds: [] })
     mockedApiRequest.mockImplementation(async (path: string) => {
-      if (path === '/api/v1/agent/cards') return { cards: [], snapshotAt: nowIso }
+      if (path === '/api/v1/agent/cards') return { cards: [card], snapshotAt: nowIso }
       if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
       if (path === '/api/v1/agent/sessions/sess-1') return { ...sess, messages: [] }
       throw new Error(`Unexpected path: ${path}`)
@@ -332,6 +417,7 @@ describe('useBearAgent — SSE 流式对话与错误回滚', () => {
 
     const agent = useBearAgent()
     await agent.initialize()
+    agent.stageCard(card.cardId)
     agent.draftText.value = '请帮我查询看板'
 
     await agent.sendMessage()
@@ -339,6 +425,7 @@ describe('useBearAgent — SSE 流式对话与错误回滚', () => {
     expect(agent.error.value).toContain('尚未配置小熊 Agent API Key')
     expect(agent.activeMessages.value).toHaveLength(0)
     expect(agent.draftText.value).toBe('请帮我查询看板')
+    expect(agent.stagedCardIds.value).toEqual([card.cardId])
     expect(agent.activeSession.value?.status).toBe('idle')
     expect(agent.isBusy.value).toBe(false)
   })

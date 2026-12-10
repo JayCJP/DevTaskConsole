@@ -1190,4 +1190,159 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
       await app.close()
     }
   })
+
+  it('keeps active awaiting-approval turn alive after SSE client disconnects so approval remains resolvable and completes cleanly', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const appSettings = new AppSettingsStore(dataDirectory)
+    await appSettings.set('agentApiKey', 'cb-disconnect-key')
+
+    let interruptCount = 0
+    let turnFinished!: () => void
+    const turnFinishedPromise = new Promise<void>((resolve) => {
+      turnFinished = resolve
+    })
+
+    const fakeRuntime: AgentSdkRuntime = {
+      startQuery(request): AgentSdkQueryHandle {
+        return {
+          async interrupt() {
+            interruptCount += 1
+          },
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            try {
+              const perm = await request.canUseTool(
+                'Bash',
+                { command: 'git status' },
+                { signal: request.abortController.signal, toolUseID: 'tc-disconnect-1' },
+              )
+              if (perm.behavior !== 'allow') {
+                return
+              }
+              yield {
+                type: 'user',
+                session_id: 'sdk-sess-disconnect',
+                parent_tool_use_id: null,
+                message: {
+                  role: 'user',
+                  content: [
+                    {
+                      type: 'tool_result',
+                      tool_use_id: 'tc-disconnect-1',
+                      content: 'On branch main',
+                    },
+                  ],
+                },
+              }
+              yield {
+                type: 'result',
+                subtype: 'success',
+                uuid: 'res-disconnect',
+                session_id: 'sdk-sess-disconnect',
+                duration_ms: 40,
+                duration_api_ms: 10,
+                is_error: false,
+                num_turns: 1,
+                result: '断线后审批通过并顺利完成。',
+                total_cost_usd: 0,
+                usage: { input_tokens: 10, output_tokens: 10 },
+                permission_denials: [],
+              }
+            } finally {
+              turnFinished()
+            }
+          },
+        }
+      },
+    }
+
+    const app = buildServer({
+      token: TOKEN,
+      logger: false,
+      dataDirectory,
+      agentRuntime: fakeRuntime,
+    })
+
+    try {
+      const baseUrl = await startLoopback(app)
+      const session = agentSessionSchema.parse(
+        await (
+          await fetch(`${baseUrl}/api/v1/agent/sessions`, {
+            method: 'POST',
+            headers: authHeaders({ 'content-type': 'application/json' }),
+            body: JSON.stringify({ title: 'SSE 断线保留审批测试' }),
+          })
+        ).json(),
+      )
+
+      const clientAbort = new AbortController()
+      const sseRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}/messages`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ content: '检查仓库状态' }),
+        signal: clientAbort.signal,
+      })
+      expect(sseRes.status).toBe(200)
+
+      let capturedApprovalId = ''
+      try {
+        await readSseEvents(sseRes, async (event) => {
+          if (event.type === 'approval_required') {
+            capturedApprovalId = event.approval.approvalId
+            clientAbort.abort()
+          }
+        })
+      } catch {
+        // 客户端主动断开 SSE 连接会触发 AbortError，符合预期
+      }
+
+      expect(capturedApprovalId).toBeTruthy()
+      // 等待服务端 socket close 事件传播完成
+      await new Promise((resolve) => setTimeout(resolve, 80))
+
+      // 断线后不得自动中断会话或取消待审批项
+      expect(interruptCount).toBe(0)
+      const beforeApproveDetail = agentSessionDetailSchema.parse(
+        await (
+          await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}`, {
+            headers: authHeaders(),
+          })
+        ).json(),
+      )
+      expect(beforeApproveDetail.status).toBe('awaiting_approval')
+
+      // 用户返回页面后提交审批应成功放行并驱动后台轮次正常完结
+      const approveRes = await fetch(`${baseUrl}/api/v1/agent/approvals/${capturedApprovalId}`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ decision: 'approve' }),
+      })
+      expect(approveRes.status).toBe(200)
+      const decision = agentApprovalDecisionResponseSchema.parse(await approveRes.json())
+      expect(decision.status).toBe('approved')
+
+      await turnFinishedPromise
+      // 轮询等待最终状态落盘为 idle
+      let finalDetail = beforeApproveDetail
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        finalDetail = agentSessionDetailSchema.parse(
+          await (
+            await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}`, {
+              headers: authHeaders(),
+            })
+          ).json(),
+        )
+        if (finalDetail.status === 'idle') break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+
+      expect(finalDetail.status).toBe('idle')
+      expect(finalDetail.messages[1]?.status).toBe('done')
+      expect(finalDetail.messages[1]?.content).toBe('断线后审批通过并顺利完成。')
+      expect(finalDetail.messages[1]?.toolCalls[0]?.status).toBe('done')
+      expect(finalDetail.messages[1]?.toolCalls[0]?.approval?.status).toBe('approved')
+    } finally {
+      await app.close()
+    }
+  })
 })
