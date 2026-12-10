@@ -15,6 +15,7 @@ import {
   type BuildEnvironment,
   type BuildEnvironmentSpec,
   type ConsoleSettings,
+  type SetupConfig,
   defaultTapdOwner,
   defaultTapdWorkspaceId,
   jobSchema,
@@ -3383,7 +3384,7 @@ export function useConsole() {
    * @param patch 要保存的配置字段
    * @returns 是否保存成功
    */
-  async function saveSettings(patch: ConsoleSettings): Promise<boolean> {
+  async function saveSettings(patch: ConsoleSettings | Partial<SetupConfig>): Promise<boolean> {
     const before = consoleSettings.settings.value
     const ok = await consoleSettings.update(patch)
     if (!ok) return false
@@ -3730,9 +3731,12 @@ export function useConsole() {
     prepareReleasePage,
     formatWorkspaceTime,
     settings: consoleSettings.settings,
+    settingsConfig: consoleSettings.config,
+    settingsSavedConfig: consoleSettings.savedConfig,
     settingsLoading: consoleSettings.loading,
     settingsSaving: consoleSettings.saving,
     settingsError: consoleSettings.error,
     saveSettings,
+    changePassword: consoleSettings.changePassword,
   }
 }

@@ -26,12 +26,15 @@ import { navItems } from './router'
 import { useChannelStatus } from './composables/useChannelStatus'
 import { useConsoleStore } from './stores/console'
 import { hasChannelWarning } from './utils/channels'
+import { useSetupStatus } from './composables/useSetupStatus'
 
 const router = useRouter()
 const route = useRoute()
 const store = useConsoleStore()
 /** 顶栏连接状态读独立通道接口（8 小时缓存），不再等整份快照返回 */
 const channelStatus = useChannelStatus()
+/** 初始化状态：挂载时先检查，未初始化则跳转 /setup */
+const setupStatus = useSetupStatus()
 const icons = {
   inbox: MessageBox,
   board: Grid,
@@ -58,6 +61,8 @@ const commandItems = computed(() => {
   )
 })
 const pageTitle = computed(() => String(route.meta.title ?? 'DevTask Console'))
+/** 初始化页独立渲染：此时尚无登录态，不能落入登录卡片或 ConsoleShell */
+const showSetup = computed(() => route.path === '/setup')
 /**
  * 顶栏连接状态。
  * 数据来自独立通道接口 /api/v1/channels（8 小时缓存），与快照聚合解耦，
@@ -82,8 +87,8 @@ const connectionLabel = computed(() => {
 const shortcutLabel = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K'
 
 /**
- * 使用本机令牌登录控制台。
- * 成功后把令牌持久化到 localStorage；页面数据由各页面挂载后按接口加载，不再拉全量快照。
+ * 使用初始化时设置的密码登录控制台。
+ * 密码同时作为访问凭据写入 localStorage；页面数据由各页面挂载后按接口加载，不再拉全量快照。
  * @returns Promise<void>，失败时把错误写入 loginError
  */
 async function login(): Promise<void> {
@@ -91,7 +96,7 @@ async function login(): Promise<void> {
   try {
     await apiRequest('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ token: token.value }),
+      body: JSON.stringify({ token: token.value.trim() }),
     })
     saveConsoleToken(token.value.trim())
     authenticated.value = true
@@ -215,12 +220,35 @@ function onKeydown(event: KeyboardEvent): void {
 // 既消耗上游接口配额（TAPD 易触发 429），也会把用户正在看的状态刷掉。
 // 数据只在登录、进入页面、手动点「刷新/重新检测/重试」以及写操作完成后更新。
 
-onMounted(() => {
-  applyTheme(darkMode.value)
-  window.addEventListener('keydown', onKeydown)
+/**
+ * 启动守卫：先检查初始化状态，未完成则跳转初始化页并停止后续业务加载。
+ * 已在 /setup 页时不重复跳转，避免自我重定向循环。
+ * @returns Promise<void>
+ */
+async function guardSetup(): Promise<void> {
+  try {
+    const initialized = await setupStatus.check()
+    if (!initialized) {
+      if (route.path !== '/setup') await router.replace('/setup')
+      return
+    }
+    if (route.path === '/setup' && route.query.from !== 'settings') {
+      // 已初始化且非设置页入口：回主界面，避免重复初始化
+      await router.replace('/inbox')
+      return
+    }
+  } catch {
+    // check 内部已记录错误；接口不可达时仍继续加载页面，由页面自身展示错误
+  }
   // 顶栏连接状态走独立接口，命中服务端缓存时毫秒级返回，不与快照聚合互相等待
   void channelStatus.load()
   void validateSession()
+}
+
+onMounted(() => {
+  applyTheme(darkMode.value)
+  window.addEventListener('keydown', onKeydown)
+  void guardSetup()
 })
 
 onBeforeUnmount(() => {
@@ -230,27 +258,26 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="!authenticated" class="login-screen">
+  <RouterView v-if="showSetup" />
+  <div v-else-if="!authenticated" class="login-screen">
     <form class="login-card" @submit.prevent="login">
       <div class="brand-mark">DT</div>
       <div>
         <h1>DevTask Console</h1>
-        <p class="muted">输入本机控制台访问令牌以继续。</p>
+        <p class="muted">输入初始化时设置的登录密码以继续。</p>
       </div>
       <el-input
         v-model="token"
         type="password"
         show-password
         autocomplete="current-password"
-        placeholder="本机访问令牌"
+        placeholder="登录密码"
       />
       <p v-if="loginError" class="error-text">{{ loginError }}</p>
       <el-button type="primary" native-type="submit" :disabled="!token.trim()" class="login-button"
         >解锁控制台</el-button
       >
-      <p class="login-help">
-        令牌保存在本机用户数据目录的 <code>control-panel-token</code> 文件中。
-      </p>
+      <p class="login-help">密码在初始化页设置；遗忘时可运行重置脚本后重新初始化。</p>
     </form>
   </div>
 
