@@ -66,16 +66,41 @@ export function useBearAgent() {
   const catalogTools = ref<AgentToolCatalogItem[]>([])
   const catalogTemplates = ref<AgentPromptTemplate[]>([])
   const catalogLoading = ref(false)
+  const catalogError = ref('')
 
   const sessions = ref<AgentSession[]>([])
   const activeSessionId = ref('')
   const messagesBySession = ref<Record<string, AgentMessage[]>>({})
 
-  const draftText = ref('')
-  const stagedCardIds = ref<string[]>([])
+  /** 按会话 ID 隔离未发草稿与暂存引用卡，切换会话不丢失也不串台 */
+  const draftBySession = ref<Record<string, string>>({})
+  const stagedCardIdsBySession = ref<Record<string, string[]>>({})
   const loading = ref(false)
+  const detailLoading = ref(false)
   const error = ref('')
   const approvingIds = ref<Record<string, boolean>>({})
+
+  const draftText = computed<string>({
+    get: () => {
+      const key = activeSessionId.value || '__default__'
+      return draftBySession.value[key] ?? ''
+    },
+    set: (value: string) => {
+      const key = activeSessionId.value || '__default__'
+      draftBySession.value = { ...draftBySession.value, [key]: value }
+    },
+  })
+
+  const stagedCardIds = computed<string[]>({
+    get: () => {
+      const key = activeSessionId.value || '__default__'
+      return stagedCardIdsBySession.value[key] ?? []
+    },
+    set: (value: string[]) => {
+      const key = activeSessionId.value || '__default__'
+      stagedCardIdsBySession.value = { ...stagedCardIdsBySession.value, [key]: value }
+    },
+  })
 
   /** 按会话维度隔离的本地流式控制器（保证不同会话并行互不阻塞） */
   const streamControllers = new Map<string, AbortController>()
@@ -346,15 +371,19 @@ export function useBearAgent() {
    */
   async function refreshCatalog(): Promise<void> {
     catalogLoading.value = true
+    catalogError.value = ''
     try {
       const raw: unknown = await apiRequest('/api/v1/agent/catalog')
       const parsed = agentCatalogResponseSchema.safeParse(raw)
       if (parsed.success) {
         catalogTools.value = parsed.data.tools
         catalogTemplates.value = parsed.data.templates
+      } else {
+        catalogError.value = 'MCP 工具目录响应格式异常。'
       }
-    } catch {
-      // 目录属于辅助增强功能，加载失败不覆盖主错误横幅
+    } catch (cause) {
+      // 目录加载失败记录局部错误供弹层提示与重试，不阻断主对话流程
+      catalogError.value = cause instanceof Error ? cause.message : '加载 MCP 工具目录失败。'
     } finally {
       catalogLoading.value = false
     }
@@ -402,11 +431,10 @@ export function useBearAgent() {
    * @returns Promise<void>
    */
   async function selectSession(sessionId: string): Promise<void> {
-    if (activeSessionId.value !== sessionId) {
-      stagedCardIds.value = []
-    }
     activeSessionId.value = sessionId
     if (busySessionIds.value[sessionId]) return
+    const hasLoaded = Object.prototype.hasOwnProperty.call(messagesBySession.value, sessionId)
+    if (!hasLoaded) detailLoading.value = true
     try {
       const raw: unknown = await apiRequest(
         `/api/v1/agent/sessions/${encodeURIComponent(sessionId)}`,
@@ -417,6 +445,8 @@ export function useBearAgent() {
       setSessionMessages(sessionId, messages)
     } catch (cause) {
       error.value = cause instanceof Error ? cause.message : '加载会话详情失败。'
+    } finally {
+      detailLoading.value = false
     }
   }
 
@@ -443,7 +473,8 @@ export function useBearAgent() {
       const created = agentSessionSchema.parse(raw)
       sessions.value = [created, ...sessions.value.filter((item) => item.id !== created.id)]
       activeSessionId.value = created.id
-      stagedCardIds.value = []
+      draftBySession.value = { ...draftBySession.value, [created.id]: '' }
+      stagedCardIdsBySession.value = { ...stagedCardIdsBySession.value, [created.id]: [] }
       setSessionMessages(created.id, [])
       return created
     } catch (cause) {
@@ -530,13 +561,18 @@ export function useBearAgent() {
       const nextMap = { ...messagesBySession.value }
       delete nextMap[sessionId]
       messagesBySession.value = nextMap
+      const nextDrafts = { ...draftBySession.value }
+      delete nextDrafts[sessionId]
+      draftBySession.value = nextDrafts
+      const nextStaged = { ...stagedCardIdsBySession.value }
+      delete nextStaged[sessionId]
+      stagedCardIdsBySession.value = nextStaged
       if (activeSessionId.value === sessionId) {
         const nextSession = sessions.value[0]
         if (nextSession) {
           await selectSession(nextSession.id)
         } else {
           activeSessionId.value = ''
-          stagedCardIds.value = []
         }
       }
       return true
@@ -642,17 +678,20 @@ export function useBearAgent() {
         )
         setSessionMessages(targetSessionId, previousMessages)
         if (previousSession) upsertSession(previousSession)
-        if (usingDraft) draftText.value = previousDraft
-        if (activeSessionId.value === targetSessionId && cardIds.length > 0) {
-          stagedCardIds.value = cardIds
+        if (usingDraft) {
+          draftBySession.value = { ...draftBySession.value, [targetSessionId]: previousDraft }
+        }
+        if (cardIds.length > 0) {
+          stagedCardIdsBySession.value = {
+            ...stagedCardIdsBySession.value,
+            [targetSessionId]: cardIds,
+          }
         }
         error.value = message
         return
       }
 
-      if (activeSessionId.value === targetSessionId) {
-        stagedCardIds.value = []
-      }
+      stagedCardIdsBySession.value = { ...stagedCardIdsBySession.value, [targetSessionId]: [] }
 
       if (!response.body) {
         error.value = '对话流响应体为空。'
@@ -717,9 +756,14 @@ export function useBearAgent() {
       } else {
         setSessionMessages(targetSessionId, previousMessages)
         if (previousSession) upsertSession(previousSession)
-        if (usingDraft) draftText.value = previousDraft
-        if (activeSessionId.value === targetSessionId && cardIds.length > 0) {
-          stagedCardIds.value = cardIds
+        if (usingDraft) {
+          draftBySession.value = { ...draftBySession.value, [targetSessionId]: previousDraft }
+        }
+        if (cardIds.length > 0) {
+          stagedCardIdsBySession.value = {
+            ...stagedCardIdsBySession.value,
+            [targetSessionId]: cardIds,
+          }
         }
         error.value = cause instanceof Error ? cause.message : '发送消息失败。'
       }
@@ -932,6 +976,7 @@ export function useBearAgent() {
     catalogTools,
     catalogTemplates,
     catalogLoading,
+    catalogError,
     sessions,
     activeSessionId,
     activeSession,
@@ -946,6 +991,7 @@ export function useBearAgent() {
     isSessionBusy,
     approvingIds,
     loading,
+    detailLoading,
     error,
     initialize,
     refreshCards,

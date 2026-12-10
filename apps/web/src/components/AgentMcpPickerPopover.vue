@@ -1,11 +1,11 @@
 <script setup lang="ts">
 /**
  * MCP 工具快捷引用弹层（`#` 或点击「MCP 工具」按钮唤起）。
- * 支持 7 大领域分类 Tab、中英文关键词检索、键盘 ↑/↓/Enter/Esc 选择，
+ * 支持 7 大领域分类 Tab、中英文关键词检索、键盘 ↑/↓/Enter/Esc 选择与点击外部关闭，
  * 选中后将「中文名 (toolName)」插入到提示词光标处。
  */
-import { computed, nextTick, ref, watch } from 'vue'
-import { Close, Search } from '@element-plus/icons-vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { Close, Refresh, Search } from '@element-plus/icons-vue'
 import type { AgentToolCatalogItem, AgentToolCategory } from '@devtask/shared'
 import { AGENT_TOOL_CATEGORY_ORDER, filterMcpTools, toolRiskLabel } from '../utils/agent-catalog'
 
@@ -13,16 +13,20 @@ const props = defineProps<{
   open: boolean
   tools: readonly AgentToolCatalogItem[]
   loading?: boolean
+  error?: string
 }>()
 
 const emit = defineEmits<{
   (e: 'select', tool: AgentToolCatalogItem): void
   (e: 'close'): void
+  (e: 'retry'): void
 }>()
 
 const query = ref('')
 const activeCategory = ref<AgentToolCategory | 'all'>('all')
 const highlightedIndex = ref(0)
+const popRef = ref<HTMLElement | null>(null)
+const listRef = ref<HTMLElement | null>(null)
 const searchInputRef = ref<HTMLInputElement | null>(null)
 
 const filteredTools = computed(() => filterMcpTools(props.tools, activeCategory.value, query.value))
@@ -35,6 +39,21 @@ const categoryCounts = computed(() => {
   return counts
 })
 
+function onDocumentPointerDown(event: MouseEvent): void {
+  if (!props.open) return
+  const target = event.target as Node | null
+  if (target && popRef.value && !popRef.value.contains(target)) {
+    emit('close')
+  }
+}
+
+function onDocumentKeydown(event: KeyboardEvent): void {
+  if (props.open && event.key === 'Escape') {
+    event.preventDefault()
+    emit('close')
+  }
+}
+
 watch(
   () => props.open,
   (isOpen) => {
@@ -42,14 +61,33 @@ watch(
       query.value = ''
       activeCategory.value = 'all'
       highlightedIndex.value = 0
-      void nextTick(() => searchInputRef.value?.focus())
+      void nextTick(() => {
+        searchInputRef.value?.focus()
+        document.addEventListener('mousedown', onDocumentPointerDown)
+        document.addEventListener('keydown', onDocumentKeydown)
+      })
+    } else {
+      document.removeEventListener('mousedown', onDocumentPointerDown)
+      document.removeEventListener('keydown', onDocumentKeydown)
     }
   },
 )
 
+onBeforeUnmount(() => {
+  document.removeEventListener('mousedown', onDocumentPointerDown)
+  document.removeEventListener('keydown', onDocumentKeydown)
+})
+
 watch([query, activeCategory], () => {
   highlightedIndex.value = 0
 })
+
+function scrollHighlightedIntoView(): void {
+  void nextTick(() => {
+    const el = listRef.value?.querySelector<HTMLElement>('.mcp-tool-item.highlighted')
+    el?.scrollIntoView({ block: 'nearest' })
+  })
+}
 
 function onSearchKeydown(event: KeyboardEvent): void {
   const list = filteredTools.value
@@ -62,9 +100,11 @@ function onSearchKeydown(event: KeyboardEvent): void {
   if (event.key === 'ArrowDown') {
     event.preventDefault()
     highlightedIndex.value = (highlightedIndex.value + 1) % list.length
+    scrollHighlightedIntoView()
   } else if (event.key === 'ArrowUp') {
     event.preventDefault()
     highlightedIndex.value = (highlightedIndex.value - 1 + list.length) % list.length
+    scrollHighlightedIntoView()
   } else if (event.key === 'Enter') {
     event.preventDefault()
     const picked = list[highlightedIndex.value] ?? list[0]
@@ -80,7 +120,7 @@ function riskClass(tool: AgentToolCatalogItem): string {
 </script>
 
 <template>
-  <div v-if="open" class="mcp-pop" role="dialog" aria-label="快捷引用 MCP 工具">
+  <div v-if="open" ref="popRef" class="mcp-pop" role="dialog" aria-label="快捷引用 MCP 工具">
     <div class="mcp-pop-head">
       <el-icon class="mcp-search-icon"><Search /></el-icon>
       <input
@@ -88,10 +128,11 @@ function riskClass(tool: AgentToolCatalogItem): string {
         v-model="query"
         type="text"
         class="mcp-search-input"
-        placeholder="按中文名、工具名或作用检索 MCP 工具（↑↓ 选择，Enter 插入光标处）…"
+        aria-label="检索 MCP 工具"
+        placeholder="按中文名、工具名或作用检索（↑↓ 选择，Enter 插入光标处）…"
         @keydown="onSearchKeydown"
       />
-      <span class="mcp-total mono">{{ filteredTools.length }}/{{ tools.length }}</span>
+      <span class="mcp-total mono tabular">{{ filteredTools.length }}/{{ tools.length }}</span>
       <button
         type="button"
         class="mcp-close-btn"
@@ -114,12 +155,20 @@ function riskClass(tool: AgentToolCatalogItem): string {
         @click="activeCategory = cat.key"
       >
         <span>{{ cat.label }}</span>
-        <span class="mono mcp-cat-count">{{ categoryCounts[cat.key] ?? 0 }}</span>
+        <span class="mono tabular mcp-cat-count">{{ categoryCounts[cat.key] ?? 0 }}</span>
       </button>
     </div>
 
-    <div class="mcp-tool-list">
-      <div v-if="loading && tools.length === 0" class="mcp-empty">正在加载 MCP 工具目录…</div>
+    <div ref="listRef" class="mcp-tool-list">
+      <div v-if="loading && tools.length === 0" class="mcp-skeleton-list" aria-busy="true">
+        <div v-for="n in 4" :key="n" class="mcp-skeleton-row" />
+      </div>
+      <div v-else-if="error && tools.length === 0" class="mcp-error-box" role="alert">
+        <span>{{ error }}</span>
+        <button type="button" class="mcp-retry-btn" @click="emit('retry')">
+          <el-icon><Refresh /></el-icon>重试加载
+        </button>
+      </div>
       <div v-else-if="filteredTools.length === 0" class="mcp-empty">
         没有匹配的 MCP 工具，试试切换「全部」或更换关键词。
       </div>
@@ -152,7 +201,7 @@ function riskClass(tool: AgentToolCatalogItem): string {
   bottom: calc(100% + 6px);
   z-index: 25;
   border: 1px solid var(--line-strong);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
   background: var(--bg-surface);
   box-shadow: var(--shadow-md);
   overflow: hidden;
@@ -164,7 +213,7 @@ function riskClass(tool: AgentToolCatalogItem): string {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--line-subtle);
 }
 
@@ -176,29 +225,38 @@ function riskClass(tool: AgentToolCatalogItem): string {
 .mcp-search-input {
   flex: 1;
   min-width: 0;
-  border: 0;
-  outline: none;
+  padding: 3px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: var(--text-strong);
-  font-size: 12.5px;
+  font-size: var(--text-sm);
+}
+.mcp-search-input:focus-visible {
+  outline: none;
+  border-color: var(--brand);
+  box-shadow: 0 0 0 3px oklch(72% 0.14 255 / 22%);
 }
 
 .mcp-total {
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-faint);
   flex-shrink: 0;
 }
 
 .mcp-close-btn {
+  width: 28px;
+  height: 28px;
   border: 0;
+  border-radius: var(--radius-xs);
   background: transparent;
-  color: var(--text-faint);
+  color: var(--text-muted);
   cursor: pointer;
-  padding: 2px;
   display: inline-grid;
   place-items: center;
 }
 .mcp-close-btn:hover {
+  background: var(--bg-hover);
   color: var(--text-strong);
 }
 
@@ -210,18 +268,23 @@ function riskClass(tool: AgentToolCatalogItem): string {
   border-bottom: 1px solid var(--line-subtle);
   background: var(--bg-raised);
   overflow-x: auto;
+  scrollbar-width: none;
+}
+.mcp-cat-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .mcp-cat-tab {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 8px;
+  height: 28px;
+  padding: 0 8px;
   border: 1px solid transparent;
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   white-space: nowrap;
   cursor: pointer;
 }
@@ -232,13 +295,16 @@ function riskClass(tool: AgentToolCatalogItem): string {
 .mcp-cat-tab.active {
   border-color: var(--brand);
   background: var(--brand-soft);
-  color: var(--brand);
+  color: var(--text-strong);
   font-weight: 600;
 }
 
 .mcp-cat-count {
-  font-size: 10px;
-  opacity: 0.78;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+.mcp-cat-tab.active .mcp-cat-count {
+  color: var(--text);
 }
 
 .mcp-tool-list {
@@ -246,10 +312,50 @@ function riskClass(tool: AgentToolCatalogItem): string {
   overflow-y: auto;
 }
 
+.mcp-skeleton-list {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mcp-skeleton-row {
+  height: 36px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+}
+
+.mcp-error-box {
+  padding: 14px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: var(--text-sm);
+  color: var(--danger);
+}
+
+.mcp-retry-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-strong);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+.mcp-retry-btn:hover {
+  border-color: var(--brand);
+}
+
 .mcp-empty {
   padding: 16px 12px;
-  color: var(--text-faint);
-  font-size: 12px;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
   text-align: center;
 }
 
@@ -259,7 +365,7 @@ function riskClass(tool: AgentToolCatalogItem): string {
   border: 0;
   border-bottom: 1px solid var(--line-subtle);
   background: transparent;
-  padding: 8px 12px;
+  padding: 9px 12px;
   cursor: pointer;
   display: flex;
   flex-direction: column;
@@ -277,56 +383,91 @@ function riskClass(tool: AgentToolCatalogItem): string {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  min-width: 0;
 }
 
 .mcp-tool-zh {
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   color: var(--text-strong);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .mcp-tool-name {
-  font-size: 11px;
-  color: var(--brand);
-  padding: 0 4px;
-  border-radius: 4px;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-subtle);
   background: var(--bg-inset);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .mcp-badge {
   margin-left: auto;
-  padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 10.5px;
-  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.mcp-badge::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
 }
 .mcp-badge.is-ok {
   background: var(--success-soft);
   color: var(--success);
+  border-color: oklch(76% 0.13 160 / 35%);
 }
 .mcp-badge.is-brand {
   background: var(--brand-soft);
   color: var(--brand);
+  border-color: oklch(72% 0.14 255 / 35%);
 }
 .mcp-badge.is-warn {
   background: var(--warning-soft);
   color: var(--warning);
+  border-color: oklch(80% 0.13 82 / 35%);
 }
 
 .mcp-tool-desc {
   margin: 0;
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   line-height: 1.45;
   color: var(--text-muted);
+}
+.mcp-tool-item.highlighted .mcp-tool-desc,
+.mcp-tool-item:hover .mcp-tool-desc {
+  color: var(--text);
 }
 
 .mcp-tool-params {
   margin: 0;
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-faint);
+}
+.mcp-tool-item.highlighted .mcp-tool-params,
+.mcp-tool-item:hover .mcp-tool-params {
+  color: var(--text-muted);
 }
 
 .mono {
   font-family: var(--font-mono);
+}
+.tabular {
+  font-variant-numeric: tabular-nums;
 }
 </style>

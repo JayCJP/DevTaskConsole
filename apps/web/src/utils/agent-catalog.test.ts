@@ -4,8 +4,12 @@ import {
   filterMcpTools,
   findFirstPlaceholderRange,
   formatMcpToolReference,
+  formatToolParamsDisplay,
+  formatToolResultDisplay,
   insertTextAtCursor,
+  isEmptyToolParams,
   rankPromptTemplates,
+  resolveToolDisplayName,
   toolRiskLabel,
 } from './agent-catalog'
 
@@ -139,5 +143,36 @@ describe('agent-catalog helpers', () => {
     expect(toolRiskLabel('local_low')).toBe('本地低风险')
     expect(toolRiskLabel('confirm_required')).toBe('需审批')
     expect(toolRiskLabel('native_confirm')).toBe('需审批')
+  })
+
+  it('unwraps MCP JSON envelope into concise summary and formatted JSON, and detects empty params', () => {
+    expect(isEmptyToolParams('{}')).toBe(true)
+    expect(isEmptyToolParams('  ')).toBe(true)
+    expect(isEmptyToolParams('{"a":1}')).toBe(false)
+    expect(formatToolParamsDisplay('{"env":"pre"}')).toBe('{\n  "env": "pre"\n}')
+
+    const rawMcp = JSON.stringify([
+      {
+        type: 'text',
+        text: JSON.stringify({ cards: [{ cardId: 'tapd:1' }, { cardId: 'tapd:2' }] }),
+      },
+    ])
+    const formatted = formatToolResultDisplay(rawMcp)
+    expect(formatted.summary).toBe('返回 2 张需求上下文卡')
+    expect(formatted.formatted).toContain('"cardId": "tapd:1"')
+
+    const bashOut = formatToolResultDisplay('Stdout: ego-qa-ok\nExit Code: 0')
+    expect(bashOut.summary).toBe('Stdout: ego-qa-ok')
+  })
+
+  it('resolves Chinese tool label from catalog or native fallback', () => {
+    expect(resolveToolDisplayName('mcp__devtask__list_story_context_cards', SAMPLE_TOOLS)).toEqual({
+      labelZh: '查询全部需求上下文卡',
+      shortName: 'list_story_context_cards',
+    })
+    expect(resolveToolDisplayName('Bash', SAMPLE_TOOLS)).toEqual({
+      labelZh: '执行 Shell 命令',
+      shortName: 'Bash',
+    })
   })
 })

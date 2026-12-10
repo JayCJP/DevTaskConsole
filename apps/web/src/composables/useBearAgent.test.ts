@@ -759,3 +759,112 @@ describe('useBearAgent — 审批、中断与单会话串行保护', () => {
     expect(agent.pendingApprovals.value).toHaveLength(0)
   })
 })
+
+describe('useBearAgent — 按会话草稿隔离、加载态与目录错误重试', () => {
+  it('按会话隔离未发草稿与暂存卡片，切回原会话时保留且删除会话时一并清理', async () => {
+    const cardA = makeCard({ cardId: 'tapd:1001' })
+    const cardB = makeCard({ cardId: 'tapd:1002' })
+    const sess1 = makeSession({ id: 'sess-1', title: '会话 A', pinnedCardIds: [] })
+    const sess2 = makeSession({ id: 'sess-2', title: '会话 B', pinnedCardIds: [] })
+
+    mockedApiRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      if (path === '/api/v1/agent/cards') return { cards: [cardA, cardB], snapshotAt: nowIso }
+      if (path === '/api/v1/agent/catalog') return { tools: [], templates: [] }
+      if (path === '/api/v1/agent/sessions' && method === 'GET') {
+        return { sessions: [sess1, sess2] }
+      }
+      if (path === '/api/v1/agent/sessions/sess-1' && method === 'GET') {
+        return { ...sess1, messages: [] }
+      }
+      if (path === '/api/v1/agent/sessions/sess-2' && method === 'GET') {
+        return { ...sess2, messages: [] }
+      }
+      if (path === '/api/v1/agent/sessions/sess-2' && method === 'DELETE') {
+        return { deleted: true, sessionId: 'sess-2' }
+      }
+      throw new Error(`Unexpected ${method} ${path}`)
+    })
+
+    const agent = useBearAgent()
+    await agent.initialize()
+
+    agent.draftText.value = '会话 A 的草稿'
+    agent.stageCard('tapd:1001')
+
+    await agent.selectSession('sess-2')
+    expect(agent.draftText.value).toBe('')
+    expect(agent.stagedCardIds.value).toEqual([])
+
+    agent.draftText.value = '会话 B 的草稿'
+    agent.stageCard('tapd:1002')
+
+    // 切回会话 A，草稿与暂存卡片完好保留
+    await agent.selectSession('sess-1')
+    expect(agent.draftText.value).toBe('会话 A 的草稿')
+    expect(agent.stagedCardIds.value).toEqual(['tapd:1001'])
+
+    // 切回会话 B 再删除会话 B，回到会话 A 仍互不干扰
+    await agent.selectSession('sess-2')
+    expect(agent.draftText.value).toBe('会话 B 的草稿')
+    expect(agent.stagedCardIds.value).toEqual(['tapd:1002'])
+    await agent.deleteSession('sess-2')
+    expect(agent.activeSessionId.value).toBe('sess-1')
+    expect(agent.draftText.value).toBe('会话 A 的草稿')
+    expect(agent.stagedCardIds.value).toEqual(['tapd:1001'])
+  })
+
+  it('首次切换会话期间暴露 detailLoading，目录加载失败记录 catalogError 且支持重试恢复', async () => {
+    const sess1 = makeSession({ id: 'sess-1', title: '会话 1', pinnedCardIds: [] })
+    const sess2 = makeSession({ id: 'sess-2', title: '会话 2', pinnedCardIds: [] })
+    let catalogAttempt = 0
+    let resolveDetail2!: (val: AgentSessionDetail) => void
+    const detail2Promise = new Promise<AgentSessionDetail>((resolve) => {
+      resolveDetail2 = resolve
+    })
+
+    mockedApiRequest.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/agent/cards') return { cards: [], snapshotAt: nowIso }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess1, sess2] }
+      if (path === '/api/v1/agent/sessions/sess-1') return { ...sess1, messages: [] }
+      if (path === '/api/v1/agent/sessions/sess-2') return detail2Promise
+      if (path === '/api/v1/agent/catalog') {
+        catalogAttempt += 1
+        if (catalogAttempt === 1) throw new Error('网络超时')
+        return {
+          tools: [
+            {
+              name: 'get_board',
+              fullName: 'mcp__devtask__get_board',
+              labelZh: '获取需求看板',
+              category: 'tapd',
+              categoryLabel: 'TAPD',
+              risk: 'read_auto',
+              requiresApproval: false,
+              description: '读取看板数据',
+            },
+          ],
+          templates: [],
+        }
+      }
+      throw new Error(`Unexpected path: ${path}`)
+    })
+
+    const agent = useBearAgent()
+    await agent.initialize()
+    expect(agent.catalogError.value).toBe('网络超时')
+    expect(agent.catalogTools.value).toHaveLength(0)
+
+    // 重试加载目录恢复
+    await agent.refreshCatalog()
+    expect(agent.catalogError.value).toBe('')
+    expect(agent.catalogTools.value).toHaveLength(1)
+
+    // 首次切换会话 2 期间 detailLoading 为 true，完成后复位 false
+    const selectPromise = agent.selectSession('sess-2')
+    expect(agent.detailLoading.value).toBe(true)
+    resolveDetail2({ ...sess2, messages: [] })
+    await selectPromise
+    expect(agent.detailLoading.value).toBe(false)
+  })
+})
