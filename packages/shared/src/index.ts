@@ -1855,6 +1855,132 @@ export const agentSessionDeleteResponseSchema = z.object({
   sessionId: z.string().min(1),
 })
 
+/** 发送小熊 Agent 消息请求体 */
+export const agentMessageSendRequestSchema = z.object({
+  content: z.string().trim().min(1).max(40_000),
+  cardIds: z.array(z.string().trim().min(1).max(200)).max(50).optional().default([]),
+})
+
+/** 提交小熊 Agent 审批决策请求体 */
+export const agentApprovalDecisionRequestSchema = z.object({
+  decision: agentApprovalDecisionSchema,
+  reason: z.string().trim().max(1_000).optional(),
+})
+
+/** 提交小熊 Agent 审批决策响应 */
+export const agentApprovalDecisionResponseSchema = z.object({
+  approvalId: z.string().min(1),
+  sessionId: z.string().min(1),
+  toolCallId: z.string().min(1),
+  decision: agentApprovalDecisionSchema,
+  status: agentApprovalStatusSchema,
+  decidedAt: z.string().datetime(),
+  reason: z.string().optional(),
+})
+
+/** 中断小熊 Agent 会话响应 */
+export const agentSessionAbortResponseSchema = z.object({
+  sessionId: z.string().min(1),
+  aborted: z.boolean(),
+  status: agentSessionStatusSchema,
+})
+
+/** 小熊 Agent SSE 事件名枚举 */
+export const agentSseEventTypeSchema = z.enum([
+  'text_delta',
+  'tool_start',
+  'tool_result',
+  'approval_required',
+  'approval_resolved',
+  'turn_done',
+  'turn_error',
+  'turn_aborted',
+])
+
+/** SSE 事件：助手文本增量 */
+export const agentSseTextDeltaEventSchema = z.object({
+  type: z.literal('text_delta'),
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1),
+  delta: z.string(),
+})
+
+/** SSE 事件：工具调用开始 */
+export const agentSseToolStartEventSchema = z.object({
+  type: z.literal('tool_start'),
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1),
+  toolCall: agentToolCallSchema,
+})
+
+/** SSE 事件：工具调用完成或返回错误 */
+export const agentSseToolResultEventSchema = z.object({
+  type: z.literal('tool_result'),
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1),
+  toolCall: agentToolCallSchema,
+})
+
+/** SSE 事件：高风险工具挂起等待人工审批 */
+export const agentSseApprovalRequiredEventSchema = z.object({
+  type: z.literal('approval_required'),
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1),
+  toolCall: agentToolCallSchema,
+  approval: agentApprovalRecordSchema,
+})
+
+/** SSE 事件：审批已完成（批准、拒绝、超时或中断取消） */
+export const agentSseApprovalResolvedEventSchema = z.object({
+  type: z.literal('approval_resolved'),
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1),
+  toolCallId: z.string().min(1),
+  approval: agentApprovalRecordSchema,
+})
+
+/** SSE 事件：本轮对话正常结束并完成落盘 */
+export const agentSseTurnDoneEventSchema = z.object({
+  type: z.literal('turn_done'),
+  sessionId: z.string().min(1),
+  userMessage: agentMessageSchema,
+  assistantMessage: agentMessageSchema,
+  session: agentSessionSchema,
+})
+
+/** SSE 事件：本轮对话发生未恢复错误 */
+export const agentSseTurnErrorEventSchema = z.object({
+  type: z.literal('turn_error'),
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1).optional(),
+  code: z.string().min(1),
+  message: z.string(),
+  assistantMessage: agentMessageSchema.optional(),
+  session: agentSessionSchema.optional(),
+})
+
+/** SSE 事件：本轮对话已被主动中断 */
+export const agentSseTurnAbortedEventSchema = z.object({
+  type: z.literal('turn_aborted'),
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1).optional(),
+  reason: z.string().optional(),
+  assistantMessage: agentMessageSchema.optional(),
+  session: agentSessionSchema.optional(),
+})
+
+/** 小熊 Agent SSE 事件联合契约 */
+export const agentSseEventSchema = z.discriminatedUnion('type', [
+  agentSseTextDeltaEventSchema,
+  agentSseToolStartEventSchema,
+  agentSseToolResultEventSchema,
+  agentSseApprovalRequiredEventSchema,
+  agentSseApprovalResolvedEventSchema,
+  agentSseTurnDoneEventSchema,
+  agentSseTurnErrorEventSchema,
+  agentSseTurnAbortedEventSchema,
+])
+
 export type AgentSessionStatus = z.infer<typeof agentSessionStatusSchema>
 export type AgentMessageRole = z.infer<typeof agentMessageRoleSchema>
 export type AgentMessageStatus = z.infer<typeof agentMessageStatusSchema>
@@ -1873,3 +1999,17 @@ export type AgentSessionListResponse = z.infer<typeof agentSessionListResponseSc
 export type AgentSessionCreateRequest = z.infer<typeof agentSessionCreateRequestSchema>
 export type AgentSessionUpdateRequest = z.infer<typeof agentSessionUpdateRequestSchema>
 export type AgentSessionDeleteResponse = z.infer<typeof agentSessionDeleteResponseSchema>
+export type AgentMessageSendRequest = z.infer<typeof agentMessageSendRequestSchema>
+export type AgentApprovalDecisionRequest = z.infer<typeof agentApprovalDecisionRequestSchema>
+export type AgentApprovalDecisionResponse = z.infer<typeof agentApprovalDecisionResponseSchema>
+export type AgentSessionAbortResponse = z.infer<typeof agentSessionAbortResponseSchema>
+export type AgentSseEventType = z.infer<typeof agentSseEventTypeSchema>
+export type AgentSseTextDeltaEvent = z.infer<typeof agentSseTextDeltaEventSchema>
+export type AgentSseToolStartEvent = z.infer<typeof agentSseToolStartEventSchema>
+export type AgentSseToolResultEvent = z.infer<typeof agentSseToolResultEventSchema>
+export type AgentSseApprovalRequiredEvent = z.infer<typeof agentSseApprovalRequiredEventSchema>
+export type AgentSseApprovalResolvedEvent = z.infer<typeof agentSseApprovalResolvedEventSchema>
+export type AgentSseTurnDoneEvent = z.infer<typeof agentSseTurnDoneEventSchema>
+export type AgentSseTurnErrorEvent = z.infer<typeof agentSseTurnErrorEventSchema>
+export type AgentSseTurnAbortedEvent = z.infer<typeof agentSseTurnAbortedEventSchema>
+export type AgentSseEvent = z.infer<typeof agentSseEventSchema>
