@@ -55,6 +55,7 @@ describe('database adapter', () => {
       'story_services',
       'application_mappings',
       'meta',
+      'app_settings',
     ]) {
       expect(() => firstDb.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get(), table).not.toThrow()
     }
@@ -73,8 +74,25 @@ describe('database adapter', () => {
         'story_services',
         'application_mappings',
         'meta',
+        'app_settings',
       ].sort(),
     )
+
+    // 配置表形状：key/value 两列均为 TEXT，value 非空（插入 NULL 被约束拒绝），key 主键（重复插入冲突）
+    const columns = firstDb
+      .prepare('SELECT name, type FROM pragma_table_info(?)')
+      .all('app_settings') as Array<{ name: string; type: string }>
+    expect(columns.map((column) => [column.name, column.type])).toEqual([
+      ['key', 'TEXT'],
+      ['value', 'TEXT'],
+    ])
+    expect(() =>
+      firstDb.exec("INSERT INTO app_settings (key, value) VALUES ('only-key', NULL)"),
+    ).toThrow()
+    firstDb.exec("INSERT INTO app_settings (key, value) VALUES ('only-key', 'v')")
+    expect(() =>
+      firstDb.exec("INSERT INTO app_settings (key, value) VALUES ('only-key', 'v2')"),
+    ).toThrow()
 
     // 关键列形状：tapd_source 父子自关联索引、workspaces 一对一唯一约束、
     // cron_mappings 去 owner_verified_at 且 paused_by_service_stop 非空、story_services 去 error

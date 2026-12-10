@@ -62,7 +62,7 @@ export interface LegacyBackupResult {
 }
 
 /**
- * 建表语句全集：按数据源各一张表的最终 7 表结构。
+ * 建表语句全集：按数据源各一张表的最终 8 表结构（含全局配置表 app_settings）。
  *
  * 所有表幂等创建；跨数据源只用逻辑外键（见 docs/数据库结构重构方案.md），
  * 唯一物理外键是 `tapd_source.parent_tapd_story_id` 的自关联。
@@ -140,6 +140,12 @@ const SCHEMA_STATEMENTS = [
 
   // 通用元信息表：记录 schema 版本等，测试也用它验证持久化与隔离
   `CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  )`,
+
+  // 全局配置表：初始化配置（密码/路径/处理人等）的唯一真源，key 主键、value 非空
+  `CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   )`,
