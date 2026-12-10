@@ -364,6 +364,43 @@ export const consoleSettingsUpdateSchema = consoleSettingsSchema
  */
 export const consoleSettingsFileSchema = consoleSettingsSchema.passthrough()
 
+/**
+ * Story 进程托管方式枚举：app-hc（默认）/ herdr / spawn。
+ * 启动期读取，改动后需重启服务生效。
+ */
+export const storyLauncherSchema = z.enum(['app-hc', 'herdr', 'spawn'])
+
+/**
+ * 初始化配置表单 schema：首次启动一次性填完并写入 app_settings 表。
+ * - password：登录密码，非空（明文存储，由 Q13 明确选择）
+ * - mcpConfigPath：mcp.json 路径，非空
+ * - tapdWorkspaceId：TAPD 项目 id，正整数
+ * - workspacesRoot / devtaskSourceRoot：工作区与候选项目扫描根目录，非空
+ * - tapdOwner：TAPD 处理人，非空
+ * - cacheDirectory：缓存目录，选填
+ * - storyLauncher：进程托管方式，缺省 app-hc
+ */
+export const setupConfigSchema = z.object({
+  password: z.string().min(1).max(500),
+  mcpConfigPath: z.string().trim().min(1).max(1000),
+  tapdWorkspaceId: z.number().int().positive(),
+  workspacesRoot: z.string().trim().min(1).max(1000),
+  devtaskSourceRoot: z.string().trim().min(1).max(1000),
+  tapdOwner: z.string().trim().min(1).max(100),
+  cacheDirectory: z.string().trim().max(1000).optional(),
+  storyLauncher: storyLauncherSchema.default('app-hc'),
+})
+
+/** 初始化状态响应 schema：initialized 由配置表 initialized=1 判定。 */
+export const setupStatusSchema = z.object({
+  initialized: z.boolean(),
+})
+
+/** 重置密码结果 schema：reset 表示 password 与 initialized 是否已清除。 */
+export const resetPasswordResultSchema = z.object({
+  reset: z.boolean(),
+})
+
 export const requirementSchema = z.object({
   storyId: z.string(),
   tapdStoryId: z.string().optional(),
@@ -1069,6 +1106,14 @@ export type RepositoryCandidate = z.infer<typeof repositoryCandidateSchema>
 export type ConsoleSettings = z.infer<typeof consoleSettingsSchema>
 export type ConsoleSettingsUpdate = z.infer<typeof consoleSettingsUpdateSchema>
 export type ConsoleSettingsFile = z.infer<typeof consoleSettingsFileSchema>
+/** 初始化配置（写入 app_settings 表前的表单形状） */
+export type SetupConfig = z.infer<typeof setupConfigSchema>
+/** 初始化状态响应 */
+export type SetupStatus = z.infer<typeof setupStatusSchema>
+/** 重置密码结果 */
+export type ResetPasswordResult = z.infer<typeof resetPasswordResultSchema>
+/** Story 进程托管方式 */
+export type StoryLauncher = z.infer<typeof storyLauncherSchema>
 export type ApplicationMapping = z.infer<typeof applicationMappingSchema>
 export type WorkspaceInitializationRequest = z.infer<typeof workspaceInitializationRequestSchema>
 export type WorkspaceInitializationJob = z.infer<typeof workspaceInitializationJobSchema>
