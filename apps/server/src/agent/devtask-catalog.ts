@@ -56,7 +56,7 @@ const RAW_DEVTASK_TOOLS: readonly RawToolMeta[] = [
     paramHint: '可选：force（是否强制重探）',
   },
 
-  // 2. TAPD 需求（3）
+  // 2. TAPD 需求与缺陷（5）
   {
     name: 'get_tapd_board',
     labelZh: '查询 TAPD 需求看板',
@@ -67,16 +67,33 @@ const RAW_DEVTASK_TOOLS: readonly RawToolMeta[] = [
   {
     name: 'list_tapd_stories',
     labelZh: '查询 TAPD 需求列表',
-    description: '按处理人查询 TAPD 需求列表，支持关键词过滤标题或 ID。',
+    description: '按处理人查询 TAPD 需求列表（含父子归并与缺陷计数），支持关键词过滤标题或 ID。',
     category: 'tapd',
-    paramHint: '可选：owner、keyword',
+    paramHint: '可选：owner、query、refresh',
   },
   {
     name: 'get_tapd_story',
     labelZh: '查询单条 TAPD 详情',
-    description: '按 TAPD 需求 ID 或详情链接查本地源数据、子需求列表与工作区绑定关系。',
+    description:
+      '按 TAPD 需求 ID、链接、卡片 ID 或工作区名实时查询需求正文描述、状态、子需求列表与工作区绑定关系。',
     category: 'tapd',
-    paramHint: '必填：tapdStoryId（支持直接传 TAPD 链接）',
+    paramHint: '必填：tapdStoryId（ID/链接/卡片ID/工作区名），可选：refresh',
+  },
+  {
+    name: 'list_tapd_story_bugs',
+    labelZh: '查询 TAPD 需求关联缺陷',
+    description:
+      '针对指定 TAPD 需求实时查询关联缺陷明细、状态分布与未关闭数量，支持包含子需求并按状态、处理人与关键词过滤。',
+    category: 'tapd',
+    paramHint: '必填：tapdStoryId（ID/链接/卡片ID/工作区名），可选：status、owner、includeChildren',
+  },
+  {
+    name: 'get_tapd_bug',
+    labelZh: '查询单条 TAPD 缺陷详情',
+    description:
+      '按 TAPD 缺陷 ID 或缺陷详情链接实时查询完整复现步骤、严重程度、状态、处理人与修复版本。',
+    category: 'tapd',
+    paramHint: '必填：bugId（支持直接传 TAPD 缺陷链接）',
   },
 
   // 3. 工作区与绑定（9）
@@ -320,7 +337,7 @@ const RAW_DEVTASK_TOOLS: readonly RawToolMeta[] = [
   },
 ]
 
-/** 全部 40 个 `devtask` MCP 工具的单一真源目录（风险与审批标记自动取自 `DEVTASK_MCP_TOOL_RISKS`） */
+/** 全部 42 个 `devtask` MCP 工具的单一真源目录（风险与审批标记自动取自 `DEVTASK_MCP_TOOL_RISKS`） */
 export const DEVTASK_TOOL_CATALOG: readonly AgentToolCatalogItem[] = Object.freeze(
   RAW_DEVTASK_TOOLS.map((item) => {
     const risk = DEVTASK_MCP_TOOL_RISKS[item.name] ?? 'confirm_required'
@@ -346,10 +363,26 @@ export const AGENT_PROMPT_TEMPLATES: readonly AgentPromptTemplate[] = Object.fre
     summary: '核对 TAPD 缺陷、工作区分支、MR 状态与定时巡检并汇总阻塞项',
     category: '排查诊断',
     recommendedWhen: 'always',
-    toolNames: ['get_story_context_card', 'list_gitlab_merge_requests', 'list_crons'],
+    toolNames: [
+      'get_story_context_card',
+      'list_tapd_story_bugs',
+      'list_gitlab_merge_requests',
+      'list_crons',
+    ],
     requiresApproval: false,
     prompt:
-      '请结合我引用的需求上下文卡，依次核对 TAPD 缺陷、工作区分支、关联 GitLab MR 与定时巡检状态，简洁汇总当前阻塞项和下一步建议。',
+      '请结合我引用的需求上下文卡，依次核对 TAPD 关联缺陷、工作区分支、关联 GitLab MR 与定时巡检状态，简洁汇总当前阻塞项和下一步建议。',
+  },
+  {
+    id: 'tapd-story-bugs-triage',
+    title: '排查需求 TAPD 缺陷',
+    summary: '实时拉取该需求的未关闭与重开缺陷明细，必要时下钻单条缺陷复现步骤并给出定位建议',
+    category: '排查诊断',
+    recommendedWhen: 'always',
+    toolNames: ['list_tapd_story_bugs', 'get_tapd_bug', 'get_story_context_card'],
+    requiresApproval: false,
+    prompt:
+      '请调用「查询 TAPD 需求关联缺陷 (list_tapd_story_bugs)」实时查询所引用需求（如有子需求可一并纳入）下的关联缺陷，必要时用「查询单条 TAPD 缺陷详情 (get_tapd_bug)」下钻复现步骤，重点梳理重开（reopened）与新增（new）缺陷的标题、处理人、模块及定位建议。',
   },
   {
     id: 'init-and-bind-workspace',

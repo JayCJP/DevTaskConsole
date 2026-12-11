@@ -56,6 +56,83 @@ function matchesCardQuery(card: StoryContextCard, needle: string): boolean {
   )
 }
 
+/** 缺陷列表描述正文在 MCP 返回中的最大字符数，避免批量列表撑爆模型上下文 */
+const MAX_BUG_DESCRIPTION_CHARS = 800
+/** 单条需求/单条缺陷详情正文的最大字符数，保留完整验收标准与复现步骤 */
+const MAX_DETAIL_DESCRIPTION_CHARS = 4_000
+
+/**
+ * 清洗并截断 TAPD 正文描述：剔除内嵌 base64 图片数据 URI，防止单条记录撑爆上下文窗口。
+ * @param description 原始正文描述
+ * @param maxLength 最大字符数上限
+ * @returns 清洗后的描述；为空时返回 undefined
+ */
+function sanitizeTapdDescription(
+  description: string | undefined,
+  maxLength = MAX_BUG_DESCRIPTION_CHARS,
+): string | undefined {
+  if (!description) return undefined
+  const stripped = description
+    .replace(/data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=]+/gi, '[内嵌图片已省略]')
+    .trim()
+  if (!stripped) return undefined
+  if (stripped.length <= maxLength) return stripped
+  return `${stripped.slice(0, maxLength)}…(已截断，共 ${stripped.length} 字符)`
+}
+
+/**
+ * 把 TAPD 缺陷链接、纯数字 ID 或带 `#`/`bug:` 前缀的输入规范化为纯数字缺陷 ID。
+ * @param rawInput 调用方传入的缺陷标识
+ * @returns 纯数字缺陷 ID
+ * @throws WorkspaceBindingInputError 无法识别缺陷 ID
+ */
+function normalizeTapdBugId(rawInput: string): string {
+  const cleaned = rawInput
+    .trim()
+    .replace(/^(?:bug:|tapd-bug:|#)/i, '')
+    .trim()
+  if (!cleaned) throw new WorkspaceBindingInputError('TAPD 缺陷 ID 不能为空。')
+  if (/^\d{1,32}$/.test(cleaned)) return cleaned
+  const match = /(\d{6,32})\/?(?:[?#].*)?$/.exec(cleaned)
+  if (match?.[1]) return match[1]
+  throw new WorkspaceBindingInputError('无法从输入中识别 TAPD 缺陷 ID，请粘贴缺陷链接或纯数字 ID。')
+}
+
+/**
+ * 将多种常见输入（纯数字 TAPD ID、TAPD 详情链接、`tapd:<id>`、`#<id>`、已绑定工作区名或本地 storyId）
+ * 解析为规范的纯数字 TAPD 需求 ID。
+ * @param rawInput 调用方传入的需求标识
+ * @param deps 依赖的工作区绑定与卡片聚合能力
+ * @returns 规范化的 TAPD 需求 ID
+ */
+async function resolveTapdStoryIdInput(
+  rawInput: string,
+  deps: Pick<DevtaskMcpDeps, 'workspaceBindings' | 'storyContextCardsProvider'>,
+): Promise<string> {
+  const trimmed = rawInput.trim()
+  const cleaned = trimmed.replace(/^(?:tapd:|#)/i, '').trim()
+  try {
+    return normalizeTapdStoryId(cleaned)
+  } catch (error) {
+    if (!(error instanceof WorkspaceBindingInputError)) throw error
+    const binding = await deps.workspaceBindings.findByWorkspace(trimmed)
+    if (binding?.tapdStoryId) return binding.tapdStoryId
+    try {
+      const snapshot = await deps.storyContextCardsProvider()
+      const matched = snapshot.cards.find(
+        (card) =>
+          card.cardId === trimmed ||
+          card.story?.storyId === trimmed ||
+          card.workspace?.name === trimmed,
+      )
+      if (matched?.tapd?.tapdStoryId) return matched.tapd.tapdStoryId
+    } catch {
+      // 卡片反查失败时保留原始格式校验错误
+    }
+    throw error
+  }
+}
+
 /**
  * 映射工作区初始化/移除领域的错误为结构化 MCP 错误。
  * @param error 原始异常
@@ -223,7 +300,7 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
 
   const listTapdStoriesTool = tool(
     'list_tapd_stories',
-    '按处理人查询 TAPD 需求列表，可选按关键词过滤需求标题或 ID。',
+    '按处理人查询 TAPD 需求列表（含父子需求归并与缺陷计数），可选按关键词过滤需求标题或 ID；本地缓存为空且未显式关闭刷新时会自动实时拉取一次。',
     {
       owner: z
         .string()
@@ -233,31 +310,48 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
         .optional()
         .describe('TAPD 处理人；缺省取系统默认处理人'),
       query: z.string().trim().max(200).optional().describe('按需求 ID 或标题关键词过滤'),
-      refresh: z.boolean().optional().describe('是否强制拉取最新 TAPD 数据，默认 false'),
+      refresh: z
+        .boolean()
+        .optional()
+        .describe('是否强制实时拉取最新 TAPD 数据；缺省在缓存为空时自动穿透'),
     },
     async (args) => {
       try {
         const configuredOwner = (await deps.settings.get()).tapdOwner?.trim()
         const effectiveOwner = args.owner || configuredOwner || defaultTapdOwner
-        const result = await deps.tapd.listOwnedStories(effectiveOwner, {
+        let source: 'live' | 'cache' = args.refresh === true ? 'live' : 'cache'
+        let result = await deps.tapd.listOwnedStories(effectiveOwner, {
           force: args.refresh ?? false,
         })
-        let stories = result.stories
+        let stories = result.parentStories ?? result.stories
+        // 未显式要求仅查缓存且本地缓存为空时，自动穿透实时拉取一次，避免冷库静默返回空列表
+        if (args.refresh === undefined && stories.length === 0) {
+          try {
+            result = await deps.tapd.listOwnedStories(effectiveOwner, { force: true })
+            stories = result.parentStories ?? result.stories
+            source = 'live'
+          } catch {
+            // 实时穿透失败时保持空缓存结果，避免无外部 TAPD 配置环境报错
+          }
+        }
         if (args.query) {
           const needle = args.query.toLowerCase()
           stories = stories.filter(
             (story) =>
               story.storyId.toLowerCase().includes(needle) ||
               story.title.toLowerCase().includes(needle) ||
-              (story.children ?? []).some(
-                (child) =>
-                  child.storyId.toLowerCase().includes(needle) ||
-                  child.title.toLowerCase().includes(needle),
-              ),
+              ('children' in story && Array.isArray(story.children)
+                ? story.children.some(
+                    (child) =>
+                      child.storyId.toLowerCase().includes(needle) ||
+                      child.title.toLowerCase().includes(needle),
+                  )
+                : false),
           )
         }
         return mcpOk({
           owner: effectiveOwner,
+          source,
           stories,
           total: stories.length,
           urlTemplate: result.urlTemplate,
@@ -270,25 +364,94 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
 
   const getTapdStoryTool = tool(
     'get_tapd_story',
-    '按 TAPD 需求 ID（或详情链接）查询本地 TAPD 需求源数据、子需求列表与工作区绑定关系。',
+    '按 TAPD 需求 ID、详情链接、需求上下文卡 cardId、已绑定工作区名或本地 storyId 查询需求完整详情（含正文描述、状态、处理人、迭代、子需求列表与工作区绑定关系）；默认实时拉取最新 TAPD 数据并支持本地缓存降级。',
     {
-      tapdStoryId: z.string().trim().min(1).max(500).describe('TAPD 需求 ID 或详情链接'),
+      tapdStoryId: z
+        .string()
+        .trim()
+        .min(1)
+        .max(500)
+        .describe('TAPD 需求 ID、详情链接、cardId、已绑定工作区名或本地 storyId'),
+      refresh: z
+        .boolean()
+        .optional()
+        .describe(
+          '是否实时调用 TAPD MCP 获取最新详情与正文描述（默认 true）；传 false 仅读本地缓存',
+        ),
+      includeDescription: z
+        .boolean()
+        .optional()
+        .describe('是否返回需求正文描述（已剔除内嵌 base64 图片并截断），默认 true'),
     },
     async (args) => {
       try {
-        const tapdStoryId = normalizeTapdStoryId(args.tapdStoryId)
-        const [story, children, binding] = await Promise.all([
+        const tapdStoryId = await resolveTapdStoryIdInput(args.tapdStoryId, deps)
+        const [localStory, localChildren, binding] = await Promise.all([
           deps.tapdSourceStore.find(tapdStoryId),
           deps.tapdSourceStore.findByParent(tapdStoryId),
           deps.workspaceBindings.findByTapdStory(tapdStoryId),
         ])
-        if (!story && !binding) {
+
+        const wantLive = args.refresh !== false && typeof deps.tapd.getStoryDetail === 'function'
+        if (wantLive && deps.tapd.getStoryDetail) {
+          try {
+            const liveDetail = await deps.tapd.getStoryDetail(tapdStoryId, { refresh: true })
+            if (liveDetail.story || binding) {
+              const liveStory = liveDetail.story
+                ? (() => {
+                    const { description, ...rest } = liveDetail.story
+                    if (args.includeDescription === false) return rest
+                    const cleaned = sanitizeTapdDescription(
+                      description,
+                      MAX_DETAIL_DESCRIPTION_CHARS,
+                    )
+                    return cleaned ? { ...rest, description: cleaned } : rest
+                  })()
+                : null
+              return mcpOk({
+                tapdStoryId: liveDetail.tapdStoryId,
+                source: liveDetail.source,
+                story: liveStory
+                  ? {
+                      ...liveStory,
+                      ...(localStory
+                        ? { bugNew: localStory.bugNew, bugReopened: localStory.bugReopened }
+                        : {}),
+                    }
+                  : null,
+                children: liveDetail.children.length > 0 ? liveDetail.children : localChildren,
+                binding: binding ?? null,
+                urlTemplate: liveDetail.urlTemplate,
+              })
+            }
+            return mcpError('TAPD_STORY_NOT_FOUND', `未找到 TAPD 需求：${tapdStoryId}`)
+          } catch (liveError) {
+            // 实时拉取失败时若本地源数据或工作区绑定存在，则优雅降级返回本地缓存并附带告警
+            if (localStory || binding) {
+              return mcpOk({
+                tapdStoryId,
+                source: 'cache',
+                story: localStory ?? null,
+                children: localChildren,
+                binding: binding ?? null,
+                warning: `实时拉取 TAPD 需求详情失败，已降级返回本地缓存：${messageOf(liveError)}`,
+              })
+            }
+            return mcpError(
+              'TAPD_STORY_READ_FAILED',
+              messageOf(liveError, '实时查询 TAPD 需求详情失败。'),
+            )
+          }
+        }
+
+        if (!localStory && !binding) {
           return mcpError('TAPD_STORY_NOT_FOUND', `未找到 TAPD 需求：${tapdStoryId}`)
         }
         return mcpOk({
           tapdStoryId,
-          story: story ?? null,
-          children,
+          source: 'cache',
+          story: localStory ?? null,
+          children: localChildren,
           binding: binding ?? null,
         })
       } catch (error) {
@@ -296,6 +459,136 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
           return mcpError('INVALID_TAPD_STORY_ID', error.message)
         }
         return mcpError('TAPD_STORY_READ_FAILED', messageOf(error, '查询 TAPD 需求详情失败。'))
+      }
+    },
+  )
+
+  const listTapdStoryBugsTool = tool(
+    'list_tapd_story_bugs',
+    '针对指定 TAPD 需求（支持传 TAPD ID、详情链接、需求上下文卡 cardId、已绑定工作区名或本地 storyId）查询关联缺陷明细、状态分布与未关闭数量；默认实时调用 TAPD MCP，可选包含直接子需求并按状态、处理人或关键词过滤。',
+    {
+      tapdStoryId: z
+        .string()
+        .trim()
+        .min(1)
+        .max(500)
+        .describe('TAPD 需求 ID、详情链接、cardId、已绑定工作区名或本地 storyId'),
+      status: z
+        .string()
+        .trim()
+        .max(120)
+        .optional()
+        .describe(
+          '按缺陷状态过滤，支持竖线多选（如 new|reopened、new、in_progress、resolved、closed）；传 all 或省略返回全部状态',
+        ),
+      owner: z
+        .string()
+        .trim()
+        .min(1)
+        .max(100)
+        .optional()
+        .describe('按缺陷当前处理人精确过滤（支持 TAPD 分号多人字段）；缺省不过滤'),
+      query: z
+        .string()
+        .trim()
+        .max(200)
+        .optional()
+        .describe('按缺陷 ID、标题、模块、处理人或描述关键词过滤'),
+      includeChildren: z
+        .boolean()
+        .optional()
+        .describe('是否同时查询直接子需求关联的缺陷，默认 false'),
+      refresh: z
+        .boolean()
+        .optional()
+        .describe('是否实时调用 TAPD MCP 查询最新缺陷（默认 true）；传 false 仅读本地缓存'),
+      includeDescription: z
+        .boolean()
+        .optional()
+        .describe('是否返回缺陷描述正文（已过滤内嵌 base64 图片并截断），默认 true'),
+    },
+    async (args) => {
+      try {
+        if (!deps.tapd.listStoryBugs) {
+          return mcpError('TAPD_BUGS_UNAVAILABLE', '当前 TAPD 适配器不支持按需求查询缺陷。')
+        }
+        const tapdStoryId = await resolveTapdStoryIdInput(args.tapdStoryId, deps)
+        const result = await deps.tapd.listStoryBugs(tapdStoryId, {
+          ...(args.status ? { status: args.status } : {}),
+          ...(args.owner ? { owner: args.owner } : {}),
+          ...(args.query ? { query: args.query } : {}),
+          ...(args.includeChildren !== undefined ? { includeChildren: args.includeChildren } : {}),
+          ...(args.refresh !== undefined ? { refresh: args.refresh } : {}),
+        })
+        const bugs = result.bugs.map((bug) => {
+          if (args.includeDescription === false) {
+            const { description: _description, ...rest } = bug
+            return rest
+          }
+          const cleaned = sanitizeTapdDescription(bug.description, MAX_BUG_DESCRIPTION_CHARS)
+          const { description: _description, ...rest } = bug
+          return cleaned ? { ...rest, description: cleaned } : rest
+        })
+        const hint =
+          !args.includeChildren && result.total === 0 && result.childStoryIds.length > 0
+            ? `该父需求下直接关联缺陷为 0，但检测到 ${result.childStoryIds.length} 个子需求，可传 includeChildren=true 一并排查子需求缺陷。`
+            : undefined
+        return mcpOk({
+          ...result,
+          bugs,
+          ...(hint ? { hint } : {}),
+        })
+      } catch (error) {
+        if (error instanceof WorkspaceBindingInputError) {
+          return mcpError('INVALID_TAPD_STORY_ID', error.message)
+        }
+        return mcpError('TAPD_STORY_BUGS_FAILED', messageOf(error, '查询 TAPD 需求关联缺陷失败。'))
+      }
+    },
+  )
+
+  const getTapdBugTool = tool(
+    'get_tapd_bug',
+    '按 TAPD 缺陷 ID（或缺陷详情链接）实时查询单条缺陷的完整详情（含完整复现描述、严重程度、优先级、状态、当前处理人、创建人、模块与修复版本）。',
+    {
+      bugId: z
+        .string()
+        .trim()
+        .min(1)
+        .max(500)
+        .describe('TAPD 缺陷 ID（如 #1138...）或缺陷详情链接'),
+      includeDescription: z
+        .boolean()
+        .optional()
+        .describe('是否返回完整缺陷描述正文（已剔除内嵌 base64 图片并截断），默认 true'),
+    },
+    async (args) => {
+      try {
+        if (!deps.tapd.getBugDetail) {
+          return mcpError(
+            'TAPD_BUG_DETAIL_UNAVAILABLE',
+            '当前 TAPD 适配器不支持按缺陷 ID 查询详情。',
+          )
+        }
+        const bugId = normalizeTapdBugId(args.bugId)
+        const bug = await deps.tapd.getBugDetail(bugId)
+        if (!bug) {
+          return mcpError('TAPD_BUG_NOT_FOUND', `未找到 TAPD 缺陷：${bugId}`)
+        }
+        const { description, ...rest } = bug
+        const cleaned =
+          args.includeDescription === false
+            ? undefined
+            : sanitizeTapdDescription(description, MAX_DETAIL_DESCRIPTION_CHARS)
+        return mcpOk({
+          bugId,
+          bug: cleaned ? { ...rest, description: cleaned } : rest,
+        })
+      } catch (error) {
+        if (error instanceof WorkspaceBindingInputError) {
+          return mcpError('INVALID_TAPD_BUG_ID', error.message)
+        }
+        return mcpError('TAPD_BUG_READ_FAILED', messageOf(error, '查询 TAPD 缺陷详情失败。'))
       }
     },
   )
@@ -516,6 +809,8 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
     getTapdBoardTool,
     listTapdStoriesTool,
     getTapdStoryTool,
+    listTapdStoryBugsTool,
+    getTapdBugTool,
     listWorkspacesTool,
     listWorkspaceCandidatesTool,
     getWorkspaceInitJobTool,

@@ -117,7 +117,8 @@ export interface ServerOptions {
   cronLogSnapshotError?: (message: string) => void
   devOpsAdapter?: DevOpsAdapter
   gitLabAdapter?: GitLabAdapter
-  tapdAdapter?: Pick<TapdAdapter, 'listOwnedStories'>
+  tapdAdapter?: Pick<TapdAdapter, 'listOwnedStories'> &
+    Partial<Pick<TapdAdapter, 'listStoryBugs' | 'getStoryDetail' | 'getBugDetail'>>
   applicationMappingStore?: ApplicationMappingStore
   cronMappingStore?: CronMappingStore
   workspaceBindingStore?: WorkspaceBindingStore

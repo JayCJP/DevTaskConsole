@@ -533,3 +533,540 @@ describe('TAPD aggregate read path (DB vs MCP)', () => {
     })
   })
 })
+
+describe('TapdAdapter.listStoryBugs', () => {
+  it('queries live TAPD bugs across all statuses, sorts open defects first, and computes statusCounts/openCount', async () => {
+    const calls: Array<{ name: string; args: Record<string, unknown> }> = []
+    const responses: Record<string, unknown> = {
+      get_related_bugs: {
+        data: [
+          { story_id: '1138260062001098412', bug_id: 'b-closed' },
+          { story_id: '1138260062001098412', bug_id: 'b-new' },
+          { story_id: '1138260062001098412', bug_id: 'b-reopen' },
+          { story_id: '1138260062001098412', bug_id: 'b-wip' },
+        ],
+      },
+      get_bug: {
+        url_template: 'https://www.tapd.cn/38260062/bugtrace/bugs/view/{id}',
+        data: [
+          {
+            Bug: {
+              id: 'b-closed',
+              title: '历史已关闭缺陷',
+              status: 'closed',
+              current_owner: 'Alice;',
+              created: '2026-12-01 10:00:00',
+            },
+          },
+          {
+            Bug: {
+              id: 'b-new',
+              title: '弱网重连白屏',
+              status: 'new',
+              severity: 'serious',
+              priority: 'high',
+              current_owner: '张三;李四;',
+              reporter: '测试A',
+              created: '2026-12-09 12:00:00',
+              module: '播放器',
+              description: '切网 3 秒后黑屏',
+            },
+          },
+          {
+            Bug: {
+              id: 'b-reopen',
+              title: '心跳超时未触发重连',
+              status: 'reopened',
+              current_owner: '张三;',
+              created: '2026-12-08 09:00:00',
+            },
+          },
+          {
+            Bug: {
+              id: 'b-wip',
+              title: '未分配处理人的处理中缺陷',
+              status: 'in_progress',
+              created: '2026-12-10 08:00:00',
+            },
+          },
+        ],
+        count: 4,
+      },
+      get_workflows_status_map: {
+        status: 1,
+        data: {
+          new: '新提交',
+          reopened: '重新打开',
+          in_progress: '处理中',
+          closed: '已关闭',
+        },
+      },
+    }
+    const adapter = new TapdAdapter({
+      listTools: async () => listing,
+      callTool: async (_server, name, args) => {
+        calls.push({ name, args })
+        return {
+          isError: false,
+          content: [{ type: 'text', text: JSON.stringify(responses[name]) }],
+        }
+      },
+    })
+
+    const res = await adapter.listStoryBugs('1138260062001098412')
+
+    expect(res.source).toBe('live')
+    expect(res.tapdStoryId).toBe('1138260062001098412')
+    expect(res.queriedStoryIds).toEqual(['1138260062001098412'])
+    expect(res.total).toBe(4)
+    expect(res.openCount).toBe(3)
+    expect(res.statusCounts).toEqual({
+      reopened: 1,
+      new: 1,
+      in_progress: 1,
+      closed: 1,
+    })
+    // 排序：reopened -> new -> in_progress -> closed
+    expect(res.bugs.map((b) => b.id)).toEqual(['b-reopen', 'b-new', 'b-wip', 'b-closed'])
+    expect(res.bugs[1]).toMatchObject({
+      id: 'b-new',
+      tapdStoryId: '1138260062001098412',
+      title: '弱网重连白屏',
+      status: 'new',
+      statusLabel: '新提交',
+      severity: 'serious',
+      priority: 'high',
+      currentOwner: '张三;李四;',
+      reporter: '测试A',
+      module: '播放器',
+      tapdUrl: 'https://www.tapd.cn/38260062/bugtrace/bugs/view/b-new',
+    })
+    // 默认未传 status 时不向 get_bug 传递 status 参数
+    const getBugCall = calls.find((c) => c.name === 'get_bug')
+    expect(getBugCall?.args.options).not.toHaveProperty('status')
+  })
+
+  it('forwards status filter, filters by exact semicolon owner and keyword, and supports includeChildren', async () => {
+    const calls: Array<{ name: string; args: Record<string, unknown> }> = []
+    const adapter = new TapdAdapter(
+      {
+        listTools: async () => listing,
+        callTool: async (_server, name, args) => {
+          calls.push({ name, args })
+          if (name === 'get_stories_or_tasks') {
+            return {
+              isError: false,
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    data: [{ Story: { id: '100', children_id: '101|102' } }],
+                  }),
+                },
+              ],
+            }
+          }
+          if (name === 'get_related_bugs') {
+            return {
+              isError: false,
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    data: [
+                      { story_id: '100', bug_id: 'b1' },
+                      { story_id: '101', bug_id: 'b2' },
+                      { story_id: '102', bug_id: 'b3' },
+                    ],
+                  }),
+                },
+              ],
+            }
+          }
+          if (name === 'get_bug') {
+            return {
+              isError: false,
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    data: [
+                      {
+                        Bug: {
+                          id: 'b1',
+                          title: '弱网按钮失效',
+                          status: 'new',
+                          current_owner: '张三;',
+                        },
+                      },
+                      {
+                        Bug: {
+                          id: 'b2',
+                          title: '弱网弹窗错位',
+                          status: 'reopened',
+                          current_owner: '张三test;',
+                        },
+                      },
+                      {
+                        Bug: {
+                          id: 'b3',
+                          title: '弱网日志缺失',
+                          status: 'reopened',
+                          current_owner: '李四;张三;',
+                        },
+                      },
+                    ],
+                    count: 3,
+                  }),
+                },
+              ],
+            }
+          }
+          throw new Error('workflow unavailable')
+        },
+      },
+      {
+        tapdSourceStore: {
+          list: async () => [
+            {
+              tapdStoryId: '101',
+              parentTapdStoryId: '100',
+              bugNew: 0,
+              bugReopened: 1,
+              fetchedAt: '2026-12-10T00:00:00.000Z',
+            },
+          ],
+          upsertMany: async () => [],
+        },
+      },
+    )
+
+    const res = await adapter.listStoryBugs('100', {
+      status: 'new | reopened',
+      owner: '张三',
+      query: '弱网',
+      includeChildren: true,
+    })
+
+    expect(res.childStoryIds).toEqual(['101', '102'])
+    expect(res.queriedStoryIds).toEqual(['100', '101', '102'])
+    // b2 的处理人是 张三test，不应误命中 张三
+    expect(res.bugs.map((b) => ({ id: b.id, tapdStoryId: b.tapdStoryId }))).toEqual([
+      { id: 'b3', tapdStoryId: '102' },
+      { id: 'b1', tapdStoryId: '100' },
+    ])
+    // workflow 接口失败时回退内置中文状态名
+    expect(res.bugs[0]?.statusLabel).toBe('重新打开')
+    const relatedCall = calls.find((c) => c.name === 'get_related_bugs')
+    expect(relatedCall?.args.options).toEqual({ story_id: '100,101,102' })
+    const getBugCall = calls.find((c) => c.name === 'get_bug')
+    expect(getBugCall?.args.options).toMatchObject({ status: 'new|reopened' })
+  })
+
+  it('reads local tapd_source cache with zero MCP calls when refresh=false', async () => {
+    let mcpCalls = 0
+    const adapter = new TapdAdapter(
+      {
+        listTools: async () => listing,
+        callTool: async () => {
+          mcpCalls += 1
+          throw new Error('should not call MCP when refresh=false')
+        },
+      },
+      {
+        tapdSourceStore: {
+          list: async () => [
+            {
+              tapdStoryId: '200',
+              bugNew: 1,
+              bugReopened: 1,
+              bugsJson: [
+                { id: 'c1', title: '缓存缺陷A', status: 'new', currentOwner: '张三;' },
+                { id: 'c2', title: '缓存缺陷B', status: 'reopened', currentOwner: '李四;' },
+              ],
+              fetchedAt: '2026-12-10T00:00:00.000Z',
+            },
+          ],
+          upsertMany: async () => [],
+        },
+      },
+    )
+
+    const res = await adapter.listStoryBugs('200', {
+      refresh: false,
+      status: 'reopened',
+    })
+
+    expect(mcpCalls).toBe(0)
+    expect(res.source).toBe('cache')
+    expect(res.total).toBe(1)
+    expect(res.openCount).toBe(1)
+    expect(res.bugs[0]).toMatchObject({
+      id: 'c2',
+      tapdStoryId: '200',
+      status: 'reopened',
+      statusLabel: '重新打开',
+    })
+  })
+
+  it('returns empty list without calling get_bug when story has no related bugs', async () => {
+    const calls: string[] = []
+    const adapter = new TapdAdapter({
+      listTools: async () => listing,
+      callTool: async (_server, name) => {
+        calls.push(name)
+        return {
+          isError: false,
+          content: [{ type: 'text', text: JSON.stringify({ data: [], count: 0 }) }],
+        }
+      },
+    })
+
+    const res = await adapter.listStoryBugs('999')
+
+    expect(calls).toEqual(['get_related_bugs'])
+    expect(res.total).toBe(0)
+    expect(res.openCount).toBe(0)
+    expect(res.bugs).toEqual([])
+  })
+})
+
+describe('TapdAdapter.getStoryDetail & getBugDetail', () => {
+  it('fetches live story detail with description, resolved iteration, statusLabel, and child summaries', async () => {
+    const calls: Array<{ name: string; args: Record<string, unknown> }> = []
+    const adapter = new TapdAdapter({
+      listTools: async () => listing,
+      callTool: async (_server, name, args) => {
+        calls.push({ name, args })
+        if (name === 'get_stories_or_tasks') {
+          const id = (args.options as { id?: string }).id
+          if (id === '100') {
+            return {
+              isError: false,
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    url_template: 'https://www.tapd.cn/38260062/prong/stories/view/{id}',
+                    data: [
+                      {
+                        Story: {
+                          id: '100',
+                          name: '直播间弱网重连优化',
+                          description: '验收标准：断网 3 秒自动恢复推流',
+                          status: 'status_7',
+                          priority_label: 'High',
+                          owner: '张三;',
+                          creator: '产品A',
+                          created: '2026-12-01 09:00:00',
+                          iteration_id: 'it-50',
+                          children_id: '101|102',
+                        },
+                      },
+                    ],
+                  }),
+                },
+              ],
+            }
+          }
+          return {
+            isError: false,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  data: [
+                    { Story: { id: '101', name: '音频重连', status: 'status_7', owner: '张三' } },
+                    { Story: { id: '102', name: '视频重连', status: 'status_9', owner: '李四' } },
+                  ],
+                }),
+              },
+            ],
+          }
+        }
+        if (name === 'get_iterations') {
+          return {
+            isError: false,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({ data: [{ Iteration: { id: 'it-50', name: '2026-W50' } }] }),
+              },
+            ],
+          }
+        }
+        if (name === 'get_workitem_types') {
+          return {
+            isError: false,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  data: [{ WorkitemType: { id: 'wt-1', entity_type: 'story' } }],
+                }),
+              },
+            ],
+          }
+        }
+        if (name === 'get_workflows_status_map') {
+          return {
+            isError: false,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  status: 1,
+                  data: { status_7: '开发中', status_9: '已发布' },
+                }),
+              },
+            ],
+          }
+        }
+        throw new Error(`Unexpected tool ${name}`)
+      },
+    })
+
+    const res = await adapter.getStoryDetail('100')
+    expect(res.source).toBe('live')
+    expect(res.story).toMatchObject({
+      tapdStoryId: '100',
+      title: '直播间弱网重连优化',
+      description: '验收标准：断网 3 秒自动恢复推流',
+      status: 'status_7',
+      statusLabel: '开发中',
+      priority: 'High',
+      owner: '张三;',
+      creator: '产品A',
+      iterationName: '2026-W50',
+      childStoryIds: ['101', '102'],
+      tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/100',
+    })
+    expect(res.children).toEqual([
+      {
+        tapdStoryId: '101',
+        title: '音频重连',
+        status: 'status_7',
+        statusLabel: '开发中',
+        owner: '张三',
+        tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/101',
+      },
+      {
+        tapdStoryId: '102',
+        title: '视频重连',
+        status: 'status_9',
+        statusLabel: '已发布',
+        owner: '李四',
+        tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/102',
+      },
+    ])
+    expect(calls.some((c) => c.name === 'get_iterations')).toBe(true)
+  })
+
+  it('reads story detail from local tapd_source with zero MCP calls when refresh=false', async () => {
+    let mcpCalls = 0
+    const adapter = new TapdAdapter(
+      {
+        listTools: async () => listing,
+        callTool: async () => {
+          mcpCalls += 1
+          throw new Error('unexpected MCP call')
+        },
+      },
+      {
+        tapdSourceStore: {
+          list: async () => [
+            {
+              tapdStoryId: '100',
+              title: '缓存需求',
+              status: '开发中',
+              bugNew: 1,
+              bugReopened: 0,
+              fetchedAt: '2026-12-10T00:00:00.000Z',
+            },
+            {
+              tapdStoryId: '101',
+              parentTapdStoryId: '100',
+              title: '缓存子需求',
+              status: '实现中',
+              bugNew: 0,
+              bugReopened: 0,
+              fetchedAt: '2026-12-10T00:00:00.000Z',
+            },
+          ],
+          upsertMany: async () => [],
+        },
+      },
+    )
+
+    const res = await adapter.getStoryDetail('100', { refresh: false })
+    expect(mcpCalls).toBe(0)
+    expect(res.source).toBe('cache')
+    expect(res.story?.title).toBe('缓存需求')
+    expect(res.children).toHaveLength(1)
+    expect(res.children[0]?.tapdStoryId).toBe('101')
+  })
+
+  it('fetches single bug detail with statusLabel, versions, and returns null when missing', async () => {
+    const adapter = new TapdAdapter({
+      listTools: async () => listing,
+      callTool: async (_server, name, args) => {
+        if (name === 'get_bug') {
+          const id = (args.options as { id?: string }).id
+          if (id === '404') {
+            return {
+              isError: false,
+              content: [{ type: 'text', text: JSON.stringify({ data: [], count: 0 }) }],
+            }
+          }
+          return {
+            isError: false,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  data: [
+                    {
+                      Bug: {
+                        id: '9001',
+                        title: '弱网切流崩溃',
+                        status: 'reopened',
+                        severity: 'fatal',
+                        priority: 'urgent',
+                        current_owner: '张三;',
+                        reporter: '测试B',
+                        module: '推流',
+                        resolution: 'fixed',
+                        find_version: 'v3.1.0',
+                        fix_version: 'v3.1.1',
+                        description: '步骤1：断网；步骤2：恢复网络即崩溃',
+                      },
+                    },
+                  ],
+                  count: 1,
+                }),
+              },
+            ],
+          }
+        }
+        throw new Error('workflow unavailable')
+      },
+    })
+
+    const bug = await adapter.getBugDetail('9001')
+    expect(bug).toMatchObject({
+      id: '9001',
+      title: '弱网切流崩溃',
+      status: 'reopened',
+      statusLabel: '重新打开',
+      severity: 'fatal',
+      priority: 'urgent',
+      currentOwner: '张三;',
+      reporter: '测试B',
+      resolution: 'fixed',
+      findVersion: 'v3.1.0',
+      fixVersion: 'v3.1.1',
+      tapdUrl: 'https://www.tapd.cn/38260062/bugtrace/bugs/view/9001',
+    })
+    await expect(adapter.getBugDetail('404')).resolves.toBeNull()
+  })
+})

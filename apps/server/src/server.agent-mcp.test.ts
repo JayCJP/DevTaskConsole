@@ -838,7 +838,10 @@ describe('Bear Agent in-process devtask MCP server & safety gates', () => {
       missingProjectsJson: JSON.stringify([]),
     })
 
-    const fakeTapd: Pick<TapdAdapter, 'listOwnedStories'> = {
+    const fakeTapd: Pick<
+      TapdAdapter,
+      'listOwnedStories' | 'listStoryBugs' | 'getStoryDetail' | 'getBugDetail'
+    > = {
       listOwnedStories: vi.fn().mockResolvedValue({
         stories: [
           {
@@ -847,7 +850,80 @@ describe('Bear Agent in-process devtask MCP server & safety gates', () => {
             tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/1138260062001098412',
           },
         ],
+        parentStories: [
+          {
+            storyId: '1138260062001098412',
+            title: '直播间弱网重连优化',
+            tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/1138260062001098412',
+            parentTapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/1138260062001098412',
+            isParentRow: true,
+            bugNew: 1,
+            bugReopened: 0,
+            children: [
+              {
+                storyId: '1138260062001098999',
+                title: '音频弱网重连子任务',
+                tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/1138260062001098999',
+              },
+            ],
+          },
+        ],
         urlTemplate: 'https://www.tapd.cn/38260062/prong/stories/view/{storyId}',
+      }),
+      getStoryDetail: vi.fn().mockResolvedValue({
+        tapdStoryId: '1138260062001098412',
+        source: 'live',
+        story: {
+          tapdStoryId: '1138260062001098412',
+          title: '直播间弱网重连优化',
+          description: '方案图 data:image/png;base64,AAAA== 需在 3 秒内自动恢复',
+          status: 'status_7',
+          statusLabel: '开发中',
+          childStoryIds: ['1138260062001098999'],
+          tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/1138260062001098412',
+        },
+        children: [
+          {
+            tapdStoryId: '1138260062001098999',
+            title: '音频弱网重连子任务',
+            status: 'status_7',
+            statusLabel: '开发中',
+            tapdUrl: 'https://www.tapd.cn/38260062/prong/stories/view/1138260062001098999',
+          },
+        ],
+        urlTemplate: 'https://www.tapd.cn/38260062/prong/stories/view/{id}',
+      }),
+      listStoryBugs: vi.fn().mockResolvedValue({
+        tapdStoryId: '1138260062001098412',
+        queriedStoryIds: ['1138260062001098412'],
+        childStoryIds: [],
+        source: 'live',
+        bugs: [
+          {
+            id: '1138260062009999001',
+            tapdStoryId: '1138260062001098412',
+            title: '弱网重连后未恢复音频',
+            status: 'reopened',
+            statusLabel: '重新打开',
+            currentOwner: '张三;',
+            description: '复现截图：data:image/png;base64,iVBORw0KGgoAAAANSUhEUg== 重连失败',
+            tapdUrl: 'https://www.tapd.cn/38260062/bugtrace/bugs/view/1138260062009999001',
+          },
+        ],
+        total: 1,
+        statusCounts: { reopened: 1 },
+        openCount: 1,
+        urlTemplate: 'https://www.tapd.cn/38260062/bugtrace/bugs/view/{id}',
+      }),
+      getBugDetail: vi.fn().mockResolvedValue({
+        id: '1138260062009999001',
+        title: '弱网重连后未恢复音频',
+        status: 'reopened',
+        statusLabel: '重新打开',
+        severity: 'serious',
+        currentOwner: '张三;',
+        description: '截图 data:image/jpeg;base64,/9j/4AAQ== 复现步骤详述',
+        tapdUrl: 'https://www.tapd.cn/38260062/bugtrace/bugs/view/1138260062009999001',
       }),
     }
 
@@ -995,6 +1071,9 @@ describe('Bear Agent in-process devtask MCP server & safety gates', () => {
                 await client.callTool({ name: 'refresh_channels', arguments: { force: true } }),
               )
 
+              // 内置系统提示词必须明确注入 devtask MCP TAPD 能力引导
+              observations.systemPrompt = request.systemPrompt
+
               // TAPD tools
               observations.tapdBoard = parseMcpJson(
                 await client.callTool({ name: 'get_tapd_board', arguments: { owner: '张三' } }),
@@ -1002,13 +1081,39 @@ describe('Bear Agent in-process devtask MCP server & safety gates', () => {
               observations.tapdStories = parseMcpJson(
                 await client.callTool({
                   name: 'list_tapd_stories',
-                  arguments: { owner: '张三', query: '弱网' },
+                  arguments: { owner: '张三', query: '音频弱网' },
                 }),
               )
               observations.tapdStory = parseMcpJson(
                 await client.callTool({
                   name: 'get_tapd_story',
-                  arguments: { tapdStoryId: '1138260062001098412' },
+                  arguments: { tapdStoryId: 'tapd:1138260062001098412' },
+                }),
+              )
+              observations.tapdStoryBugs = parseMcpJson(
+                await client.callTool({
+                  name: 'list_tapd_story_bugs',
+                  arguments: {
+                    tapdStoryId: 'tapd:1138260062001098412',
+                    status: 'new|reopened',
+                  },
+                }),
+              )
+              observations.tapdStoryBugsByCard = parseMcpJson(
+                await client.callTool({
+                  name: 'list_tapd_story_bugs',
+                  arguments: {
+                    tapdStoryId: 'live-reconnect',
+                    includeDescription: false,
+                  },
+                }),
+              )
+              observations.tapdBugDetail = parseMcpJson(
+                await client.callTool({
+                  name: 'get_tapd_bug',
+                  arguments: {
+                    bugId: 'https://www.tapd.cn/38260062/bugtrace/bugs/view/1138260062009999001',
+                  },
                 }),
               )
 
@@ -1301,11 +1406,55 @@ describe('Bear Agent in-process devtask MCP server & safety gates', () => {
       })
       expect(observations.refreshedWs).toMatchObject({ count: 1 })
       expect(observations.refreshedChannels).toMatchObject({ stale: false })
+      expect(observations.systemPrompt).toMatchObject({
+        append: expect.stringContaining('list_tapd_story_bugs'),
+      })
       expect(observations.tapdBoard).toMatchObject({ owner: '张三', ok: true })
-      expect(observations.tapdStories).toMatchObject({ owner: '张三', total: 1 })
+      expect(observations.tapdStories).toMatchObject({
+        owner: '张三',
+        total: 1,
+        stories: [{ storyId: '1138260062001098412', bugNew: 1 }],
+      })
       expect(observations.tapdStory).toMatchObject({
         tapdStoryId: '1138260062001098412',
-        story: { title: '直播间弱网重连优化' },
+        source: 'live',
+        story: {
+          title: '直播间弱网重连优化',
+          description: '方案图 [内嵌图片已省略] 需在 3 秒内自动恢复',
+          bugNew: 1,
+        },
+        children: [{ tapdStoryId: '1138260062001098999' }],
+      })
+      expect(observations.tapdStoryBugs).toMatchObject({
+        tapdStoryId: '1138260062001098412',
+        source: 'live',
+        total: 1,
+        openCount: 1,
+        bugs: [
+          {
+            id: '1138260062009999001',
+            status: 'reopened',
+            description: '复现截图：[内嵌图片已省略] 重连失败',
+          },
+        ],
+      })
+      expect(observations.tapdStoryBugsByCard).toMatchObject({
+        tapdStoryId: '1138260062001098412',
+        total: 1,
+      })
+      expect(
+        (observations.tapdStoryBugsByCard as { bugs: Array<Record<string, unknown>> }).bugs[0],
+      ).not.toHaveProperty('description')
+      expect(fakeTapd.listStoryBugs).toHaveBeenCalledWith('1138260062001098412', {
+        status: 'new|reopened',
+      })
+      expect(observations.tapdBugDetail).toMatchObject({
+        bugId: '1138260062009999001',
+        bug: {
+          id: '1138260062009999001',
+          statusLabel: '重新打开',
+          description: '截图 [内嵌图片已省略] 复现步骤详述',
+        },
       })
       expect(observations.wsList).toMatchObject({ total: 1 })
       expect(observations.wsCandidates).toMatchObject({ total: 1 })

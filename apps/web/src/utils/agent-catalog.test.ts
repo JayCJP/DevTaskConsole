@@ -161,6 +161,41 @@ describe('agent-catalog helpers', () => {
     expect(formatted.summary).toBe('返回 2 张需求上下文卡')
     expect(formatted.formatted).toContain('"cardId": "tapd:1"')
 
+    const bugMcp = JSON.stringify([
+      {
+        type: 'text',
+        text: JSON.stringify({
+          tapdStoryId: '100',
+          bugs: [{ id: 'b1' }, { id: 'b2' }, { id: 'b3' }],
+        }),
+      },
+    ])
+    expect(formatToolResultDisplay(bugMcp).summary).toBe('返回 3 条缺陷')
+
+    const singleBugMcp = JSON.stringify([
+      {
+        type: 'text',
+        text: JSON.stringify({
+          bugId: '1138260062009999001',
+          bug: { id: '1138260062009999001', status: 'reopened', statusLabel: '重新打开' },
+        }),
+      },
+    ])
+    expect(formatToolResultDisplay(singleBugMcp).summary).toBe('缺陷 #9999001 · 重新打开')
+
+    const singleStoryMcp = JSON.stringify([
+      {
+        type: 'text',
+        text: JSON.stringify({
+          tapdStoryId: '1138260062001098412',
+          story: { title: '直播间弱网重连优化' },
+        }),
+      },
+    ])
+    expect(formatToolResultDisplay(singleStoryMcp).summary).toBe(
+      '需求 #1098412 · 直播间弱网重连优化',
+    )
+
     const bashOut = formatToolResultDisplay('Stdout: ego-qa-ok\nExit Code: 0')
     expect(bashOut.summary).toBe('Stdout: ego-qa-ok')
   })

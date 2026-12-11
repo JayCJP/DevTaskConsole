@@ -241,11 +241,11 @@ function confirmRemove(): void {
   border-color: var(--line-strong);
 }
 .cron-card.is-expanded {
-  border-color: color-mix(in oklch, var(--brand) 45%, var(--line));
+  border-color: color-mix(in oklch, var(--brand) 42%, transparent);
   box-shadow: var(--shadow-md);
 }
 .cron-card.is-busy {
-  background: color-mix(in oklch, var(--brand-soft) 30%, var(--surface));
+  background: color-mix(in oklch, var(--brand-soft) 55%, transparent);
 }
 .cron-card-heading {
   display: flex;

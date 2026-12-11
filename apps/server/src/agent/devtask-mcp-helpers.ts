@@ -47,7 +47,8 @@ export interface DevtaskMcpDeps {
     force?: boolean,
   ) => Promise<BoardResponse>
   /** TAPD 适配器 */
-  tapd: Pick<TapdAdapter, 'listOwnedStories'>
+  tapd: Pick<TapdAdapter, 'listOwnedStories'> &
+    Partial<Pick<TapdAdapter, 'listStoryBugs' | 'getStoryDetail' | 'getBugDetail'>>
   /** TAPD 本地源数据存储 */
   tapdSourceStore: TapdSourceStore
   /** 工作区候选项目扫描提供器 */

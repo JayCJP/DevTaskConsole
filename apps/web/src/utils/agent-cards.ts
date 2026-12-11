@@ -1,11 +1,16 @@
 import {
   agentSseEventSchema,
+  defaultAgentModel,
+  releasedStoryStatusLabels,
   type AgentCitedCard,
   type AgentSseEvent,
   type CardBindingKind,
   type Requirement,
   type StoryContextCard,
 } from '@devtask/shared'
+
+/** 状态中文名缺失时用于识别“已发布”的 TAPD 状态码（与看板 board.ts 口径一致：status_9 = 已发布） */
+const RELEASED_TAPD_STATUS_CODE = 'status_9'
 
 /** 需求上下文卡的最小可读形状（兼容实时 StoryContextCard 与消息固化 AgentCitedCard） */
 export type DisplayableContextCard = StoryContextCard | AgentCitedCard
@@ -19,7 +24,7 @@ export interface AgentModelOption {
   group?: 'default' | 'preset' | 'custom'
 }
 
-/** 内置常用模型选项；`'auto'` 由账号默认通道配置决定，支持附加自定义模型 ID */
+/** 内置常用模型选项（国内通道实测可用）；默认 `hy4flash-free`，`'auto'` 交由账号默认通道决定 */
 export const AGENT_MODEL_OPTIONS: readonly AgentModelOption[] = [
   {
     id: 'auto',
@@ -27,6 +32,20 @@ export const AGENT_MODEL_OPTIONS: readonly AgentModelOption[] = [
     badge: '自动',
     description: '遵循当前凭证与环境变量配置的账号默认模型路由',
     group: 'default',
+  },
+  {
+    id: 'hy4flash-free',
+    label: 'Hy4 Flash (Free)',
+    badge: '默认 · 免费',
+    description: '混元 4 极速免费版，日常需求排查与工具编排响应快、零额度消耗',
+    group: 'preset',
+  },
+  {
+    id: 'hy4flash',
+    label: 'Hy4 Flash',
+    badge: '极速',
+    description: '混元 4 极速版，低延迟高吞吐，适合高频对话与快速检索',
+    group: 'preset',
   },
   {
     id: 'glm-5.3',
@@ -43,15 +62,15 @@ export const AGENT_MODEL_OPTIONS: readonly AgentModelOption[] = [
     group: 'preset',
   },
   {
-    id: 'kimi-k3.1-pro-hi',
-    label: 'Kimi K3.1 Pro',
+    id: 'kimi-k3.1-pro-highspeed',
+    label: 'Kimi K3.1 Pro Highspeed',
     badge: '深度推理',
     description: '强逻辑推理与长上下文，适合复杂故障根因分析与方案评审',
     group: 'preset',
   },
   {
     id: 'hy4std',
-    label: '混元 4 标准版',
+    label: 'Hy4 标准版',
     badge: '均衡',
     description: '中文需求理解自然，适合日常问答与状态汇总',
     group: 'preset',
@@ -70,7 +89,7 @@ export function formatModelDisplayName(
   modelId: string | undefined,
   options: readonly AgentModelOption[] = AGENT_MODEL_OPTIONS,
 ): string {
-  const id = modelId?.trim() || 'auto'
+  const id = modelId?.trim() || defaultAgentModel
   const matched = options.find((opt) => opt.id === id)
   return matched ? matched.label : id
 }
@@ -81,6 +100,36 @@ export interface AgentPreattachQuery {
   storyId?: string
   tapdStoryId?: string
   workspaceName?: string
+}
+
+/**
+ * 判断单个 TAPD 需求状态值是否属于“已发布”终态。
+ * 同时兼容中文状态名（`releasedStoryStatusLabels`）与 TAPD 状态码（`status_9`）。
+ * @param status TAPD 需求状态码或中文状态名
+ * @returns 是否为已发布状态
+ */
+export function isReleasedTapdStatus(status: string | undefined): boolean {
+  const trimmed = status?.trim()
+  if (!trimmed) return false
+  return releasedStoryStatusLabels.includes(trimmed) || trimmed === RELEASED_TAPD_STATUS_CODE
+}
+
+/**
+ * 判断需求上下文卡的 TAPD 需求是否已处于“已发布”终态（供引用需求弹窗默认过滤）。
+ * - 纯本地工作区卡片（无 `tapd` 维度）返回 false，不被过滤；
+ * - 需求自身状态为「已发布」或 `status_9` 返回 true；
+ * - 父需求下所有子需求均已发布时亦视为已发布（与看板过滤口径一致）。
+ * @param card 需求上下文卡
+ * @returns 是否应作为已发布 TAPD 需求过滤
+ */
+export function isReleasedTapdCard(card: DisplayableContextCard): boolean {
+  const tapd = card.tapd
+  if (!tapd) return false
+  if (isReleasedTapdStatus(tapd.status)) return true
+  if (tapd.childrenSummary && tapd.childrenSummary.length > 0) {
+    return tapd.childrenSummary.every((child) => isReleasedTapdStatus(child.status))
+  }
+  return false
 }
 
 /**

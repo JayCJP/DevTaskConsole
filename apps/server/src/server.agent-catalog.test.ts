@@ -29,7 +29,7 @@ describe('GET /api/v1/agent/catalog', () => {
     }
   })
 
-  it('returns all 40 devtask MCP tools synced 1:1 with DEVTASK_MCP_TOOL_RISKS and valid prompt templates', async () => {
+  it('returns all 42 devtask MCP tools synced 1:1 with DEVTASK_MCP_TOOL_RISKS and valid prompt templates', async () => {
     const dataDirectory = await mkdtemp(join(tmpdir(), 'devtask-agent-catalog-'))
     tempDirs.push(dataDirectory)
     const app = buildServer({ token: TOKEN, logger: false, dataDirectory })
@@ -45,7 +45,17 @@ describe('GET /api/v1/agent/catalog', () => {
       const expectedNames = Object.keys(DEVTASK_MCP_TOOL_RISKS).sort()
       const actualNames = parsed.tools.map((item) => item.name).sort()
       expect(actualNames).toEqual(expectedNames)
-      expect(parsed.tools).toHaveLength(40)
+      expect(parsed.tools).toHaveLength(42)
+      expect(parsed.tools.find((t) => t.name === 'list_tapd_story_bugs')).toMatchObject({
+        category: 'tapd',
+        risk: 'read_auto',
+        requiresApproval: false,
+      })
+      expect(parsed.tools.find((t) => t.name === 'get_tapd_bug')).toMatchObject({
+        category: 'tapd',
+        risk: 'read_auto',
+        requiresApproval: false,
+      })
 
       for (const tool of parsed.tools) {
         expect(tool.fullName).toBe(`${DEVTASK_MCP_PREFIX}${tool.name}`)

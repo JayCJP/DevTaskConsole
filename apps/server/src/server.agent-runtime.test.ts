@@ -1446,12 +1446,23 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
 
     try {
       const baseUrl = await startLoopback(app)
+      const defaultSession = agentSessionSchema.parse(
+        await (
+          await fetch(`${baseUrl}/api/v1/agent/sessions`, {
+            method: 'POST',
+            headers: authHeaders({ 'content-type': 'application/json' }),
+            body: JSON.stringify({ title: '默认模型验证' }),
+          })
+        ).json(),
+      )
+      expect(defaultSession.model).toBe('hy4flash-free')
+
       const session = agentSessionSchema.parse(
         await (
           await fetch(`${baseUrl}/api/v1/agent/sessions`, {
             method: 'POST',
             headers: authHeaders({ 'content-type': 'application/json' }),
-            body: JSON.stringify({ title: '自动模型与去重验证' }),
+            body: JSON.stringify({ title: '自动模型与去重验证', model: 'auto' }),
           })
         ).json(),
       )

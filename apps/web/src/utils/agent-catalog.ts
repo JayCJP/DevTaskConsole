@@ -221,7 +221,19 @@ export function formatToolResultDisplay(raw: string | undefined): FormattedToolR
     } else if (typeof jsonVal === 'object' && jsonVal !== null) {
       const rec = jsonVal as Record<string, unknown>
       if (Array.isArray(rec.cards)) summary = `返回 ${rec.cards.length} 张需求上下文卡`
-      else if (Array.isArray(rec.workspaces)) summary = `返回 ${rec.workspaces.length} 个工作区`
+      else if (Array.isArray(rec.bugs)) summary = `返回 ${rec.bugs.length} 条缺陷`
+      else if (rec.bug && typeof rec.bug === 'object') {
+        const b = rec.bug as Record<string, unknown>
+        summary =
+          `缺陷 #${String(b.id ?? '').slice(-7)} · ${String(b.statusLabel ?? b.status ?? '')}`.trim()
+      } else if (
+        rec.story &&
+        typeof rec.story === 'object' &&
+        typeof rec.tapdStoryId === 'string'
+      ) {
+        const s = rec.story as Record<string, unknown>
+        summary = `需求 #${rec.tapdStoryId.slice(-7)} · ${String(s.title ?? '')}`.trim()
+      } else if (Array.isArray(rec.workspaces)) summary = `返回 ${rec.workspaces.length} 个工作区`
       else if (Array.isArray(rec.stories)) summary = `返回 ${rec.stories.length} 条需求`
       else if (Array.isArray(rec.crons)) summary = `返回 ${rec.crons.length} 条定时巡检`
       else if (Array.isArray(rec.builds)) summary = `返回 ${rec.builds.length} 条构建记录`

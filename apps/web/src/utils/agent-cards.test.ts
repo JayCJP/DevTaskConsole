@@ -7,6 +7,8 @@ import {
   cardToRequirement,
   computeApprovalRemainingSec,
   extractAgentSseEvents,
+  isReleasedTapdCard,
+  isReleasedTapdStatus,
   requirementToAgentRouteQuery,
   resolveLiveContextCard,
   resolvePreattachedCardId,
@@ -224,5 +226,58 @@ describe('agent-cards 工具函数', () => {
     expect(computeApprovalRemainingSec('2026-12-10T10:00:00.200Z', baseMs)).toBe(1)
     expect(computeApprovalRemainingSec('2026-12-10T09:59:59.000Z', baseMs)).toBe(0)
     expect(computeApprovalRemainingSec(undefined, baseMs)).toBeUndefined()
+  })
+
+  it('识别已发布 TAPD 需求卡（含中文状态名、status_9 与全部子需求已发布），保留未发布与纯本地工作区', () => {
+    expect(isReleasedTapdStatus('已发布')).toBe(true)
+    expect(isReleasedTapdStatus('status_9')).toBe(true)
+    expect(isReleasedTapdStatus('开发中')).toBe(false)
+    expect(isReleasedTapdStatus(undefined)).toBe(false)
+
+    // 未发布 TAPD 需求与纯本地工作区均不被过滤
+    expect(isReleasedTapdCard(sampleCards[0]!)).toBe(false)
+    expect(isReleasedTapdCard(sampleCards[1]!)).toBe(false)
+
+    const releasedByLabel: StoryContextCard = {
+      ...sampleCards[0]!,
+      cardId: 'tapd:released-label',
+      tapd: { ...sampleCards[0]!.tapd!, status: '已发布' },
+    }
+    expect(isReleasedTapdCard(releasedByLabel)).toBe(true)
+
+    const releasedByCode: StoryContextCard = {
+      ...sampleCards[0]!,
+      cardId: 'tapd:released-code',
+      tapd: { ...sampleCards[0]!.tapd!, status: 'status_9' },
+    }
+    expect(isReleasedTapdCard(releasedByCode)).toBe(true)
+
+    const parentAllChildrenReleased: StoryContextCard = {
+      ...sampleCards[0]!,
+      cardId: 'tapd:parent-done',
+      tapd: {
+        ...sampleCards[0]!.tapd!,
+        status: 'status_4',
+        childrenSummary: [
+          { tapdStoryId: '1', title: '子1', status: 'status_9' },
+          { tapdStoryId: '2', title: '子2', status: '已发布' },
+        ],
+      },
+    }
+    expect(isReleasedTapdCard(parentAllChildrenReleased)).toBe(true)
+
+    const parentWithActiveChild: StoryContextCard = {
+      ...sampleCards[0]!,
+      cardId: 'tapd:parent-active',
+      tapd: {
+        ...sampleCards[0]!.tapd!,
+        status: 'status_4',
+        childrenSummary: [
+          { tapdStoryId: '1', title: '子1', status: 'status_9' },
+          { tapdStoryId: '2', title: '子2', status: '开发中' },
+        ],
+      },
+    }
+    expect(isReleasedTapdCard(parentWithActiveChild)).toBe(false)
   })
 })

@@ -105,7 +105,8 @@
   --text-inverse: oklch(99% 0.005 255);
 
   --bg-page: oklch(97.5% 0.004 255);
-  --bg-surface: oklch(100% 0 0);
+  /* 保持与其它亮色表面一致的 255 色相，避免 OKLCH color-mix 插值时向 0° 偏移泛粉 */
+  --bg-surface: oklch(100% 0 255);
   --bg-raised: oklch(97% 0.005 255);
   --bg-hover: oklch(94.5% 0.008 255);
   --bg-inset: oklch(95.5% 0.006 255);
@@ -4550,11 +4551,11 @@
    文字与图标保持 var(--brand) 以确保在渐变底上的对比度；未选中项不受影响。 */
 .nav-link.router-link-active,
 .tool-link.active {
-  border-color: transparent;
+  border-color: color-mix(in oklch, var(--brand) 28%, transparent);
   background: linear-gradient(
     90deg,
-    color-mix(in oklch, var(--brand-gradient-via) 22%, var(--bg-surface)),
-    color-mix(in oklch, var(--brand-gradient-to) 10%, var(--bg-surface))
+    var(--brand-soft),
+    color-mix(in oklch, var(--brand-soft) 45%, transparent)
   );
 }
 /* 左侧指示条改为竖向渐变，与卡片刻度条同源 */

@@ -21,7 +21,30 @@ const storyFields = 'id,name,status,priority_label,owner,iteration_id,iteration_
 const ownedStoryFields = `${storyFields},created,parent_id,ancestor_id,children_id`
 /** TAPD 未返回 url_template 时使用的需求详情链接模板 */
 const defaultStoryUrlTemplate = 'https://www.tapd.cn/38260062/prong/stories/view/{id}'
+/** TAPD 未返回 url_template 时使用的缺陷详情链接模板 */
+const defaultBugUrlTemplate = 'https://www.tapd.cn/38260062/bugtrace/bugs/view/{id}'
 const bugFields = 'id,title,status,current_owner,created,module,description'
+/** 按单条需求查询缺陷详情时请求的扩展字段（均为 TAPD Bug 标准只读字段） */
+const storyBugFields =
+  'id,title,status,severity,priority,current_owner,reporter,created,modified,module,description'
+/** 按单条缺陷 ID 查详情时请求的字段 */
+const singleBugDetailFields =
+  'id,title,status,severity,priority,current_owner,reporter,created,modified,module,description,resolution,find_version,fix_version'
+/** 按单条需求 ID 查完整详情时请求的字段 */
+const singleStoryDetailFields =
+  'id,name,description,status,priority_label,owner,creator,created,modified,iteration_id,iteration_name,parent_id,children_id'
+/** TAPD 常见缺陷状态码的兜底中文名（当工作流状态映射接口不可用或缺失条目时生效） */
+const FALLBACK_BUG_STATUS_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  new: '新',
+  in_progress: '接受/处理',
+  resolved: '已解决',
+  verified: '已验证',
+  reopened: '重新打开',
+  rejected: '已拒绝',
+  closed: '已关闭',
+})
+/** 视为已收敛/非未关闭态的缺陷状态码集合 */
+const CLOSED_BUG_STATUSES = new Set(['closed', 'verified', 'resolved', 'rejected'])
 
 /** `aggregate()` 的返回结果 */
 export interface TapdAggregateResult {
@@ -67,6 +90,103 @@ export interface TapdParentStory extends TapdStory {
   /** 直接关联本需求、处理人为系统默认处理人的新增/重开缺陷数（不汇总子需求） */
   bugNew?: number
   bugReopened?: number
+}
+
+/** 按单个 TAPD 需求查询返回的缺陷条目（支持全部缺陷状态） */
+export interface TapdStoryBug {
+  id: string
+  /** 关联的 TAPD 需求 ID（开启 includeChildren 时可区分父/子需求归属；按单条缺陷直查时可能缺省） */
+  tapdStoryId?: string
+  title?: string
+  status: string
+  statusLabel?: string
+  severity?: string
+  priority?: string
+  currentOwner?: string
+  reporter?: string
+  created?: string
+  modified?: string
+  module?: string
+  description?: string
+  resolution?: string
+  findVersion?: string
+  fixVersion?: string
+  tapdUrl: string
+}
+
+/** 按单条 TAPD 需求 ID 查完整详情时的子需求摘要 */
+export interface TapdStoryChildSummary {
+  tapdStoryId: string
+  title: string
+  status?: string
+  statusLabel?: string
+  owner?: string
+  tapdUrl: string
+}
+
+/** 按单条 TAPD 需求 ID 查完整详情的返回体 */
+export interface TapdStoryDetail {
+  tapdStoryId: string
+  title: string
+  description?: string
+  status?: string
+  statusLabel?: string
+  priority?: string
+  owner?: string
+  creator?: string
+  created?: string
+  modified?: string
+  iterationName?: string
+  parentTapdStoryId?: string
+  childStoryIds: string[]
+  tapdUrl: string
+}
+
+/** `getStoryDetail()` 的查询选项 */
+export interface TapdStoryDetailOptions {
+  /** 是否实时调用 TAPD MCP 查询最新需求详情（默认 true）；传 false 仅读取本地 tapd_source 缓存 */
+  refresh?: boolean
+}
+
+/** `getStoryDetail()` 的返回结果 */
+export interface TapdStoryDetailResult {
+  tapdStoryId: string
+  source: 'live' | 'cache'
+  story: TapdStoryDetail | null
+  children: TapdStoryChildSummary[]
+  urlTemplate: string
+}
+
+/** `listStoryBugs()` 的查询选项 */
+export interface TapdStoryBugsOptions {
+  /** 状态过滤，支持 TAPD 竖线语法（如 `new|reopened`、`in_progress`）；缺省或 `all` 返回全部状态 */
+  status?: string
+  /** 按缺陷当前处理人精确匹配（支持 TAPD 分号多人字段）；缺省不过滤 */
+  owner?: string
+  /** 按缺陷 ID、标题、模块、描述或处理人关键词过滤 */
+  query?: string
+  /** 是否同时查询直接子需求的关联缺陷（默认 false） */
+  includeChildren?: boolean
+  /** 是否实时调用 TAPD MCP 查询（默认 true）；传 false 仅读取本地 tapd_source 缓存 */
+  refresh?: boolean
+}
+
+/** `listStoryBugs()` 的返回结果 */
+export interface TapdStoryBugsResult {
+  tapdStoryId: string
+  /** 本次实际查询覆盖的 TAPD 需求 ID 列表（含子需求时包含子需求 ID） */
+  queriedStoryIds: string[]
+  /** 识别到的直接子需求 ID 列表（仅在 includeChildren=true 时填充） */
+  childStoryIds: string[]
+  /** 数据来源：实时穿透 TAPD MCP 或本地 tapd_source 缓存 */
+  source: 'live' | 'cache'
+  bugs: TapdStoryBug[]
+  total: number
+  /** 按状态码汇总的缺陷计数 */
+  statusCounts: Record<string, number>
+  /** 未关闭缺陷数（排除 resolved / verified / rejected / closed） */
+  openCount: number
+  urlTemplate: string
 }
 
 interface RelatedBug {
@@ -188,6 +308,8 @@ function countBugsByDefaultOwner(
 export class TapdAdapter {
   /** TAPD 需求状态码到中文名的映射缓存，避免每次查询需求都重复拉取 */
   private storyStatusLabels?: Promise<Map<string, string>>
+  /** TAPD 缺陷状态码到中文名的映射缓存 */
+  private bugStatusLabels?: Promise<Map<string, string>>
 
   constructor(
     private readonly tools: Pick<McpClientRegistry, 'listTools' | 'callTool'> = mcpClientRegistry,
@@ -680,6 +802,477 @@ export class TapdAdapter {
   }
 
   /**
+   * 针对单条 TAPD 需求（可选包含直接子需求）查询关联缺陷明细与状态汇总。
+   *
+   * 默认实时穿透 TAPD MCP（`get_related_bugs` + `get_bug`），返回全部状态与处理人的缺陷明细；
+   * 传入 `refresh: false` 时改为只读本地 `tapd_source.bugs_json` 缓存（零 MCP 调用）。
+   *
+   * @param storyId TAPD 需求 ID（纯数字）
+   * @param options 状态、处理人、关键词、是否包含子需求及刷新选项
+   * @returns 缺陷明细列表、状态分布统计与 TAPD 缺陷链接模板
+   */
+  async listStoryBugs(
+    storyId: string,
+    options: TapdStoryBugsOptions = {},
+  ): Promise<TapdStoryBugsResult> {
+    const normalizedStoryId = storyId.trim()
+    if (!normalizedStoryId) throw new Error('TAPD 需求 ID 不能为空。')
+
+    const live = options.refresh !== false
+    const childStoryIds = options.includeChildren
+      ? await this.resolveChildStoryIds(normalizedStoryId, live)
+      : []
+    const queriedStoryIds = [
+      normalizedStoryId,
+      ...childStoryIds.filter((id) => id !== normalizedStoryId),
+    ]
+
+    if (!live) {
+      return this.loadStoryBugsFromSource(
+        normalizedStoryId,
+        queriedStoryIds,
+        childStoryIds,
+        options,
+      )
+    }
+
+    const relatedValue = await this.callJsonTool('get_related_bugs', {
+      workspace_id: tapdWorkspaceId,
+      options: { story_id: queriedStoryIds.join(',') },
+    })
+    const relatedLinks = parseStoryRelatedBugLinks(relatedValue, queriedStoryIds)
+    const uniqueBugIds = [...new Set(relatedLinks.map((item) => item.bugId))]
+    if (!uniqueBugIds.length) {
+      const detectedChildIds = options.includeChildren
+        ? childStoryIds
+        : await this.resolveChildStoryIds(normalizedStoryId, false)
+      return {
+        tapdStoryId: normalizedStoryId,
+        queriedStoryIds,
+        childStoryIds: detectedChildIds,
+        source: 'live',
+        bugs: [],
+        total: 0,
+        statusCounts: {},
+        openCount: 0,
+        urlTemplate: defaultBugUrlTemplate,
+      }
+    }
+
+    const normalizedStatus = normalizeBugStatusFilter(options.status)
+    const statusLabelsPromise = this.loadBugStatusLabels()
+    const fetchedById = new Map<string, ParsedStoryBug>()
+    let urlTemplate = defaultBugUrlTemplate
+
+    for (let i = 0; i < uniqueBugIds.length; i += 100) {
+      const slice = uniqueBugIds.slice(i, i + 100)
+      const bugOptions: Record<string, unknown> = {
+        id: slice.join(','),
+        limit: 200,
+        fields: storyBugFields,
+      }
+      if (normalizedStatus) bugOptions.status = normalizedStatus
+      const value = await this.callJsonTool('get_bug', {
+        workspace_id: tapdWorkspaceId,
+        options: bugOptions,
+      })
+      const detectedTemplate = readUrlTemplate(value)
+      if (detectedTemplate) urlTemplate = detectedTemplate
+      for (const parsed of parseStoryBugResponse(value, new Set(slice))) {
+        fetchedById.set(parsed.id, parsed)
+      }
+    }
+
+    const statusLabels = await statusLabelsPromise
+    const seen = new Set<string>()
+    const assembled: TapdStoryBug[] = []
+    for (const link of relatedLinks) {
+      const key = `${link.storyId}:${link.bugId}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      const detail = fetchedById.get(link.bugId)
+      if (!detail) continue
+      const statusLabel =
+        statusLabels.get(detail.status) ?? FALLBACK_BUG_STATUS_LABELS[detail.status]
+      assembled.push({
+        id: detail.id,
+        tapdStoryId: link.storyId,
+        ...(detail.title ? { title: detail.title } : {}),
+        status: detail.status,
+        ...(statusLabel ? { statusLabel } : {}),
+        ...(detail.severity ? { severity: detail.severity } : {}),
+        ...(detail.priority ? { priority: detail.priority } : {}),
+        ...(detail.currentOwner ? { currentOwner: detail.currentOwner } : {}),
+        ...(detail.reporter ? { reporter: detail.reporter } : {}),
+        ...(detail.created ? { created: detail.created } : {}),
+        ...(detail.modified ? { modified: detail.modified } : {}),
+        ...(detail.module ? { module: detail.module } : {}),
+        ...(detail.description ? { description: detail.description } : {}),
+        tapdUrl: urlTemplate.replace('{id}', detail.id),
+      })
+    }
+
+    const filtered = sortStoryBugs(filterStoryBugs(assembled, options))
+    const { statusCounts, openCount } = summarizeBugStatuses(filtered)
+    return {
+      tapdStoryId: normalizedStoryId,
+      queriedStoryIds,
+      childStoryIds,
+      source: 'live',
+      bugs: filtered,
+      total: filtered.length,
+      statusCounts,
+      openCount,
+      urlTemplate,
+    }
+  }
+
+  /**
+   * 收集某条父需求的直接子需求 ID（本地 tapd_source + 实时模式下的 TAPD `children_id`）。
+   * 任一来源失败均降级忽略，不阻断主需求缺陷查询。
+   * @param storyId 父需求 ID
+   * @param live 是否允许实时调用 TAPD MCP
+   * @returns 去重后的直接子需求 ID 列表
+   */
+  private async resolveChildStoryIds(storyId: string, live: boolean): Promise<string[]> {
+    const childIds = new Set<string>()
+    const store = this.options.tapdSourceStore
+    if (store?.list) {
+      try {
+        const rows = await store.list()
+        for (const row of rows) {
+          if (row.parentTapdStoryId === storyId && row.tapdStoryId !== storyId) {
+            childIds.add(row.tapdStoryId)
+          }
+        }
+      } catch {
+        // 本地缓存读取失败不影响主查询
+      }
+    }
+    if (live) {
+      try {
+        const value = await this.callJsonTool('get_stories_or_tasks', {
+          workspace_id: tapdWorkspaceId,
+          options: {
+            entity_type: 'stories',
+            id: storyId,
+            limit: 1,
+            fields: 'id,children_id',
+          },
+        })
+        for (const row of getDataRows(value, 'get_stories_or_tasks')) {
+          const fields = unwrapEntity(row, 'Story')
+          for (const id of parseChildrenIdField(fields.children_id)) {
+            if (id !== storyId) childIds.add(id)
+          }
+        }
+      } catch {
+        // 拉取子需求列表失败时降级仅用已收集的子需求
+      }
+    }
+    return [...childIds]
+  }
+
+  /**
+   * 从本地 `tapd_source` 缓存读取指定需求的缺陷明细（`refresh: false` 路径，零 MCP 调用）。
+   * @param storyId 主需求 ID
+   * @param queriedStoryIds 查询覆盖的需求 ID 列表
+   * @param childStoryIds 识别到的子需求 ID 列表
+   * @param options 过滤选项
+   * @returns 缺陷查询结果
+   */
+  private async loadStoryBugsFromSource(
+    storyId: string,
+    queriedStoryIds: string[],
+    childStoryIds: string[],
+    options: TapdStoryBugsOptions,
+  ): Promise<TapdStoryBugsResult> {
+    const store = this.options.tapdSourceStore
+    const rows = store?.list ? await store.list() : []
+    const wanted = new Set(queriedStoryIds)
+    const assembled: TapdStoryBug[] = []
+    const seen = new Set<string>()
+    for (const row of rows) {
+      if (!wanted.has(row.tapdStoryId)) continue
+      for (const bug of row.bugsJson ?? []) {
+        const key = `${row.tapdStoryId}:${bug.id}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        const statusLabel = FALLBACK_BUG_STATUS_LABELS[bug.status]
+        assembled.push({
+          id: bug.id,
+          tapdStoryId: row.tapdStoryId,
+          ...(bug.title ? { title: bug.title } : {}),
+          status: bug.status,
+          ...(statusLabel ? { statusLabel } : {}),
+          ...(bug.currentOwner ? { currentOwner: bug.currentOwner } : {}),
+          ...(bug.created ? { created: bug.created } : {}),
+          ...(bug.module ? { module: bug.module } : {}),
+          ...(bug.description ? { description: bug.description } : {}),
+          tapdUrl: defaultBugUrlTemplate.replace('{id}', bug.id),
+        })
+      }
+    }
+
+    const filtered = sortStoryBugs(filterStoryBugs(assembled, options))
+    const { statusCounts, openCount } = summarizeBugStatuses(filtered)
+    return {
+      tapdStoryId: storyId,
+      queriedStoryIds,
+      childStoryIds,
+      source: 'cache',
+      bugs: filtered,
+      total: filtered.length,
+      statusCounts,
+      openCount,
+      urlTemplate: defaultBugUrlTemplate,
+    }
+  }
+
+  /**
+   * 按单条 TAPD 需求 ID 查询完整需求详情（含正文描述、状态中文名、处理人、迭代与直接子需求摘要）。
+   *
+   * 默认实时穿透 TAPD MCP（`get_stories_or_tasks`），传入 `refresh: false` 时改为只读本地 `tapd_source`。
+   *
+   * @param storyId TAPD 需求 ID（纯数字）
+   * @param options 刷新选项
+   * @returns 需求详情与子需求摘要；不存在时 `story` 为 `null`
+   */
+  async getStoryDetail(
+    storyId: string,
+    options: TapdStoryDetailOptions = {},
+  ): Promise<TapdStoryDetailResult> {
+    const normalizedStoryId = storyId.trim()
+    if (!normalizedStoryId) throw new Error('TAPD 需求 ID 不能为空。')
+
+    if (options.refresh === false) {
+      return this.loadStoryDetailFromSource(normalizedStoryId)
+    }
+
+    const [value, statusLabels] = await Promise.all([
+      this.callJsonTool('get_stories_or_tasks', {
+        workspace_id: tapdWorkspaceId,
+        options: {
+          entity_type: 'stories',
+          id: normalizedStoryId,
+          limit: 1,
+          fields: singleStoryDetailFields,
+        },
+      }),
+      this.loadStoryStatusLabels(),
+    ])
+    const urlTemplate = readUrlTemplate(value) ?? defaultStoryUrlTemplate
+    const rows = getDataRows(value, 'get_stories_or_tasks')
+    if (!rows.length) {
+      return {
+        tapdStoryId: normalizedStoryId,
+        source: 'live',
+        story: null,
+        children: [],
+        urlTemplate,
+      }
+    }
+
+    const fields = unwrapEntity(rows[0]!, 'Story')
+    const resolvedId = optionalText(fields.id) ?? normalizedStoryId
+    let iterationName = optionalText(fields.iteration_name)
+    const iterationId = optionalText(fields.iteration_id)
+    if (!iterationName && iterationId) {
+      try {
+        const iterations = parseIterations(
+          await this.callJsonTool('get_iterations', {
+            workspace_id: tapdWorkspaceId,
+            options: { id: iterationId, limit: 1, fields: 'id,name' },
+          }),
+        )
+        iterationName = iterations.find((item) => item.id === iterationId)?.name
+      } catch {
+        // 迭代名补全失败不影响主需求详情返回
+      }
+    }
+
+    const status = optionalText(fields.status)
+    const statusLabel = status ? statusLabels.get(status) : undefined
+    const parentId = optionalText(fields.parent_id)
+    const childStoryIds = parseChildrenIdField(fields.children_id).filter((id) => id !== resolvedId)
+    const story: TapdStoryDetail = {
+      tapdStoryId: resolvedId,
+      title: optionalText(fields.name) ?? resolvedId,
+      ...(optionalText(fields.description)
+        ? { description: optionalText(fields.description) }
+        : {}),
+      ...(status ? { status } : {}),
+      ...(statusLabel ? { statusLabel } : {}),
+      ...(optionalText(fields.priority_label)
+        ? { priority: optionalText(fields.priority_label) }
+        : {}),
+      ...(optionalText(fields.owner) ? { owner: optionalText(fields.owner) } : {}),
+      ...(optionalText(fields.creator) ? { creator: optionalText(fields.creator) } : {}),
+      ...(optionalText(fields.created) ? { created: optionalText(fields.created) } : {}),
+      ...(optionalText(fields.modified) ? { modified: optionalText(fields.modified) } : {}),
+      ...(iterationName ? { iterationName } : {}),
+      ...(parentId && parentId !== '0' ? { parentTapdStoryId: parentId } : {}),
+      childStoryIds,
+      tapdUrl: urlTemplate.replace('{id}', resolvedId),
+    }
+
+    const children = await this.fetchChildStorySummaries(childStoryIds, urlTemplate, statusLabels)
+    return {
+      tapdStoryId: resolvedId,
+      source: 'live',
+      story,
+      children,
+      urlTemplate,
+    }
+  }
+
+  /**
+   * 按单条 TAPD 缺陷 ID 实时查询完整缺陷详情（含复现描述、严重程度、处理人、版本与状态中文名）。
+   *
+   * @param bugId TAPD 缺陷 ID（纯数字）
+   * @returns 缺陷详情；未找到时返回 `null`
+   */
+  async getBugDetail(bugId: string): Promise<TapdStoryBug | null> {
+    const normalizedBugId = bugId.trim()
+    if (!normalizedBugId) throw new Error('TAPD 缺陷 ID 不能为空。')
+
+    const [value, statusLabels] = await Promise.all([
+      this.callJsonTool('get_bug', {
+        workspace_id: tapdWorkspaceId,
+        options: {
+          id: normalizedBugId,
+          limit: 1,
+          fields: singleBugDetailFields,
+        },
+      }),
+      this.loadBugStatusLabels(),
+    ])
+    const urlTemplate = readUrlTemplate(value) ?? defaultBugUrlTemplate
+    const parsed = parseStoryBugResponse(value, new Set([normalizedBugId]))
+    const detail = parsed[0]
+    if (!detail) return null
+    const statusLabel = statusLabels.get(detail.status) ?? FALLBACK_BUG_STATUS_LABELS[detail.status]
+    return {
+      id: detail.id,
+      ...(detail.title ? { title: detail.title } : {}),
+      status: detail.status,
+      ...(statusLabel ? { statusLabel } : {}),
+      ...(detail.severity ? { severity: detail.severity } : {}),
+      ...(detail.priority ? { priority: detail.priority } : {}),
+      ...(detail.currentOwner ? { currentOwner: detail.currentOwner } : {}),
+      ...(detail.reporter ? { reporter: detail.reporter } : {}),
+      ...(detail.created ? { created: detail.created } : {}),
+      ...(detail.modified ? { modified: detail.modified } : {}),
+      ...(detail.module ? { module: detail.module } : {}),
+      ...(detail.description ? { description: detail.description } : {}),
+      ...(detail.resolution ? { resolution: detail.resolution } : {}),
+      ...(detail.findVersion ? { findVersion: detail.findVersion } : {}),
+      ...(detail.fixVersion ? { fixVersion: detail.fixVersion } : {}),
+      tapdUrl: urlTemplate.replace('{id}', detail.id),
+    }
+  }
+
+  /**
+   * 从本地 `tapd_source` 读取单条需求及其直接子需求摘要（`refresh: false` 路径，零 MCP 调用）。
+   * @param storyId TAPD 需求 ID
+   * @returns 缓存需求详情结果
+   */
+  private async loadStoryDetailFromSource(storyId: string): Promise<TapdStoryDetailResult> {
+    const store = this.options.tapdSourceStore
+    const rows = store?.list ? await store.list() : []
+    const row = rows.find((item) => item.tapdStoryId === storyId)
+    const childRows = rows.filter((item) => item.parentTapdStoryId === storyId)
+    const children: TapdStoryChildSummary[] = childRows.map((child) => ({
+      tapdStoryId: child.tapdStoryId,
+      title: child.title ?? child.tapdStoryId,
+      ...(child.status ? { status: child.status } : {}),
+      ...(child.owner ? { owner: child.owner } : {}),
+      tapdUrl: defaultStoryUrlTemplate.replace('{id}', child.tapdStoryId),
+    }))
+    if (!row) {
+      return {
+        tapdStoryId: storyId,
+        source: 'cache',
+        story: null,
+        children,
+        urlTemplate: defaultStoryUrlTemplate,
+      }
+    }
+    return {
+      tapdStoryId: row.tapdStoryId,
+      source: 'cache',
+      story: {
+        tapdStoryId: row.tapdStoryId,
+        title: row.title ?? row.tapdStoryId,
+        ...(row.status ? { status: row.status } : {}),
+        ...(row.priority ? { priority: row.priority } : {}),
+        ...(row.owner ? { owner: row.owner } : {}),
+        ...(row.iterationName ? { iterationName: row.iterationName } : {}),
+        ...(row.parentTapdStoryId ? { parentTapdStoryId: row.parentTapdStoryId } : {}),
+        childStoryIds: children.map((child) => child.tapdStoryId),
+        tapdUrl: defaultStoryUrlTemplate.replace('{id}', row.tapdStoryId),
+      },
+      children,
+      urlTemplate: defaultStoryUrlTemplate,
+    }
+  }
+
+  /**
+   * 批量查询直接子需求的标题、状态与处理人摘要（查询失败时降级仅返回 ID 占位）。
+   * @param childStoryIds 直接子需求 ID 列表
+   * @param urlTemplate 详情链接模板
+   * @param statusLabels 状态码到中文名的映射
+   * @returns 子需求摘要列表
+   */
+  private async fetchChildStorySummaries(
+    childStoryIds: string[],
+    urlTemplate: string,
+    statusLabels: Map<string, string>,
+  ): Promise<TapdStoryChildSummary[]> {
+    if (!childStoryIds.length) return []
+    const byId = new Map<string, TapdStoryChildSummary>()
+    try {
+      for (let i = 0; i < childStoryIds.length; i += 100) {
+        const slice = childStoryIds.slice(i, i + 100)
+        const value = await this.callJsonTool('get_stories_or_tasks', {
+          workspace_id: tapdWorkspaceId,
+          options: {
+            entity_type: 'stories',
+            id: slice.join(','),
+            limit: 200,
+            fields: 'id,name,status,owner',
+          },
+        })
+        for (const row of getDataRows(value, 'get_stories_or_tasks')) {
+          const f = unwrapEntity(row, 'Story')
+          const id = optionalText(f.id)
+          if (!id) continue
+          const status = optionalText(f.status)
+          const statusLabel = status ? statusLabels.get(status) : undefined
+          byId.set(id, {
+            tapdStoryId: id,
+            title: optionalText(f.name) ?? id,
+            ...(status ? { status } : {}),
+            ...(statusLabel ? { statusLabel } : {}),
+            ...(optionalText(f.owner) ? { owner: optionalText(f.owner) } : {}),
+            tapdUrl: urlTemplate.replace('{id}', id),
+          })
+        }
+      }
+    } catch {
+      // 子需求批量补全失败时降级返回 ID 占位
+    }
+    return childStoryIds.map(
+      (id) =>
+        byId.get(id) ?? {
+          tapdStoryId: id,
+          title: id,
+          tapdUrl: urlTemplate.replace('{id}', id),
+        },
+    )
+  }
+
+  /**
    * 把一个 TAPD 需求 ID 归一化为父需求 ID：
    * 若该需求是子需求（parent_id 非 0）则返回其父需求 ID，否则返回自身。
    * 用于工作区绑定统一挂在父需求上的口径。TAPD 查询失败时返回原 ID，不阻断绑定保存。
@@ -894,6 +1487,26 @@ export class TapdAdapter {
     return this.storyStatusLabels
   }
 
+  /**
+   * 读取 TAPD 缺陷工作流“状态码 → 中文名”的映射。
+   * 结果按实例缓存；读取失败时返回空映射，由兜底状态表或原始状态码接管。
+   * @returns 状态码到中文名的映射
+   */
+  private loadBugStatusLabels(): Promise<Map<string, string>> {
+    this.bugStatusLabels ??= (async () => {
+      try {
+        const value = await this.callJsonTool('get_workflows_status_map', {
+          workspace_id: tapdWorkspaceId,
+          options: { system: 'bug' },
+        })
+        return readStatusLabels(value)
+      } catch {
+        return new Map<string, string>()
+      }
+    })()
+    return this.bugStatusLabels
+  }
+
   private async callJsonTool(name: string, args: Record<string, unknown>): Promise<unknown> {
     let result: ToolResult
     try {
@@ -927,6 +1540,23 @@ interface TapdBug {
   created?: string
   module?: string
   description?: string
+}
+
+interface ParsedStoryBug {
+  id: string
+  status: string
+  title?: string
+  severity?: string
+  priority?: string
+  currentOwner?: string
+  reporter?: string
+  created?: string
+  modified?: string
+  module?: string
+  description?: string
+  resolution?: string
+  findVersion?: string
+  fixVersion?: string
 }
 
 function parseStories(value: unknown): StoryDetails[] {
@@ -969,6 +1599,207 @@ function parseRelatedBugs(value: unknown, storyIds: string[]): RelatedBug[] {
     }
     return { bugId, storyId: storyId ?? storyIds[0] }
   })
+}
+
+/**
+ * 解析单条需求（及可选子需求）查缺陷时的关联记录：跳过不属于本次请求集合的记录，
+ * 单需求查询时允许省略 story_id 并回填主需求 ID。
+ * @param value TAPD get_related_bugs 响应
+ * @param storyIds 本次查询覆盖的需求 ID 列表
+ * @returns 规范化后的 (storyId, bugId) 关联对
+ */
+function parseStoryRelatedBugLinks(
+  value: unknown,
+  storyIds: string[],
+): Array<{ storyId: string; bugId: string }> {
+  const allowed = new Set(storyIds)
+  const links: Array<{ storyId: string; bugId: string }> = []
+  for (const row of getDataRows(value, 'get_related_bugs')) {
+    const fields = unwrapEntity(row, 'Bug')
+    const bugId = optionalText(fields.bug_id ?? fields.id)
+    if (!bugId) continue
+    const rawStoryId = optionalText(fields.story_id)
+    const storyId = rawStoryId ?? (storyIds.length === 1 ? storyIds[0] : undefined)
+    if (!storyId || !allowed.has(storyId)) continue
+    links.push({ storyId, bugId })
+  }
+  return links
+}
+
+/**
+ * 解析按需求查缺陷时的 `get_bug` 响应：接受任意缺陷状态，允许未分配处理人。
+ * 保留响应结构校验与截断检测。
+ * @param value TAPD get_bug 响应
+ * @param expectedBugIds 本次请求的缺陷 ID 集合
+ * @returns 解析出的缺陷详情列表
+ */
+function parseStoryBugResponse(value: unknown, expectedBugIds: Set<string>): ParsedStoryBug[] {
+  if (!isRecord(value) || !Array.isArray(value.data)) {
+    throw new Error('TAPD get_bug returned an invalid response.')
+  }
+  if (value.count !== undefined) {
+    const count = parseCount(value.count)
+    if (count === undefined) throw new Error('TAPD get_bug returned an invalid count.')
+    if (count > value.data.length) {
+      throw new Error(
+        `TAPD get_bug response was truncated (${value.data.length} of ${count} records).`,
+      )
+    }
+  }
+  const bugs: ParsedStoryBug[] = []
+  for (const row of value.data) {
+    if (!isRecord(row)) throw new Error('TAPD get_bug returned an invalid record.')
+    const fields = unwrapEntity(row, 'Bug')
+    const id = optionalText(fields.id)
+    if (!id || !expectedBugIds.has(id)) continue
+    const status = optionalText(fields.status) ?? 'unknown'
+    const title = optionalText(fields.title)
+    const severity = optionalText(fields.severity)
+    const priority = optionalText(fields.priority_label ?? fields.priority)
+    const currentOwner = optionalText(fields.current_owner)
+    const reporter = optionalText(fields.reporter)
+    const created = optionalText(fields.created)
+    const modified = optionalText(fields.modified)
+    const module = optionalText(fields.module)
+    const description = optionalText(fields.description)
+    const resolution = optionalText(fields.resolution)
+    const findVersion = optionalText(fields.find_version)
+    const fixVersion = optionalText(fields.fix_version)
+    bugs.push({
+      id,
+      status,
+      ...(title ? { title } : {}),
+      ...(severity ? { severity } : {}),
+      ...(priority ? { priority } : {}),
+      ...(currentOwner ? { currentOwner } : {}),
+      ...(reporter ? { reporter } : {}),
+      ...(created ? { created } : {}),
+      ...(modified ? { modified } : {}),
+      ...(module ? { module } : {}),
+      ...(description ? { description } : {}),
+      ...(resolution ? { resolution } : {}),
+      ...(findVersion ? { findVersion } : {}),
+      ...(fixVersion ? { fixVersion } : {}),
+    })
+  }
+  return bugs
+}
+
+/**
+ * 规范化缺陷状态过滤表达式：为空或 `all` 返回 undefined（表示全部状态）；
+ * 否则按 `|` 拆分清洗后重组。
+ * @param status 原始状态参数
+ * @returns 规范化后的状态过滤串或 undefined
+ */
+function normalizeBugStatusFilter(status?: string): string | undefined {
+  if (!status) return undefined
+  const tokens = status
+    .split('|')
+    .map((part) => part.trim())
+    .filter(Boolean)
+  if (!tokens.length || tokens.some((token) => token.toLowerCase() === 'all')) return undefined
+  return tokens.join('|')
+}
+
+/**
+ * 按状态、处理人与关键词过滤缺陷列表。
+ * @param bugs 缺陷列表
+ * @param options 过滤条件
+ * @returns 过滤后的缺陷列表
+ */
+function filterStoryBugs(bugs: TapdStoryBug[], options: TapdStoryBugsOptions): TapdStoryBug[] {
+  const normalizedStatus = normalizeBugStatusFilter(options.status)
+  const allowedStatuses = normalizedStatus
+    ? new Set(normalizedStatus.split('|').map((token) => token.toLowerCase()))
+    : undefined
+  const owner = options.owner?.trim()
+  const needle = options.query?.trim().toLowerCase()
+
+  return bugs.filter((bug) => {
+    if (allowedStatuses && !allowedStatuses.has(bug.status.toLowerCase())) return false
+    if (owner && !hasOwnerMatch(bug.currentOwner ?? '', owner)) return false
+    if (needle) {
+      const fields = [
+        bug.id,
+        bug.title,
+        bug.status,
+        bug.statusLabel,
+        bug.currentOwner,
+        bug.module,
+        bug.description,
+      ]
+      const matched = fields.some(
+        (field) => typeof field === 'string' && field.toLowerCase().includes(needle),
+      )
+      if (!matched) return false
+    }
+    return true
+  })
+}
+
+/**
+ * 按风险紧迫度与创建时间排序缺陷：未关闭态（reopened → new → in_progress → 其它未关闭）优先，
+ * 同级按创建时间倒序。
+ * @param bugs 缺陷列表
+ * @returns 排序后的新数组
+ */
+function sortStoryBugs(bugs: TapdStoryBug[]): TapdStoryBug[] {
+  const rank = (status: string): number => {
+    const normalized = status.toLowerCase()
+    if (normalized === 'reopened') return 0
+    if (normalized === 'new') return 1
+    if (normalized === 'in_progress') return 2
+    if (!CLOSED_BUG_STATUSES.has(normalized)) return 3
+    if (normalized === 'resolved') return 4
+    if (normalized === 'verified') return 5
+    if (normalized === 'rejected') return 6
+    return 7
+  }
+  return [...bugs].sort((a, b) => {
+    const rankDiff = rank(a.status) - rank(b.status)
+    if (rankDiff !== 0) return rankDiff
+    const timeDiff = (b.created ?? '').localeCompare(a.created ?? '')
+    if (timeDiff !== 0) return timeDiff
+    return b.id.localeCompare(a.id)
+  })
+}
+
+/**
+ * 汇总缺陷按状态码的分布计数与未关闭总数。
+ * @param bugs 缺陷列表
+ * @returns 状态计数字典与未关闭总数
+ */
+function summarizeBugStatuses(bugs: readonly TapdStoryBug[]): {
+  statusCounts: Record<string, number>
+  openCount: number
+} {
+  const statusCounts: Record<string, number> = {}
+  let openCount = 0
+  for (const bug of bugs) {
+    statusCounts[bug.status] = (statusCounts[bug.status] ?? 0) + 1
+    if (!CLOSED_BUG_STATUSES.has(bug.status.toLowerCase())) openCount += 1
+  }
+  return { statusCounts, openCount }
+}
+
+/**
+ * 解析 TAPD Story 的 `children_id` 字段（常见形态为竖线、逗号或分号分隔的数字 ID 列表）。
+ * @param value 原始字段值
+ * @returns 提取出的子需求纯数字 ID 数组
+ */
+function parseChildrenIdField(value: unknown): string[] {
+  if (typeof value === 'string') {
+    return value
+      .split(/[|,;\s]+/)
+      .map((part) => part.trim())
+      .filter((part) => /^\d+$/.test(part))
+  }
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => optionalText(item))
+      .filter((part): part is string => Boolean(part && /^\d+$/.test(part)))
+  }
+  return []
 }
 
 /**

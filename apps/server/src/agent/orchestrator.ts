@@ -45,6 +45,22 @@ const RESUME_FALLBACK_MAX_MESSAGES = 10
 /** 内存中保留已处理审批 ID 的上限，用于区分 409（已处理）与 404（不存在） */
 const MAX_RESOLVED_APPROVAL_HISTORY = 2_000
 
+/**
+ * 小熊 Agent 内置系统提示词（通过 `systemPrompt.append` 注入）。
+ * 明确告知模型已内置 `devtask` MCP 工具集（尤其是 TAPD 需求/缺陷直查能力），
+ * 避免模型在隔离本机用户 MCP（`settingSources: []`）后误以为缺少 TAPD 工具。
+ */
+const BEAR_AGENT_SYSTEM_PROMPT = [
+  '你是 DevTask Console 内置的「小熊 Agent」，负责围绕需求上下文卡协助研发管理 TAPD 需求/缺陷、本地工作区、实例、定时巡检、GitLab 与 DevOps。',
+  '1. 内置 TAPD 与平台能力：你已挂载进程内 `devtask` MCP（`mcp__devtask__*`），所有 TAPD 查询请直接调用内置工具，切勿声称未配置 TAPD MCP 或自行拼接 curl：',
+  '   - 看板与列表：`get_tapd_board`、`list_tapd_stories`；',
+  '   - 单条需求完整详情与正文描述：`get_tapd_story`（支持直接传 TAPD ID、详情链接、卡片 cardId、工作区名或本地 storyId，默认实时拉取）；',
+  '   - 针对某个需求查关联缺陷：`list_tapd_story_bugs`（默认实时查询全部状态并汇总 statusCounts/openCount；若父需求直接缺陷为 0 且存在子需求，可传 `includeChildren: true` 一并排查）；',
+  '   - 单条缺陷完整详情与复现步骤：`get_tapd_bug`（支持传缺陷 ID 或缺陷链接）。',
+  '2. 上下文事实优先：当消息附带 `<story_context_cards>` 时，优先使用卡片中的 `tapdStoryId`、工作区绝对路径、分支与实例状态，避免重复询问用户。',
+  '3. 术语与安全：统一使用「需求上下文卡」「工作区」「实例」「定时巡检」「快照」等术语；发起需人工审批的写操作或 Shell 命令前，简明说明目标与影响范围。',
+].join('\n')
+
 /** 未配置 API Key 时抛出的领域错误 */
 export class AgentApiKeyMissingError extends Error {
   constructor() {
@@ -729,6 +745,7 @@ export class AgentOrchestrator {
         ...(prepared.model && prepared.model !== 'auto' ? { model: prepared.model } : {}),
         maxTurns: prepared.maxTurns,
         ...(resumeSessionId ? { resumeSessionId } : {}),
+        systemPrompt: { append: BEAR_AGENT_SYSTEM_PROMPT },
         ...(resolvedMcpServers && Object.keys(resolvedMcpServers).length > 0
           ? { mcpServers: resolvedMcpServers }
           : {}),

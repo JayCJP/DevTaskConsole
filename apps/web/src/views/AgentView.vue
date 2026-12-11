@@ -28,11 +28,12 @@ import {
   Timer,
   WarningFilled,
 } from '@element-plus/icons-vue'
-import type {
-  AgentPromptTemplate,
-  AgentSession,
-  AgentToolCall,
-  AgentToolCatalogItem,
+import {
+  defaultAgentModel,
+  type AgentPromptTemplate,
+  type AgentSession,
+  type AgentToolCall,
+  type AgentToolCatalogItem,
 } from '@devtask/shared'
 import AgentMcpPickerPopover from '../components/AgentMcpPickerPopover.vue'
 import AgentModelPickerPopover from '../components/AgentModelPickerPopover.vue'
@@ -60,6 +61,7 @@ import {
   computeApprovalRemainingSec,
   formatAgentTimestamp,
   formatModelDisplayName,
+  isReleasedTapdCard,
   resolveLiveContextCard,
   type AgentPreattachQuery,
   type DisplayableContextCard,
@@ -71,12 +73,239 @@ const consoleCtx = useConsoleContext()
 const agent = useBearAgent()
 const channelStatus = useChannelStatus()
 
+/** 左/右栏默认宽度与拖拽边界（px），并持久化至 localStorage */
+const DEFAULT_LEFT_WIDTH = 260
+const MIN_LEFT_WIDTH = 180
+const MAX_LEFT_WIDTH = 460
+const DEFAULT_RIGHT_WIDTH = 400
+const MIN_RIGHT_WIDTH = 280
+const MAX_RIGHT_WIDTH = 680
+const MIN_CENTER_WIDTH = 340
+const PANEL_GAP_PX = 12
+const LEFT_WIDTH_STORAGE_KEY = 'devtask:agent:leftWidth'
+const RIGHT_WIDTH_STORAGE_KEY = 'devtask:agent:rightWidth'
+const DEFAULT_COMPOSER_HEIGHT = 64
+const MIN_COMPOSER_HEIGHT = 56
+const MAX_COMPOSER_HEIGHT = 420
+const COMPOSER_HEIGHT_STORAGE_KEY = 'devtask:agent:composerHeight'
+
+function clampWidth(value: number, min: number, max: number): number {
+  return Math.round(Math.min(Math.max(value, min), Math.max(min, max)))
+}
+
+function loadStoredPanelWidth(key: string, fallback: number, min: number, max: number): number {
+  if (typeof window === 'undefined') return fallback
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (!raw) return fallback
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed)) return fallback
+    return clampWidth(parsed, min, max)
+  } catch {
+    return fallback
+  }
+}
+
+function saveStoredPanelWidth(key: string, width: number): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(key, String(Math.round(width)))
+  } catch {
+    // 忽略隐私模式或配额异常
+  }
+}
+
 /** 响应式视口断点：含 216px 全局侧栏，<=1360px 右栏转抽屉，<=768px 左栏同步转抽屉 */
 const isNarrowViewport = ref(false)
 const isCompactViewport = ref(false)
 const leftRailOpen = ref(true)
 const rightInspectorOpen = ref(true)
 const userToggledInspector = ref(false)
+const leftRailWidth = ref(
+  loadStoredPanelWidth(LEFT_WIDTH_STORAGE_KEY, DEFAULT_LEFT_WIDTH, MIN_LEFT_WIDTH, MAX_LEFT_WIDTH),
+)
+const rightRailWidth = ref(
+  loadStoredPanelWidth(
+    RIGHT_WIDTH_STORAGE_KEY,
+    DEFAULT_RIGHT_WIDTH,
+    MIN_RIGHT_WIDTH,
+    MAX_RIGHT_WIDTH,
+  ),
+)
+const resizingSide = ref<'left' | 'right' | null>(null)
+const rootRef = ref<HTMLElement | null>(null)
+const composerHeight = ref(
+  loadStoredPanelWidth(
+    COMPOSER_HEIGHT_STORAGE_KEY,
+    DEFAULT_COMPOSER_HEIGHT,
+    MIN_COMPOSER_HEIGHT,
+    MAX_COMPOSER_HEIGHT,
+  ),
+)
+const resizingComposer = ref(false)
+let composerResizeStartY = 0
+let composerResizeStartHeight = DEFAULT_COMPOSER_HEIGHT
+
+function computeMaxComposerHeight(): number {
+  const vhCap =
+    typeof window !== 'undefined' ? Math.round(window.innerHeight * 0.48) : MAX_COMPOSER_HEIGHT
+  return Math.max(MIN_COMPOSER_HEIGHT, Math.min(MAX_COMPOSER_HEIGHT, vhCap))
+}
+
+function onComposerResizeMove(event: MouseEvent): void {
+  if (!resizingComposer.value) return
+  // 输入框位于底部：向上拖拽（clientY 减小）增加高度，向下拖拽减小高度
+  const deltaY = composerResizeStartY - event.clientY
+  composerHeight.value = clampWidth(
+    composerResizeStartHeight + deltaY,
+    MIN_COMPOSER_HEIGHT,
+    computeMaxComposerHeight(),
+  )
+}
+
+function stopComposerResize(): void {
+  if (!resizingComposer.value) return
+  resizingComposer.value = false
+  window.removeEventListener('mousemove', onComposerResizeMove)
+  window.removeEventListener('mouseup', stopComposerResize)
+  document.body.style.cursor = ''
+  document.body.style.userSelect = ''
+  saveStoredPanelWidth(COMPOSER_HEIGHT_STORAGE_KEY, composerHeight.value)
+}
+
+function startComposerResize(event: MouseEvent): void {
+  if (event.button !== 0) return
+  resizingComposer.value = true
+  composerResizeStartY = event.clientY
+  composerResizeStartHeight =
+    composerTextareaRef.value?.getBoundingClientRect().height || composerHeight.value
+  document.body.style.cursor = 'ns-resize'
+  document.body.style.userSelect = 'none'
+  window.addEventListener('mousemove', onComposerResizeMove)
+  window.addEventListener('mouseup', stopComposerResize)
+}
+
+function resetComposerHeight(): void {
+  composerHeight.value = DEFAULT_COMPOSER_HEIGHT
+  saveStoredPanelWidth(COMPOSER_HEIGHT_STORAGE_KEY, DEFAULT_COMPOSER_HEIGHT)
+}
+
+function onComposerResizerKeydown(event: KeyboardEvent): void {
+  const step = event.shiftKey ? 40 : 16
+  if (event.key === 'Home') {
+    event.preventDefault()
+    resetComposerHeight()
+    return
+  }
+  if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
+  event.preventDefault()
+  const delta = event.key === 'ArrowUp' ? step : -step
+  composerHeight.value = clampWidth(
+    composerHeight.value + delta,
+    MIN_COMPOSER_HEIGHT,
+    computeMaxComposerHeight(),
+  )
+  saveStoredPanelWidth(COMPOSER_HEIGHT_STORAGE_KEY, composerHeight.value)
+}
+
+function syncNativeTextareaHeight(): void {
+  const el = composerTextareaRef.value
+  if (!el) return
+  const measured = Math.round(el.getBoundingClientRect().height)
+  if (measured >= MIN_COMPOSER_HEIGHT && Math.abs(measured - composerHeight.value) >= 2) {
+    composerHeight.value = clampWidth(measured, MIN_COMPOSER_HEIGHT, computeMaxComposerHeight())
+    saveStoredPanelWidth(COMPOSER_HEIGHT_STORAGE_KEY, composerHeight.value)
+  }
+}
+
+const variantLayoutStyle = computed(() => ({
+  '--va-left-w': `${leftRailWidth.value}px`,
+  '--va-right-w': `${rightRailWidth.value}px`,
+}))
+
+let resizeStartX = 0
+let resizeStartWidth = 0
+
+function computeDynamicMaxWidth(side: 'left' | 'right'): number {
+  const containerWidth = rootRef.value?.getBoundingClientRect().width ?? 0
+  if (containerWidth <= 0) return side === 'left' ? MAX_LEFT_WIDTH : MAX_RIGHT_WIDTH
+  const leftVisible = leftRailOpen.value && !isCompactViewport.value
+  const rightVisible = rightInspectorOpen.value && !isNarrowViewport.value
+  const gaps = (leftVisible ? PANEL_GAP_PX : 0) + (rightVisible ? PANEL_GAP_PX : 0)
+  if (side === 'left') {
+    const other = rightVisible ? rightRailWidth.value : 0
+    return Math.min(MAX_LEFT_WIDTH, containerWidth - other - gaps - MIN_CENTER_WIDTH)
+  }
+  const other = leftVisible ? leftRailWidth.value : 0
+  return Math.min(MAX_RIGHT_WIDTH, containerWidth - other - gaps - MIN_CENTER_WIDTH)
+}
+
+function onPanelResizeMove(event: MouseEvent): void {
+  const side = resizingSide.value
+  if (!side) return
+  const deltaX = event.clientX - resizeStartX
+  if (side === 'left') {
+    const maxW = computeDynamicMaxWidth('left')
+    leftRailWidth.value = clampWidth(resizeStartWidth + deltaX, MIN_LEFT_WIDTH, maxW)
+  } else {
+    const maxW = computeDynamicMaxWidth('right')
+    rightRailWidth.value = clampWidth(resizeStartWidth - deltaX, MIN_RIGHT_WIDTH, maxW)
+  }
+}
+
+function stopPanelResize(): void {
+  const side = resizingSide.value
+  if (!side) return
+  resizingSide.value = null
+  window.removeEventListener('mousemove', onPanelResizeMove)
+  window.removeEventListener('mouseup', stopPanelResize)
+  document.body.style.cursor = ''
+  document.body.style.userSelect = ''
+  if (side === 'left') saveStoredPanelWidth(LEFT_WIDTH_STORAGE_KEY, leftRailWidth.value)
+  else saveStoredPanelWidth(RIGHT_WIDTH_STORAGE_KEY, rightRailWidth.value)
+}
+
+function startPanelResize(side: 'left' | 'right', event: MouseEvent): void {
+  if (event.button !== 0) return
+  resizingSide.value = side
+  resizeStartX = event.clientX
+  resizeStartWidth = side === 'left' ? leftRailWidth.value : rightRailWidth.value
+  document.body.style.cursor = 'col-resize'
+  document.body.style.userSelect = 'none'
+  window.addEventListener('mousemove', onPanelResizeMove)
+  window.addEventListener('mouseup', stopPanelResize)
+}
+
+function resetPanelWidth(side: 'left' | 'right'): void {
+  if (side === 'left') {
+    leftRailWidth.value = DEFAULT_LEFT_WIDTH
+    saveStoredPanelWidth(LEFT_WIDTH_STORAGE_KEY, DEFAULT_LEFT_WIDTH)
+  } else {
+    rightRailWidth.value = DEFAULT_RIGHT_WIDTH
+    saveStoredPanelWidth(RIGHT_WIDTH_STORAGE_KEY, DEFAULT_RIGHT_WIDTH)
+  }
+}
+
+function onResizerKeydown(side: 'left' | 'right', event: KeyboardEvent): void {
+  const step = event.shiftKey ? 40 : 16
+  if (event.key === 'Home') {
+    event.preventDefault()
+    resetPanelWidth(side)
+    return
+  }
+  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+  event.preventDefault()
+  const delta = event.key === 'ArrowRight' ? step : -step
+  if (side === 'left') {
+    const maxW = computeDynamicMaxWidth('left')
+    leftRailWidth.value = clampWidth(leftRailWidth.value + delta, MIN_LEFT_WIDTH, maxW)
+    saveStoredPanelWidth(LEFT_WIDTH_STORAGE_KEY, leftRailWidth.value)
+  } else {
+    const maxW = computeDynamicMaxWidth('right')
+    rightRailWidth.value = clampWidth(rightRailWidth.value - delta, MIN_RIGHT_WIDTH, maxW)
+    saveStoredPanelWidth(RIGHT_WIDTH_STORAGE_KEY, rightRailWidth.value)
+  }
+}
 
 const pickerOpen = ref(false)
 const pickerQuery = ref('')
@@ -182,6 +411,7 @@ const starterTemplates = computed(() =>
 const filteredPickerCards = computed(() => {
   const query = pickerQuery.value.trim().toLowerCase()
   return agent.cards.value.filter((card) => {
+    if (isReleasedTapdCard(card)) return false
     if (!query) return true
     return (
       cardTitle(card).toLowerCase().includes(query) ||
@@ -230,7 +460,7 @@ const pendingModelLabel = computed(() =>
 )
 
 const isCustomOrExplicitModel = computed(
-  () => (agent.pendingModel.value || agent.activeModel.value) !== 'auto',
+  () => (agent.pendingModel.value || agent.activeModel.value) !== defaultAgentModel,
 )
 
 function cardHasRiskSignal(card: DisplayableContextCard): boolean {
@@ -964,6 +1194,8 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  stopPanelResize()
+  stopComposerResize()
   if (clockTimer) clearInterval(clockTimer)
   if (copyResetTimer) clearTimeout(copyResetTimer)
   streamResizeObserver?.disconnect()
@@ -978,12 +1210,50 @@ onBeforeUnmount(() => {
 
 <template>
   <div
+    ref="rootRef"
     class="variant-a"
     :class="{
       'no-left': !leftRailOpen,
       'no-right': !rightInspectorOpen,
+      'is-resizing': resizingSide !== null,
     }"
+    :style="variantLayoutStyle"
   >
+    <!-- 左/中栏间隔拖拽条：精确覆盖 12px 间距，支持鼠标拖拽、键盘微调与双击复位 -->
+    <div
+      v-if="leftRailOpen && !isCompactViewport"
+      class="va-resizer is-left"
+      :class="{ 'is-dragging': resizingSide === 'left' }"
+      role="separator"
+      tabindex="0"
+      aria-orientation="vertical"
+      aria-label="调整左侧会话列表宽度"
+      :aria-valuemin="MIN_LEFT_WIDTH"
+      :aria-valuemax="MAX_LEFT_WIDTH"
+      :aria-valuenow="leftRailWidth"
+      title="拖拽调整左栏宽度，双击恢复默认 260px"
+      @mousedown.prevent="startPanelResize('left', $event)"
+      @dblclick="resetPanelWidth('left')"
+      @keydown="onResizerKeydown('left', $event)"
+    />
+
+    <!-- 中/右栏间隔拖拽条：精确覆盖 12px 间距，支持鼠标拖拽、键盘微调与双击复位 -->
+    <div
+      v-if="rightInspectorOpen && !isNarrowViewport"
+      class="va-resizer is-right"
+      :class="{ 'is-dragging': resizingSide === 'right' }"
+      role="separator"
+      tabindex="0"
+      aria-orientation="vertical"
+      aria-label="调整右侧上下文面板宽度"
+      :aria-valuemin="MIN_RIGHT_WIDTH"
+      :aria-valuemax="MAX_RIGHT_WIDTH"
+      :aria-valuenow="rightRailWidth"
+      title="拖拽调整右栏宽度，双击恢复默认 400px"
+      @mousedown.prevent="startPanelResize('right', $event)"
+      @dblclick="resetPanelWidth('right')"
+      @keydown="onResizerKeydown('right', $event)"
+    />
     <!-- 独立关键节点读屏播报区：不随流式 token 或倒计时刷屏 -->
     <div class="sr-only" aria-live="polite" aria-atomic="true">{{ liveAnnouncement }}</div>
 
@@ -1346,12 +1616,21 @@ onBeforeUnmount(() => {
               v-for="msg in agent.activeMessages.value"
               :key="msg.id"
               class="va-msg"
-              :class="`is-${msg.role}`"
+              :class="[
+                `is-${msg.role}`,
+                {
+                  'has-tools': msg.toolCalls.length > 0,
+                  'has-cards': msg.citedCards.length > 0,
+                },
+              ]"
             >
               <div class="va-msg-head">
                 <div class="va-msg-author">
+                  <span class="va-role-avatar" :class="`is-${msg.role}`" aria-hidden="true">
+                    {{ msg.role === 'user' ? '我' : '熊' }}
+                  </span>
                   <span class="va-role-badge" :class="`is-${msg.role}`">
-                    {{ msg.role === 'user' ? '你' : '小熊 Agent' }}
+                    {{ msg.role === 'user' ? '我' : '小熊 Agent' }}
                   </span>
                   <span v-if="msg.status === 'streaming'" class="va-pill va-pill-brand">
                     流式输出中
@@ -1681,6 +1960,22 @@ onBeforeUnmount(() => {
 
       <!-- 底部输入区 -->
       <footer class="va-composer">
+        <!-- 顶部拖拽条：支持向上/向下拖动调整输入框高度，双击恢复默认 -->
+        <div
+          class="va-composer-resizer"
+          :class="{ 'is-dragging': resizingComposer }"
+          role="separator"
+          tabindex="0"
+          aria-orientation="horizontal"
+          aria-label="调整输入框高度"
+          :aria-valuemin="MIN_COMPOSER_HEIGHT"
+          :aria-valuemax="MAX_COMPOSER_HEIGHT"
+          :aria-valuenow="composerHeight"
+          title="上下拖拽调整输入框高度，双击恢复默认高度"
+          @mousedown.prevent="startComposerResize"
+          @dblclick="resetComposerHeight"
+          @keydown="onComposerResizerKeydown"
+        />
         <!-- @ 选择弹层 -->
         <div
           v-if="pickerOpen"
@@ -1878,6 +2173,7 @@ onBeforeUnmount(() => {
             :value="agent.draftText.value"
             rows="2"
             class="va-textarea"
+            :style="{ height: `${composerHeight}px` }"
             aria-label="向小熊 Agent 输入指令"
             :disabled="composerInputDisabled"
             :placeholder="
@@ -1893,6 +2189,7 @@ onBeforeUnmount(() => {
             @click="syncComposerCursor"
             @keyup="syncComposerCursor"
             @keydown="onComposerKeydown"
+            @mouseup="syncNativeTextareaHeight"
           />
           <button
             v-if="agent.isBusy.value"
@@ -2417,9 +2714,11 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .variant-a {
+  --va-left-w: 260px;
+  --va-right-w: 400px;
   position: relative;
   display: grid;
-  grid-template-columns: 232px minmax(0, 1fr) 316px;
+  grid-template-columns: var(--va-left-w, 260px) minmax(0, 1fr) var(--va-right-w, 400px);
   gap: 12px;
   flex: 1;
   min-height: 0;
@@ -2433,15 +2732,70 @@ onBeforeUnmount(() => {
 }
 
 .variant-a.no-left {
-  grid-template-columns: minmax(0, 1fr) 316px;
+  grid-template-columns: minmax(0, 1fr) var(--va-right-w, 400px);
 }
 
 .variant-a.no-right {
-  grid-template-columns: 232px minmax(0, 1fr);
+  grid-template-columns: var(--va-left-w, 260px) minmax(0, 1fr);
 }
 
 .variant-a.no-left.no-right {
   grid-template-columns: minmax(0, 1fr);
+}
+
+/* 左/中/右间隔拖拽手柄：零占位覆盖在 12px 栅格间距中 */
+.va-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 12px;
+  z-index: 20;
+  cursor: col-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  outline: none;
+}
+.va-resizer.is-left {
+  left: var(--va-left-w, 260px);
+}
+.va-resizer.is-right {
+  right: var(--va-right-w, 400px);
+}
+.va-resizer::before {
+  content: '';
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  width: 2px;
+  border-radius: 2px;
+  background: transparent;
+  transition: background 0.12s;
+}
+.va-resizer::after {
+  content: '';
+  position: relative;
+  width: 3px;
+  height: 32px;
+  border-radius: 2px;
+  background: var(--line-strong);
+  opacity: 0.45;
+  transition:
+    background 0.12s,
+    opacity 0.12s,
+    height 0.12s;
+}
+.va-resizer:hover::before,
+.va-resizer:focus-visible::before,
+.va-resizer.is-dragging::before {
+  background: color-mix(in oklch, var(--brand) 38%, transparent);
+}
+.va-resizer:hover::after,
+.va-resizer:focus-visible::after,
+.va-resizer.is-dragging::after {
+  background: var(--brand);
+  opacity: 1;
+  height: 48px;
 }
 
 .va-drawer-backdrop {
@@ -2888,10 +3242,8 @@ onBeforeUnmount(() => {
 }
 
 .va-stream-inner {
-  max-width: 820px;
   width: 100%;
   min-height: 100%;
-  margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -2908,14 +3260,20 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-md);
   border: 1px solid var(--line-subtle);
   background: var(--bg-raised);
+  align-self: flex-start;
+  width: 82%;
 }
 .va-skel-msg.is-short {
   height: 48px;
-  width: 68%;
+  width: 48%;
+  align-self: flex-end;
+  background: var(--brand-soft);
+  border-color: color-mix(in oklch, var(--brand) 28%, transparent);
 }
 .va-skel-msg.is-medium {
   height: 64px;
-  width: 84%;
+  width: 80%;
+  align-self: flex-start;
 }
 
 .va-empty {
@@ -3024,27 +3382,83 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-md);
   border: 1px solid var(--line-subtle);
   background: var(--bg-raised);
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
-/* 用户回合与助手回合通过清晰表面层级与紧凑留白区分，不使用单侧粗色条 */
+/* 对话双侧排布：小熊 Agent 固定靠左左对齐，我的消息固定靠右右对齐，0.5 秒内即可区分回合归属 */
+.va-msg.is-assistant {
+  align-self: flex-start;
+  margin-right: auto;
+  width: fit-content;
+  min-width: min(320px, 100%);
+  max-width: 90%;
+  background: var(--bg-raised);
+  border-color: var(--line-subtle);
+  border-radius: var(--radius-md) var(--radius-md) var(--radius-md) var(--radius-xs);
+  text-align: left;
+}
+.va-msg.is-assistant.has-tools {
+  width: 90%;
+}
+
 .va-msg.is-user {
+  align-self: flex-end;
+  margin-left: auto;
+  width: fit-content;
+  min-width: min(180px, 100%);
+  max-width: 78%;
   padding: 12px 14px;
-  background: var(--bg-surface);
-  border-color: var(--line);
+  background: var(--brand-soft);
+  border-color: color-mix(in oklch, var(--brand) 34%, transparent);
+  border-radius: var(--radius-md) var(--radius-md) var(--radius-xs) var(--radius-md);
+}
+.va-msg.is-user.has-cards {
+  width: 78%;
 }
 
 .va-msg-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 12px;
   font-size: var(--text-sm);
+}
+
+.va-msg.is-user .va-msg-head {
+  flex-direction: row-reverse;
 }
 
 .va-msg-author {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
+  min-width: 0;
+}
+
+.va-msg.is-user .va-msg-author {
+  flex-direction: row-reverse;
+}
+
+.va-role-avatar {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-xs);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.va-role-avatar.is-assistant {
+  background: var(--bg-surface);
+  border: 1px solid var(--line-strong);
+  color: var(--text-strong);
+}
+.va-role-avatar.is-user {
+  background: var(--brand);
+  color: var(--text-inverse);
 }
 
 .va-role-badge {
@@ -3056,7 +3470,7 @@ onBeforeUnmount(() => {
   color: var(--text-strong);
 }
 .va-role-badge.is-user {
-  color: var(--text-muted);
+  color: var(--brand);
 }
 
 .va-msg-meta-actions {
@@ -3088,6 +3502,10 @@ onBeforeUnmount(() => {
   border-color: var(--line);
   color: var(--text-strong);
 }
+.va-msg.is-user .va-msg-action-btn:hover {
+  background: var(--bg-surface);
+  border-color: color-mix(in oklch, var(--brand) 34%, transparent);
+}
 
 .va-time {
   color: var(--text-faint);
@@ -3096,9 +3514,23 @@ onBeforeUnmount(() => {
 
 .va-msg-text {
   white-space: pre-wrap;
+  word-break: break-word;
   line-height: 1.65;
   font-size: var(--text-base);
   color: var(--text-strong);
+}
+
+.va-msg.is-user .va-msg-text {
+  text-align: right;
+}
+
+.va-msg.is-user .va-cited-stack {
+  align-items: flex-end;
+}
+
+.va-msg.is-user .va-inline-card {
+  width: 100%;
+  text-align: left;
 }
 
 .va-msg-markdown {
@@ -3106,6 +3538,7 @@ onBeforeUnmount(() => {
   font-size: var(--text-base);
   color: var(--text);
   word-break: break-word;
+  text-align: left;
 }
 
 .va-msg-markdown :deep(p) {
@@ -3501,6 +3934,56 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
+/* 输入区顶边拖拽手柄：兼顾底部固定输入区向上拉高操作与键盘微调 */
+.va-composer-resizer {
+  position: absolute;
+  top: -5px;
+  left: 0;
+  right: 0;
+  height: 10px;
+  z-index: 16;
+  cursor: ns-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  outline: none;
+}
+.va-composer-resizer::before {
+  content: '';
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  height: 2px;
+  border-radius: 2px;
+  background: transparent;
+  transition: background 0.12s;
+}
+.va-composer-resizer::after {
+  content: '';
+  position: relative;
+  width: 36px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--line-strong);
+  opacity: 0.45;
+  transition:
+    background 0.12s,
+    opacity 0.12s,
+    width 0.12s;
+}
+.va-composer-resizer:hover::before,
+.va-composer-resizer:focus-visible::before,
+.va-composer-resizer.is-dragging::before {
+  background: color-mix(in oklch, var(--brand) 38%, transparent);
+}
+.va-composer-resizer:hover::after,
+.va-composer-resizer:focus-visible::after,
+.va-composer-resizer.is-dragging::after {
+  background: var(--brand);
+  opacity: 1;
+  width: 56px;
+}
+
 .va-picker-pop {
   position: absolute;
   left: 12px;
@@ -3653,7 +4136,11 @@ onBeforeUnmount(() => {
 
 .va-textarea {
   flex: 1;
-  resize: none;
+  min-height: 56px;
+  max-height: 48vh;
+  resize: vertical;
+  overflow-y: auto;
+  box-sizing: border-box;
   padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
@@ -4378,7 +4865,7 @@ onBeforeUnmount(() => {
  * ============================================================================ */
 @media (max-width: 1360px) {
   .variant-a {
-    grid-template-columns: 224px minmax(0, 1fr);
+    grid-template-columns: var(--va-left-w, 260px) minmax(0, 1fr);
   }
   .variant-a.no-left,
   .variant-a.no-left.no-right {
@@ -4389,7 +4876,7 @@ onBeforeUnmount(() => {
     top: 0;
     right: 0;
     bottom: 0;
-    width: min(340px, 88%);
+    width: min(var(--va-right-w, 400px), 88%);
     z-index: 40;
     box-shadow: var(--shadow-md);
   }
@@ -4411,6 +4898,19 @@ onBeforeUnmount(() => {
   }
   .va-starter-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .va-msg.is-user {
+    max-width: 88%;
+  }
+  .va-msg.is-user.has-cards {
+    width: 88%;
+  }
+  .va-msg.is-assistant {
+    min-width: 0;
+    max-width: 94%;
+  }
+  .va-msg.is-assistant.has-tools {
+    width: 94%;
   }
 }
 

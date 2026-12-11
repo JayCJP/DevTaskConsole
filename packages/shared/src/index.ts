@@ -1627,9 +1627,8 @@ export type StoryContextCardCron = z.infer<typeof storyContextCardCronSchema>
 export type StoryContextCard = z.infer<typeof storyContextCardSchema>
 export type StoryContextCardListResponse = z.infer<typeof storyContextCardListResponseSchema>
 
-/** 小熊 Agent 默认模型（当配置与环境变量均未指定时回退） */
-/** 小熊 Agent 未显式配置模型时的默认标识：`'auto'` 表示不强制指定，由 CodeBuddy SDK 使用当前账号默认模型 */
-export const defaultAgentModel = 'auto'
+/** 小熊 Agent 未显式配置模型时的默认模型标识（国内通道已实测可用，`'auto'` 仍可用于回退账号通道默认） */
+export const defaultAgentModel = 'hy4flash-free'
 
 /** 小熊 Agent 新建会话默认标题 */
 export const defaultAgentSessionTitle = '新对话'

@@ -6,6 +6,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { Check, Close, Cpu } from '@element-plus/icons-vue'
+import { defaultAgentModel } from '@devtask/shared'
 import { formatModelDisplayName, type AgentModelOption } from '../utils/agent-cards'
 
 const CUSTOM_MODELS_STORAGE_KEY = 'devtask-agent-custom-models'
@@ -99,7 +100,9 @@ const flatOptions = computed<AgentModelOption[]>(() => [
   ...customOptions.value,
 ])
 
-const selectedTargetId = computed(() => props.pendingModel || props.activeModel || 'auto')
+const selectedTargetId = computed(
+  () => props.pendingModel || props.activeModel || defaultAgentModel,
+)
 const activeModelLabel = computed(() => formatModelDisplayName(props.activeModel, props.models))
 const pendingModelLabel = computed(() =>
   props.pendingModel ? formatModelDisplayName(props.pendingModel, props.models) : '',

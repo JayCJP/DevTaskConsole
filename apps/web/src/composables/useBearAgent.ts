@@ -7,6 +7,7 @@ import {
   agentSessionDetailSchema,
   agentSessionListResponseSchema,
   agentSessionSchema,
+  defaultAgentModel,
   storyContextCardListResponseSchema,
   type AgentApprovalDecision,
   type AgentCitedCard,
@@ -77,7 +78,7 @@ export function useBearAgent() {
   const draftBySession = ref<Record<string, string>>({})
   const stagedCardIdsBySession = ref<Record<string, string[]>>({})
   const pendingModelBySession = ref<Record<string, string>>({})
-  const newSessionModel = ref('auto')
+  const newSessionModel = ref<string>(defaultAgentModel)
   const modelSwitching = ref(false)
   const modelError = ref('')
   const loading = ref(false)
@@ -787,9 +788,7 @@ export function useBearAgent() {
     let targetSessionId = activeSessionId.value
     if (!targetSessionId) {
       const created = await createSession({
-        ...(newSessionModel.value && newSessionModel.value !== 'auto'
-          ? { model: newSessionModel.value }
-          : {}),
+        ...(newSessionModel.value.trim() ? { model: newSessionModel.value.trim() } : {}),
       })
       if (!created) return
       targetSessionId = created.id

@@ -21,10 +21,12 @@ export const DEVTASK_MCP_TOOL_RISKS: Readonly<Record<string, AgentToolRiskLevel>
   refresh_workspaces: 'local_low',
   refresh_channels: 'local_low',
 
-  // TAPD 需求查询
+  // TAPD 需求与缺陷查询
   get_tapd_board: 'read_auto',
   list_tapd_stories: 'read_auto',
   get_tapd_story: 'read_auto',
+  list_tapd_story_bugs: 'read_auto',
+  get_tapd_bug: 'read_auto',
 
   // 工作区管理与绑定
   list_workspaces: 'read_auto',
@@ -209,7 +211,15 @@ export function deriveTargetLabel(
   const filePath = stringField(['file_path', 'filePath', 'path', 'notebook_path'])
   if (filePath) return truncatePreview(filePath, 160)
 
-  const app = stringField(['app', 'workspaceName', 'workspace', 'storyId', 'tapdStoryId', 'taskId'])
+  const app = stringField([
+    'app',
+    'workspaceName',
+    'workspace',
+    'storyId',
+    'tapdStoryId',
+    'bugId',
+    'taskId',
+  ])
   const env = stringField(['env', 'targetBranch'])
   if (app && env) return `${app} → ${env}`
   if (app) return app
