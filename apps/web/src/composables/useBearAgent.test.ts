@@ -953,4 +953,54 @@ describe('useBearAgent — 按会话草稿隔离、加载态与目录错误重�
     expect(agent.error.value).toBe('')
     expect(sess2Attempts).toBe(2)
   })
+
+  it('离线历史卡禁止加入本次引用，忙态切换模型支持预约并在轮次结束后自动生效', async () => {
+    const liveCard = makeCard({ cardId: 'tapd:live-1' })
+    const sessBusy = makeSession({
+      id: 'sess-busy',
+      model: 'auto',
+      status: 'awaiting_approval',
+      pinnedCardIds: ['tapd:offline-old'],
+    })
+    const patchedSession: AgentSession = { ...sessBusy, model: 'kimi-k3.1-pro-hi', status: 'idle' }
+    let patchedModelBody: Record<string, unknown> | undefined
+
+    mockedApiRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      if (path === '/api/v1/agent/cards') return { cards: [liveCard], snapshotAt: nowIso }
+      if (path === '/api/v1/agent/catalog') return { tools: [], templates: [] }
+      if (path === '/api/v1/agent/sessions' && method === 'GET') return { sessions: [sessBusy] }
+      if (path === '/api/v1/agent/sessions/sess-busy' && method === 'GET') {
+        return { ...sessBusy, messages: [] }
+      }
+      if (path === '/api/v1/agent/sessions/sess-busy' && method === 'PATCH') {
+        patchedModelBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        return patchedSession
+      }
+      throw new Error(`Unexpected ${method} ${path}`)
+    })
+
+    const agent = useBearAgent()
+    await agent.initialize()
+
+    // F1: 离线历史卡片拒绝附着到 stagedCardIds
+    expect(agent.isCardLive('tapd:offline-old')).toBe(false)
+    expect(agent.stageCard('tapd:offline-old')).toBe(false)
+    expect(agent.stagedCardIds.value).toEqual([])
+    expect(agent.stageCard('tapd:live-1')).toBe(true)
+    expect(agent.stagedCardIds.value).toEqual(['tapd:live-1'])
+
+    // F3: 忙态/待审批下预约切换模型，不立即发 PATCH
+    const queued = await agent.selectModel('kimi-k3.1-pro-hi')
+    expect(queued).toEqual({ applied: 'queued', model: 'kimi-k3.1-pro-hi' })
+    expect(agent.pendingModel.value).toBe('kimi-k3.1-pro-hi')
+    expect(patchedModelBody).toBeUndefined()
+
+    // 空闲态立即 PATCH 生效
+    await agent.setModel('kimi-k3.1-pro-hi')
+    expect(patchedModelBody).toEqual({ model: 'kimi-k3.1-pro-hi' })
+    expect(agent.activeModel.value).toBe('kimi-k3.1-pro-hi')
+    expect(agent.pendingModel.value).toBe('')
+    agent.dispose()
+  })
 })

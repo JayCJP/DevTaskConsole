@@ -63,6 +63,7 @@ export function useBearAgent() {
   const cards = ref<StoryContextCard[]>([])
   const cardsSnapshotAt = ref('')
   const cardsLoading = ref(false)
+  const cardsError = ref('')
   const catalogTools = ref<AgentToolCatalogItem[]>([])
   const catalogTemplates = ref<AgentPromptTemplate[]>([])
   const catalogLoading = ref(false)
@@ -72,9 +73,13 @@ export function useBearAgent() {
   const activeSessionId = ref('')
   const messagesBySession = ref<Record<string, AgentMessage[]>>({})
 
-  /** 按会话 ID 隔离未发草稿与暂存引用卡，切换会话不丢失也不串台 */
+  /** 按会话 ID 隔离未发草稿、暂存引用卡与忙态预约模型，切换会话不丢失也不串台 */
   const draftBySession = ref<Record<string, string>>({})
   const stagedCardIdsBySession = ref<Record<string, string[]>>({})
+  const pendingModelBySession = ref<Record<string, string>>({})
+  const newSessionModel = ref('auto')
+  const modelSwitching = ref(false)
+  const modelError = ref('')
   const loading = ref(false)
   const detailLoading = ref(false)
   const error = ref('')
@@ -166,6 +171,8 @@ export function useBearAgent() {
           setSessionMessages(sessionId, messages)
           if (summary.status === 'streaming' || summary.status === 'awaiting_approval') {
             ensureSessionPolling(sessionId, delayMs)
+          } else {
+            void flushPendingModel(sessionId)
           }
         } catch {
           // 轮询瞬断时静默退避重试，不打断用户当前操作
@@ -243,11 +250,27 @@ export function useBearAgent() {
 
   const availableModels = computed<AgentModelOption[]>(() => {
     const current = activeSession.value?.model?.trim()
-    if (!current || AGENT_MODEL_OPTIONS.some((option) => option.id === current)) {
-      return [...AGENT_MODEL_OPTIONS]
-    }
-    return [{ id: current, label: current, badge: '自定义' }, ...AGENT_MODEL_OPTIONS]
+    const pending = activeSessionId.value ? pendingModelBySession.value[activeSessionId.value] : ''
+    const customIds = [current, pending, newSessionModel.value].filter((id): id is string =>
+      Boolean(id && id.trim() && !AGENT_MODEL_OPTIONS.some((option) => option.id === id.trim())),
+    )
+    const uniqueCustom: AgentModelOption[] = [...new Set(customIds)].map((id) => ({
+      id,
+      label: id,
+      badge: '自定义',
+      description: '手动指定的模型 ID',
+      group: 'custom',
+    }))
+    return [...AGENT_MODEL_OPTIONS, ...uniqueCustom]
   })
+
+  /** 当前会话生效的模型 ID（无会话时回退至新建会话预选模型） */
+  const activeModel = computed<string>(() => activeSession.value?.model ?? newSessionModel.value)
+
+  /** 当前会话在忙态/待审批期间预约的下一轮模型 ID（空串表示未预约） */
+  const pendingModel = computed<string>(() =>
+    activeSessionId.value ? (pendingModelBySession.value[activeSessionId.value] ?? '') : '',
+  )
 
   /** 判断指定会话当前是否处于生成中或待审批状态（单会话串行锁判定） */
   function isSessionBusy(sessionId: string): boolean {
@@ -408,6 +431,7 @@ export function useBearAgent() {
       assistantIdRef.current = event.assistantMessage.id
       setSessionMessages(sessionId, next)
       upsertSession(event.session)
+      void flushPendingModel(sessionId)
       return
     }
 
@@ -442,6 +466,7 @@ export function useBearAgent() {
       }
       if (event.session) upsertSession(event.session)
       else patchLocalSession(sessionId, { status: 'aborted' })
+      void flushPendingModel(sessionId)
     }
   }
 
@@ -476,6 +501,7 @@ export function useBearAgent() {
    */
   async function refreshCards(): Promise<void> {
     cardsLoading.value = true
+    cardsError.value = ''
     try {
       const raw: unknown = await apiRequest('/api/v1/agent/cards')
       const parsed = storyContextCardListResponseSchema.parse(raw)
@@ -489,11 +515,9 @@ export function useBearAgent() {
         }
       }
     } catch (cause) {
-      setError(
-        cause instanceof Error ? cause.message : '加载需求上下文卡失败。',
-        () => refreshCards(),
-        '重试加载卡片',
-      )
+      const msg = cause instanceof Error ? cause.message : '加载需求上下文卡失败。'
+      cardsError.value = msg
+      setError(msg, () => refreshCards(), '重试加载卡片')
     } finally {
       cardsLoading.value = false
     }
@@ -617,7 +641,9 @@ export function useBearAgent() {
     const targetId = sessionId ?? activeSessionId.value
     const trimmed = model.trim()
     if (!targetId || !trimmed) return undefined
-    error.value = ''
+    modelSwitching.value = true
+    modelError.value = ''
+    clearError()
     try {
       const raw: unknown = await apiRequest(
         `/api/v1/agent/sessions/${encodeURIComponent(targetId)}`,
@@ -628,11 +654,65 @@ export function useBearAgent() {
       )
       const updated = agentSessionSchema.parse(raw)
       upsertSession(updated)
+      if (pendingModelBySession.value[targetId] === trimmed) {
+        const nextPending = { ...pendingModelBySession.value }
+        delete nextPending[targetId]
+        pendingModelBySession.value = nextPending
+      }
       return updated
     } catch (cause) {
-      error.value = cause instanceof Error ? cause.message : '切换模型失败。'
+      const msg = cause instanceof Error ? cause.message : '切换模型失败。'
+      modelError.value = msg
+      setError(msg, () => setModel(trimmed, targetId), '重试切换模型')
       return undefined
+    } finally {
+      modelSwitching.value = false
     }
+  }
+
+  /** 将忙态期间预约的模型在轮次结束或下轮发送前自动提交到服务端 */
+  async function flushPendingModel(sessionId: string): Promise<void> {
+    const queued = pendingModelBySession.value[sessionId]?.trim()
+    if (!queued) return
+    const current = sessions.value.find((item) => item.id === sessionId)?.model
+    if (queued === current) {
+      const next = { ...pendingModelBySession.value }
+      delete next[sessionId]
+      pendingModelBySession.value = next
+      return
+    }
+    await setModel(queued, sessionId)
+  }
+
+  /**
+   * 面向中间输入台模型选择器的统一入口：
+   * - 无活跃会话时记录到 `newSessionModel`，首次发送创建会话时带入；
+   * - 当前会话忙态/待审批时写入 `pendingModelBySession`，本轮结束后或下轮发送前自动生效；
+   * - 空闲态直接调用 `setModel()` 立即持久化。
+   * @param model 目标模型 ID
+   * @returns `{ applied: 'immediate' | 'queued' | 'new_session' | 'failed'; model: string }`
+   */
+  async function selectModel(
+    model: string,
+  ): Promise<{ applied: 'immediate' | 'queued' | 'new_session' | 'failed'; model: string }> {
+    const trimmed = model.trim()
+    if (!trimmed) return { applied: 'failed', model: '' }
+    modelError.value = ''
+    const targetId = activeSessionId.value
+    if (!targetId) {
+      newSessionModel.value = trimmed
+      return { applied: 'new_session', model: trimmed }
+    }
+    if (isSessionBusy(targetId)) {
+      const current = activeSession.value?.model
+      const nextPending = { ...pendingModelBySession.value }
+      if (trimmed === current) delete nextPending[targetId]
+      else nextPending[targetId] = trimmed
+      pendingModelBySession.value = nextPending
+      return { applied: 'queued', model: trimmed }
+    }
+    const updated = await setModel(trimmed, targetId)
+    return { applied: updated ? 'immediate' : 'failed', model: trimmed }
   }
 
   /**
@@ -664,6 +744,9 @@ export function useBearAgent() {
       const nextStaged = { ...stagedCardIdsBySession.value }
       delete nextStaged[sessionId]
       stagedCardIdsBySession.value = nextStaged
+      const nextPendingModels = { ...pendingModelBySession.value }
+      delete nextPendingModels[sessionId]
+      pendingModelBySession.value = nextPendingModels
       if (activeSessionId.value === sessionId) {
         const nextSession = sessions.value[0]
         if (nextSession) {
@@ -703,11 +786,18 @@ export function useBearAgent() {
 
     let targetSessionId = activeSessionId.value
     if (!targetSessionId) {
-      const created = await createSession()
+      const created = await createSession({
+        ...(newSessionModel.value && newSessionModel.value !== 'auto'
+          ? { model: newSessionModel.value }
+          : {}),
+      })
       if (!created) return
       targetSessionId = created.id
     }
     if (isSessionBusy(targetSessionId)) return
+    if (pendingModelBySession.value[targetSessionId]) {
+      await flushPendingModel(targetSessionId)
+    }
 
     const previousDraft = draftText.value
     const previousSession = sessions.value.find((item) => item.id === targetSessionId)
@@ -1017,10 +1107,11 @@ export function useBearAgent() {
     busySessionIds.value = {}
   }
 
-  /** 将卡片加入本次待发送引用区（去重） */
-  function stageCard(cardId: string): void {
-    if (!cardId || stagedCardIds.value.includes(cardId)) return
+  /** 将实时存在的卡片加入本次待发送引用区（去重；拒绝已下线的历史固化快照避免静默失效） */
+  function stageCard(cardId: string): boolean {
+    if (!cardId || stagedCardIds.value.includes(cardId) || !isCardLive(cardId)) return false
     stagedCardIds.value = [...stagedCardIds.value, cardId]
+    return true
   }
 
   /** 从本次待发送引用区移除卡片 */
@@ -1029,9 +1120,12 @@ export function useBearAgent() {
   }
 
   /** 切换某张卡片在待发送引用区中的附着状态 */
-  function toggleStageCard(cardId: string): void {
-    if (stagedCardIds.value.includes(cardId)) unstageCard(cardId)
-    else stageCard(cardId)
+  function toggleStageCard(cardId: string): boolean {
+    if (stagedCardIds.value.includes(cardId)) {
+      unstageCard(cardId)
+      return false
+    }
+    return stageCard(cardId)
   }
 
   /**
@@ -1094,6 +1188,7 @@ export function useBearAgent() {
     cards,
     cardsSnapshotAt,
     cardsLoading,
+    cardsError,
     catalogTools,
     catalogTemplates,
     catalogLoading,
@@ -1102,6 +1197,10 @@ export function useBearAgent() {
     activeSessionId,
     activeSession,
     activeMessages,
+    activeModel,
+    pendingModel,
+    modelSwitching,
+    modelError,
     draftText,
     stagedCardIds,
     stagedCards,
@@ -1128,6 +1227,7 @@ export function useBearAgent() {
     createSession,
     renameSession,
     setModel,
+    selectModel,
     deleteSession,
     stageCard,
     unstageCard,

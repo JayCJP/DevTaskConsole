@@ -12,6 +12,7 @@ import {
   Check,
   Close,
   CopyDocument,
+  Cpu,
   Delete,
   EditPen,
   Expand,
@@ -34,6 +35,7 @@ import type {
   AgentToolCatalogItem,
 } from '@devtask/shared'
 import AgentMcpPickerPopover from '../components/AgentMcpPickerPopover.vue'
+import AgentModelPickerPopover from '../components/AgentModelPickerPopover.vue'
 import AgentPromptTemplateBar from '../components/AgentPromptTemplateBar.vue'
 import { useBearAgent } from '../composables/useBearAgent'
 import { CHANNELS_UPDATED_EVENT, useChannelStatus } from '../composables/useChannelStatus'
@@ -57,6 +59,7 @@ import {
   cardToRequirement,
   computeApprovalRemainingSec,
   formatAgentTimestamp,
+  formatModelDisplayName,
   resolveLiveContextCard,
   type AgentPreattachQuery,
   type DisplayableContextCard,
@@ -81,6 +84,7 @@ const pickerHighlightedIndex = ref(0)
 const pickerOpenedByAt = ref(false)
 const mcpPickerOpen = ref(false)
 const templatePickerOpen = ref(false)
+const modelPickerOpen = ref(false)
 const mcpOpenedByHash = ref(false)
 const templateOpenedBySlash = ref(false)
 
@@ -212,9 +216,48 @@ function formatInstanceStatus(status: 'running' | 'stopped' | 'error' | string):
 }
 
 function formatSessionModelLabel(modelId: string): string {
-  const matched = agent.availableModels.value.find((m) => m.id === modelId)
-  if (modelId === 'auto') return '默认模型'
-  return matched?.label ?? modelId
+  return formatModelDisplayName(modelId, agent.availableModels.value)
+}
+
+const activeModelLabel = computed(() =>
+  formatModelDisplayName(agent.activeModel.value, agent.availableModels.value),
+)
+
+const pendingModelLabel = computed(() =>
+  agent.pendingModel.value
+    ? formatModelDisplayName(agent.pendingModel.value, agent.availableModels.value)
+    : '',
+)
+
+const isCustomOrExplicitModel = computed(
+  () => (agent.pendingModel.value || agent.activeModel.value) !== 'auto',
+)
+
+function cardHasRiskSignal(card: DisplayableContextCard): boolean {
+  if (card.workspace?.repos.some((r) => r.dirty)) return true
+  if (card.story?.harnessActive) return true
+  if ((card.tapd?.bugReopened ?? 0) > 0) return true
+  if (card.instance?.status === 'error') return true
+  return false
+}
+
+const anyPinnedCardHasRisk = computed(() =>
+  agent.sessionPinnedCards.value.some((card) => cardHasRiskSignal(card)),
+)
+
+const inspectorDirtyRepoCount = computed(
+  () => inspectorCard.value?.workspace?.repos.filter((r) => r.dirty).length ?? 0,
+)
+
+function openCardPickerFromInspector(): void {
+  if (isNarrowViewport.value && rightInspectorOpen.value) {
+    rightInspectorOpen.value = false
+  }
+  closeAllComposerPopovers()
+  pickerOpen.value = true
+  pickerQuery.value = ''
+  pickerHighlightedIndex.value = 0
+  void nextTick(() => pickerInputRef.value?.focus())
 }
 
 function syncViewportBreakpoints(): void {
@@ -416,6 +459,7 @@ function closeAllComposerPopovers(): void {
   pickerOpenedByAt.value = false
   mcpPickerOpen.value = false
   templatePickerOpen.value = false
+  modelPickerOpen.value = false
   mcpOpenedByHash.value = false
   templateOpenedBySlash.value = false
 }
@@ -481,6 +525,25 @@ function toggleTemplatePicker(): void {
   if (!next) focusComposer()
 }
 
+function toggleModelPicker(): void {
+  const next = !modelPickerOpen.value
+  closeAllComposerPopovers()
+  modelPickerOpen.value = next
+  if (!next) focusComposer()
+}
+
+async function handleSelectModel(modelId: string): Promise<void> {
+  const result = await agent.selectModel(modelId)
+  if (result.applied === 'failed') return
+  const label = formatModelDisplayName(result.model, agent.availableModels.value)
+  if (result.applied === 'queued') {
+    liveAnnouncement.value = `已预约下一轮切换为 ${label}`
+  } else {
+    liveAnnouncement.value = `已切换会话模型为 ${label}`
+  }
+  closePopoversAndRestoreFocus()
+}
+
 function scrollHighlightedPickerIntoView(): void {
   void nextTick(() => {
     const el = pickerListRef.value?.querySelector<HTMLElement>('.va-picker-item.is-highlighted')
@@ -521,13 +584,18 @@ function onDocumentPointerDownForPicker(event: MouseEvent): void {
 }
 
 function onDocumentKeydownGlobal(event: KeyboardEvent): void {
+  if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === 'm') {
+    event.preventDefault()
+    toggleModelPicker()
+    return
+  }
   if (event.key !== 'Escape') return
   if (confirmingDeleteSessionId.value) {
     event.preventDefault()
     confirmingDeleteSessionId.value = null
     return
   }
-  if (pickerOpen.value) {
+  if (pickerOpen.value || modelPickerOpen.value) {
     event.preventDefault()
     closePopoversAndRestoreFocus()
     return
@@ -638,7 +706,7 @@ async function handleSendMessage(): Promise<void> {
 function onComposerKeydown(event: KeyboardEvent): void {
   if (
     event.key === 'Escape' &&
-    (pickerOpen.value || mcpPickerOpen.value || templatePickerOpen.value)
+    (pickerOpen.value || mcpPickerOpen.value || templatePickerOpen.value || modelPickerOpen.value)
   ) {
     closePopoversAndRestoreFocus()
     return
@@ -931,6 +999,7 @@ onBeforeUnmount(() => {
     <aside
       v-if="leftRailOpen"
       class="va-sessions"
+      :inert="isNarrowViewport && rightInspectorOpen"
       :role="isCompactViewport ? 'dialog' : undefined"
       :aria-modal="isCompactViewport ? 'true' : undefined"
       aria-label="会话列表"
@@ -1155,26 +1224,23 @@ onBeforeUnmount(() => {
           </span>
         </div>
         <div class="va-chat-controls">
-          <select
-            v-if="agent.activeSession.value"
-            class="va-select"
-            :value="agent.activeSession.value.model"
-            :disabled="agent.isBusy.value"
-            :title="agent.isBusy.value ? '当前轮次完成后可切换模型' : '切换当前会话模型'"
-            aria-label="切换模型"
-            @change="agent.setModel(($event.target as HTMLSelectElement).value)"
-          >
-            <option v-for="m in agent.availableModels.value" :key="m.id" :value="m.id">
-              {{ m.label }}{{ m.badge ? ` (${m.badge})` : '' }}
-            </option>
-          </select>
           <button
             ref="rightToggleBtnRef"
             type="button"
             class="va-btn-ghost"
             :aria-expanded="rightInspectorOpen"
+            :title="
+              !rightInspectorOpen && anyPinnedCardHasRisk
+                ? '已引用需求存在未提交改动、重开缺陷或发布门控，建议展开核对'
+                : '展开或收起右侧 5 维上下文检视面板'
+            "
             @click="toggleRightInspector"
           >
+            <span
+              v-if="!rightInspectorOpen && anyPinnedCardHasRisk"
+              class="va-status-dot is-warn"
+              aria-hidden="true"
+            />
             <span>{{ rightInspectorOpen ? '收起上下文' : '上下文面板' }}</span>
             <span class="mono tabular va-btn-count">{{
               agent.sessionPinnedCards.value.length
@@ -1707,6 +1773,20 @@ onBeforeUnmount(() => {
           @retry="agent.refreshCatalog()"
         />
 
+        <!-- 中间会话模型选择向上弹层 -->
+        <AgentModelPickerPopover
+          :open="modelPickerOpen"
+          :models="agent.availableModels.value"
+          :active-model="agent.activeModel.value"
+          :pending-model="agent.pendingModel.value"
+          :busy="agent.isBusy.value"
+          :switching="agent.modelSwitching.value"
+          :error="agent.modelError.value"
+          :channel-source-hint="agentChannelSummary"
+          @select="handleSelectModel"
+          @close="closePopoversAndRestoreFocus"
+        />
+
         <!-- 预设提示词模板快捷栏：空会话时隐藏重复胶囊，仅留「全部模板 (/)」 -->
         <AgentPromptTemplateBar
           :templates="agent.catalogTemplates.value"
@@ -1719,7 +1799,7 @@ onBeforeUnmount(() => {
           @close="closePopoversAndRestoreFocus"
         />
 
-        <!-- 已附着卡片 Chips & MCP 工具触发按钮（@mousedown.stop 消除与点外关闭的竞态） -->
+        <!-- 发送前配置带：引用需求 (@) + MCP 工具 (#) + 已附着卡片 Chips + 右侧会话模型选择器 -->
         <div class="va-chip-tray">
           <button
             type="button"
@@ -1760,6 +1840,36 @@ onBeforeUnmount(() => {
               <el-icon><Close /></el-icon>
             </button>
           </span>
+
+          <button
+            type="button"
+            class="va-model-trigger"
+            :class="{
+              'is-active': modelPickerOpen,
+              'is-explicit': isCustomOrExplicitModel,
+              'is-queued': Boolean(agent.pendingModel.value),
+            }"
+            :aria-expanded="modelPickerOpen"
+            aria-haspopup="dialog"
+            :title="
+              agent.pendingModel.value
+                ? `当前轮次使用 ${activeModelLabel}，已预约下轮切换为 ${pendingModelLabel}`
+                : `当前会话模型：${activeModelLabel}（点击切换预设或输入自定义模型 ID）`
+            "
+            @mousedown.stop
+            @click="toggleModelPicker"
+          >
+            <el-icon class="va-model-icon" aria-hidden="true"><Cpu /></el-icon>
+            <span class="va-model-label">
+              {{
+                agent.pendingModel.value
+                  ? `${activeModelLabel} → ${pendingModelLabel}`
+                  : activeModelLabel
+              }}
+            </span>
+            <span v-if="agent.pendingModel.value" class="va-model-queued-badge">下轮</span>
+            <el-icon class="va-model-caret" aria-hidden="true"><ArrowDown /></el-icon>
+          </button>
         </div>
 
         <div class="va-input-row">
@@ -1825,7 +1935,6 @@ onBeforeUnmount(() => {
           </span>
         </div>
         <div class="va-inspector-head-actions">
-          <span class="mono tabular va-count">{{ agent.sessionPinnedCards.value.length }}</span>
           <button
             type="button"
             class="va-icon-btn"
@@ -1849,30 +1958,79 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-if="agent.sessionPinnedCards.value.length === 0" class="va-empty-small">
-        暂未引用任何需求上下文卡。点击输入框的「引用需求 (@)」或在需求详情抽屉点击「交给小熊」添加。
+      <!-- 局部刷新错误提示：确保在 1280px 模态抽屉下也不被遮罩掩盖 -->
+      <div v-if="agent.cardsError.value" class="va-inspector-err" role="alert">
+        <span class="va-inspector-err-text">{{ agent.cardsError.value }}</span>
+        <button type="button" class="va-btn-mini" @click="agent.refreshCards()">重试</button>
+      </div>
+
+      <div v-if="agent.sessionPinnedCards.value.length === 0" class="va-inspector-empty">
+        <p class="va-empty-small">
+          暂未引用任何需求上下文卡。引用后可在此实时核对 TAPD 缺陷、工作区改动、Harness
+          门控、实例端口与定时巡检。
+        </p>
+        <button
+          type="button"
+          class="va-btn-mini va-empty-add-btn"
+          :disabled="composerInputDisabled"
+          @click="openCardPickerFromInspector"
+        >
+          <el-icon><Plus /></el-icon>引用需求上下文卡
+        </button>
       </div>
 
       <template v-else>
-        <div
-          class="va-card-tabs"
-          role="tablist"
-          aria-label="已引用需求上下文卡"
-          @keydown="onInspectorTablistKeydown"
-        >
-          <button
-            v-for="card in agent.sessionPinnedCards.value"
-            :key="card.cardId"
-            type="button"
-            role="tab"
-            class="va-card-tab"
-            :class="{ active: inspectorCard?.cardId === card.cardId }"
-            :aria-selected="inspectorCard?.cardId === card.cardId"
-            @click="selectedInspectorCardId = card.cardId"
+        <div class="va-card-tabs-bar">
+          <div
+            class="va-card-tabs"
+            role="tablist"
+            aria-label="已引用需求上下文卡"
+            @keydown="onInspectorTablistKeydown"
           >
-            <span class="mono va-tab-id">{{ cardShortId(card) }}</span>
-            <span class="va-tab-name">{{ cardTitle(card) }}</span>
-          </button>
+            <button
+              v-for="card in agent.sessionPinnedCards.value"
+              :key="card.cardId"
+              type="button"
+              role="tab"
+              class="va-card-tab"
+              :class="{
+                active: inspectorCard?.cardId === card.cardId,
+                'is-offline': !agent.isCardLive(card.cardId),
+              }"
+              :aria-selected="inspectorCard?.cardId === card.cardId"
+              @click="selectedInspectorCardId = card.cardId"
+            >
+              <div class="va-tab-top">
+                <span class="mono va-tab-id">{{ cardShortId(card) }}</span>
+                <span
+                  v-if="agent.stagedCardIds.value.includes(card.cardId)"
+                  class="va-tab-dot is-brand"
+                  title="已加入本次待发送引用"
+                />
+                <span
+                  v-else-if="cardHasRiskSignal(card)"
+                  class="va-tab-dot is-warn"
+                  title="存在未提交改动、重开缺陷或门控"
+                />
+                <span
+                  v-else-if="!agent.isCardLive(card.cardId)"
+                  class="va-tab-dot is-muted"
+                  title="历史固化快照"
+                />
+              </div>
+              <span class="va-tab-name">{{ cardTitle(card) }}</span>
+            </button>
+          </div>
+          <span
+            v-if="agent.sessionPinnedCards.value.length > 2"
+            class="va-tabs-count mono tabular"
+            :title="`共 ${agent.sessionPinnedCards.value.length} 张已引用需求卡，可横向滚动或使用左右方向键切换`"
+          >
+            {{
+              agent.sessionPinnedCards.value.findIndex((c) => c.cardId === inspectorCard?.cardId) +
+              1
+            }}/{{ agent.sessionPinnedCards.value.length }}
+          </span>
         </div>
 
         <div v-if="inspectorCard" class="va-facets">
@@ -1894,6 +2052,98 @@ onBeforeUnmount(() => {
                 历史快照
               </span>
             </div>
+
+            <!-- 4 信号状态速览带：1 秒内扫出缺陷、工作区改动、Harness 门控与实例状态 -->
+            <div class="va-status-strip" aria-label="关键风险与运行状态速览">
+              <div class="va-signal-cell">
+                <span class="va-signal-k">缺陷</span>
+                <span
+                  class="va-signal-v tabular"
+                  :class="
+                    !inspectorCard.tapd
+                      ? 'is-muted'
+                      : inspectorCard.tapd.bugReopened > 0
+                        ? 'is-err'
+                        : inspectorCard.tapd.bugNew > 0
+                          ? 'is-warn'
+                          : 'is-ok'
+                  "
+                >
+                  {{
+                    inspectorCard.tapd
+                      ? `新 ${inspectorCard.tapd.bugNew} / 重开 ${inspectorCard.tapd.bugReopened}`
+                      : '未绑定'
+                  }}
+                </span>
+              </div>
+              <div class="va-signal-cell">
+                <span class="va-signal-k">工作区</span>
+                <span
+                  class="va-signal-v tabular"
+                  :class="
+                    !inspectorCard.workspace
+                      ? 'is-muted'
+                      : inspectorDirtyRepoCount > 0
+                        ? 'is-warn'
+                        : 'is-ok'
+                  "
+                >
+                  {{
+                    !inspectorCard.workspace
+                      ? '未创建'
+                      : inspectorDirtyRepoCount > 0
+                        ? `${inspectorDirtyRepoCount} 仓有改动`
+                        : '工作区干净'
+                  }}
+                </span>
+              </div>
+              <div class="va-signal-cell">
+                <span class="va-signal-k">发布门控</span>
+                <span
+                  class="va-signal-v tabular"
+                  :class="
+                    inspectorCard.story?.harnessActive
+                      ? 'is-warn'
+                      : inspectorCard.story
+                        ? 'is-ok'
+                        : 'is-muted'
+                  "
+                >
+                  {{
+                    inspectorCard.story?.harnessActive
+                      ? 'Harness 拦截'
+                      : inspectorCard.story
+                        ? `Phase ${inspectorCard.story.phase}`
+                        : '无 Story'
+                  }}
+                </span>
+              </div>
+              <div class="va-signal-cell">
+                <span class="va-signal-k">实例</span>
+                <span
+                  class="va-signal-v tabular"
+                  :class="
+                    !inspectorCard.instance
+                      ? 'is-muted'
+                      : inspectorCard.instance.status === 'running'
+                        ? 'is-ok'
+                        : inspectorCard.instance.status === 'error'
+                          ? 'is-err'
+                          : 'is-muted'
+                  "
+                >
+                  {{
+                    !inspectorCard.instance
+                      ? '未启动'
+                      : inspectorCard.instance.status === 'running'
+                        ? inspectorCard.instance.port
+                          ? `:${inspectorCard.instance.port}`
+                          : '运行中'
+                        : formatInstanceStatus(inspectorCard.instance.status)
+                  }}
+                </span>
+              </div>
+            </div>
           </div>
 
           <!-- 1. TAPD -->
@@ -1901,7 +2151,32 @@ onBeforeUnmount(() => {
             <header>1. TAPD 需求源数据</header>
             <div class="va-kv">
               <span>ID</span>
-              <code class="mono">{{ inspectorCard.tapd.tapdStoryId }}</code>
+              <span class="va-kv-copyable">
+                <code class="mono" :title="inspectorCard.tapd.tapdStoryId">
+                  #{{ inspectorCard.tapd.tapdStoryId.slice(-7) }}
+                </code>
+                <button
+                  type="button"
+                  class="va-inline-copy-btn"
+                  :title="
+                    copiedKey === `tapd-${inspectorCard.tapd.tapdStoryId}`
+                      ? '已复制完整 TAPD ID'
+                      : `复制完整 ID: ${inspectorCard.tapd.tapdStoryId}`
+                  "
+                  aria-label="复制完整 TAPD ID"
+                  @click="
+                    copyText(
+                      `tapd-${inspectorCard.tapd.tapdStoryId}`,
+                      inspectorCard.tapd.tapdStoryId,
+                    )
+                  "
+                >
+                  <el-icon>
+                    <Check v-if="copiedKey === `tapd-${inspectorCard.tapd.tapdStoryId}`" />
+                    <CopyDocument v-else />
+                  </el-icon>
+                </button>
+              </span>
             </div>
             <div class="va-kv">
               <span>状态 / 迭代</span>
@@ -1921,12 +2196,6 @@ onBeforeUnmount(() => {
                 </template>
               </span>
             </div>
-            <div class="va-kv">
-              <span>缺陷</span>
-              <span class="tabular">
-                新 {{ inspectorCard.tapd.bugNew }} / 重开 {{ inspectorCard.tapd.bugReopened }}
-              </span>
-            </div>
             <div v-if="inspectorCard.tapd.childrenSummary?.length" class="va-children">
               <span class="va-sub-label tabular">
                 子需求 ({{ inspectorCard.tapd.childrenSummary.length }})
@@ -1936,7 +2205,7 @@ onBeforeUnmount(() => {
                 :key="ch.tapdStoryId"
                 class="va-child-row"
               >
-                <span class="mono">#{{ ch.tapdStoryId.slice(-5) }}</span>
+                <span class="mono" :title="ch.tapdStoryId">#{{ ch.tapdStoryId.slice(-7) }}</span>
                 <span class="va-child-title">{{ ch.title }}</span>
                 <em>{{ ch.status || '未知' }}</em>
               </div>
@@ -1973,12 +2242,39 @@ onBeforeUnmount(() => {
                 </el-icon>
               </button>
             </div>
-            <div v-for="repo in inspectorCard.workspace.repos" :key="repo.name" class="va-repo-row">
-              <strong class="va-repo-name">{{ repo.name }}</strong>
-              <span class="mono va-repo-branch" :title="repo.branch || 'HEAD'">
-                {{ repo.branch || 'HEAD' }}
-              </span>
-              <span v-if="repo.dirty" class="va-pill va-pill-warn">有改动</span>
+            <div
+              v-for="repo in inspectorCard.workspace.repos"
+              :key="repo.name"
+              class="va-repo-item"
+            >
+              <div class="va-repo-top">
+                <strong class="va-repo-name">{{ repo.name }}</strong>
+                <span v-if="repo.dirty" class="va-pill va-pill-warn">有改动</span>
+                <span v-else class="va-meta-chip">干净</span>
+              </div>
+              <div class="va-repo-branch-row">
+                <code class="mono va-repo-branch-pill" :title="repo.branch || 'HEAD'">
+                  {{ repo.branch || 'HEAD' }}
+                </code>
+                <button
+                  type="button"
+                  class="va-inline-copy-btn"
+                  :title="
+                    copiedKey === `branch-${inspectorCard.cardId}-${repo.name}`
+                      ? '已复制分支名'
+                      : `复制分支名: ${repo.branch || 'HEAD'}`
+                  "
+                  :aria-label="`复制 ${repo.name} 分支名`"
+                  @click="
+                    copyText(`branch-${inspectorCard.cardId}-${repo.name}`, repo.branch || 'HEAD')
+                  "
+                >
+                  <el-icon>
+                    <Check v-if="copiedKey === `branch-${inspectorCard.cardId}-${repo.name}`" />
+                    <CopyDocument v-else />
+                  </el-icon>
+                </button>
+              </div>
             </div>
             <p v-if="inspectorCard.workspace.repos.length === 0" class="va-muted">
               工作区暂无已扫描项目
@@ -1997,7 +2293,27 @@ onBeforeUnmount(() => {
             <header>3. 需求（Story）</header>
             <div class="va-kv">
               <span>Story ID</span>
-              <code class="mono">{{ inspectorCard.story.storyId }}</code>
+              <span class="va-kv-copyable">
+                <code class="mono">{{ inspectorCard.story.storyId }}</code>
+                <button
+                  type="button"
+                  class="va-inline-copy-btn"
+                  :title="
+                    copiedKey === `story-${inspectorCard.story.storyId}`
+                      ? '已复制 Story ID'
+                      : '复制 Story ID'
+                  "
+                  aria-label="复制 Story ID"
+                  @click="
+                    copyText(`story-${inspectorCard.story.storyId}`, inspectorCard.story.storyId)
+                  "
+                >
+                  <el-icon>
+                    <Check v-if="copiedKey === `story-${inspectorCard.story.storyId}`" />
+                    <CopyDocument v-else />
+                  </el-icon>
+                </button>
+              </span>
             </div>
             <div class="va-kv">
               <span>模式 / 阶段</span>
@@ -2021,7 +2337,16 @@ onBeforeUnmount(() => {
             </header>
             <div class="va-kv">
               <span>状态</span>
-              <span class="tabular">
+              <span
+                class="va-pill tabular"
+                :class="
+                  inspectorCard.instance.status === 'running'
+                    ? 'va-pill-live'
+                    : inspectorCard.instance.status === 'error'
+                      ? 'va-pill-err'
+                      : 'va-pill-muted'
+                "
+              >
                 {{
                   inspectorCard.instance.status === 'running'
                     ? inspectorCard.instance.port
@@ -2058,19 +2383,32 @@ onBeforeUnmount(() => {
             <span>5. 定时巡检</span>
             <span class="va-muted">暂无巡检</span>
           </div>
+        </div>
 
-          <div class="va-facet-footer">
-            <button
-              type="button"
-              class="va-btn-ghost"
-              @click="agent.toggleStageCard(inspectorCard.cardId)"
-            >
-              {{ inspectorCardStaged ? '移出本次引用' : '加入本次引用' }}
-            </button>
-            <button type="button" class="va-btn-ghost" @click="openCardDetailDrawer(inspectorCard)">
-              详情抽屉 <el-icon><Right /></el-icon>
-            </button>
-          </div>
+        <!-- 固定吸底操作条：移出滚动区，在 1280/1024/1440 全视口下始终可见；离线历史卡防误附着 -->
+        <div v-if="inspectorCard" class="va-facet-footer">
+          <button
+            v-if="inspectorCardIsLive"
+            type="button"
+            class="va-btn-ghost"
+            :class="{ 'is-staged-btn': inspectorCardStaged }"
+            @click="agent.toggleStageCard(inspectorCard.cardId)"
+          >
+            <el-icon v-if="inspectorCardStaged"><Check /></el-icon>
+            <span>{{ inspectorCardStaged ? '已加入本次引用' : '加入本次引用' }}</span>
+          </button>
+          <button
+            v-else
+            type="button"
+            class="va-btn-ghost"
+            disabled
+            title="该卡片已不在当前实时聚合列表中，仅作历史只读查阅"
+          >
+            历史只读快照
+          </button>
+          <button type="button" class="va-btn-ghost" @click="openCardDetailDrawer(inspectorCard)">
+            详情抽屉 <el-icon><Right /></el-icon>
+          </button>
         </div>
       </template>
     </aside>
@@ -2451,25 +2789,6 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 
-.va-select {
-  height: 28px;
-  padding: 0 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--bg-raised);
-  color: var(--text);
-  font-size: var(--text-xs);
-}
-.va-select:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-.va-select:focus-visible {
-  outline: none;
-  border-color: var(--brand);
-  box-shadow: 0 0 0 3px color-mix(in oklch, var(--brand) 24%, transparent);
-}
-
 .va-btn-count {
   padding: 0 5px;
   border-radius: 999px;
@@ -2759,17 +3078,10 @@ onBeforeUnmount(() => {
   color: var(--text-muted);
   font-size: var(--text-xs);
   cursor: pointer;
-  opacity: 0.72;
   transition:
-    opacity 0.12s,
     background 0.12s,
     border-color 0.12s,
     color 0.12s;
-}
-.va-msg:hover .va-msg-action-btn,
-.va-msg:focus-within .va-msg-action-btn,
-.va-msg-action-btn:focus-visible {
-  opacity: 1;
 }
 .va-msg-action-btn:hover {
   background: var(--bg-hover);
@@ -3365,34 +3677,167 @@ onBeforeUnmount(() => {
   cursor: not-allowed;
 }
 
-.va-card-tabs {
+/* 中间输入台工具栏右侧的模型选择器触发器 */
+.va-model-trigger {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  max-width: 240px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text);
+  font-size: var(--text-xs);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    border-color 0.12s,
+    background 0.12s,
+    color 0.12s;
+}
+.va-model-trigger:hover,
+.va-model-trigger.is-active {
+  border-color: var(--brand);
+  color: var(--text-strong);
+  background: var(--brand-soft);
+}
+.va-model-trigger.is-explicit {
+  border-color: color-mix(in oklch, var(--brand) 48%, transparent);
+  background: var(--brand-soft);
+  color: var(--text-strong);
+}
+.va-model-trigger.is-queued {
+  border-color: var(--brand);
+}
+.va-model-icon {
+  color: var(--brand);
+  flex-shrink: 0;
+}
+.va-model-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.va-model-queued-badge {
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface);
+  color: var(--brand);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.va-model-caret {
+  color: var(--text-faint);
+  font-size: var(--text-2xs);
+  flex-shrink: 0;
+}
+
+.va-inspector-err {
   display: flex;
-  gap: 4px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line-subtle);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: var(--text-xs);
+}
+.va-inspector-err-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.va-inspector-empty {
+  padding: 16px 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+.va-inspector-empty .va-empty-small {
+  padding: 0;
+  margin: 0;
+  line-height: 1.55;
+}
+.va-empty-add-btn {
+  border-color: var(--brand);
+  color: var(--text-strong);
+  background: var(--brand-soft);
+}
+
+.va-card-tabs-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   padding: 8px;
   border-bottom: 1px solid var(--line-subtle);
-  overflow-x: auto;
-  scrollbar-width: none;
 }
-.va-card-tabs::-webkit-scrollbar {
-  display: none;
+
+.va-card-tabs {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+.va-tabs-count {
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+  flex-shrink: 0;
+  padding: 0 4px;
 }
 
 .va-card-tab {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
+  gap: 2px;
   padding: 5px 8px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   background: var(--bg-raised);
   cursor: pointer;
-  max-width: 140px;
+  max-width: 136px;
   font-size: var(--text-xs);
   flex-shrink: 0;
 }
 .va-card-tab.active {
   border-color: var(--brand);
   background: var(--brand-soft);
+}
+.va-card-tab.is-offline {
+  border-style: dashed;
+}
+.va-tab-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+.va-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.va-tab-dot.is-brand {
+  background: var(--brand);
+}
+.va-tab-dot.is-warn {
+  background: var(--warning);
+}
+.va-tab-dot.is-muted {
+  background: var(--text-faint);
 }
 .va-tab-id {
   color: var(--text-muted);
@@ -3401,7 +3846,7 @@ onBeforeUnmount(() => {
   color: var(--text);
 }
 .va-tab-name {
-  max-width: 120px;
+  max-width: 118px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3410,6 +3855,7 @@ onBeforeUnmount(() => {
 
 .va-facets {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 12px;
   display: flex;
@@ -3422,7 +3868,7 @@ onBeforeUnmount(() => {
 
 .va-facet-head h2 {
   margin: 0 0 6px;
-  font-size: var(--text-md);
+  font-size: var(--text-base);
   font-weight: 600;
   line-height: 1.4;
   color: var(--text-strong);
@@ -3433,6 +3879,75 @@ onBeforeUnmount(() => {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+/* 4 信号状态速览带：把缺陷/工作区/门控/实例核心读数置于首屏顶部 */
+.va-status-strip {
+  margin-top: 10px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.va-signal-cell {
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-raised);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.va-signal-k {
+  font-size: var(--text-2xs);
+  color: var(--text-faint);
+}
+
+.va-signal-v {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.va-signal-v.is-ok {
+  color: var(--success);
+}
+.va-signal-v.is-warn {
+  color: var(--warning);
+}
+.va-signal-v.is-err {
+  color: var(--danger);
+}
+.va-signal-v.is-muted {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.va-kv-copyable {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.va-inline-copy-btn {
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.va-inline-copy-btn:hover {
+  background: var(--bg-hover);
+  color: var(--brand);
 }
 
 .va-facet-section {
@@ -3500,7 +4015,49 @@ onBeforeUnmount(() => {
   height: 24px;
 }
 
-.va-repo-row,
+.va-repo-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 0;
+}
+
+.va-repo-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: var(--text-xs);
+}
+
+.va-repo-name {
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.va-repo-branch-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.va-repo-branch-pill {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .va-cron-row,
 .va-child-row {
   display: flex;
@@ -3509,20 +4066,6 @@ onBeforeUnmount(() => {
   gap: 6px;
   font-size: var(--text-xs);
   min-width: 0;
-}
-
-.va-repo-name {
-  flex-shrink: 0;
-}
-
-.va-repo-branch {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  text-align: right;
-  color: var(--text-muted);
 }
 
 .va-child-title,
@@ -3563,13 +4106,22 @@ onBeforeUnmount(() => {
   font-size: var(--text-sm);
 }
 
+/* 固定吸底操作条：位于 .va-facets 滚动区之外，永不被内容顶出视口 */
 .va-facet-footer {
+  flex-shrink: 0;
   display: flex;
   justify-content: space-between;
   gap: 8px;
-  margin-top: auto;
-  padding-top: 12px;
+  padding: 10px 12px;
+  background: var(--bg-raised);
   border-top: 1px solid var(--line-subtle);
+}
+
+.va-btn-ghost.is-staged-btn {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  color: var(--text-strong);
+  font-weight: 500;
 }
 
 /* 非状态元数据标签：中性小圆角，不滥用 Pill 999px 与蓝色 */

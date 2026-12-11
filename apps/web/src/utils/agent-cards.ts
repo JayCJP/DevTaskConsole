@@ -10,22 +10,70 @@ import {
 /** 需求上下文卡的最小可读形状（兼容实时 StoryContextCard 与消息固化 AgentCitedCard） */
 export type DisplayableContextCard = StoryContextCard | AgentCitedCard
 
-/** 小熊 Agent 顶栏模型下拉选项 */
+/** 小熊 Agent 模型选项 */
 export interface AgentModelOption {
   id: string
   label: string
   badge?: string
+  description?: string
+  group?: 'default' | 'preset' | 'custom'
 }
 
-/** 内置常用模型选项；`'auto'` 由账号默认模型决定，若当前会话配置了自定义模型则自动并入列表 */
+/** 内置常用模型选项；`'auto'` 由账号默认通道配置决定，支持附加自定义模型 ID */
 export const AGENT_MODEL_OPTIONS: readonly AgentModelOption[] = [
-  { id: 'auto', label: '账号默认模型', badge: '自动' },
-  { id: 'glm-5.3', label: 'GLM-5.3', badge: '推荐' },
-  { id: 'hy4std', label: '混元 4 标准版', badge: '国内' },
-  { id: 'minimax-m4', label: 'MiniMax M4', badge: '国内' },
-  { id: 'deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash', badge: '快速' },
-  { id: 'kimi-k3.1-pro-hi', label: 'Kimi K3.1 Pro', badge: '推理' },
+  {
+    id: 'auto',
+    label: '通道默认',
+    badge: '自动',
+    description: '遵循当前凭证与环境变量配置的账号默认模型路由',
+    group: 'default',
+  },
+  {
+    id: 'glm-5.3',
+    label: 'GLM-5.3',
+    badge: '综合推荐',
+    description: '多步 MCP 工具编排、需求分析与发布核对表现均衡',
+    group: 'preset',
+  },
+  {
+    id: 'deepseek-v4.1-flash',
+    label: 'DeepSeek V4.1 Flash',
+    badge: '快速',
+    description: '低延迟高响应，适合快速检索看板快照与日志摘要',
+    group: 'preset',
+  },
+  {
+    id: 'kimi-k3.1-pro-hi',
+    label: 'Kimi K3.1 Pro',
+    badge: '深度推理',
+    description: '强逻辑推理与长上下文，适合复杂故障根因分析与方案评审',
+    group: 'preset',
+  },
+  {
+    id: 'hy4std',
+    label: '混元 4 标准版',
+    badge: '均衡',
+    description: '中文需求理解自然，适合日常问答与状态汇总',
+    group: 'preset',
+  },
+  {
+    id: 'minimax-m4',
+    label: 'MiniMax M4',
+    badge: '均衡',
+    description: '通用对话与代码改写稳定，适合长文本总结',
+    group: 'preset',
+  },
 ]
+
+/** 将模型 ID 统一映射为全页一致的可读展示名称 */
+export function formatModelDisplayName(
+  modelId: string | undefined,
+  options: readonly AgentModelOption[] = AGENT_MODEL_OPTIONS,
+): string {
+  const id = modelId?.trim() || 'auto'
+  const matched = options.find((opt) => opt.id === id)
+  return matched ? matched.label : id
+}
 
 /** 跨页跳转 `/agent` 预附着卡片的路由查询参数 */
 export interface AgentPreattachQuery {
