@@ -29,6 +29,7 @@ import { GitLabAdapter } from '../integrations/gitlab.js'
 import { TapdAdapter, mergeTapdEnrichment } from '../integrations/tapd.js'
 import { TapdSourceStore } from '../storage/tapd-source-store.js'
 import { AppSettingsStore, resolveConfigSync } from '../settings/app-settings-store.js'
+import { resolveAgentConfig } from '../settings/agent-config.js'
 import { createConsoleSettingsView } from '../settings/console-settings-adapter.js'
 import { mcpClientRegistry } from '../integrations/mcp-client.js'
 import { WorkspaceBindingStore } from '../workspaces/bindings.js'
@@ -1222,11 +1223,45 @@ async function checkCronChannel(fetchedAt: string, workspacesRoot: string): Prom
 }
 
 /**
- * 构造 6 通道探针，全部复用 snapshot.ts 已有的探测函数，channel-status 模块不再实现第二套。
+ * 探测小熊 Agent 通道状态：检查 CODEBUDDY_API_KEY 是否已通过配置表或环境变量配置，
+ * 并附带凭证来源、当前生效模型与网络环境元数据；绝不输出任何 API Key 明文或掩码片段。
+ * @param fetchedAt 探测时间
+ * @param appSettings 全局配置表 store；缺省时按默认数据目录构造
+ * @returns 小熊 Agent 通道状态
+ */
+export async function checkAgentChannel(
+  fetchedAt: string,
+  appSettings?: AppSettingsStore,
+): Promise<ChannelState> {
+  const resolved = await resolveAgentConfig(appSettings)
+  const meta = {
+    configured: resolved.hasApiKey,
+    source: resolved.apiKeySource,
+    ...(resolved.model ? { model: resolved.model } : {}),
+    internetEnv: resolved.internetEnv,
+  }
+  if (resolved.hasApiKey) {
+    return { fetchedAt, ok: true, stale: false, meta }
+  }
+  return {
+    fetchedAt,
+    ok: false,
+    stale: false,
+    error: '小熊 Agent 未配置 CODEBUDDY_API_KEY。',
+    meta,
+  }
+}
+
+/**
+ * 构造 7 通道探针，全部复用 snapshot.ts 已有的探测函数，channel-status 模块不再实现第二套。
  * @param workspacesRoot 工作区根目录，缺省时取默认扫描根目录
+ * @param appSettings 全局配置表 store，供 agent 通道读取配置
  * @returns 通道探针集合
  */
-export function createChannelStatusDeps(workspacesRoot = getWorkspacesRoot()): ChannelStatusDeps {
+export function createChannelStatusDeps(
+  workspacesRoot = getWorkspacesRoot(),
+  appSettings?: AppSettingsStore,
+): ChannelStatusDeps {
   return {
     tapd: (fetchedAt) => checkTapdChannel(fetchedAt),
     gitlab: (fetchedAt) => checkGitLabConnection(fetchedAt),
@@ -1234,6 +1269,7 @@ export function createChannelStatusDeps(workspacesRoot = getWorkspacesRoot()): C
     codebuddy: (fetchedAt) => detectCodeBuddyChannel(fetchedAt),
     crons: (fetchedAt) => checkCronChannel(fetchedAt, workspacesRoot),
     localHarness: (fetchedAt) => checkLocalHarnessChannel(fetchedAt, workspacesRoot),
+    agent: (fetchedAt) => checkAgentChannel(fetchedAt, appSettings),
     viewer: () => loadViewerIdentity(),
   }
 }

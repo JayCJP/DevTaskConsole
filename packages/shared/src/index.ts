@@ -1,10 +1,28 @@
 import { z } from 'zod'
 
+/** 小熊 Agent 默认网络环境标识（国内版）；清空后切换为海外版 */
+export const defaultAgentInternetEnv = 'internal'
+
+/** 小熊 Agent 单轮默认最大推理轮数 */
+export const defaultAgentMaxTurns = 20
+
+/** 小熊 Agent API Key 生效来源：配置表 / 服务端环境变量 / 未配置 */
+export const agentApiKeySourceSchema = z.enum(['settings', 'env', 'none'])
+
+/** 通道状态可选元数据（目前用于 agent 通道展示凭证来源、生效模型与网络环境） */
+export const channelMetaSchema = z.object({
+  configured: z.boolean().optional(),
+  source: agentApiKeySourceSchema.optional(),
+  model: z.string().optional(),
+  internetEnv: z.string().optional(),
+})
+
 export const channelStateSchema = z.object({
   fetchedAt: z.string().datetime().nullable(),
   ok: z.boolean(),
   stale: z.boolean(),
   error: z.string().optional(),
+  meta: channelMetaSchema.optional(),
 })
 
 export const repositoryCandidateSchema = z.object({
@@ -389,6 +407,44 @@ export const setupConfigSchema = z.object({
   tapdOwner: z.string().trim().min(1).max(100),
   cacheDirectory: z.string().trim().max(1000).optional(),
   storyLauncher: storyLauncherSchema.default('app-hc'),
+})
+
+/**
+ * `/api/v1/setup-config` 对外读取响应的公共字段 schema。
+ * 密码与小熊 Agent API Key 永不回传明文，仅暴露 hasAgentApiKey、脱敏摘要与来源标记。
+ */
+export const setupConfigPublicSchema = setupConfigSchema
+  .omit({ password: true })
+  .partial()
+  .extend({
+    hasAgentApiKey: z.boolean().optional(),
+    agentApiKeyMask: z.string().optional(),
+    agentApiKeySource: agentApiKeySourceSchema.optional(),
+    agentInternetEnv: z.string().trim().max(100).optional(),
+    agentModel: z.string().trim().max(200).optional(),
+    agentMaxTurns: z.number().int().min(1).max(200).optional(),
+  })
+
+/**
+ * `PUT /api/v1/setup-config` 请求体 schema：支持增量合并更新。
+ * - `agentApiKey`：仅非空字符串覆盖已存 Key，空串/缺省保持原值不变；
+ * - `clearAgentApiKey: true`：显式清除配置表中已存的 Key（随后自动回退环境变量）；
+ * - `agentInternetEnv`：传空串 `''` 表示显式切换海外版；
+ * - `agentMaxTurns`：传正整数覆盖，传 `null` 清除配置表值并回退默认。
+ */
+export const setupConfigUpdateSchema = z.object({
+  mcpConfigPath: z.string().trim().min(1).max(1000).optional(),
+  tapdWorkspaceId: z.number().int().positive().optional(),
+  workspacesRoot: z.string().trim().min(1).max(1000).optional(),
+  devtaskSourceRoot: z.string().trim().min(1).max(1000).optional(),
+  tapdOwner: z.string().trim().min(1).max(100).optional(),
+  cacheDirectory: z.string().trim().max(1000).optional(),
+  storyLauncher: storyLauncherSchema.optional(),
+  agentApiKey: z.string().trim().max(500).optional(),
+  clearAgentApiKey: z.boolean().optional(),
+  agentInternetEnv: z.string().trim().max(100).optional(),
+  agentModel: z.string().trim().max(200).optional(),
+  agentMaxTurns: z.number().int().min(1).max(200).nullable().optional(),
 })
 
 /** 初始化状态响应 schema：initialized 由配置表 initialized=1 判定。 */
@@ -1101,13 +1157,119 @@ export const loginRequestSchema = z.object({
   token: z.string().min(1),
 })
 
+/**
+ * 需求上下文卡的 4 种绑定形态。
+ * - full_story：完整需求（TAPD + 工作区/本地 Story）
+ * - tapd_unbound：尚未创建工作区的 TAPD 需求源数据
+ * - bound_no_story：已绑定 TAPD 但尚未创建 story-info.json 的工作区
+ * - workspace_only：未绑定 TAPD 的纯本地工作区（或纯本地 Story）
+ */
+export const cardBindingKindSchema = z.enum([
+  'full_story',
+  'tapd_unbound',
+  'workspace_only',
+  'bound_no_story',
+])
+
+/** 需求上下文卡中的 TAPD 父子层级标识 */
+export const storyContextCardTapdHierarchySchema = z.enum(['parent', 'child', 'standalone'])
+
+/** 父需求上下文卡附带的子需求摘要 */
+export const storyContextCardTapdChildSummarySchema = z.object({
+  tapdStoryId: z.string(),
+  title: z.string(),
+  status: z.string(),
+})
+
+/** 需求上下文卡维度 1：TAPD 需求源数据 */
+export const storyContextCardTapdSchema = z.object({
+  tapdStoryId: z.string(),
+  title: z.string(),
+  status: z.string(),
+  iterationName: z.string(),
+  owner: z.string(),
+  priority: z.string(),
+  bugNew: z.number().int().nonnegative(),
+  bugReopened: z.number().int().nonnegative(),
+  hierarchy: storyContextCardTapdHierarchySchema,
+  parentTapdStoryId: z.string().optional(),
+  childrenSummary: z.array(storyContextCardTapdChildSummarySchema).optional(),
+})
+
+/** 需求上下文卡中的工作区项目与分支 */
+export const storyContextCardRepoSchema = z.object({
+  name: z.string(),
+  branch: z.string(),
+  dirty: z.boolean().optional(),
+})
+
+/** 需求上下文卡维度 2：工作区本地路径、项目分支与缺失项目 */
+export const storyContextCardWorkspaceSchema = z.object({
+  name: z.string(),
+  localPath: z.string(),
+  repos: z.array(storyContextCardRepoSchema),
+  missingProjects: z.array(z.string()),
+})
+
+/** 需求上下文卡维度 3：本地需求（story-info.json）阶段与 Harness 活跃状态 */
+export const storyContextCardStorySchema = z.object({
+  storyId: z.string(),
+  mode: z.enum(['run', 'fixbugs']),
+  phase: z.number().int().min(0).max(6),
+  harnessActive: z.boolean(),
+})
+
+/** 需求上下文卡维度 4：本地实例状态、端口与活跃 Job 数 */
+export const storyContextCardInstanceSchema = z.object({
+  status: z.enum(['running', 'stopped', 'error']),
+  port: z.number().int().positive().optional(),
+  activeJobs: z.number().int().nonnegative(),
+})
+
+/** 需求上下文卡维度 5：定时巡检摘要 */
+export const storyContextCardCronSchema = z.object({
+  taskId: z.string(),
+  name: z.string(),
+  schedule: z.string(),
+  enabled: z.boolean(),
+  mode: cronModeSchema,
+})
+
+/**
+ * 需求上下文卡（Story Context Card）：
+ * 面向小熊 Agent 的 5 维实时快照结构，逻辑键采用
+ * `tapd:<tapdStoryId>` / `story:<storyId>` / `ws:<workspaceName>`。
+ */
+export const storyContextCardSchema = z.object({
+  cardId: z.string().min(1),
+  kind: cardBindingKindSchema,
+  tapd: storyContextCardTapdSchema.optional(),
+  workspace: storyContextCardWorkspaceSchema.optional(),
+  story: storyContextCardStorySchema.optional(),
+  instance: storyContextCardInstanceSchema.optional(),
+  crons: z.array(storyContextCardCronSchema),
+  snapshotAt: z.string().datetime(),
+})
+
+/** 需求上下文卡实时列表响应 */
+export const storyContextCardListResponseSchema = z.object({
+  cards: z.array(storyContextCardSchema),
+  snapshotAt: z.string().datetime(),
+})
+
+export type ChannelMeta = z.infer<typeof channelMetaSchema>
 export type ChannelState = z.infer<typeof channelStateSchema>
+export type AgentApiKeySource = z.infer<typeof agentApiKeySourceSchema>
 export type RepositoryCandidate = z.infer<typeof repositoryCandidateSchema>
 export type ConsoleSettings = z.infer<typeof consoleSettingsSchema>
 export type ConsoleSettingsUpdate = z.infer<typeof consoleSettingsUpdateSchema>
 export type ConsoleSettingsFile = z.infer<typeof consoleSettingsFileSchema>
 /** 初始化配置（写入 app_settings 表前的表单形状） */
 export type SetupConfig = z.infer<typeof setupConfigSchema>
+/** 对外可见的配置读取结果（不含明文密码与明文 API Key） */
+export type SetupConfigPublic = z.infer<typeof setupConfigPublicSchema>
+/** 配置增量更新请求体 */
+export type SetupConfigUpdate = z.infer<typeof setupConfigUpdateSchema>
 /** 初始化状态响应 */
 export type SetupStatus = z.infer<typeof setupStatusSchema>
 /** 重置密码结果 */
@@ -1451,3 +1613,461 @@ export type BoardStory = z.infer<typeof boardStorySchema>
 export type BoardChildStory = z.infer<typeof boardChildStorySchema>
 export type BoardResponse = z.infer<typeof boardResponseSchema>
 export type LoginRequest = z.infer<typeof loginRequestSchema>
+export type CardBindingKind = z.infer<typeof cardBindingKindSchema>
+export type StoryContextCardTapdHierarchy = z.infer<typeof storyContextCardTapdHierarchySchema>
+export type StoryContextCardTapdChildSummary = z.infer<
+  typeof storyContextCardTapdChildSummarySchema
+>
+export type StoryContextCardTapd = z.infer<typeof storyContextCardTapdSchema>
+export type StoryContextCardRepo = z.infer<typeof storyContextCardRepoSchema>
+export type StoryContextCardWorkspace = z.infer<typeof storyContextCardWorkspaceSchema>
+export type StoryContextCardStory = z.infer<typeof storyContextCardStorySchema>
+export type StoryContextCardInstance = z.infer<typeof storyContextCardInstanceSchema>
+export type StoryContextCardCron = z.infer<typeof storyContextCardCronSchema>
+export type StoryContextCard = z.infer<typeof storyContextCardSchema>
+export type StoryContextCardListResponse = z.infer<typeof storyContextCardListResponseSchema>
+
+/** 小熊 Agent 默认模型（当配置与环境变量均未指定时回退） */
+/** 小熊 Agent 未显式配置模型时的默认标识：`'auto'` 表示不强制指定，由 CodeBuddy SDK 使用当前账号默认模型 */
+export const defaultAgentModel = 'auto'
+
+/** 小熊 Agent 新建会话默认标题 */
+export const defaultAgentSessionTitle = '新对话'
+
+/** 小熊 Agent 会话运行状态 */
+export const agentSessionStatusSchema = z.enum([
+  'idle',
+  'streaming',
+  'awaiting_approval',
+  'aborted',
+])
+
+/** 小熊 Agent 消息发送角色 */
+export const agentMessageRoleSchema = z.enum(['user', 'assistant'])
+
+/** 小熊 Agent 消息状态 */
+export const agentMessageStatusSchema = z.enum([
+  'done',
+  'streaming',
+  'awaiting_approval',
+  'aborted',
+])
+
+/** 小熊 Agent 工具调用状态（遵循 spec 状态机定稿） */
+export const toolCallStatusSchema = z.enum([
+  'running',
+  'done',
+  'awaiting_approval',
+  'approved',
+  'rejected',
+  'aborted',
+])
+
+/** 小熊 Agent 工具风险分级 */
+export const agentToolRiskLevelSchema = z.enum([
+  'read_auto',
+  'local_low',
+  'confirm_required',
+  'native_confirm',
+])
+
+/** 小熊 Agent 工具来源 */
+export const agentToolSourceSchema = z.enum(['devtask_mcp', 'native'])
+
+/** 人工审批决策动作 */
+export const agentApprovalDecisionSchema = z.enum(['approve', 'reject'])
+
+/** 审批记录状态 */
+export const agentApprovalStatusSchema = z.enum([
+  'pending',
+  'approved',
+  'rejected',
+  'timed_out',
+  'aborted',
+])
+
+/** 工具调用关联的审批记录（落盘于消息 tool_calls_json 中供审计与回溯） */
+export const agentApprovalRecordSchema = z.object({
+  approvalId: z.string().min(1),
+  toolCallId: z.string().min(1),
+  toolName: z.string().min(1),
+  risk: agentToolRiskLevelSchema,
+  status: agentApprovalStatusSchema,
+  targetLabel: z.string().optional(),
+  paramsPreview: z.string(),
+  requestedAt: z.string().datetime(),
+  expiresAt: z.string().datetime().optional(),
+  decidedAt: z.string().datetime().optional(),
+  decision: agentApprovalDecisionSchema.optional(),
+  reason: z.string().optional(),
+})
+
+/** 小熊 Agent 消息中的单条工具调用记录 */
+export const agentToolCallSchema = z.object({
+  id: z.string().min(1),
+  toolName: z.string().min(1),
+  source: agentToolSourceSchema,
+  risk: agentToolRiskLevelSchema,
+  status: toolCallStatusSchema,
+  summary: z.string().optional(),
+  targetLabel: z.string().optional(),
+  paramsPreview: z.string(),
+  resultPreview: z.string().optional(),
+  error: z.string().optional(),
+  approvalId: z.string().min(1).optional(),
+  approval: agentApprovalRecordSchema.optional(),
+  startedAt: z.string().datetime().optional(),
+  finishedAt: z.string().datetime().optional(),
+})
+
+/**
+ * 消息发送时固化的需求上下文卡摘要（落盘于 agent_messages.cited_cards_json）。
+ * 卡片中的 tapdStoryId / storyId / workspaceName 仅以 JSON 逻辑关联，不建跨表物理外键（ADR-0004）。
+ */
+export const agentCitedCardSchema = z
+  .object({
+    cardId: z.string().min(1),
+    kind: z.enum(['full_story', 'tapd_unbound', 'workspace_only', 'bound_no_story']),
+    tapd: z
+      .object({
+        tapdStoryId: z.string(),
+        title: z.string(),
+        status: z.string(),
+        iterationName: z.string(),
+        owner: z.string(),
+        priority: z.string(),
+        bugNew: z.number().int().nonnegative(),
+        bugReopened: z.number().int().nonnegative(),
+        hierarchy: z.enum(['parent', 'child', 'standalone']),
+        parentTapdStoryId: z.string().optional(),
+        childrenSummary: z
+          .array(
+            z.object({
+              tapdStoryId: z.string(),
+              title: z.string(),
+              status: z.string(),
+            }),
+          )
+          .optional(),
+      })
+      .optional(),
+    workspace: z
+      .object({
+        name: z.string(),
+        localPath: z.string(),
+        repos: z.array(
+          z.object({
+            name: z.string(),
+            branch: z.string(),
+            dirty: z.boolean().optional(),
+          }),
+        ),
+        missingProjects: z.array(z.string()),
+      })
+      .optional(),
+    story: z
+      .object({
+        storyId: z.string(),
+        mode: z.enum(['run', 'fixbugs']),
+        phase: z.number().int(),
+        harnessActive: z.boolean(),
+      })
+      .passthrough()
+      .optional(),
+    instance: z
+      .object({
+        status: z.enum(['running', 'stopped', 'error']),
+        port: z.number().int().positive().optional(),
+        activeJobs: z.number().int().nonnegative(),
+      })
+      .optional(),
+    crons: z
+      .array(
+        z.object({
+          taskId: z.string(),
+          name: z.string(),
+          schedule: z.string(),
+          enabled: z.boolean(),
+          mode: z.enum(['query_only', 'query_fix']),
+        }),
+      )
+      .default([]),
+    snapshotAt: z.string().datetime(),
+  })
+  .passthrough()
+
+/** 小熊 Agent 单条持久化消息 */
+export const agentMessageSchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  role: agentMessageRoleSchema,
+  content: z.string(),
+  citedCards: z.array(agentCitedCardSchema),
+  toolCalls: z.array(agentToolCallSchema),
+  status: agentMessageStatusSchema,
+  createdAt: z.string().datetime(),
+})
+
+/** 小熊 Agent 会话摘要 */
+export const agentSessionSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  model: z.string().min(1),
+  sdkSessionId: z.string().min(1).optional(),
+  pinnedCardIds: z.array(z.string().min(1)),
+  status: agentSessionStatusSchema,
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+})
+
+/** 小熊 Agent 会话详情（含按时间升序排列的完整消息历史） */
+export const agentSessionDetailSchema = agentSessionSchema.extend({
+  messages: z.array(agentMessageSchema),
+})
+
+/** 小熊 Agent 会话列表响应 */
+export const agentSessionListResponseSchema = z.object({
+  sessions: z.array(agentSessionSchema),
+})
+
+/** 新建小熊 Agent 会话请求体 */
+export const agentSessionCreateRequestSchema = z.object({
+  title: z.string().trim().min(1).max(200).optional(),
+  model: z.string().trim().min(1).max(120).optional(),
+  pinnedCardIds: z.array(z.string().trim().min(1).max(200)).max(100).optional(),
+})
+
+/** 更新小熊 Agent 会话请求体（至少提供一个可更新字段） */
+export const agentSessionUpdateRequestSchema = z
+  .object({
+    title: z.string().trim().min(1).max(200).optional(),
+    model: z.string().trim().min(1).max(120).optional(),
+    pinnedCardIds: z.array(z.string().trim().min(1).max(200)).max(100).optional(),
+  })
+  .refine(
+    (value) =>
+      value.title !== undefined || value.model !== undefined || value.pinnedCardIds !== undefined,
+    'At least one field must be provided.',
+  )
+
+/** 删除小熊 Agent 会话响应 */
+export const agentSessionDeleteResponseSchema = z.object({
+  deleted: z.literal(true),
+  sessionId: z.string().min(1),
+})
+
+/** 发送小熊 Agent 消息请求体 */
+export const agentMessageSendRequestSchema = z.object({
+  content: z.string().trim().min(1).max(40_000),
+  cardIds: z.array(z.string().trim().min(1).max(200)).max(50).optional().default([]),
+})
+
+/** 提交小熊 Agent 审批决策请求体 */
+export const agentApprovalDecisionRequestSchema = z.object({
+  decision: agentApprovalDecisionSchema,
+  reason: z.string().trim().max(1_000).optional(),
+})
+
+/** 提交小熊 Agent 审批决策响应 */
+export const agentApprovalDecisionResponseSchema = z.object({
+  approvalId: z.string().min(1),
+  sessionId: z.string().min(1),
+  toolCallId: z.string().min(1),
+  decision: agentApprovalDecisionSchema,
+  status: agentApprovalStatusSchema,
+  decidedAt: z.string().datetime(),
+  reason: z.string().optional(),
+})
+
+/** 中断小熊 Agent 会话响应 */
+export const agentSessionAbortResponseSchema = z.object({
+  sessionId: z.string().min(1),
+  aborted: z.boolean(),
+  status: agentSessionStatusSchema,
+})
+
+/** 小熊 Agent SSE 事件名枚举 */
+export const agentSseEventTypeSchema = z.enum([
+  'text_delta',
+  'tool_start',
+  'tool_result',
+  'approval_required',
+  'approval_resolved',
+  'turn_done',
+  'turn_error',
+  'turn_aborted',
+])
+
+/** SSE 事件：助手文本增量 */
+export const agentSseTextDeltaEventSchema = z.object({
+  type: z.literal('text_delta'),
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1),
+  delta: z.string(),
+})
+
+/** SSE 事件：工具调用开始 */
+export const agentSseToolStartEventSchema = z.object({
+  type: z.literal('tool_start'),
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1),
+  toolCall: agentToolCallSchema,
+})
+
+/** SSE 事件：工具调用完成或返回错误 */
+export const agentSseToolResultEventSchema = z.object({
+  type: z.literal('tool_result'),
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1),
+  toolCall: agentToolCallSchema,
+})
+
+/** SSE 事件：高风险工具挂起等待人工审批 */
+export const agentSseApprovalRequiredEventSchema = z.object({
+  type: z.literal('approval_required'),
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1),
+  toolCall: agentToolCallSchema,
+  approval: agentApprovalRecordSchema,
+})
+
+/** SSE 事件：审批已完成（批准、拒绝、超时或中断取消） */
+export const agentSseApprovalResolvedEventSchema = z.object({
+  type: z.literal('approval_resolved'),
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1),
+  toolCallId: z.string().min(1),
+  approval: agentApprovalRecordSchema,
+})
+
+/** SSE 事件：本轮对话正常结束并完成落盘 */
+export const agentSseTurnDoneEventSchema = z.object({
+  type: z.literal('turn_done'),
+  sessionId: z.string().min(1),
+  userMessage: agentMessageSchema,
+  assistantMessage: agentMessageSchema,
+  session: agentSessionSchema,
+})
+
+/** SSE 事件：本轮对话发生未恢复错误 */
+export const agentSseTurnErrorEventSchema = z.object({
+  type: z.literal('turn_error'),
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1).optional(),
+  code: z.string().min(1),
+  message: z.string(),
+  assistantMessage: agentMessageSchema.optional(),
+  session: agentSessionSchema.optional(),
+})
+
+/** SSE 事件：本轮对话已被主动中断 */
+export const agentSseTurnAbortedEventSchema = z.object({
+  type: z.literal('turn_aborted'),
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1).optional(),
+  reason: z.string().optional(),
+  assistantMessage: agentMessageSchema.optional(),
+  session: agentSessionSchema.optional(),
+})
+
+/** 小熊 Agent SSE 事件联合契约 */
+export const agentSseEventSchema = z.discriminatedUnion('type', [
+  agentSseTextDeltaEventSchema,
+  agentSseToolStartEventSchema,
+  agentSseToolResultEventSchema,
+  agentSseApprovalRequiredEventSchema,
+  agentSseApprovalResolvedEventSchema,
+  agentSseTurnDoneEventSchema,
+  agentSseTurnErrorEventSchema,
+  agentSseTurnAbortedEventSchema,
+])
+
+export type AgentSessionStatus = z.infer<typeof agentSessionStatusSchema>
+export type AgentMessageRole = z.infer<typeof agentMessageRoleSchema>
+export type AgentMessageStatus = z.infer<typeof agentMessageStatusSchema>
+export type ToolCallStatus = z.infer<typeof toolCallStatusSchema>
+export type AgentToolRiskLevel = z.infer<typeof agentToolRiskLevelSchema>
+export type AgentToolSource = z.infer<typeof agentToolSourceSchema>
+export type AgentApprovalDecision = z.infer<typeof agentApprovalDecisionSchema>
+export type AgentApprovalStatus = z.infer<typeof agentApprovalStatusSchema>
+export type AgentApprovalRecord = z.infer<typeof agentApprovalRecordSchema>
+export type AgentToolCall = z.infer<typeof agentToolCallSchema>
+export type AgentCitedCard = z.infer<typeof agentCitedCardSchema>
+export type AgentMessage = z.infer<typeof agentMessageSchema>
+export type AgentSession = z.infer<typeof agentSessionSchema>
+export type AgentSessionDetail = z.infer<typeof agentSessionDetailSchema>
+export type AgentSessionListResponse = z.infer<typeof agentSessionListResponseSchema>
+export type AgentSessionCreateRequest = z.infer<typeof agentSessionCreateRequestSchema>
+export type AgentSessionUpdateRequest = z.infer<typeof agentSessionUpdateRequestSchema>
+export type AgentSessionDeleteResponse = z.infer<typeof agentSessionDeleteResponseSchema>
+export type AgentMessageSendRequest = z.infer<typeof agentMessageSendRequestSchema>
+export type AgentApprovalDecisionRequest = z.infer<typeof agentApprovalDecisionRequestSchema>
+export type AgentApprovalDecisionResponse = z.infer<typeof agentApprovalDecisionResponseSchema>
+export type AgentSessionAbortResponse = z.infer<typeof agentSessionAbortResponseSchema>
+export type AgentSseEventType = z.infer<typeof agentSseEventTypeSchema>
+export type AgentSseTextDeltaEvent = z.infer<typeof agentSseTextDeltaEventSchema>
+export type AgentSseToolStartEvent = z.infer<typeof agentSseToolStartEventSchema>
+export type AgentSseToolResultEvent = z.infer<typeof agentSseToolResultEventSchema>
+export type AgentSseApprovalRequiredEvent = z.infer<typeof agentSseApprovalRequiredEventSchema>
+export type AgentSseApprovalResolvedEvent = z.infer<typeof agentSseApprovalResolvedEventSchema>
+export type AgentSseTurnDoneEvent = z.infer<typeof agentSseTurnDoneEventSchema>
+export type AgentSseTurnErrorEvent = z.infer<typeof agentSseTurnErrorEventSchema>
+export type AgentSseTurnAbortedEvent = z.infer<typeof agentSseTurnAbortedEventSchema>
+export type AgentSseEvent = z.infer<typeof agentSseEventSchema>
+
+/** 小熊 Agent 进程内 MCP 工具所属领域分组 */
+export const agentToolCategorySchema = z.enum([
+  'context',
+  'tapd',
+  'workspace',
+  'instance',
+  'cron',
+  'gitlab',
+  'devops',
+])
+
+/** 单个 MCP 工具目录条目（供前端快捷引用浮层展示与插入） */
+export const agentToolCatalogItemSchema = z.object({
+  name: z.string().min(1),
+  fullName: z.string().min(1),
+  labelZh: z.string().min(1),
+  description: z.string().min(1),
+  category: agentToolCategorySchema,
+  categoryLabel: z.string().min(1),
+  risk: agentToolRiskLevelSchema,
+  requiresApproval: z.boolean(),
+  paramHint: z.string().optional(),
+})
+
+/** 预设提示词模板的动态推荐条件 */
+export const agentPromptTemplateRecommendSchema = z.enum([
+  'always',
+  'tapd_unbound',
+  'has_workspace',
+  'instance_stopped',
+  'full_story',
+])
+
+/** 小熊 Agent 预设提示词模板条目 */
+export const agentPromptTemplateSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  summary: z.string().min(1),
+  category: z.string().min(1),
+  recommendedWhen: agentPromptTemplateRecommendSchema,
+  toolNames: z.array(z.string().min(1)),
+  requiresApproval: z.boolean(),
+  prompt: z.string().min(1),
+})
+
+/** `GET /api/v1/agent/catalog` 响应体 */
+export const agentCatalogResponseSchema = z.object({
+  tools: z.array(agentToolCatalogItemSchema),
+  templates: z.array(agentPromptTemplateSchema),
+})
+
+export type AgentToolCategory = z.infer<typeof agentToolCategorySchema>
+export type AgentToolCatalogItem = z.infer<typeof agentToolCatalogItemSchema>
+export type AgentPromptTemplateRecommend = z.infer<typeof agentPromptTemplateRecommendSchema>
+export type AgentPromptTemplate = z.infer<typeof agentPromptTemplateSchema>
+export type AgentCatalogResponse = z.infer<typeof agentCatalogResponseSchema>

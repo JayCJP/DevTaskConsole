@@ -6,9 +6,15 @@
  */
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import type { SetupConfig, StoryLauncher } from '@devtask/shared'
+import {
+  defaultAgentInternetEnv,
+  defaultAgentMaxTurns,
+  type SetupConfig,
+  type StoryLauncher,
+} from '@devtask/shared'
 import { useConsoleContext } from '../composables/useConsoleContext'
-import { useChannelStatus } from '../composables/useChannelStatus'
+import { notifyChannelsUpdated, useChannelStatus } from '../composables/useChannelStatus'
+import { formatAgentChannelSummary } from '../utils/channels'
 import { startupFieldsChanged } from './restart-hint'
 
 const router = useRouter()
@@ -41,11 +47,12 @@ onMounted(() => {
 })
 
 /**
- * 点击「重新检测」：强制后端重测 6 通道并刷新缓存。
+ * 点击「重新检测」：强制后端重测 7 通道并刷新缓存。
  * @returns Promise<void>
  */
 async function onRecheckChannels(): Promise<void> {
   await recheckChannels()
+  notifyChannelsUpdated()
   actionToasts.notify(
     channelsError.value ? `通道状态重新检测失败：${channelsError.value}` : '通道状态已重新检测。',
     channelsError.value ? 'error' : 'success',
@@ -78,7 +85,19 @@ watch(
   { immediate: true },
 )
 
-// 完整配置加载后同步启动期字段草稿
+/** 小熊 Agent 配置草稿：运行时读取，保存后即时生效，无需重启 */
+const agentDraft = reactive({
+  apiKey: '',
+  internetEnv: defaultAgentInternetEnv,
+  model: '',
+  maxTurns: '',
+})
+/** 小熊 Agent 配置保存中 */
+const agentSaving = ref(false)
+/** 小熊 Agent 本地校验错误 */
+const agentValidationError = ref('')
+
+// 完整配置加载后同步启动期字段与小熊 Agent 字段草稿
 watch(
   settingsConfig,
   (value) => {
@@ -86,9 +105,121 @@ watch(
     startupDraft.tapdWorkspaceId = value.tapdWorkspaceId ? String(value.tapdWorkspaceId) : ''
     startupDraft.workspacesRoot = value.workspacesRoot ?? ''
     startupDraft.storyLauncher = value.storyLauncher ?? 'app-hc'
+    agentDraft.internetEnv =
+      value.agentInternetEnv !== undefined ? value.agentInternetEnv : defaultAgentInternetEnv
+    agentDraft.model = value.agentModel ?? ''
+    agentDraft.maxTurns = value.agentMaxTurns !== undefined ? String(value.agentMaxTurns) : ''
   },
   { immediate: true },
 )
+
+/** 小熊 Agent API Key 脱敏状态提示文案 */
+const agentApiKeyStatusText = computed(() => {
+  const source = settingsConfig.value.agentApiKeySource
+  const mask = settingsConfig.value.agentApiKeyMask
+  if (source === 'settings') {
+    return mask ? `已保存（配置表，${mask}）` : '已保存（配置表）'
+  }
+  if (source === 'env') {
+    return mask ? `已回退环境变量 CODEBUDDY_API_KEY（${mask}）` : '已回退环境变量 CODEBUDDY_API_KEY'
+  }
+  return '未配置 CODEBUDDY_API_KEY'
+})
+
+/** 是否存在保存在配置表中的 API Key（仅配置表来源支持显式清除） */
+const hasStoredAgentApiKey = computed(() => settingsConfig.value.agentApiKeySource === 'settings')
+
+/** 小熊 Agent 配置区是否有未保存改动 */
+const agentDirty = computed(() => {
+  const savedInternetEnv =
+    settingsConfig.value.agentInternetEnv !== undefined
+      ? settingsConfig.value.agentInternetEnv
+      : defaultAgentInternetEnv
+  const savedModel = settingsConfig.value.agentModel ?? ''
+  const savedMaxTurns =
+    settingsConfig.value.agentMaxTurns !== undefined
+      ? String(settingsConfig.value.agentMaxTurns)
+      : ''
+  return (
+    agentDraft.apiKey.trim().length > 0 ||
+    agentDraft.internetEnv.trim() !== savedInternetEnv ||
+    agentDraft.model.trim() !== savedModel ||
+    agentDraft.maxTurns.trim() !== savedMaxTurns
+  )
+})
+
+/**
+ * 保存小熊 Agent 配置：空 API Key 不会覆盖已存 Key，保存成功后立即刷新通道状态。
+ * @returns Promise<void>
+ */
+async function onSaveAgentSettings(): Promise<void> {
+  agentValidationError.value = ''
+  const rawMaxTurns = agentDraft.maxTurns.trim()
+  let parsedMaxTurns: number | null = null
+  if (rawMaxTurns !== '') {
+    if (!/^\d+$/.test(rawMaxTurns)) {
+      agentValidationError.value = '最大轮数须为 1 到 200 之间的正整数。'
+      return
+    }
+    const numeric = Number(rawMaxTurns)
+    if (!Number.isSafeInteger(numeric) || numeric < 1 || numeric > 200) {
+      agentValidationError.value = '最大轮数须为 1 到 200 之间的正整数。'
+      return
+    }
+    parsedMaxTurns = numeric
+  }
+
+  agentSaving.value = true
+  try {
+    const newKey = agentDraft.apiKey.trim()
+    const ok = await saveSettings({
+      ...(newKey ? { agentApiKey: newKey } : {}),
+      agentInternetEnv: agentDraft.internetEnv.trim(),
+      agentModel: agentDraft.model.trim(),
+      agentMaxTurns: parsedMaxTurns,
+    })
+    if (ok) {
+      agentDraft.apiKey = ''
+      await loadChannels()
+      actionToasts.notify('小熊 Agent 配置已保存，通道状态已同步更新。', 'success')
+    } else {
+      actionToasts.notify(settingsError.value || '小熊 Agent 配置保存失败。', 'error')
+    }
+  } catch (error) {
+    actionToasts.notify(
+      `小熊 Agent 配置保存失败：${error instanceof Error ? error.message : String(error)}`,
+      'error',
+    )
+  } finally {
+    agentSaving.value = false
+  }
+}
+
+/**
+ * 显式清除配置表中已保存的 API Key（若服务端设置了环境变量则自动回退）。
+ * @returns Promise<void>
+ */
+async function onClearAgentApiKey(): Promise<void> {
+  agentValidationError.value = ''
+  agentSaving.value = true
+  try {
+    const ok = await saveSettings({ clearAgentApiKey: true })
+    if (ok) {
+      agentDraft.apiKey = ''
+      await loadChannels()
+      actionToasts.notify('已清除配置表中的小熊 Agent API Key。', 'success')
+    } else {
+      actionToasts.notify(settingsError.value || '清除 API Key 失败。', 'error')
+    }
+  } catch (error) {
+    actionToasts.notify(
+      `清除 API Key 失败：${error instanceof Error ? error.message : String(error)}`,
+      'error',
+    )
+  } finally {
+    agentSaving.value = false
+  }
+}
 
 /** 是否有未保存的修改 */
 const settingsDirty = computed(
@@ -251,6 +382,22 @@ async function onChangePassword(): Promise<void> {
                 >
               </template>
             </template>
+            <template v-else-if="row.key === 'agent'">
+              <template v-if="row.channel.ok"
+                >已就绪<small class="channel-purpose">{{
+                  formatAgentChannelSummary(row.channel)
+                }}</small></template
+              >
+              <template v-else>
+                <div>
+                  未配置 —— 请在下方「小熊 Agent」配置区填写 CODEBUDDY_API_KEY
+                  或在服务端配置环境变量。
+                </div>
+                <small v-if="row.channel.error" class="channel-error-raw"
+                  >原始信息：{{ row.channel.error }}</small
+                >
+              </template>
+            </template>
             <template v-else-if="row.channel.ok"
               >连接正常<small class="channel-purpose">{{ row.purpose }}</small></template
             >
@@ -342,6 +489,83 @@ async function onChangePassword(): Promise<void> {
     </section>
 
     <section class="surface">
+      <div class="section-heading">
+        <div>
+          <h2>小熊 Agent</h2>
+          <p>
+            配置 <code>CODEBUDDY_API_KEY</code> 与默认推理参数；已保存的 API Key 永不回传明文，
+            保存后立即生效并同步刷新 <code>agent</code> 通道状态
+          </p>
+        </div>
+        <div class="agent-actions">
+          <el-button v-if="hasStoredAgentApiKey" :loading="agentSaving" @click="onClearAgentApiKey"
+            >清除已存 Key</el-button
+          >
+          <el-button
+            type="primary"
+            :loading="agentSaving"
+            :disabled="!agentDirty"
+            @click="onSaveAgentSettings"
+            >保存 Agent 配置</el-button
+          >
+        </div>
+      </div>
+      <div class="agent-key-status" role="status">
+        <span
+          class="status-dot"
+          :class="settingsConfig.hasAgentApiKey ? 'is-active' : 'is-error'"
+        />
+        <span>当前凭据状态：{{ agentApiKeyStatusText }}</span>
+      </div>
+      <div class="settings-fields">
+        <label class="settings-field">
+          <span>CODEBUDDY_API_KEY</span>
+          <el-input
+            v-model="agentDraft.apiKey"
+            type="password"
+            show-password
+            autocomplete="new-password"
+            placeholder="留空保持现有 Key 不变；输入新 Key 将覆盖保存"
+          />
+          <small>配置表优先，未保存时自动回退服务端环境变量 <code>CODEBUDDY_API_KEY</code>。</small>
+        </label>
+        <label class="settings-field">
+          <span>网络环境标识（CODEBUDDY_INTERNET_ENVIRONMENT）</span>
+          <el-input
+            v-model="agentDraft.internetEnv"
+            clearable
+            placeholder="默认 internal（国内版）；清空后保存切换海外版"
+          />
+          <small
+            >默认
+            <code>{{
+              defaultAgentInternetEnv
+            }}</code>（国内版）；如需使用海外版请清空该输入框后保存。</small
+          >
+        </label>
+        <label class="settings-field">
+          <span>默认模型</span>
+          <el-input
+            v-model="agentDraft.model"
+            clearable
+            placeholder="例如 claude-sonnet-4；留空沿用环境变量或默认模型"
+          />
+          <small>新会话默认使用的模型标识，对话顶栏仍可按会话随时切换。</small>
+        </label>
+        <label class="settings-field">
+          <span>单轮最大轮数</span>
+          <el-input
+            v-model="agentDraft.maxTurns"
+            clearable
+            :placeholder="`默认 ${defaultAgentMaxTurns}（允许 1-200）`"
+          />
+          <small>单次用户消息触发工具调用的最大推理轮数；留空回退环境变量或默认值。</small>
+        </label>
+      </div>
+      <p v-if="agentValidationError" class="mapping-footnote">{{ agentValidationError }}</p>
+    </section>
+
+    <section class="surface">
       <h2>修改登录密码</h2>
       <p class="muted">需先校验当前密码；修改后请用新密码重新登录。</p>
       <div class="settings-fields">
@@ -384,3 +608,24 @@ async function onChangePassword(): Promise<void> {
     </section>
   </div>
 </template>
+
+<style scoped>
+.agent-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.agent-key-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--bg-inset);
+  border: 1px solid var(--line-subtle);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+</style>

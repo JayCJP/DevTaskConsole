@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
+  ChatDotRound,
   DArrowLeft,
   DArrowRight,
   Grid,
@@ -17,9 +18,9 @@ import {
 } from '@element-plus/icons-vue'
 import { apiRequest, clearConsoleToken, saveConsoleToken } from './api/client'
 import { navItems } from './router'
-import { useChannelStatus } from './composables/useChannelStatus'
+import { CHANNELS_UPDATED_EVENT, useChannelStatus } from './composables/useChannelStatus'
 import { useConsoleStore } from './stores/console'
-import { hasChannelWarning } from './utils/channels'
+import { CHANNEL_CATALOG, formatAgentChannelSummary, hasChannelWarning } from './utils/channels'
 import { useSetupStatus } from './composables/useSetupStatus'
 import { useSessionValidation } from './composables/useSessionValidation'
 import { shouldRevalidateAfterSetup } from './utils/setup-session'
@@ -37,6 +38,7 @@ const icons = {
   instances: Monitor,
   crons: Timer,
   releases: Promotion,
+  agent: ChatDotRound,
 }
 const token = ref('')
 const authenticated = ref(false)
@@ -79,6 +81,20 @@ const connectionLabel = computed(() => {
     return channelStatus.loading.value ? '正在检查连接…' : '尚未加载快照'
   }
   return connectionWarning.value ? '需检查连接' : '连接正常'
+})
+/** 顶栏连接提示悬浮详情：点名异常通道（含小熊 Agent）或展示当前小熊 Agent 模型状态 */
+const connectionTooltip = computed(() => {
+  if (store.error) return `快照加载失败：${store.error}`
+  if (channelStatus.error.value) return `连接检查失败：${channelStatus.error.value}`
+  if (!channelStatus.loaded.value) return connectionLabel.value
+  const failed = CHANNEL_CATALOG.filter((entry) => !channelStatus.channels.value[entry.key]?.ok)
+  if (failed.length > 0) {
+    return `以下通道需检查：${failed.map((entry) => entry.label).join('、')}`
+  }
+  const agent = channelStatus.channels.value.agent
+  return agent
+    ? `全部 ${CHANNEL_CATALOG.length} 条通道正常 · 小熊 Agent（${formatAgentChannelSummary(agent)}）`
+    : `全部 ${CHANNEL_CATALOG.length} 条通道正常`
 })
 const shortcutLabel = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K'
 
@@ -242,14 +258,20 @@ watch(
   },
 )
 
+function onChannelsUpdated(): void {
+  void channelStatus.load()
+}
+
 onMounted(() => {
   applyTheme(darkMode.value)
   window.addEventListener('keydown', onKeydown)
+  window.addEventListener(CHANNELS_UPDATED_EVENT, onChannelsUpdated)
   void guardSetup()
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener(CHANNELS_UPDATED_EVENT, onChannelsUpdated)
   if (pendingGTimeout) clearTimeout(pendingGTimeout)
 })
 </script>
@@ -354,6 +376,8 @@ onBeforeUnmount(() => {
             to="/tools"
             class="connection-chip"
             :class="connectionWarning ? 'connection-warning' : 'connection-unknown'"
+            :title="connectionTooltip"
+            :aria-label="connectionTooltip"
           >
             <span class="status-dot" :class="connectionWarning ? 'is-error' : ''" />{{
               connectionLabel

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ChannelState, ViewerIdentity } from '@devtask/shared'
 import {
   CHANNEL_STATUS_TTL_MS,
+  invalidateCachedChannel,
   loadChannelStatus,
   resetChannelStatusCacheForTests,
   type ChannelStatusDeps,
@@ -13,7 +14,7 @@ function stateAt(fetchedAt: string): ChannelState {
 }
 
 /**
- * 构造每次调用自增计数的 6 通道探针，计数用于验证缓存命中与 force 失效。
+ * 构造每次调用自增计数的 7 通道探针，计数用于验证缓存命中与 force 失效。
  * @returns 探针集合与读取各通道调用次数的函数
  */
 function createProbes() {
@@ -31,6 +32,7 @@ function createProbes() {
     codebuddy: probe('codebuddy'),
     crons: probe('crons'),
     localHarness: probe('localHarness'),
+    agent: probe('agent'),
   }
   return { deps, calls }
 }
@@ -40,15 +42,27 @@ beforeEach(() => {
 })
 
 describe('channel status cache', () => {
-  it('probes all six channels on a cold cache and returns six keys', async () => {
+  it('probes all seven channels on a cold cache and returns seven keys', async () => {
     const { deps, calls } = createProbes()
     const result = await loadChannelStatus('2026-01-01T00:00:00.000Z', false, deps)
+
+    expect(Object.keys(result.channels).sort()).toEqual(
+      ['agent', 'codebuddy', 'crons', 'devops', 'gitlab', 'localHarness', 'tapd'].sort(),
+    )
+    expect([...calls.values()]).toEqual([1, 1, 1, 1, 1, 1, 1])
+    expect(result.stale).toBe(false)
+  })
+
+  it('remains compatible with legacy six-channel probe sets without agent', async () => {
+    const { deps, calls } = createProbes()
+    const { agent: _agent, ...sixDeps } = deps
+    void _agent
+    const result = await loadChannelStatus('2026-01-01T00:00:00.000Z', false, sixDeps)
 
     expect(Object.keys(result.channels).sort()).toEqual(
       ['codebuddy', 'crons', 'devops', 'gitlab', 'localHarness', 'tapd'].sort(),
     )
     expect([...calls.values()]).toEqual([1, 1, 1, 1, 1, 1])
-    expect(result.stale).toBe(false)
   })
 
   it('reuses cached channels on a warm cache without probing again', async () => {
@@ -59,17 +73,29 @@ describe('channel status cache', () => {
     expect(second.channels.tapd?.fetchedAt).toBe('2026-01-01T00:00:00.000Z')
     expect(second.fetchedAt).toBe('2026-01-01T00:00:00.000Z')
     expect(second.stale).toBe(true)
-    expect([...calls.values()]).toEqual([1, 1, 1, 1, 1, 1])
+    expect([...calls.values()]).toEqual([1, 1, 1, 1, 1, 1, 1])
   })
 
-  it('re-probes all six channels on force', async () => {
+  it('re-probes only the invalidated agent channel on warm cache reads', async () => {
+    const { deps, calls } = createProbes()
+    await loadChannelStatus('2026-01-01T00:00:00.000Z', false, deps)
+    invalidateCachedChannel('agent')
+    const refreshed = await loadChannelStatus('2026-01-01T00:05:00.000Z', false, deps)
+
+    expect(refreshed.channels.agent?.fetchedAt).toBe('2026-01-01T00:05:00.000Z')
+    expect(refreshed.channels.tapd?.fetchedAt).toBe('2026-01-01T00:00:00.000Z')
+    expect(calls.get('agent')).toBe(2)
+    expect(calls.get('tapd')).toBe(1)
+  })
+
+  it('re-probes all seven channels on force', async () => {
     const { deps, calls } = createProbes()
     await loadChannelStatus('2026-01-01T00:00:00.000Z', false, deps)
     const forced = await loadChannelStatus('2026-01-01T01:00:00.000Z', true, deps)
 
     expect(forced.stale).toBe(false)
     expect(forced.fetchedAt).toBe('2026-01-01T01:00:00.000Z')
-    expect([...calls.values()]).toEqual([2, 2, 2, 2, 2, 2])
+    expect([...calls.values()]).toEqual([2, 2, 2, 2, 2, 2, 2])
   })
 
   it('re-probes when the cache is older than the TTL', async () => {
@@ -80,7 +106,7 @@ describe('channel status cache', () => {
       await loadChannelStatus('2026-01-01T00:00:00.000Z', false, deps)
       nowSpy.mockReturnValue(1_000 + CHANNEL_STATUS_TTL_MS)
       await loadChannelStatus('2026-01-01T01:00:00.000Z', false, deps)
-      expect([...calls.values()]).toEqual([2, 2, 2, 2, 2, 2])
+      expect([...calls.values()]).toEqual([2, 2, 2, 2, 2, 2, 2])
     } finally {
       nowSpy.mockRestore()
     }

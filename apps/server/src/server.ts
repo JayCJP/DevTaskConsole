@@ -4,7 +4,14 @@ import multipart from '@fastify/multipart'
 import { existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { loginRequestSchema, type BoardResponse, type Snapshot } from '@devtask/shared'
+import {
+  loginRequestSchema,
+  type AgentToolRiskLevel,
+  type BoardResponse,
+  type Snapshot,
+  type StoryContextCardListResponse,
+} from '@devtask/shared'
+import type { McpServerConfig } from '@tencent-ai/agent-sdk'
 import {
   buildCronFacts,
   buildPageData,
@@ -15,6 +22,10 @@ import {
   type PageKind,
 } from './aggregator/snapshot.js'
 import { buildBoard } from './aggregator/board.js'
+import {
+  buildStoryContextCards,
+  loadStoryContextCardsByIds,
+} from './aggregator/story-context-cards.js'
 import { DevOpsAdapter } from './integrations/devops.js'
 import { GitLabAdapter } from './integrations/gitlab.js'
 import { TapdAdapter } from './integrations/tapd.js'
@@ -57,9 +68,20 @@ import { registerPageDataRoutes } from './routes/page-data.js'
 import { registerStoryRoutes } from './routes/stories.js'
 import { StoryWorkspaceUnavailableError } from './routes/errors.js'
 import { registerChannelsRoutes } from './routes/channels.js'
-import { loadChannelStatus } from './aggregator/channel-status.js'
+import { registerAgentCardRoutes } from './routes/agent-cards.js'
+import { registerAgentCatalogRoutes } from './routes/agent-catalog.js'
+import { registerAgentSessionRoutes } from './routes/agent-sessions.js'
+import { invalidateCachedChannel, loadChannelStatus } from './aggregator/channel-status.js'
 import { restoreCronOwners } from './services/cron-recovery.js'
 import { initializeStorage } from './storage/database.js'
+import { AgentSessionStore } from './storage/agent-sessions-store.js'
+import { AgentOrchestrator } from './agent/orchestrator.js'
+import {
+  createDevtaskMcpServer,
+  DEVTASK_MCP_SERVER_NAME,
+  DEVTASK_MCP_TOOL_RISKS,
+} from './agent/devtask-mcp.js'
+import { createDefaultAgentSdkRuntime, type AgentSdkRuntime } from './agent/runtime.js'
 import { StoryStore } from './storage/stories-store.js'
 import { TapdSourceStore } from './storage/tapd-source-store.js'
 
@@ -81,6 +103,8 @@ export interface ServerOptions {
     includeReleased: boolean,
     force?: boolean,
   ) => Promise<BoardResponse>
+  /** 需求上下文卡实时聚合 provider；测试可注入替身，默认每次请求实时组装 */
+  storyContextCardsProvider?: () => Promise<StoryContextCardListResponse>
   /** 只读定时任务事实的构建器，测试时可注入替身 */
   cronFactsProvider?: () => Promise<CronFacts>
   /** 6 通道状态 provider；测试可注入替身，默认走 8 小时内存缓存 */
@@ -119,6 +143,16 @@ export interface ServerOptions {
   settingsStore?: SettingsStore
   /** 全局配置表存储；测试可注入隔离实例以控制 initialized/password */
   appSettingsStore?: AppSettingsStore
+  /** 小熊 Agent 会话与消息存储；测试可注入临时目录实例 */
+  agentSessionStore?: AgentSessionStore
+  /** 小熊 Agent 外部 SDK 运行时接缝；测试可注入内存假实现 */
+  agentRuntime?: AgentSdkRuntime
+  /** 注入小熊 Agent 的进程内 MCP 服务器集合（供 Ticket 05 挂载 `devtask` MCP Server） */
+  agentMcpServers?: Record<string, McpServerConfig>
+  /** 小熊 Agent 自定义工具风险覆盖映射（供 Ticket 05 声明业务工具风险分级） */
+  agentToolRisks?: Readonly<Record<string, AgentToolRiskLevel>>
+  /** 小熊 Agent 人工审批超时时间（毫秒）；未设置默认 5 分钟 */
+  agentApprovalTimeoutMs?: number
 }
 
 /**
@@ -281,16 +315,29 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     options.workspaceBindingStore ?? new WorkspaceBindingStore(dataDirectory)
   // 全局配置表：认证、setup/status 路由与所有配置读取端共用的唯一真源
   const appSettings = options.appSettingsStore ?? new AppSettingsStore(dataDirectory)
+  const agentSessions = options.agentSessionStore ?? new AgentSessionStore(dataDirectory)
+  // 启动恢复扫描：将上次重启残留为 streaming / awaiting_approval 的会话与未完成消息标记为 aborted，防止幽灵锁
+  const agentRecovery = agentSessions.recoverInterruptedSessions()
+  if (agentRecovery.recoveredSessionIds.length || agentRecovery.recoveredMessageIds.length) {
+    app.log.info(
+      {
+        recoveredSessions: agentRecovery.recoveredSessionIds.length,
+        recoveredMessages: agentRecovery.recoveredMessageIds.length,
+      },
+      'Recovered interrupted Bear Agent sessions on startup',
+    )
+  }
   // 业务读取端统一的配置视图：底层读写 app_settings，忽略旧 JSON（Q17=B）；
   // options.settingsStore 仅为兼容既有测试签名保留，不再参与配置读取。
   const settings = createConsoleSettingsView(appSettings)
+  const tapdSourceStore = new TapdSourceStore(dataDirectory)
   const tapd =
     options.tapdAdapter ??
     new TapdAdapter(mcpClientRegistry, {
       // 缺陷计数统一按系统默认处理人，源数据落 tapd_source；
       // 看板 URL 的 ?owner= 只决定需求查询范围，不改变计数归属。
       tapdOwner: async () => (await settings.get()).tapdOwner,
-      tapdSourceStore: new TapdSourceStore(dataDirectory),
+      tapdSourceStore,
     })
   const workspaceInitializer =
     options.workspaceInitializer ??
@@ -310,12 +357,16 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     await workspaceInitializer.flush()
     await mcpClientRegistry.close()
   })
-  // 6 通道状态：8 小时内存缓存，普通请求复用，force 时并行重测所有通道；
+  // 7 通道状态：8 小时内存缓存，普通请求复用，force 时并行重测所有通道；
   // 探针全部复用 snapshot.ts 已有的探测函数，不在本模块重复实现。
   const channelStatusProvider =
     options.channelStatusProvider ??
     ((force = false) =>
-      loadChannelStatus(new Date().toISOString(), force, createChannelStatusDeps(workspacesRoot)))
+      loadChannelStatus(
+        new Date().toISOString(),
+        force,
+        createChannelStatusDeps(workspacesRoot, appSettings),
+      ))
   // 多个页面/标签页可能同时请求快照：并发时共享同一次构建，避免重复打 TAPD/GitLab/DevOps。
   // 每次请求实时组装；单飞只做并发去重，不缓存数据，force/non-force 按参数分 key。
   const snapshotProvider = createSingleFlight(
@@ -374,7 +425,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
             bindings: workspaceBindings,
             workspaces: () => workspaceBindings.listWorkspaceSummaries(),
             // 看板 bug 数直接读 tapd_source 父行，保证与源数据一致
-            tapdSource: new TapdSourceStore(dataDirectory),
+            tapdSource: tapdSourceStore,
           },
           { includeReleased, force },
         )),
@@ -401,6 +452,70 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   const scheduledTasks = options.scheduledTaskClient ?? new ScheduledTaskClient(codeBuddyApi)
   const cronExecutions =
     options.cronExecutionReader ?? new CronExecutionReader(workspacesRoot, scheduledTasks)
+  // 需求上下文卡 provider：每次请求实时组装，不设派生缓存（ADR-0006）；单飞仅做并发去重
+  const storyContextCardsProvider = createSingleFlight(
+    options.storyContextCardsProvider ??
+      (() =>
+        buildStoryContextCards({
+          workspacesRoot,
+          tapdSourceStore,
+          workspaceBindingStore: workspaceBindings,
+          storyStore: storyIndex,
+          cronMappingStore: cronMappings,
+          storyServiceSupervisor,
+          codeBuddyApi,
+          scheduledTaskClient: scheduledTasks,
+        })),
+  )
+  const devtaskMcpDeps = {
+    workspacesRoot,
+    settings,
+    storyContextCardsProvider,
+    snapshotProvider,
+    channelStatusProvider,
+    boardProvider,
+    tapd,
+    tapdSourceStore,
+    candidateProvider,
+    workspaceBindings,
+    workspaceInitializer,
+    storyServiceSupervisor,
+    ...(options.serviceMonitor ? { serviceMonitor: options.serviceMonitor } : {}),
+    cronFactsProvider,
+    scheduledTasks,
+    codeBuddyApi,
+    cronExecutions,
+    cronMappings,
+    gitLab,
+    applicationMappings,
+    devOps,
+    logWarn: (message: string) => app.log.warn(message),
+  }
+  const agentMcpServers =
+    options.agentMcpServers ??
+    (() => ({
+      [DEVTASK_MCP_SERVER_NAME]: createDevtaskMcpServer(devtaskMcpDeps),
+    }))
+  const agentToolRisks: Readonly<Record<string, AgentToolRiskLevel>> = options.agentToolRisks
+    ? { ...DEVTASK_MCP_TOOL_RISKS, ...options.agentToolRisks }
+    : DEVTASK_MCP_TOOL_RISKS
+
+  const agentOrchestrator = new AgentOrchestrator({
+    sessions: agentSessions,
+    appSettings,
+    workspacesRoot,
+    loadStoryContextCardsByIds: (cardIds) =>
+      loadStoryContextCardsByIds(cardIds, storyContextCardsProvider),
+    runtime: options.agentRuntime ?? createDefaultAgentSdkRuntime(),
+    mcpServers: agentMcpServers,
+    toolRisks: agentToolRisks,
+    ...(options.agentApprovalTimeoutMs !== undefined
+      ? { approvalTimeoutMs: options.agentApprovalTimeoutMs }
+      : {}),
+  })
+  app.addHook('onClose', async () => {
+    await agentOrchestrator.shutdown()
+  })
 
   // 定时任务与服务生命周期路由共享同一套端口解析
   registerCronRoutes(app, {
@@ -447,13 +562,24 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   registerSettingsRoutes(app, { settings })
   // 初始化状态与配置读写：与认证钩子共用同一 appSettings 实例，
   // 写入后认证钩子下次请求即可实时读到新密码/initialized。
-  registerSetupRoutes(app, { appSettings, injectedToken: options.token })
+  registerSetupRoutes(app, {
+    appSettings,
+    injectedToken: options.token,
+    onAgentConfigChanged: () => invalidateCachedChannel('agent'),
+  })
   registerBoardRoutes(app, { boardProvider, settings })
   registerApplicationMappingRoutes(app, { mappings: applicationMappings })
   registerSnapshotRoutes(app, { snapshotProvider })
   // 页面级接口走按页构建的 provider，只挑本页字段；/api/v1/snapshot 仍走全量聚合器
   registerPageDataRoutes(app, { pageDataProvider })
   registerChannelsRoutes(app, { channelStatusProvider })
+  registerAgentCardRoutes(app, { listCards: storyContextCardsProvider })
+  registerAgentCatalogRoutes(app)
+  registerAgentSessionRoutes(app, {
+    sessions: agentSessions,
+    appSettings,
+    orchestrator: agentOrchestrator,
+  })
   // 空工作区从 0 到 1：创建最小 Story 骨架，供实例页启动 CodeBuddy 后用 /start 补全
   registerStoryRoutes(app, {
     workspacesRoot,

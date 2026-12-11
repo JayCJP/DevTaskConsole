@@ -4,6 +4,7 @@
  * 作为所有页面路由的父级，只创建一次：持有跨页共享状态（需求详情抽屉、提示条），
  * 通过 provide 下发给各子页面，因此切换路由不会丢失抽屉状态或停止全局轮询。
  */
+import { computed } from 'vue'
 import { useConsole } from '../composables/useConsole'
 import { provideConsoleContext } from '../composables/useConsoleContext'
 import RequirementDetailDrawer from '../components/RequirementDetailDrawer.vue'
@@ -14,6 +15,7 @@ const ctx = useConsole()
 provideConsoleContext(ctx)
 
 const {
+  page,
   pageHeading,
   snapshotError,
   pageSnapshotAt,
@@ -29,11 +31,14 @@ const {
   dismissActionToast,
   dismissCronNotice,
 } = ctx
+
+/** 小熊 Agent 工作台采用铺满视口的三栏布局，隐藏通用大标题行避免挤压对话区高度 */
+const isAgentPage = computed(() => page.value === 'agent')
 </script>
 
 <template>
-  <section class="page-content">
-    <div class="page-heading-row">
+  <section class="page-content" :class="{ 'page-content-agent': isAgentPage }">
+    <div v-if="!isAgentPage" class="page-heading-row">
       <div>
         <h1>{{ pageHeading }}</h1>
       </div>
