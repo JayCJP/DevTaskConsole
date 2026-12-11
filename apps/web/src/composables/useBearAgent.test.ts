@@ -867,4 +867,90 @@ describe('useBearAgent — 按会话草稿隔离、加载态与目录错误重�
     await selectPromise
     expect(agent.detailLoading.value).toBe(false)
   })
+
+  it('切页回来加载活跃 streaming 会话时自动轮询直至终态，并支持具名错误重试', async () => {
+    vi.useFakeTimers()
+    try {
+      const sessStreaming = makeSession({ id: 'sess-live', status: 'streaming', pinnedCardIds: [] })
+      const sessDone = makeSession({ id: 'sess-live', status: 'idle', pinnedCardIds: [] })
+      let detailCalls = 0
+
+      mockedApiRequest.mockImplementation(async (path: string) => {
+        if (path === '/api/v1/agent/cards') return { cards: [], snapshotAt: nowIso }
+        if (path === '/api/v1/agent/catalog') return { tools: [], templates: [] }
+        if (path === '/api/v1/agent/sessions') return { sessions: [sessStreaming] }
+        if (path === '/api/v1/agent/sessions/sess-live') {
+          detailCalls += 1
+          if (detailCalls === 1) {
+            return { ...sessStreaming, messages: [] }
+          }
+          return {
+            ...sessDone,
+            messages: [
+              {
+                id: 'msg-final',
+                sessionId: 'sess-live',
+                role: 'assistant',
+                content: '后台轮次已完成',
+                citedCards: [],
+                toolCalls: [],
+                status: 'done',
+                createdAt: nowIso,
+              },
+            ],
+          }
+        }
+        throw new Error(`Unexpected path: ${path}`)
+      })
+
+      const agent = useBearAgent()
+      await agent.initialize()
+      expect(agent.activeSession.value?.status).toBe('streaming')
+      expect(detailCalls).toBe(1)
+
+      // 推进 1.5s 轮询定时器，自动拉到终态并停止轮询
+      await vi.advanceTimersByTimeAsync(1_600)
+      expect(detailCalls).toBe(2)
+      expect(agent.activeSession.value?.status).toBe('idle')
+      expect(agent.activeMessages.value[0]?.content).toBe('后台轮次已完成')
+
+      // 再推进 5s 不再触发多余请求
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(detailCalls).toBe(2)
+      agent.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('发送失败不挂无效重试按钮，加载详情失败挂载具名「重试加载会话」', async () => {
+    const sess1 = makeSession({ id: 'sess-1', pinnedCardIds: [] })
+    const sess2 = makeSession({ id: 'sess-2', pinnedCardIds: [] })
+    let sess2Attempts = 0
+
+    mockedApiRequest.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/agent/cards') return { cards: [], snapshotAt: nowIso }
+      if (path === '/api/v1/agent/catalog') return { tools: [], templates: [] }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess1, sess2] }
+      if (path === '/api/v1/agent/sessions/sess-1') return { ...sess1, messages: [] }
+      if (path === '/api/v1/agent/sessions/sess-2') {
+        sess2Attempts += 1
+        if (sess2Attempts === 1) throw new Error('会话详情拉取失败')
+        return { ...sess2, messages: [] }
+      }
+      throw new Error(`Unexpected path: ${path}`)
+    })
+
+    const agent = useBearAgent()
+    await agent.initialize()
+
+    await agent.selectSession('sess-2')
+    expect(agent.error.value).toBe('会话详情拉取失败')
+    expect(agent.errorRetryLabel.value).toBe('重试加载会话')
+    expect(agent.errorRetryAction.value).not.toBeNull()
+
+    await agent.retryLastError()
+    expect(agent.error.value).toBe('')
+    expect(sess2Attempts).toBe(2)
+  })
 })

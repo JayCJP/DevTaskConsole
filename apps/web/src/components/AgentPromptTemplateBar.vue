@@ -14,6 +14,7 @@ const props = defineProps<{
   stagedCards: readonly StoryContextCard[]
   open: boolean
   disabled?: boolean
+  hideQuickStrip?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -169,9 +170,9 @@ function onSearchKeydown(event: KeyboardEvent): void {
       <div class="tpl-pop-foot">点击后预填至输入框并自动选中首个 [占位符]，支持改写后再发送</div>
     </div>
 
-    <!-- 输入框上方单行快捷模板条：右侧「全部模板」固定，不随横向滚动被裁切 -->
-    <div class="tpl-bar" aria-label="常用提示词模板">
-      <div class="tpl-strip">
+    <!-- 输入框上方单行快捷模板条：空会话时隐藏重复胶囊（仅留「全部模板 (/)」） -->
+    <div class="tpl-bar" :class="{ 'is-compact': hideQuickStrip }" aria-label="常用提示词模板">
+      <div v-if="!hideQuickStrip" class="tpl-strip">
         <span class="tpl-strip-label">快捷模板</span>
         <button
           v-for="tpl in quickTemplates"
@@ -191,6 +192,7 @@ function onSearchKeydown(event: KeyboardEvent): void {
           <span class="sr-only">{{ tpl.requiresApproval ? '（含审批动作）' : '（纯只读）' }}</span>
         </button>
       </div>
+      <span v-else class="tpl-strip-hint">点击上方推荐模板或键入 / 打开完整模板库</span>
 
       <button
         type="button"
@@ -198,10 +200,11 @@ function onSearchKeydown(event: KeyboardEvent): void {
         :class="{ active: open }"
         :disabled="disabled"
         title="查看全部提示词模板（在输入框键入 / 也可唤起）"
+        @mousedown.stop
         @click="emit('toggle-open')"
       >
         <el-icon><DocumentCopy /></el-icon>
-        <span>全部模板</span>
+        <span>全部模板 (/)</span>
       </button>
     </div>
   </div>
@@ -232,11 +235,18 @@ function onSearchKeydown(event: KeyboardEvent): void {
   display: none;
 }
 
-.tpl-strip-label {
+.tpl-strip-label,
+.tpl-strip-hint {
   font-size: var(--text-xs);
   color: var(--text-faint);
   white-space: nowrap;
   flex-shrink: 0;
+}
+.tpl-strip-hint {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tpl-pill {
@@ -345,7 +355,7 @@ function onSearchKeydown(event: KeyboardEvent): void {
 .tpl-search-input:focus-visible {
   outline: none;
   border-color: var(--brand);
-  box-shadow: 0 0 0 3px oklch(72% 0.14 255 / 22%);
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--brand) 24%, transparent);
 }
 
 .tpl-close-btn {
@@ -436,12 +446,12 @@ function onSearchKeydown(event: KeyboardEvent): void {
 .tpl-risk.is-ok {
   background: var(--success-soft);
   color: var(--success);
-  border-color: oklch(76% 0.13 160 / 35%);
+  border-color: color-mix(in oklch, var(--success) 38%, transparent);
 }
 .tpl-risk.is-warn {
   background: var(--warning-soft);
   color: var(--warning);
-  border-color: oklch(80% 0.13 82 / 35%);
+  border-color: color-mix(in oklch, var(--warning) 40%, transparent);
 }
 
 .tpl-summary {

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
- * 小熊 Agent（/agent）三栏工程工作台页面（Variant A 仪表台精修版）。
- * 结构：可折叠左栏多会话列表 | 中栏顶栏 + 置顶待审批条 + 线性对话流 + 折叠工具卡片 + 底部输入区 | 右栏 5 维上下文检视面板（<=1120px 自动转为右侧抽屉）。
+ * 小熊 Agent（/agent）工程驾驶舱工作台（Variant A 精修版）。
+ * 结构：可折叠左栏会话轨 | 中栏顶栏 + 置顶审批条 + 可读定宽对话流 + 折叠工具时间线 + 底部输入台 | 右栏 5 维上下文检视面板（<=1360px 自动转为模态滑出抽屉）。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -9,7 +9,9 @@ import {
   ArrowDown,
   ArrowRight,
   ChatDotRound,
+  Check,
   Close,
+  CopyDocument,
   Delete,
   EditPen,
   Expand,
@@ -20,6 +22,7 @@ import {
   Plus,
   Promotion,
   Refresh,
+  RefreshLeft,
   Right,
   Timer,
   WarningFilled,
@@ -65,15 +68,17 @@ const consoleCtx = useConsoleContext()
 const agent = useBearAgent()
 const channelStatus = useChannelStatus()
 
-/** 响应式视口断点状态：<=1120px 右栏转为抽屉，<=768px 左栏同步转为抽屉 */
+/** 响应式视口断点：含 216px 全局侧栏，<=1360px 右栏转抽屉，<=768px 左栏同步转抽屉 */
 const isNarrowViewport = ref(false)
 const isCompactViewport = ref(false)
 const leftRailOpen = ref(true)
 const rightInspectorOpen = ref(true)
+const userToggledInspector = ref(false)
 
 const pickerOpen = ref(false)
 const pickerQuery = ref('')
 const pickerHighlightedIndex = ref(0)
+const pickerOpenedByAt = ref(false)
 const mcpPickerOpen = ref(false)
 const templatePickerOpen = ref(false)
 const mcpOpenedByHash = ref(false)
@@ -82,17 +87,27 @@ const templateOpenedBySlash = ref(false)
 const expandedMessageCards = ref<Record<string, boolean>>({})
 const expandedToolCalls = ref<Record<string, boolean>>({})
 const rejectReasonByApproval = ref<Record<string, string>>({})
+const approvalSubmittingDecision = ref<Record<string, 'approve' | 'reject'>>({})
 const confirmingDeleteSessionId = ref<string | null>(null)
 const selectedInspectorCardId = ref('')
 const isNearBottom = ref(true)
+const copiedKey = ref('')
+const liveAnnouncement = ref('')
 
 const streamRef = ref<HTMLElement | null>(null)
 const pickerPopRef = ref<HTMLElement | null>(null)
 const pickerListRef = ref<HTMLElement | null>(null)
 const pickerInputRef = ref<HTMLInputElement | null>(null)
 const composerTextareaRef = ref<HTMLTextAreaElement | null>(null)
+const leftToggleBtnRef = ref<HTMLButtonElement | null>(null)
+const rightToggleBtnRef = ref<HTMLButtonElement | null>(null)
+const leftDrawerCloseRef = ref<HTMLButtonElement | null>(null)
+const rightDrawerCloseRef = ref<HTMLButtonElement | null>(null)
 let savedCursorStart = 0
 let savedCursorEnd = 0
+let copyResetTimer: ReturnType<typeof setTimeout> | undefined
+let streamResizeObserver: ResizeObserver | null = null
+let lastDrawerTrigger: 'left' | 'right' | null = null
 
 /** 行内重命名状态 */
 const renamingSessionId = ref<string | null>(null)
@@ -135,7 +150,16 @@ const agentChannelSummary = computed(() =>
   agentChannel.value ? formatAgentChannelSummary(agentChannel.value) : '',
 )
 
-const composerDisabled = computed(() => agent.isBusy.value || showMissingKeyBanner.value)
+/** 仅未配置 API Key 时锁定整个输入区；忙态/待审批期间允许用户继续起草下一轮指令 */
+const composerInputDisabled = computed(() => showMissingKeyBanner.value)
+const canSendMessage = computed(
+  () => !showMissingKeyBanner.value && !agent.isBusy.value && Boolean(agent.draftText.value.trim()),
+)
+const isAwaitingApproval = computed(
+  () =>
+    agent.pendingApprovals.value.length > 0 ||
+    agent.activeSession.value?.status === 'awaiting_approval',
+)
 const isStreamLoading = computed(
   () =>
     (agent.loading.value || agent.detailLoading.value) && agent.activeMessages.value.length === 0,
@@ -171,11 +195,27 @@ const inspectorCard = computed<DisplayableContextCard | undefined>(() => {
   return pinned.find((card) => card.cardId === selectedInspectorCardId.value) ?? pinned[0]
 })
 
+const inspectorCardIsLive = computed(() =>
+  inspectorCard.value ? agent.isCardLive(inspectorCard.value.cardId) : true,
+)
+
 const inspectorCardStaged = computed(() =>
   inspectorCard.value ? agent.stagedCardIds.value.includes(inspectorCard.value.cardId) : false,
 )
 
 const firstPendingApproval = computed(() => agent.pendingApprovals.value[0])
+
+function formatInstanceStatus(status: 'running' | 'stopped' | 'error' | string): string {
+  if (status === 'running') return '运行中'
+  if (status === 'error') return '异常'
+  return '已停止'
+}
+
+function formatSessionModelLabel(modelId: string): string {
+  const matched = agent.availableModels.value.find((m) => m.id === modelId)
+  if (modelId === 'auto') return '默认模型'
+  return matched?.label ?? modelId
+}
 
 function syncViewportBreakpoints(): void {
   const nextNarrow = narrowMql?.matches ?? false
@@ -190,13 +230,66 @@ function syncViewportBreakpoints(): void {
   isCompactViewport.value = nextCompact
 }
 
+function toggleLeftRail(): void {
+  const next = !leftRailOpen.value
+  leftRailOpen.value = next
+  if (isCompactViewport.value) {
+    if (next) {
+      lastDrawerTrigger = 'left'
+      void nextTick(() => leftDrawerCloseRef.value?.focus())
+    } else {
+      void nextTick(() => leftToggleBtnRef.value?.focus())
+    }
+  }
+}
+
+function toggleRightInspector(): void {
+  userToggledInspector.value = true
+  const next = !rightInspectorOpen.value
+  rightInspectorOpen.value = next
+  if (isNarrowViewport.value) {
+    if (next) {
+      lastDrawerTrigger = 'right'
+      void nextTick(() => rightDrawerCloseRef.value?.focus())
+    } else {
+      void nextTick(() => rightToggleBtnRef.value?.focus())
+    }
+  }
+}
+
 function closeActiveDrawers(): void {
-  if (isNarrowViewport.value && rightInspectorOpen.value) {
-    rightInspectorOpen.value = false
+  const closedRight = isNarrowViewport.value && rightInspectorOpen.value
+  const closedLeft = isCompactViewport.value && leftRailOpen.value
+  if (closedRight) rightInspectorOpen.value = false
+  if (closedLeft) leftRailOpen.value = false
+  void nextTick(() => {
+    if (lastDrawerTrigger === 'right' || closedRight) {
+      rightToggleBtnRef.value?.focus()
+    } else if (lastDrawerTrigger === 'left' || closedLeft) {
+      leftToggleBtnRef.value?.focus()
+    }
+    lastDrawerTrigger = null
+  })
+}
+
+async function copyText(key: string, text: string): Promise<void> {
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    copiedKey.value = key
+    if (copyResetTimer) clearTimeout(copyResetTimer)
+    copyResetTimer = setTimeout(() => {
+      if (copiedKey.value === key) copiedKey.value = ''
+    }, 1_500)
+  } catch {
+    // 忽略非安全上下文剪贴板权限拒绝
   }
-  if (isCompactViewport.value && leftRailOpen.value) {
-    leftRailOpen.value = false
-  }
+}
+
+function refillMessageToComposer(content: string): void {
+  if (!content.trim() || showMissingKeyBanner.value) return
+  agent.draftText.value = content
+  focusComposer()
 }
 
 function toggleMessageCard(key: string): void {
@@ -204,6 +297,7 @@ function toggleMessageCard(key: string): void {
     ...expandedMessageCards.value,
     [key]: !expandedMessageCards.value[key],
   }
+  void nextTick(onStreamScroll)
 }
 
 function isToolExpanded(tc: AgentToolCall): boolean {
@@ -217,6 +311,7 @@ function toggleToolCard(tc: AgentToolCall): void {
     ...expandedToolCalls.value,
     [tc.id]: !expandedToolCalls.value[tc.id],
   }
+  void nextTick(onStreamScroll)
 }
 
 function getToolDisplay(tc: AgentToolCall): { labelZh: string; shortName: string } {
@@ -235,21 +330,38 @@ function getApprovalRemaining(tc: AgentToolCall): number | undefined {
   return computeApprovalRemainingSec(tc.approval?.expiresAt, nowMs.value)
 }
 
+function isApprovalExpired(tc: AgentToolCall): boolean {
+  const remaining = getApprovalRemaining(tc)
+  return remaining !== undefined && remaining <= 0
+}
+
 function isApprovalUrgent(tc: AgentToolCall): boolean {
   const remaining = getApprovalRemaining(tc)
   return remaining !== undefined && remaining <= 60
 }
 
 function approveButtonLabel(tc: AgentToolCall): string {
+  const approvalId = getApprovalId(tc)
+  if (approvalId && agent.approvingIds.value[approvalId]) {
+    return approvalSubmittingDecision.value[approvalId] === 'approve' ? '批准中…' : '处理中…'
+  }
   const { shortName } = getToolDisplay(tc)
   return tc.source === 'native' ? `批准执行 ${shortName}` : '批准执行'
 }
 
+function rejectButtonLabel(tc: AgentToolCall): string {
+  const approvalId = getApprovalId(tc)
+  if (approvalId && agent.approvingIds.value[approvalId]) {
+    return approvalSubmittingDecision.value[approvalId] === 'reject' ? '拒绝中…' : '处理中…'
+  }
+  return '拒绝执行'
+}
+
 function approvalRiskNotice(tc: AgentToolCall): string {
   if (tc.source === 'native') {
-    return '原生工具风险：将在本地工作区执行命令或读写文件，请确认目标路径与参数后再批准。'
+    return '原生工具风险：将在本地工作区执行命令或读写文件，请核对目标路径与参数后再批准（超时未确认将自动拒绝）。'
   }
-  return '外部写操作风险：将调用控制台 MCP 变更工作区、GitLab 或 DevOps 状态，请确认参数后再批准。'
+  return '外部写操作风险：将调用控制台 MCP 变更工作区、GitLab 或 DevOps 状态，请核对参数后再批准（超时未确认将自动拒绝）。'
 }
 
 async function submitApprovalDecision(
@@ -257,13 +369,20 @@ async function submitApprovalDecision(
   decision: 'approve' | 'reject',
 ): Promise<void> {
   const approvalId = getApprovalId(tc)
-  if (!approvalId) return
+  if (!approvalId || isApprovalExpired(tc)) return
   const reason = decision === 'reject' ? rejectReasonByApproval.value[approvalId] : undefined
-  const ok = await agent.resolveApproval(approvalId, decision, reason)
-  if (ok && decision === 'reject') {
-    const next = { ...rejectReasonByApproval.value }
-    delete next[approvalId]
-    rejectReasonByApproval.value = next
+  approvalSubmittingDecision.value = { ...approvalSubmittingDecision.value, [approvalId]: decision }
+  try {
+    const ok = await agent.resolveApproval(approvalId, decision, reason)
+    if (ok && decision === 'reject') {
+      const next = { ...rejectReasonByApproval.value }
+      delete next[approvalId]
+      rejectReasonByApproval.value = next
+    }
+  } finally {
+    const nextDec = { ...approvalSubmittingDecision.value }
+    delete nextDec[approvalId]
+    approvalSubmittingDecision.value = nextDec
   }
 }
 
@@ -294,6 +413,7 @@ function focusComposer(): void {
 
 function closeAllComposerPopovers(): void {
   pickerOpen.value = false
+  pickerOpenedByAt.value = false
   mcpPickerOpen.value = false
   templatePickerOpen.value = false
   mcpOpenedByHash.value = false
@@ -313,17 +433,19 @@ function handleComposerInput(event: Event): void {
   savedCursorEnd = target.selectionEnd ?? savedCursorStart
   const beforeCursor = value.slice(0, savedCursorStart)
 
-  if (beforeCursor.endsWith('@')) {
+  // 仅在行首或空白字符后触发 @ / # / /，避免输入 #1098412、## 标题或邮箱时误劫持焦点
+  if (/(^|[\s\n])@$/.test(beforeCursor)) {
     closeAllComposerPopovers()
+    pickerOpenedByAt.value = true
     pickerOpen.value = true
     pickerQuery.value = ''
     pickerHighlightedIndex.value = 0
     void nextTick(() => pickerInputRef.value?.focus())
-  } else if (beforeCursor.endsWith('#')) {
+  } else if (/(^|[\s\n])#$/.test(beforeCursor)) {
     closeAllComposerPopovers()
     mcpOpenedByHash.value = true
     mcpPickerOpen.value = true
-  } else if (beforeCursor === '/' || beforeCursor.endsWith('\n/') || beforeCursor.endsWith(' /')) {
+  } else if (/(^|[\s\n])\/$/.test(beforeCursor)) {
     closeAllComposerPopovers()
     templateOpenedBySlash.value = true
     templatePickerOpen.value = true
@@ -394,11 +516,17 @@ function onDocumentPointerDownForPicker(event: MouseEvent): void {
   const target = event.target as Node | null
   if (target && pickerPopRef.value && !pickerPopRef.value.contains(target)) {
     pickerOpen.value = false
+    pickerOpenedByAt.value = false
   }
 }
 
 function onDocumentKeydownGlobal(event: KeyboardEvent): void {
   if (event.key !== 'Escape') return
+  if (confirmingDeleteSessionId.value) {
+    event.preventDefault()
+    confirmingDeleteSessionId.value = null
+    return
+  }
   if (pickerOpen.value) {
     event.preventDefault()
     closePopoversAndRestoreFocus()
@@ -410,14 +538,31 @@ function onDocumentKeydownGlobal(event: KeyboardEvent): void {
   }
 }
 
+function onInspectorTablistKeydown(event: KeyboardEvent): void {
+  const list = agent.sessionPinnedCards.value
+  if (list.length === 0) return
+  if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
+  event.preventDefault()
+  const idx = list.findIndex((c) => c.cardId === inspectorCard.value?.cardId)
+  const delta = event.key === 'ArrowRight' ? 1 : -1
+  const next = list[(idx + delta + list.length) % list.length]
+  if (next) selectedInspectorCardId.value = next.cardId
+}
+
 function pickCard(card: DisplayableContextCard): void {
   agent.stageCard(card.cardId)
   selectedInspectorCardId.value = card.cardId
   if (!isNarrowViewport.value) {
     rightInspectorOpen.value = true
   }
-  if (agent.draftText.value.endsWith('@')) {
-    agent.draftText.value = agent.draftText.value.slice(0, -1)
+  if (pickerOpenedByAt.value) {
+    const draft = agent.draftText.value
+    const start = Math.max(0, Math.min(savedCursorStart, draft.length))
+    if (start > 0 && draft[start - 1] === '@') {
+      agent.draftText.value = `${draft.slice(0, start - 1)}${draft.slice(start)}`
+      savedCursorStart = start - 1
+      savedCursorEnd = start - 1
+    }
   }
   closePopoversAndRestoreFocus()
 }
@@ -438,7 +583,7 @@ function pickMcpTool(tool: AgentToolCatalogItem): void {
   closeAllComposerPopovers()
   void nextTick(() => {
     const el = composerTextareaRef.value
-    if (!el) return
+    if (!el || el.disabled) return
     el.focus()
     el.setSelectionRange(nextCursor, nextCursor)
     savedCursorStart = nextCursor
@@ -447,16 +592,19 @@ function pickMcpTool(tool: AgentToolCatalogItem): void {
 }
 
 function applyPromptTemplate(template: AgentPromptTemplate): void {
-  const trimmed = agent.draftText.value.trim()
+  const draft = agent.draftText.value
   let nextText: string
   let offset = 0
-  if (!trimmed || (templateOpenedBySlash.value && trimmed === '/')) {
+  if (!draft.trim() || (templateOpenedBySlash.value && draft.trim() === '/')) {
     nextText = template.prompt
+  } else if (templateOpenedBySlash.value) {
+    const start = Math.max(0, Math.min(savedCursorStart, draft.length))
+    const end = Math.max(start, Math.min(savedCursorEnd, draft.length))
+    const { text, nextCursor } = insertTextAtCursor(draft, template.prompt, start, end, '/')
+    nextText = text
+    offset = nextCursor - template.prompt.length
   } else {
-    const cleaned =
-      templateOpenedBySlash.value && agent.draftText.value.endsWith('/')
-        ? agent.draftText.value.slice(0, -1).trimEnd()
-        : agent.draftText.value.trimEnd()
+    const cleaned = draft.trimEnd()
     nextText = cleaned ? `${cleaned}\n${template.prompt}` : template.prompt
     offset = cleaned ? cleaned.length + 1 : 0
   }
@@ -480,7 +628,7 @@ function applyPromptTemplate(template: AgentPromptTemplate): void {
 }
 
 async function handleSendMessage(): Promise<void> {
-  if (composerDisabled.value || !agent.draftText.value.trim()) return
+  if (!canSendMessage.value) return
   closeAllComposerPopovers()
   isNearBottom.value = true
   await agent.sendMessage()
@@ -547,8 +695,10 @@ function requestDeleteSession(session: AgentSession): void {
 }
 
 async function confirmDeleteSession(sessionId: string): Promise<void> {
-  confirmingDeleteSessionId.value = null
-  await agent.deleteSession(sessionId)
+  const ok = await agent.deleteSession(sessionId)
+  if (ok || confirmingDeleteSessionId.value === sessionId) {
+    confirmingDeleteSessionId.value = null
+  }
 }
 
 async function openCardDetailDrawer(card: DisplayableContextCard): Promise<void> {
@@ -569,14 +719,19 @@ async function openCardDetailDrawer(card: DisplayableContextCard): Promise<void>
 
 function focusInspectorCard(cardId: string): void {
   selectedInspectorCardId.value = cardId
+  userToggledInspector.value = true
   rightInspectorOpen.value = true
+  if (isNarrowViewport.value) {
+    lastDrawerTrigger = 'right'
+    void nextTick(() => rightDrawerCloseRef.value?.focus())
+  }
 }
 
 function toolStatusLabel(tc: AgentToolCall): string {
   if (tc.status === 'awaiting_approval') {
     const remaining = getApprovalRemaining(tc)
     if (remaining === undefined) return '等待确认'
-    return remaining > 0 ? `等待确认 ${remaining}s` : '等待超时处理…'
+    return remaining > 0 ? `等待确认 ${remaining}s` : '已超时处理中…'
   }
   if (tc.approval?.status === 'timed_out') return '已超时拒绝'
   if (tc.status === 'approved') return '已批准执行'
@@ -618,14 +773,6 @@ function scrollStreamToBottom(force = false): void {
   })
 }
 
-async function retryAgentLoad(): Promise<void> {
-  agent.error.value = ''
-  await Promise.all([agent.refreshCards(), agent.refreshSessions(), agent.refreshCatalog()])
-  if (agent.activeSessionId.value) {
-    await agent.selectSession(agent.activeSessionId.value)
-  }
-}
-
 function onChannelsUpdated(): void {
   void channelStatus.load()
 }
@@ -643,6 +790,22 @@ watch(pickerOpen, (isOpen) => {
     document.removeEventListener('mousedown', onDocumentPointerDownForPicker)
   }
 })
+
+// 仅在关键状态跃迁时更新独立读屏播报区，避免流式逐字或每秒倒计时刷屏
+watch(
+  () => agent.activeSession.value?.status,
+  (status, prev) => {
+    if (!status || status === prev) return
+    if (status === 'streaming') liveAnnouncement.value = '小熊 Agent 开始生成回复'
+    else if (status === 'awaiting_approval') {
+      liveAnnouncement.value = `收到 ${agent.pendingApprovals.value.length || 1} 项高风险操作待审批`
+      void nextTick(scrollToPendingApproval)
+    } else if (status === 'aborted') liveAnnouncement.value = '本轮对话已中止'
+    else if (status === 'idle' && (prev === 'streaming' || prev === 'awaiting_approval')) {
+      liveAnnouncement.value = '小熊 Agent 回复已完成'
+    }
+  },
+)
 
 // 监听路由查询参数变化（例如在当前页打开需求详情抽屉后点击「交给小熊」）
 watch(
@@ -664,13 +827,19 @@ watch(
   },
 )
 
-// 当引用卡片列表变化时同步默认选中的右侧检视标签
+// 当引用卡片列表变化时同步默认选中的右侧检视标签，并在大屏无卡片时默认收起以释放中栏宽度
 watch(
   () => agent.sessionPinnedCards.value,
   (pinned) => {
     if (pinned.length === 0) {
       selectedInspectorCardId.value = ''
+      if (!userToggledInspector.value && !isNarrowViewport.value) {
+        rightInspectorOpen.value = false
+      }
       return
+    }
+    if (!userToggledInspector.value && !isNarrowViewport.value) {
+      rightInspectorOpen.value = true
     }
     if (!pinned.some((card) => card.cardId === selectedInspectorCardId.value)) {
       selectedInspectorCardId.value = pinned[0]!.cardId
@@ -692,13 +861,20 @@ watch(
 )
 
 onMounted(async () => {
-  narrowMql = window.matchMedia('(max-width: 1120px)')
+  narrowMql = window.matchMedia('(max-width: 1360px)')
   compactMql = window.matchMedia('(max-width: 768px)')
   syncViewportBreakpoints()
   if (isNarrowViewport.value) rightInspectorOpen.value = false
   if (isCompactViewport.value) leftRailOpen.value = false
   narrowMql.addEventListener('change', syncViewportBreakpoints)
   compactMql.addEventListener('change', syncViewportBreakpoints)
+
+  if (typeof ResizeObserver !== 'undefined' && streamRef.value) {
+    streamResizeObserver = new ResizeObserver(() => {
+      onStreamScroll()
+    })
+    streamResizeObserver.observe(streamRef.value)
+  }
 
   clockTimer = setInterval(() => {
     nowMs.value = Date.now()
@@ -721,6 +897,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   if (clockTimer) clearInterval(clockTimer)
+  if (copyResetTimer) clearTimeout(copyResetTimer)
+  streamResizeObserver?.disconnect()
   narrowMql?.removeEventListener('change', syncViewportBreakpoints)
   compactMql?.removeEventListener('change', syncViewportBreakpoints)
   window.removeEventListener(CHANNELS_UPDATED_EVENT, onChannelsUpdated)
@@ -738,6 +916,9 @@ onBeforeUnmount(() => {
       'no-right': !rightInspectorOpen,
     }"
   >
+    <!-- 独立关键节点读屏播报区：不随流式 token 或倒计时刷屏 -->
+    <div class="sr-only" aria-live="polite" aria-atomic="true">{{ liveAnnouncement }}</div>
+
     <!-- 窄屏抽屉遮罩 -->
     <div
       v-if="showDrawerBackdrop"
@@ -746,8 +927,14 @@ onBeforeUnmount(() => {
       @click="closeActiveDrawers"
     />
 
-    <!-- 左栏：多会话列表（桌面可折叠，<=768px 为左侧滑出抽屉） -->
-    <aside v-if="leftRailOpen" class="va-sessions" aria-label="会话列表">
+    <!-- 左栏：多会话列表（桌面可折叠，<=768px 为左侧模态抽屉） -->
+    <aside
+      v-if="leftRailOpen"
+      class="va-sessions"
+      :role="isCompactViewport ? 'dialog' : undefined"
+      :aria-modal="isCompactViewport ? 'true' : undefined"
+      aria-label="会话列表"
+    >
       <div class="va-rail-head">
         <span class="va-rail-title">会话列表</span>
         <div class="va-rail-head-actions">
@@ -756,10 +943,11 @@ onBeforeUnmount(() => {
           </button>
           <button
             v-if="isCompactViewport"
+            ref="leftDrawerCloseRef"
             type="button"
             class="va-icon-btn"
             aria-label="收起会话列表"
-            @click="leftRailOpen = false"
+            @click="closeActiveDrawers"
           >
             <el-icon><Close /></el-icon>
           </button>
@@ -785,6 +973,7 @@ onBeforeUnmount(() => {
           :class="{
             active: sess.id === agent.activeSessionId.value,
             'is-confirming': confirmingDeleteSessionId === sess.id,
+            'is-deleting': Boolean(agent.deletingSessionIds.value[sess.id]),
           }"
         >
           <div class="va-session-row">
@@ -793,7 +982,7 @@ onBeforeUnmount(() => {
                 class="va-status-dot"
                 :class="{
                   'is-warn': sess.status === 'awaiting_approval',
-                  'is-live': sess.status === 'streaming',
+                  'is-brand': sess.status === 'streaming',
                   'is-err': sess.status === 'aborted',
                 }"
                 aria-hidden="true"
@@ -813,6 +1002,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="va-session-select"
+                :disabled="Boolean(agent.deletingSessionIds.value[sess.id])"
                 :aria-current="sess.id === agent.activeSessionId.value ? 'true' : undefined"
                 @click="selectSessionAndCloseDrawer(sess.id)"
                 @dblclick="startRename(sess)"
@@ -821,7 +1011,7 @@ onBeforeUnmount(() => {
                   class="va-status-dot"
                   :class="{
                     'is-warn': sess.status === 'awaiting_approval',
-                    'is-live': sess.status === 'streaming',
+                    'is-brand': sess.status === 'streaming',
                     'is-err': sess.status === 'aborted',
                   }"
                   aria-hidden="true"
@@ -835,6 +1025,7 @@ onBeforeUnmount(() => {
                   class="va-icon-btn"
                   title="重命名会话"
                   aria-label="重命名会话"
+                  :disabled="Boolean(agent.deletingSessionIds.value[sess.id])"
                   @click="startRename(sess)"
                 >
                   <el-icon><EditPen /></el-icon>
@@ -844,6 +1035,7 @@ onBeforeUnmount(() => {
                   class="va-icon-del"
                   title="删除会话"
                   aria-label="删除会话"
+                  :disabled="Boolean(agent.deletingSessionIds.value[sess.id])"
                   @click="requestDeleteSession(sess)"
                 >
                   <el-icon><Delete /></el-icon>
@@ -853,14 +1045,22 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="va-session-meta">
-            <span class="mono va-session-model">{{ sess.model }}</span>
-            <span v-if="sessionStatusLabel(sess.status)" class="va-session-state-text">
+            <span class="va-session-model" :title="sess.model">
+              {{ formatSessionModelLabel(sess.model) }}
+            </span>
+            <span
+              v-if="agent.deletingSessionIds.value[sess.id]"
+              class="va-session-state-text is-err"
+            >
+              删除中…
+            </span>
+            <span v-else-if="sessionStatusLabel(sess.status)" class="va-session-state-text">
               {{ sessionStatusLabel(sess.status) }}
             </span>
             <span class="tabular">{{ formatAgentTimestamp(sess.updatedAt) }}</span>
           </div>
 
-          <!-- P0 行内安全删除确认条：防止误触删除历史或正在运行的会话 -->
+          <!-- P0 行内安全删除确认条：支持 Esc 取消，暗色高对比 -->
           <div v-if="confirmingDeleteSessionId === sess.id" class="va-delete-confirm" role="alert">
             <span class="va-delete-confirm-text">
               {{
@@ -873,13 +1073,21 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="va-btn-danger-mini"
+                :disabled="Boolean(agent.deletingSessionIds.value[sess.id])"
                 @click="confirmDeleteSession(sess.id)"
               >
-                {{ agent.isSessionBusy(sess.id) ? '中止并删除' : '确认删除' }}
+                {{
+                  agent.deletingSessionIds.value[sess.id]
+                    ? '删除中…'
+                    : agent.isSessionBusy(sess.id)
+                      ? '中止并删除'
+                      : '确认删除'
+                }}
               </button>
               <button
                 type="button"
                 class="va-btn-cancel-mini"
+                :disabled="Boolean(agent.deletingSessionIds.value[sess.id])"
                 @click="confirmingDeleteSessionId = null"
               >
                 取消
@@ -899,10 +1107,10 @@ onBeforeUnmount(() => {
           <span>
             {{
               !channelStatus.loaded.value
-                ? '正在检查通道…'
+                ? '正在检查小熊通道…'
                 : agentChannelReady
-                  ? 'API Key 已配置'
-                  : '未配置 API Key'
+                  ? '小熊 Agent 通道已就绪'
+                  : '小熊 Agent 未配置 Key'
             }}
           </span>
         </div>
@@ -914,16 +1122,17 @@ onBeforeUnmount(() => {
     </aside>
 
     <!-- 中栏：对话主流 -->
-    <section class="va-chat">
+    <section class="va-chat" :inert="showDrawerBackdrop">
       <header class="va-chat-bar">
         <div class="va-chat-title-group">
           <button
+            ref="leftToggleBtnRef"
             type="button"
             class="va-icon-btn va-rail-toggle"
             :title="leftRailOpen ? '收起会话列表' : '展开会话列表'"
             :aria-label="leftRailOpen ? '收起会话列表' : '展开会话列表'"
             :aria-expanded="leftRailOpen"
-            @click="leftRailOpen = !leftRailOpen"
+            @click="toggleLeftRail"
           >
             <el-icon><Fold v-if="leftRailOpen" /><Expand v-else /></el-icon>
           </button>
@@ -931,17 +1140,15 @@ onBeforeUnmount(() => {
           <h1 class="va-chat-title">
             {{ agent.activeSession.value?.title ?? '小熊 Agent' }}
           </h1>
-          <span v-if="agent.pendingApprovals.value.length > 0" class="va-pill va-pill-warn tabular">
-            {{ agent.pendingApprovals.value.length }} 项待审批
-          </span>
+          <!-- 置顶审批横幅已展示时不重复在顶栏再叠一个待审批胶囊 -->
           <span
-            v-else-if="agent.activeSession.value?.status === 'streaming'"
-            class="va-pill va-pill-live"
+            v-if="agent.activeSession.value?.status === 'streaming' && !firstPendingApproval"
+            class="va-pill va-pill-brand"
           >
             生成中…
           </span>
           <span
-            v-else-if="agent.activeSession.value?.status === 'aborted'"
+            v-else-if="agent.activeSession.value?.status === 'aborted' && !firstPendingApproval"
             class="va-pill va-pill-muted"
           >
             已中断
@@ -952,6 +1159,8 @@ onBeforeUnmount(() => {
             v-if="agent.activeSession.value"
             class="va-select"
             :value="agent.activeSession.value.model"
+            :disabled="agent.isBusy.value"
+            :title="agent.isBusy.value ? '当前轮次完成后可切换模型' : '切换当前会话模型'"
             aria-label="切换模型"
             @change="agent.setModel(($event.target as HTMLSelectElement).value)"
           >
@@ -960,10 +1169,11 @@ onBeforeUnmount(() => {
             </option>
           </select>
           <button
+            ref="rightToggleBtnRef"
             type="button"
             class="va-btn-ghost"
             :aria-expanded="rightInspectorOpen"
-            @click="rightInspectorOpen = !rightInspectorOpen"
+            @click="toggleRightInspector"
           >
             <span>{{ rightInspectorOpen ? '收起上下文' : '上下文面板' }}</span>
             <span class="mono tabular va-btn-count">{{
@@ -984,7 +1194,9 @@ onBeforeUnmount(() => {
         <span class="va-banner-approval-text">
           <strong>{{ agent.pendingApprovals.value.length }} 项高风险操作待审批：</strong>
           {{ getToolDisplay(firstPendingApproval.toolCall).labelZh }}
-          <span class="mono tabular">({{ toolStatusLabel(firstPendingApproval.toolCall) }})</span>
+          <span class="mono tabular" aria-live="off">
+            ({{ toolStatusLabel(firstPendingApproval.toolCall) }})
+          </span>
         </span>
         <button type="button" class="va-btn-mini" @click="scrollToPendingApproval">
           定位到审批卡
@@ -994,7 +1206,7 @@ onBeforeUnmount(() => {
       <div v-if="showMissingKeyBanner" class="va-banner-warn" role="status">
         <el-icon aria-hidden="true"><WarningFilled /></el-icon>
         <span>
-          尚未配置 <code>CODEBUDDY_API_KEY</code>，请前往
+          尚未配置 <code class="va-inline-code">CODEBUDDY_API_KEY</code>，请前往
           <RouterLink to="/tools" class="va-banner-link">「连接与配置 (/tools)」</RouterLink>
           完成配置后再发送对话。
         </span>
@@ -1003,316 +1215,403 @@ onBeforeUnmount(() => {
       <div v-if="agent.error.value" class="va-banner-err" role="alert">
         <span class="va-banner-err-text">{{ agent.error.value }}</span>
         <div class="va-banner-err-actions">
-          <button type="button" class="va-btn-mini" @click="retryAgentLoad">
-            <el-icon><Refresh /></el-icon>重试
+          <button
+            v-if="agent.errorRetryAction.value"
+            type="button"
+            class="va-btn-mini"
+            @click="agent.retryLastError()"
+          >
+            <el-icon><Refresh /></el-icon>{{ agent.errorRetryLabel.value || '重试' }}
           </button>
           <button
             type="button"
             class="va-icon-del"
             aria-label="关闭错误提示"
-            @click="agent.error.value = ''"
+            @click="agent.clearError()"
           >
             <el-icon><Close /></el-icon>
           </button>
         </div>
       </div>
 
-      <!-- 消息流 -->
-      <div
-        ref="streamRef"
-        class="va-stream"
-        aria-live="polite"
-        aria-relevant="additions text"
-        @scroll="onStreamScroll"
-      >
-        <!-- 切换会话或首屏加载骨架屏（静态占位，不闪烁空态） -->
-        <div v-if="isStreamLoading" class="va-stream-skeleton" aria-busy="true">
-          <div class="va-skel-msg is-short" />
-          <div class="va-skel-msg" />
-          <div class="va-skel-msg is-medium" />
-        </div>
-
-        <!-- 空会话引导与 4 项推荐开场模板 -->
-        <div v-else-if="agent.activeMessages.value.length === 0" class="va-empty">
-          <p class="va-empty-title">开始与小熊 Agent 对话</p>
-          <p class="va-empty-sub">
-            输入 <code>@</code> 附着需求上下文卡，<code>#</code> 引用控制台 MCP
-            工具，或从下方选择常用任务模板快速开始。高风险写操作与原生 Shell 会暂停等待你确认。
-          </p>
-          <div v-if="starterTemplates.length > 0" class="va-starter-grid">
-            <button
-              v-for="tpl in starterTemplates"
-              :key="tpl.id"
-              type="button"
-              class="va-starter-card"
-              :disabled="composerDisabled"
-              @click="applyPromptTemplate(tpl)"
-            >
-              <div class="va-starter-head">
-                <strong>{{ tpl.title }}</strong>
-                <span
-                  class="va-pill"
-                  :class="tpl.requiresApproval ? 'va-pill-warn' : 'va-pill-live'"
-                >
-                  {{ tpl.requiresApproval ? '含审批' : '只读' }}
-                </span>
-              </div>
-              <p class="va-starter-desc">{{ tpl.summary }}</p>
-            </button>
-          </div>
-        </div>
-
-        <article
-          v-for="msg in agent.activeMessages.value"
-          :key="msg.id"
-          class="va-msg"
-          :class="`is-${msg.role}`"
-        >
-          <div class="va-msg-head">
-            <div class="va-msg-author">
-              <strong>{{ msg.role === 'user' ? '你' : '小熊 Agent' }}</strong>
-              <span v-if="msg.status === 'streaming'" class="va-pill va-pill-brand"
-                >流式输出中</span
-              >
-              <span v-else-if="msg.status === 'awaiting_approval'" class="va-pill va-pill-warn">
-                等待审批
-              </span>
-              <span v-else-if="msg.status === 'aborted'" class="va-pill va-pill-err">已中断</span>
+      <!-- 消息流外层容器：承载贴底悬浮按钮，避免被底部多行输入区遮挡 -->
+      <div class="va-stream-wrap">
+        <div ref="streamRef" class="va-stream" @scroll="onStreamScroll">
+          <div class="va-stream-inner">
+            <!-- 切换会话或首屏加载骨架屏（静态占位，不闪烁空态） -->
+            <div v-if="isStreamLoading" class="va-stream-skeleton" aria-busy="true">
+              <div class="va-skel-msg is-short" />
+              <div class="va-skel-msg" />
+              <div class="va-skel-msg is-medium" />
             </div>
-            <span class="mono tabular va-time">{{ formatAgentTimestamp(msg.createdAt) }}</span>
-          </div>
 
-          <!-- 发送时固化的需求上下文卡摘要 -->
-          <div v-if="msg.citedCards.length > 0" class="va-cited-stack">
-            <div
-              v-for="card in msg.citedCards"
-              :key="`${msg.id}-${card.cardId}`"
-              class="va-inline-card"
-            >
-              <button
-                type="button"
-                class="va-inline-card-head"
-                :aria-expanded="Boolean(expandedMessageCards[`${msg.id}-${card.cardId}`])"
-                @click="toggleMessageCard(`${msg.id}-${card.cardId}`)"
-              >
-                <el-icon class="va-chevron" aria-hidden="true">
-                  <ArrowDown v-if="expandedMessageCards[`${msg.id}-${card.cardId}`]" />
-                  <ArrowRight v-else />
-                </el-icon>
-                <span class="mono va-card-id">{{ cardShortId(card) }}</span>
-                <span class="va-card-title">{{ cardTitle(card) }}</span>
-                <span class="va-meta-chip">{{ cardKindLabel(card.kind) }}</span>
-                <span
-                  v-if="card.instance"
-                  class="va-pill tabular"
-                  :class="card.instance.status === 'running' ? 'va-pill-live' : 'va-pill-muted'"
+            <!-- 空会话引导与 4 项推荐开场模板 -->
+            <div v-else-if="agent.activeMessages.value.length === 0" class="va-empty">
+              <p class="va-empty-title">开始与小熊 Agent 对话</p>
+              <p class="va-empty-sub">
+                输入 <code class="va-inline-code">@</code> 附着需求上下文卡，
+                <code class="va-inline-code">#</code> 引用控制台 MCP
+                工具，或从下方选择提示词模板快速开始。高风险写操作与原生 Shell 会暂停等待你确认。
+              </p>
+              <div v-if="starterTemplates.length > 0" class="va-starter-grid">
+                <button
+                  v-for="tpl in starterTemplates"
+                  :key="tpl.id"
+                  type="button"
+                  class="va-starter-card"
+                  :disabled="composerInputDisabled"
+                  @click="applyPromptTemplate(tpl)"
                 >
-                  实例
-                  {{
-                    card.instance.status === 'running'
-                      ? card.instance.port
-                        ? `:${card.instance.port}`
-                        : '运行中'
-                      : card.instance.status === 'error'
-                        ? '异常'
-                        : '已停'
-                  }}
-                </span>
-                <span class="va-snap-time tabular">
-                  快照 {{ formatAgentTimestamp(card.snapshotAt) }}
-                </span>
-              </button>
+                  <div class="va-starter-head">
+                    <strong>{{ tpl.title }}</strong>
+                    <span
+                      class="va-pill"
+                      :class="tpl.requiresApproval ? 'va-pill-warn' : 'va-pill-live'"
+                    >
+                      {{ tpl.requiresApproval ? '含审批' : '只读' }}
+                    </span>
+                  </div>
+                  <p class="va-starter-desc">{{ tpl.summary }}</p>
+                </button>
+              </div>
+            </div>
 
-              <div
-                v-if="expandedMessageCards[`${msg.id}-${card.cardId}`]"
-                class="va-inline-card-body"
-              >
-                <div class="va-kv">
-                  <span>工作区</span>
-                  <code v-if="card.workspace" class="mono">{{ card.workspace.localPath }}</code>
-                  <em v-else>未创建 / 未绑定</em>
-                </div>
-                <div class="va-kv">
-                  <span>需求阶段</span>
-                  <span class="tabular">
-                    {{
-                      card.story
-                        ? `${card.story.mode} · Phase ${card.story.phase}${card.story.harnessActive ? '（Harness 活跃）' : ''}`
-                        : '无 story-info.json'
-                    }}
+            <article
+              v-for="msg in agent.activeMessages.value"
+              :key="msg.id"
+              class="va-msg"
+              :class="`is-${msg.role}`"
+            >
+              <div class="va-msg-head">
+                <div class="va-msg-author">
+                  <span class="va-role-badge" :class="`is-${msg.role}`">
+                    {{ msg.role === 'user' ? '你' : '小熊 Agent' }}
+                  </span>
+                  <span v-if="msg.status === 'streaming'" class="va-pill va-pill-brand">
+                    流式输出中
+                  </span>
+                  <span v-else-if="msg.status === 'awaiting_approval'" class="va-pill va-pill-warn">
+                    等待审批
+                  </span>
+                  <span v-else-if="msg.status === 'aborted'" class="va-pill va-pill-err">
+                    已中断
                   </span>
                 </div>
-                <div class="va-kv">
-                  <span>定时巡检</span>
-                  <span class="tabular">
-                    {{ card.crons.length }} 条（启用
-                    {{ card.crons.filter((c) => c.enabled).length }}）
-                  </span>
-                </div>
-                <div class="va-inline-actions">
-                  <button type="button" class="va-link-btn" @click="openCardDetailDrawer(card)">
-                    打开实时详情抽屉 →
+                <div class="va-msg-meta-actions">
+                  <button
+                    v-if="msg.role === 'user' && msg.content"
+                    type="button"
+                    class="va-msg-action-btn"
+                    title="将此条指令重新填入输入框"
+                    @click="refillMessageToComposer(msg.content)"
+                  >
+                    <el-icon><RefreshLeft /></el-icon>
+                    <span>重填</span>
                   </button>
+                  <button
+                    v-if="msg.role === 'assistant' && msg.content"
+                    type="button"
+                    class="va-msg-action-btn"
+                    :title="copiedKey === `msg-${msg.id}` ? '已复制回复内容' : '复制整条回复'"
+                    @click="copyText(`msg-${msg.id}`, msg.content)"
+                  >
+                    <el-icon>
+                      <Check v-if="copiedKey === `msg-${msg.id}`" />
+                      <CopyDocument v-else />
+                    </el-icon>
+                    <span>{{ copiedKey === `msg-${msg.id}` ? '已复制' : '复制' }}</span>
+                  </button>
+                  <span class="mono tabular va-time">{{
+                    formatAgentTimestamp(msg.createdAt)
+                  }}</span>
                 </div>
               </div>
-            </div>
-          </div>
 
-          <div v-if="msg.role === 'user'" class="va-msg-text">{{ msg.content }}</div>
-          <!-- eslint-disable vue/no-v-html -->
-          <div
-            v-else-if="msg.content"
-            class="va-msg-markdown"
-            v-html="renderMarkdown(msg.content)"
-          />
-          <!-- eslint-enable vue/no-v-html -->
-          <p v-else-if="msg.status === 'streaming' && msg.toolCalls.length === 0" class="va-muted">
-            小熊正在结合实时需求快照思考…
-          </p>
-
-          <!-- 工具调用与高风险审批卡片：普通工具默认单行折叠，待审批工具保持展开 -->
-          <div v-if="msg.toolCalls.length > 0" class="va-tools">
-            <div
-              v-for="tc in msg.toolCalls"
-              :key="tc.id"
-              class="va-tool-card"
-              :class="[
-                `is-${tc.status}`,
-                {
-                  'is-expanded': isToolExpanded(tc),
-                  'is-urgent': tc.status === 'awaiting_approval' && isApprovalUrgent(tc),
-                },
-              ]"
-              :data-approval-card="
-                tc.status === 'awaiting_approval' ? getApprovalId(tc) || tc.id : undefined
-              "
-            >
-              <!-- 审批卡头部不可折叠，普通工具头部可点击展开/收起 Data Inset -->
-              <component
-                :is="tc.status === 'awaiting_approval' ? 'div' : 'button'"
-                :type="tc.status === 'awaiting_approval' ? undefined : 'button'"
-                class="va-tool-head"
-                :class="{ 'is-clickable': tc.status !== 'awaiting_approval' }"
-                :aria-expanded="tc.status === 'awaiting_approval' ? undefined : isToolExpanded(tc)"
-                @click="tc.status === 'awaiting_approval' ? undefined : toggleToolCard(tc)"
-              >
-                <el-icon
-                  v-if="tc.status !== 'awaiting_approval'"
-                  class="va-chevron"
-                  aria-hidden="true"
-                >
-                  <ArrowDown v-if="isToolExpanded(tc)" />
-                  <ArrowRight v-else />
-                </el-icon>
-                <el-icon v-else class="va-approval-warn-icon" aria-hidden="true">
-                  <WarningFilled />
-                </el-icon>
-
-                <span class="va-tool-zh">{{ getToolDisplay(tc).labelZh }}</span>
-                <code class="mono va-tool-short">{{ getToolDisplay(tc).shortName }}</code>
-                <span class="va-meta-chip" :class="{ 'is-native': tc.source === 'native' }">
-                  {{ tc.source === 'native' ? '原生工具' : '控制台 MCP' }}
-                </span>
-
-                <span
-                  v-if="!isToolExpanded(tc) && tc.resultPreview"
-                  class="va-tool-inline-summary"
-                  :title="getToolResultView(tc).summary"
-                >
-                  {{ getToolResultView(tc).summary }}
-                </span>
-                <span
-                  v-else-if="!isToolExpanded(tc) && tc.summary"
-                  class="va-tool-inline-summary"
-                  :title="tc.summary"
-                >
-                  {{ tc.summary }}
-                </span>
-                <span v-else-if="tc.targetLabel" class="va-tool-target mono">
-                  {{ tc.targetLabel }}
-                </span>
-
-                <span class="va-pill tabular va-tool-status-pill" :class="toolStatusPillClass(tc)">
-                  {{ toolStatusLabel(tc) }}
-                </span>
-              </component>
-
-              <div v-if="isToolExpanded(tc)" class="va-tool-body">
-                <p v-if="tc.status === 'awaiting_approval'" class="va-approval-risk-note">
-                  {{ approvalRiskNotice(tc) }}
-                </p>
-                <p v-if="tc.summary" class="va-tool-summary">{{ tc.summary }}</p>
-
-                <div v-if="!isEmptyToolParams(tc.paramsPreview)" class="va-tool-inset-group">
-                  <span class="va-inset-label">调用参数</span>
-                  <pre class="va-tool-pre mono">{{
-                    formatToolParamsDisplay(tc.paramsPreview)
-                  }}</pre>
-                </div>
-
-                <div v-if="tc.resultPreview" class="va-tool-inset-group">
-                  <span class="va-inset-label">
-                    返回结果 · {{ getToolResultView(tc).summary }}
-                  </span>
-                  <pre class="va-tool-result-pre mono">{{ getToolResultView(tc).formatted }}</pre>
-                </div>
-
-                <p v-if="tc.error" class="va-tool-error">{{ tc.error }}</p>
-                <p
-                  v-else-if="tc.approval?.reason && tc.status !== 'awaiting_approval'"
-                  class="va-muted"
-                >
-                  审批备注：{{ tc.approval.reason }}
-                </p>
-
-                <!-- 高风险审批决策区：支持可选拒绝原因，按钮动作明确 -->
+              <!-- 发送时固化的需求上下文卡摘要 -->
+              <div v-if="msg.citedCards.length > 0" class="va-cited-stack">
                 <div
-                  v-if="tc.status === 'awaiting_approval' && getApprovalId(tc)"
-                  class="va-approval-panel"
+                  v-for="card in msg.citedCards"
+                  :key="`${msg.id}-${card.cardId}`"
+                  class="va-inline-card"
                 >
-                  <input
-                    v-model="rejectReasonByApproval[getApprovalId(tc)]"
-                    type="text"
-                    class="va-reject-input"
-                    aria-label="可选拒绝理由"
-                    placeholder="可选：拒绝时填写原因（例如：请先切到 test 分支）"
-                    :disabled="Boolean(agent.approvingIds.value[getApprovalId(tc)])"
-                  />
-                  <div class="va-approval-bar">
-                    <button
-                      type="button"
-                      class="va-btn-approve"
-                      :class="tc.source === 'native' ? 'is-native' : 'is-mcp'"
-                      :disabled="Boolean(agent.approvingIds.value[getApprovalId(tc)])"
-                      @click="submitApprovalDecision(tc, 'approve')"
+                  <button
+                    type="button"
+                    class="va-inline-card-head"
+                    :aria-expanded="Boolean(expandedMessageCards[`${msg.id}-${card.cardId}`])"
+                    @click="toggleMessageCard(`${msg.id}-${card.cardId}`)"
+                  >
+                    <el-icon class="va-chevron" aria-hidden="true">
+                      <ArrowDown v-if="expandedMessageCards[`${msg.id}-${card.cardId}`]" />
+                      <ArrowRight v-else />
+                    </el-icon>
+                    <span class="mono va-card-id">{{ cardShortId(card) }}</span>
+                    <span class="va-card-title">{{ cardTitle(card) }}</span>
+                    <span class="va-meta-chip">{{ cardKindLabel(card.kind) }}</span>
+                    <span
+                      v-if="card.instance"
+                      class="va-pill tabular"
+                      :class="card.instance.status === 'running' ? 'va-pill-live' : 'va-pill-muted'"
                     >
-                      {{ approveButtonLabel(tc) }}
-                    </button>
-                    <button
-                      type="button"
-                      class="va-btn-reject"
-                      :disabled="Boolean(agent.approvingIds.value[getApprovalId(tc)])"
-                      @click="submitApprovalDecision(tc, 'reject')"
-                    >
-                      拒绝执行
-                    </button>
+                      实例
+                      {{
+                        card.instance.status === 'running'
+                          ? card.instance.port
+                            ? `:${card.instance.port}`
+                            : '运行中'
+                          : formatInstanceStatus(card.instance.status)
+                      }}
+                    </span>
+                    <span class="va-snap-time tabular">
+                      快照 {{ formatAgentTimestamp(card.snapshotAt) }}
+                    </span>
+                  </button>
+
+                  <div
+                    v-if="expandedMessageCards[`${msg.id}-${card.cardId}`]"
+                    class="va-inline-card-body"
+                  >
+                    <div class="va-kv">
+                      <span>工作区</span>
+                      <code v-if="card.workspace" class="mono">{{ card.workspace.localPath }}</code>
+                      <em v-else>未创建 / 未绑定</em>
+                    </div>
+                    <div class="va-kv">
+                      <span>需求阶段</span>
+                      <span class="tabular">
+                        {{
+                          card.story
+                            ? `${card.story.mode} · Phase ${card.story.phase}${card.story.harnessActive ? '（Harness 活跃）' : ''}`
+                            : '无 story-info.json'
+                        }}
+                      </span>
+                    </div>
+                    <div class="va-kv">
+                      <span>定时巡检</span>
+                      <span class="tabular">
+                        {{ card.crons.length }} 条（启用
+                        {{ card.crons.filter((c) => c.enabled).length }}）
+                      </span>
+                    </div>
+                    <div class="va-inline-actions">
+                      <button type="button" class="va-link-btn" @click="openCardDetailDrawer(card)">
+                        打开实时详情抽屉 →
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
-            </div>
-          </div>
-        </article>
-      </div>
 
-      <!-- 向上回看历史时浮现「回到底部」快捷按钮 -->
-      <button
-        v-if="!isNearBottom && agent.activeMessages.value.length > 0"
-        type="button"
-        class="va-scroll-bottom-btn"
-        @click="scrollStreamToBottom(true)"
-      >
-        <el-icon><ArrowDown /></el-icon>回到底部
-      </button>
+              <div v-if="msg.role === 'user'" class="va-msg-text">{{ msg.content }}</div>
+              <!-- eslint-disable vue/no-v-html -->
+              <div
+                v-else-if="msg.content"
+                class="va-msg-markdown"
+                v-html="renderMarkdown(msg.content)"
+              />
+              <!-- eslint-enable vue/no-v-html -->
+              <div
+                v-else-if="msg.status === 'streaming' && msg.toolCalls.length === 0"
+                class="va-thinking-row"
+              >
+                <span class="va-thinking-dot" aria-hidden="true" />
+                <span class="va-muted">小熊正在结合实时需求快照思考…</span>
+              </div>
+
+              <!-- 工具调用与高风险审批时间线：普通工具默认单行折叠，待审批保持展开 -->
+              <div v-if="msg.toolCalls.length > 0" class="va-tools">
+                <div
+                  v-for="tc in msg.toolCalls"
+                  :key="tc.id"
+                  class="va-tool-card"
+                  :class="[
+                    `is-${tc.status}`,
+                    {
+                      'is-expanded': isToolExpanded(tc),
+                      'is-urgent': tc.status === 'awaiting_approval' && isApprovalUrgent(tc),
+                    },
+                  ]"
+                  :data-approval-card="
+                    tc.status === 'awaiting_approval' ? getApprovalId(tc) || tc.id : undefined
+                  "
+                >
+                  <component
+                    :is="tc.status === 'awaiting_approval' ? 'div' : 'button'"
+                    :type="tc.status === 'awaiting_approval' ? undefined : 'button'"
+                    class="va-tool-head"
+                    :class="{ 'is-clickable': tc.status !== 'awaiting_approval' }"
+                    :aria-expanded="
+                      tc.status === 'awaiting_approval' ? undefined : isToolExpanded(tc)
+                    "
+                    @click="tc.status === 'awaiting_approval' ? undefined : toggleToolCard(tc)"
+                  >
+                    <el-icon
+                      v-if="tc.status !== 'awaiting_approval'"
+                      class="va-chevron"
+                      aria-hidden="true"
+                    >
+                      <ArrowDown v-if="isToolExpanded(tc)" />
+                      <ArrowRight v-else />
+                    </el-icon>
+                    <el-icon v-else class="va-approval-warn-icon" aria-hidden="true">
+                      <WarningFilled />
+                    </el-icon>
+
+                    <span class="va-tool-zh">{{ getToolDisplay(tc).labelZh }}</span>
+                    <code class="mono va-tool-short">{{ getToolDisplay(tc).shortName }}</code>
+                    <span class="va-meta-chip" :class="{ 'is-native': tc.source === 'native' }">
+                      {{ tc.source === 'native' ? '原生工具' : '控制台 MCP' }}
+                    </span>
+
+                    <span
+                      v-if="!isToolExpanded(tc) && tc.resultPreview"
+                      class="va-tool-inline-summary"
+                      :title="getToolResultView(tc).summary"
+                    >
+                      {{ getToolResultView(tc).summary }}
+                    </span>
+                    <span
+                      v-else-if="!isToolExpanded(tc) && tc.summary"
+                      class="va-tool-inline-summary"
+                      :title="tc.summary"
+                    >
+                      {{ tc.summary }}
+                    </span>
+                    <span
+                      v-else-if="tc.targetLabel"
+                      class="va-tool-target mono"
+                      :title="tc.targetLabel"
+                    >
+                      {{ tc.targetLabel }}
+                    </span>
+
+                    <span
+                      class="va-pill tabular va-tool-status-pill"
+                      :class="toolStatusPillClass(tc)"
+                      aria-live="off"
+                    >
+                      {{ toolStatusLabel(tc) }}
+                    </span>
+                  </component>
+
+                  <div v-if="isToolExpanded(tc)" class="va-tool-body">
+                    <p v-if="tc.status === 'awaiting_approval'" class="va-approval-risk-note">
+                      {{ approvalRiskNotice(tc) }}
+                    </p>
+                    <p v-if="tc.summary" class="va-tool-summary">{{ tc.summary }}</p>
+
+                    <div v-if="!isEmptyToolParams(tc.paramsPreview)" class="va-tool-inset-group">
+                      <div class="va-inset-head">
+                        <span class="va-inset-label">调用参数</span>
+                        <button
+                          type="button"
+                          class="va-copy-mini"
+                          @click="
+                            copyText(`params-${tc.id}`, formatToolParamsDisplay(tc.paramsPreview))
+                          "
+                        >
+                          <el-icon>
+                            <Check v-if="copiedKey === `params-${tc.id}`" />
+                            <CopyDocument v-else />
+                          </el-icon>
+                          <span>{{ copiedKey === `params-${tc.id}` ? '已复制' : '复制' }}</span>
+                        </button>
+                      </div>
+                      <pre class="va-tool-pre mono">{{
+                        formatToolParamsDisplay(tc.paramsPreview)
+                      }}</pre>
+                    </div>
+
+                    <div v-if="tc.resultPreview" class="va-tool-inset-group">
+                      <div class="va-inset-head">
+                        <span class="va-inset-label">
+                          返回结果 · {{ getToolResultView(tc).summary }}
+                        </span>
+                        <button
+                          type="button"
+                          class="va-copy-mini"
+                          @click="copyText(`result-${tc.id}`, getToolResultView(tc).formatted)"
+                        >
+                          <el-icon>
+                            <Check v-if="copiedKey === `result-${tc.id}`" />
+                            <CopyDocument v-else />
+                          </el-icon>
+                          <span>{{ copiedKey === `result-${tc.id}` ? '已复制' : '复制' }}</span>
+                        </button>
+                      </div>
+                      <pre class="va-tool-result-pre mono">{{
+                        getToolResultView(tc).formatted
+                      }}</pre>
+                    </div>
+
+                    <p v-if="tc.error" class="va-tool-error">{{ tc.error }}</p>
+                    <p
+                      v-else-if="tc.approval?.reason && tc.status !== 'awaiting_approval'"
+                      class="va-muted"
+                    >
+                      审批备注：{{ tc.approval.reason }}
+                    </p>
+
+                    <!-- 高风险审批决策区：支持可选拒绝原因，超时归零后禁用按钮 -->
+                    <div
+                      v-if="tc.status === 'awaiting_approval' && getApprovalId(tc)"
+                      class="va-approval-panel"
+                    >
+                      <input
+                        v-model="rejectReasonByApproval[getApprovalId(tc)]"
+                        type="text"
+                        class="va-reject-input"
+                        aria-label="可选拒绝理由"
+                        placeholder="可选：拒绝时填写原因（例如：请先切到 test 分支）"
+                        :disabled="
+                          isApprovalExpired(tc) ||
+                          Boolean(agent.approvingIds.value[getApprovalId(tc)])
+                        "
+                      />
+                      <div class="va-approval-bar">
+                        <button
+                          type="button"
+                          class="va-btn-approve"
+                          :class="tc.source === 'native' ? 'is-native' : 'is-mcp'"
+                          :disabled="
+                            isApprovalExpired(tc) ||
+                            Boolean(agent.approvingIds.value[getApprovalId(tc)])
+                          "
+                          @click="submitApprovalDecision(tc, 'approve')"
+                        >
+                          {{ approveButtonLabel(tc) }}
+                        </button>
+                        <button
+                          type="button"
+                          class="va-btn-reject"
+                          :disabled="
+                            isApprovalExpired(tc) ||
+                            Boolean(agent.approvingIds.value[getApprovalId(tc)])
+                          "
+                          @click="submitApprovalDecision(tc, 'reject')"
+                        >
+                          {{ rejectButtonLabel(tc) }}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </article>
+          </div>
+        </div>
+
+        <!-- 锚定在消息流容器右下角，永不被底部多行输入区遮挡；若有待审批落在下方时优先警示 -->
+        <button
+          v-if="!isNearBottom && agent.activeMessages.value.length > 0"
+          type="button"
+          class="va-scroll-bottom-btn"
+          :class="{ 'is-approval': Boolean(firstPendingApproval) }"
+          @click="firstPendingApproval ? scrollToPendingApproval() : scrollStreamToBottom(true)"
+        >
+          <el-icon><ArrowDown /></el-icon>
+          <span>{{ firstPendingApproval ? '定位到待审批' : '回到底部' }}</span>
+        </button>
+      </div>
 
       <!-- 底部输入区 -->
       <footer class="va-composer">
@@ -1389,7 +1688,9 @@ onBeforeUnmount(() => {
                 <span>{{ cardKindLabel(card.kind) }}</span>
                 <span v-if="card.workspace">{{ card.workspace.name }}</span>
                 <span v-if="card.story">Phase {{ card.story.phase }}</span>
-                <span v-if="card.instance">实例 {{ card.instance.status }}</span>
+                <span v-if="card.instance">
+                  实例 {{ formatInstanceStatus(card.instance.status) }}
+                </span>
               </div>
             </button>
           </div>
@@ -1406,24 +1707,26 @@ onBeforeUnmount(() => {
           @retry="agent.refreshCatalog()"
         />
 
-        <!-- 预设提示词模板快捷栏 + / 全部模板弹层 -->
+        <!-- 预设提示词模板快捷栏：空会话时隐藏重复胶囊，仅留「全部模板 (/)」 -->
         <AgentPromptTemplateBar
           :templates="agent.catalogTemplates.value"
           :staged-cards="agent.stagedCards.value"
           :open="templatePickerOpen"
-          :disabled="composerDisabled"
+          :disabled="composerInputDisabled"
+          :hide-quick-strip="agent.activeMessages.value.length === 0"
           @apply="applyPromptTemplate"
           @toggle-open="toggleTemplatePicker"
           @close="closePopoversAndRestoreFocus"
         />
 
-        <!-- 已附着卡片 Chips & MCP 工具触发按钮 -->
+        <!-- 已附着卡片 Chips & MCP 工具触发按钮（@mousedown.stop 消除与点外关闭的竞态） -->
         <div class="va-chip-tray">
           <button
             type="button"
             class="va-btn-mini"
             :class="{ 'is-active': pickerOpen }"
-            :disabled="composerDisabled"
+            :disabled="composerInputDisabled"
+            @mousedown.stop
             @click="togglePicker"
           >
             <el-icon><Plus /></el-icon>引用需求 (@)
@@ -1432,7 +1735,8 @@ onBeforeUnmount(() => {
             type="button"
             class="va-btn-mini"
             :class="{ 'is-active': mcpPickerOpen }"
-            :disabled="composerDisabled"
+            :disabled="composerInputDisabled"
+            @mousedown.stop
             @click="toggleMcpPicker"
           >
             <el-icon><Operation /></el-icon>MCP 工具 (#)
@@ -1465,13 +1769,15 @@ onBeforeUnmount(() => {
             rows="2"
             class="va-textarea"
             aria-label="向小熊 Agent 输入指令"
-            :disabled="composerDisabled"
+            :disabled="composerInputDisabled"
             :placeholder="
               showMissingKeyBanner
                 ? '请先前往「连接与配置 (/tools)」完成 CODEBUDDY_API_KEY 配置后再发送对话…'
-                : agent.isBusy.value
-                  ? '当前会话执行中或等待审批，请等待完成或点击右侧「停止生成」…'
-                  : '输入指令：@ 引用需求卡，# 引用 MCP 工具，/ 选提示词模板（Enter 发送，Shift+Enter 换行）…'
+                : isAwaitingApproval
+                  ? '当前有待审批操作：你可先起草下一条指令，审批完成后即可发送…'
+                  : agent.isBusy.value
+                    ? '当前会话生成中：你可先起草下一条指令，待本轮结束后发送…'
+                    : '输入指令：@ 引用需求卡，# 引用 MCP 工具，/ 选提示词模板（Enter 发送，Shift+Enter 换行）…'
             "
             @input="handleComposerInput"
             @click="syncComposerCursor"
@@ -1482,15 +1788,18 @@ onBeforeUnmount(() => {
             v-if="agent.isBusy.value"
             type="button"
             class="va-btn-stop"
+            :title="
+              isAwaitingApproval ? '中止本轮对话并自动取消当前待审批操作' : '停止当前流式生成'
+            "
             @click="agent.abortCurrentTurn()"
           >
-            停止生成
+            {{ isAwaitingApproval ? '中止本轮' : '停止生成' }}
           </button>
           <button
             v-else
             type="button"
             class="va-btn-send"
-            :disabled="composerDisabled || !agent.draftText.value.trim()"
+            :disabled="!canSendMessage"
             @click="handleSendMessage"
           >
             发送 <el-icon><Promotion /></el-icon>
@@ -1499,13 +1808,20 @@ onBeforeUnmount(() => {
       </footer>
     </section>
 
-    <!-- 右栏：当前引用上下文 5 维检视面板（<=1120px 自动成为右侧抽屉） -->
-    <aside v-if="rightInspectorOpen" class="va-inspector" aria-label="当前引用上下文">
+    <!-- 右栏：当前引用上下文 5 维检视面板（<=1360px 自动成为右侧模态抽屉） -->
+    <aside
+      v-if="rightInspectorOpen"
+      class="va-inspector"
+      :role="isNarrowViewport ? 'dialog' : undefined"
+      :aria-modal="isNarrowViewport ? 'true' : undefined"
+      aria-label="当前引用上下文"
+    >
       <div class="va-rail-head">
         <div class="va-inspector-head-title">
           <span class="va-rail-title">当前引用上下文</span>
           <span v-if="inspectorCard" class="va-snap-meta tabular">
-            快照 {{ formatAgentTimestamp(inspectorCard.snapshotAt) }}
+            {{ inspectorCardIsLive ? '实时快照' : '历史固化' }}
+            {{ formatAgentTimestamp(inspectorCard.snapshotAt) }}
           </span>
         </div>
         <div class="va-inspector-head-actions">
@@ -1522,10 +1838,11 @@ onBeforeUnmount(() => {
           </button>
           <button
             v-if="isNarrowViewport"
+            ref="rightDrawerCloseRef"
             type="button"
             class="va-icon-btn"
             aria-label="关闭上下文面板"
-            @click="rightInspectorOpen = false"
+            @click="closeActiveDrawers"
           >
             <el-icon><Close /></el-icon>
           </button>
@@ -1537,7 +1854,12 @@ onBeforeUnmount(() => {
       </div>
 
       <template v-else>
-        <div class="va-card-tabs" role="tablist" aria-label="已引用需求上下文卡">
+        <div
+          class="va-card-tabs"
+          role="tablist"
+          aria-label="已引用需求上下文卡"
+          @keydown="onInspectorTablistKeydown"
+        >
           <button
             v-for="card in agent.sessionPinnedCards.value"
             :key="card.cardId"
@@ -1558,11 +1880,18 @@ onBeforeUnmount(() => {
             <h2>{{ cardTitle(inspectorCard) }}</h2>
             <div class="va-facet-badges">
               <span class="va-meta-chip">{{ cardKindLabel(inspectorCard.kind) }}</span>
-              <span v-if="inspectorCard.tapd?.hierarchy === 'parent'" class="va-pill va-pill-brand">
+              <span v-if="inspectorCard.tapd?.hierarchy === 'parent'" class="va-meta-chip">
                 父需求
               </span>
-              <span v-if="inspectorCard.tapd?.hierarchy === 'child'" class="va-pill va-pill-brand">
+              <span v-if="inspectorCard.tapd?.hierarchy === 'child'" class="va-meta-chip">
                 子需求
+              </span>
+              <span
+                v-if="!inspectorCardIsLive"
+                class="va-pill va-pill-muted"
+                title="该卡片已不在当前实时聚合列表中，以下展示消息发送时的历史固化快照"
+              >
+                历史快照
               </span>
             </div>
           </div>
@@ -1614,7 +1943,7 @@ onBeforeUnmount(() => {
             </div>
           </section>
           <div v-else class="va-facet-empty-row">
-            <span>1. TAPD 需求</span>
+            <span>1. TAPD 需求源数据</span>
             <span class="va-muted">未绑定</span>
           </div>
 
@@ -1623,10 +1952,32 @@ onBeforeUnmount(() => {
             <header>
               <el-icon aria-hidden="true"><FolderOpened /></el-icon> 2. 工作区（路径与分支）
             </header>
-            <code class="va-path mono">{{ inspectorCard.workspace.localPath }}</code>
+            <div class="va-path-row">
+              <code class="va-path mono" :title="inspectorCard.workspace.localPath">{{
+                inspectorCard.workspace.localPath
+              }}</code>
+              <button
+                type="button"
+                class="va-icon-btn va-path-copy"
+                :title="
+                  copiedKey === `path-${inspectorCard.cardId}`
+                    ? '已复制工作区路径'
+                    : '复制工作区路径'
+                "
+                aria-label="复制工作区路径"
+                @click="copyText(`path-${inspectorCard.cardId}`, inspectorCard.workspace.localPath)"
+              >
+                <el-icon>
+                  <Check v-if="copiedKey === `path-${inspectorCard.cardId}`" />
+                  <CopyDocument v-else />
+                </el-icon>
+              </button>
+            </div>
             <div v-for="repo in inspectorCard.workspace.repos" :key="repo.name" class="va-repo-row">
-              <strong>{{ repo.name }}</strong>
-              <span class="mono va-repo-branch">{{ repo.branch || 'HEAD' }}</span>
+              <strong class="va-repo-name">{{ repo.name }}</strong>
+              <span class="mono va-repo-branch" :title="repo.branch || 'HEAD'">
+                {{ repo.branch || 'HEAD' }}
+              </span>
               <span v-if="repo.dirty" class="va-pill va-pill-warn">有改动</span>
             </div>
             <p v-if="inspectorCard.workspace.repos.length === 0" class="va-muted">
@@ -1659,7 +2010,7 @@ onBeforeUnmount(() => {
             </div>
           </section>
           <div v-else class="va-facet-empty-row">
-            <span>3. 本地需求</span>
+            <span>3. 需求（Story）</span>
             <span class="va-muted">无 story-info.json</span>
           </div>
 
@@ -1676,9 +2027,7 @@ onBeforeUnmount(() => {
                     ? inspectorCard.instance.port
                       ? `运行中 :${inspectorCard.instance.port}`
                       : '运行中'
-                    : inspectorCard.instance.status === 'error'
-                      ? '异常'
-                      : '已停止'
+                    : formatInstanceStatus(inspectorCard.instance.status)
                 }}
               </span>
             </div>
@@ -1737,6 +2086,12 @@ onBeforeUnmount(() => {
   flex: 1;
   min-height: 0;
   height: 100%;
+  caret-color: var(--brand);
+}
+
+.variant-a ::selection {
+  background: var(--brand-soft);
+  color: var(--text-strong);
 }
 
 .variant-a.no-left {
@@ -1811,6 +2166,14 @@ onBeforeUnmount(() => {
   color: var(--text-faint);
 }
 
+.va-session-list,
+.va-stream,
+.va-facets,
+.va-picker-list {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
 .va-session-list {
   flex: 1;
   overflow-y: auto;
@@ -1856,6 +2219,10 @@ onBeforeUnmount(() => {
   background: var(--danger-soft);
 }
 
+.va-session-item.is-deleting {
+  opacity: 0.6;
+}
+
 .va-session-row {
   display: flex;
   align-items: center;
@@ -1879,7 +2246,7 @@ onBeforeUnmount(() => {
 .va-session-select:focus-visible {
   outline: none;
   border-radius: var(--radius-xs);
-  box-shadow: 0 0 0 3px oklch(72% 0.14 255 / 22%);
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--brand) 24%, transparent);
 }
 
 .va-session-title {
@@ -1906,7 +2273,7 @@ onBeforeUnmount(() => {
 }
 .va-rename-input:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 3px oklch(72% 0.14 255 / 22%);
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--brand) 24%, transparent);
 }
 
 .va-session-actions {
@@ -1947,11 +2314,14 @@ onBeforeUnmount(() => {
   color: var(--text-muted);
   flex-shrink: 0;
 }
+.va-session-state-text.is-err {
+  color: var(--danger);
+}
 
 .va-delete-confirm {
   margin-top: 8px;
   padding-top: 8px;
-  border-top: 1px solid oklch(70% 0.16 22 / 30%);
+  border-top: 1px solid color-mix(in oklch, var(--danger) 35%, transparent);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1968,16 +2338,21 @@ onBeforeUnmount(() => {
   gap: 6px;
 }
 
+/* 使用 --danger + --text-inverse，实测暗色 ~6.8:1 / 亮色 ~5.1:1，双主题均稳过 WCAG AA */
 .va-btn-danger-mini {
   height: 26px;
   padding: 0 10px;
   border: 0;
   border-radius: var(--radius-sm);
-  background: var(--danger-strong);
+  background: var(--danger);
   color: var(--text-inverse);
   font-size: var(--text-xs);
   font-weight: 600;
   cursor: pointer;
+}
+.va-btn-danger-mini:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .va-btn-cancel-mini {
@@ -2023,6 +2398,9 @@ onBeforeUnmount(() => {
   border-radius: 50%;
   background: var(--text-faint);
   flex-shrink: 0;
+}
+.va-status-dot.is-brand {
+  background: var(--brand);
 }
 .va-status-dot.is-live {
   background: var(--success);
@@ -2082,10 +2460,14 @@ onBeforeUnmount(() => {
   color: var(--text);
   font-size: var(--text-xs);
 }
+.va-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
 .va-select:focus-visible {
   outline: none;
   border-color: var(--brand);
-  box-shadow: 0 0 0 3px oklch(72% 0.14 255 / 22%);
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--brand) 24%, transparent);
 }
 
 .va-btn-count {
@@ -2104,12 +2486,12 @@ onBeforeUnmount(() => {
   background: var(--warning-soft);
   color: var(--warning);
   font-size: var(--text-sm);
-  border-bottom: 1px solid oklch(80% 0.13 82 / 35%);
+  border-bottom: 1px solid color-mix(in oklch, var(--warning) 40%, transparent);
 }
 .va-banner-approval.is-urgent {
   background: var(--danger-soft);
   color: var(--danger);
-  border-bottom-color: oklch(70% 0.16 22 / 40%);
+  border-bottom-color: color-mix(in oklch, var(--danger) 42%, transparent);
 }
 .va-banner-approval-text {
   flex: 1;
@@ -2134,6 +2516,7 @@ onBeforeUnmount(() => {
   color: inherit;
   font-weight: 600;
   text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .va-banner-err {
@@ -2160,13 +2543,39 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 
-.va-stream {
+.va-inline-code {
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-inset);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-strong);
+}
+
+.va-stream-wrap {
+  position: relative;
   flex: 1;
-  overflow-y: auto;
-  padding: 16px;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+}
+
+.va-stream {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 20px 44px;
+}
+
+.va-stream-inner {
+  max-width: 820px;
+  width: 100%;
+  min-height: 100%;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
 
 .va-stream-skeleton {
@@ -2192,23 +2601,24 @@ onBeforeUnmount(() => {
 
 .va-empty {
   margin: auto;
-  max-width: 560px;
+  max-width: 580px;
   width: 100%;
   text-align: center;
+  padding: 12px 0;
 }
 
 .va-empty-title {
   font-size: var(--text-md);
   font-weight: 600;
   color: var(--text-strong);
-  margin: 0 0 6px;
+  margin: 0 0 8px;
 }
 
 .va-empty-sub {
   font-size: var(--text-base);
   color: var(--text-muted);
-  margin: 0 0 18px;
-  line-height: 1.6;
+  margin: 0 0 20px;
+  line-height: 1.65;
 }
 
 .va-starter-grid {
@@ -2219,14 +2629,14 @@ onBeforeUnmount(() => {
 }
 
 .va-starter-card {
-  padding: 10px 12px;
+  padding: 11px 13px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   background: var(--bg-raised);
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
   text-align: left;
   transition:
     border-color 0.12s,
@@ -2254,44 +2664,52 @@ onBeforeUnmount(() => {
   margin: 0;
   font-size: var(--text-xs);
   color: var(--text-muted);
-  line-height: 1.45;
+  line-height: 1.5;
 }
 
 .va-scroll-bottom-btn {
   position: absolute;
   right: 18px;
-  bottom: 132px;
+  bottom: 14px;
   z-index: 15;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 28px;
-  padding: 0 10px;
+  gap: 5px;
+  height: 30px;
+  padding: 0 11px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-sm);
   background: var(--bg-surface);
   color: var(--text-strong);
   font-size: var(--text-xs);
-  box-shadow: var(--shadow-sm);
+  font-weight: 500;
+  box-shadow: var(--shadow-md);
   cursor: pointer;
 }
 .va-scroll-bottom-btn:hover {
   border-color: var(--brand);
   color: var(--brand);
 }
+.va-scroll-bottom-btn.is-approval {
+  background: var(--warning-soft);
+  border-color: var(--warning);
+  color: var(--warning);
+  font-weight: 600;
+}
 
 .va-msg {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 12px 14px;
+  gap: 10px;
+  padding: 14px 16px;
   border-radius: var(--radius-md);
   border: 1px solid var(--line-subtle);
   background: var(--bg-raised);
 }
 
-/* Surface Semantics: --bg-inset 仅用于代码/数据块，用户消息使用 --bg-surface + 常规描边 */
+/* 用户回合与助手回合通过清晰表面层级与紧凑留白区分，不使用单侧粗色条 */
 .va-msg.is-user {
+  padding: 12px 14px;
   background: var(--bg-surface);
   border-color: var(--line);
 }
@@ -2300,6 +2718,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   font-size: var(--text-sm);
 }
 
@@ -2307,6 +2726,54 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.va-role-badge {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-strong);
+}
+.va-role-badge.is-assistant {
+  color: var(--text-strong);
+}
+.va-role-badge.is-user {
+  color: var(--text-muted);
+}
+
+.va-msg-meta-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.va-msg-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  cursor: pointer;
+  opacity: 0.72;
+  transition:
+    opacity 0.12s,
+    background 0.12s,
+    border-color 0.12s,
+    color 0.12s;
+}
+.va-msg:hover .va-msg-action-btn,
+.va-msg:focus-within .va-msg-action-btn,
+.va-msg-action-btn:focus-visible {
+  opacity: 1;
+}
+.va-msg-action-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--line);
   color: var(--text-strong);
 }
 
@@ -2317,47 +2784,122 @@ onBeforeUnmount(() => {
 
 .va-msg-text {
   white-space: pre-wrap;
-  line-height: 1.6;
+  line-height: 1.65;
   font-size: var(--text-base);
-  color: var(--text);
+  color: var(--text-strong);
 }
 
 .va-msg-markdown {
-  line-height: 1.65;
+  line-height: 1.7;
   font-size: var(--text-base);
   color: var(--text);
   word-break: break-word;
 }
 
 .va-msg-markdown :deep(p) {
-  margin: 0 0 8px;
+  margin: 0 0 10px;
 }
 .va-msg-markdown :deep(p:last-child) {
   margin-bottom: 0;
 }
+.va-msg-markdown :deep(h1),
+.va-msg-markdown :deep(h2),
+.va-msg-markdown :deep(h3),
+.va-msg-markdown :deep(h4) {
+  margin: 14px 0 6px;
+  font-size: var(--text-md);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text-strong);
+}
+.va-msg-markdown :deep(h3),
+.va-msg-markdown :deep(h4) {
+  font-size: var(--text-base);
+}
 .va-msg-markdown :deep(ul),
 .va-msg-markdown :deep(ol) {
-  margin: 4px 0 8px;
+  margin: 6px 0 10px;
   padding-left: 20px;
 }
+.va-msg-markdown :deep(li) {
+  margin: 3px 0;
+}
+.va-msg-markdown :deep(blockquote) {
+  margin: 8px 0;
+  padding: 6px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+}
+.va-msg-markdown :deep(table) {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 10px 0;
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+.va-msg-markdown :deep(th),
+.va-msg-markdown :deep(td) {
+  padding: 6px 8px;
+  border: 1px solid var(--line-subtle);
+  text-align: left;
+}
+.va-msg-markdown :deep(th) {
+  background: var(--bg-surface);
+  color: var(--text-strong);
+  font-weight: 600;
+}
+.va-msg-markdown :deep(a) {
+  color: var(--brand);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
 .va-msg-markdown :deep(pre) {
-  margin: 6px 0;
-  padding: 8px 10px;
+  margin: 8px 0;
+  padding: 10px 12px;
   border-radius: var(--radius-xs);
   background: var(--bg-inset);
   border: 1px solid var(--line-subtle);
   overflow-x: auto;
   font-size: var(--text-sm);
+  line-height: 1.55;
 }
 .va-msg-markdown :deep(code) {
-  padding: 1px 4px;
+  padding: 1px 5px;
   border-radius: var(--radius-xs);
+  border: 1px solid var(--line-subtle);
   background: var(--bg-inset);
   font-size: var(--text-xs);
 }
 .va-msg-markdown :deep(pre code) {
   padding: 0;
+  border: 0;
   background: transparent;
+}
+
+.va-thinking-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.va-thinking-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--brand);
+  animation: va-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes va-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 
 .va-cited-stack {
@@ -2432,7 +2974,7 @@ onBeforeUnmount(() => {
 .va-tools {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .va-tool-card {
@@ -2464,7 +3006,8 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 7px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  min-width: 0;
   padding: 8px 10px;
   font-size: var(--text-sm);
   text-align: left;
@@ -2489,6 +3032,8 @@ onBeforeUnmount(() => {
 .va-tool-zh {
   font-weight: 600;
   color: var(--text-strong);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .va-tool-short {
@@ -2498,11 +3043,14 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-xs);
   border: 1px solid var(--line-subtle);
   background: var(--bg-inset);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
-.va-tool-inline-summary {
+.va-tool-inline-summary,
+.va-tool-target {
   flex: 1;
-  min-width: 100px;
+  min-width: 60px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2510,13 +3058,9 @@ onBeforeUnmount(() => {
   color: var(--text-muted);
 }
 
-.va-tool-target {
-  font-size: var(--text-xs);
-  color: var(--text-muted);
-}
-
 .va-tool-status-pill {
   margin-left: auto;
+  flex-shrink: 0;
 }
 
 .va-tool-body {
@@ -2528,8 +3072,8 @@ onBeforeUnmount(() => {
 
 .va-approval-risk-note {
   margin: 0;
-  font-size: var(--text-xs);
-  line-height: 1.5;
+  font-size: var(--text-sm);
+  line-height: 1.55;
   color: var(--text-strong);
 }
 
@@ -2545,9 +3089,36 @@ onBeforeUnmount(() => {
   gap: 4px;
 }
 
+.va-inset-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* 使用 --text-muted 保证在紧急审批 --danger-soft 底色上也达标 WCAG AA (>=4.5:1) */
 .va-inset-label {
   font-size: var(--text-xs);
-  color: var(--text-faint);
+  color: var(--text-muted);
+}
+
+.va-copy-mini {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+.va-copy-mini:hover {
+  border-color: var(--line);
+  background: var(--bg-hover);
+  color: var(--text-strong);
 }
 
 .va-tool-pre,
@@ -2592,10 +3163,14 @@ onBeforeUnmount(() => {
   color: var(--text-strong);
   font-size: var(--text-xs);
 }
+.va-reject-input::placeholder {
+  color: var(--text-faint);
+  opacity: 1;
+}
 .va-reject-input:focus-visible {
   outline: none;
   border-color: var(--brand);
-  box-shadow: 0 0 0 3px oklch(72% 0.14 255 / 22%);
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--brand) 24%, transparent);
 }
 
 .va-approval-bar {
@@ -2607,7 +3182,7 @@ onBeforeUnmount(() => {
 .va-composer {
   position: relative;
   border-top: 1px solid var(--line-subtle);
-  padding: 10px 12px;
+  padding: 10px 14px;
   background: var(--bg-raised);
   display: flex;
   flex-direction: column;
@@ -2648,7 +3223,7 @@ onBeforeUnmount(() => {
 .va-picker-input:focus-visible {
   outline: none;
   border-color: var(--brand);
-  box-shadow: 0 0 0 3px oklch(72% 0.14 255 / 22%);
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--brand) 24%, transparent);
 }
 
 .va-picker-list {
@@ -2775,10 +3350,14 @@ onBeforeUnmount(() => {
   font-size: var(--text-base);
   line-height: 1.5;
 }
+.va-textarea::placeholder {
+  color: var(--text-faint);
+  opacity: 1;
+}
 .va-textarea:focus-visible {
   outline: none;
   border-color: var(--brand);
-  box-shadow: 0 0 0 3px oklch(72% 0.14 255 / 22%);
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--brand) 24%, transparent);
 }
 .va-textarea:disabled {
   background: var(--bg-raised);
@@ -2792,6 +3371,10 @@ onBeforeUnmount(() => {
   padding: 8px;
   border-bottom: 1px solid var(--line-subtle);
   overflow-x: auto;
+  scrollbar-width: none;
+}
+.va-card-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .va-card-tab {
@@ -2843,6 +3426,7 @@ onBeforeUnmount(() => {
   font-weight: 600;
   line-height: 1.4;
   color: var(--text-strong);
+  text-wrap: balance;
 }
 
 .va-facet-badges {
@@ -2851,7 +3435,6 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 
-/* 去除嵌套卡片盒，使用轻量 hairline 分隔线呈现 5 维仪表台结构 */
 .va-facet-section {
   padding: 10px 0;
   border-top: 1px solid var(--line-subtle);
@@ -2892,14 +3475,29 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 
+.va-path-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .va-path {
+  flex: 1;
+  min-width: 0;
   display: block;
   padding: 4px 6px;
   border-radius: var(--radius-xs);
   background: var(--bg-inset);
   border: 1px solid var(--line-subtle);
   font-size: var(--text-xs);
-  word-break: break-all;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.va-path-copy {
+  width: 24px;
+  height: 24px;
 }
 
 .va-repo-row,
@@ -2910,9 +3508,20 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 6px;
   font-size: var(--text-xs);
+  min-width: 0;
+}
+
+.va-repo-name {
+  flex-shrink: 0;
 }
 
 .va-repo-branch {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
   color: var(--text-muted);
 }
 
@@ -2971,12 +3580,13 @@ onBeforeUnmount(() => {
   background: var(--bg-raised);
   color: var(--text-muted);
   font-size: var(--text-xs);
+  white-space: nowrap;
   flex-shrink: 0;
 }
 .va-meta-chip.is-native {
   background: var(--warning-soft);
   color: var(--warning);
-  border-color: oklch(80% 0.13 82 / 35%);
+  border-color: color-mix(in oklch, var(--warning) 40%, transparent);
 }
 
 /* DESIGN.md Pill Exception：仅用于状态标签（999px + 5px 前置色点 + 1px 语义边框） */
@@ -2989,6 +3599,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--line);
   font-size: var(--text-xs);
   font-weight: 500;
+  white-space: nowrap;
   flex-shrink: 0;
 }
 .va-pill::before {
@@ -3002,25 +3613,25 @@ onBeforeUnmount(() => {
 .va-pill.is-warn {
   background: var(--warning-soft);
   color: var(--warning);
-  border-color: oklch(80% 0.13 82 / 35%);
+  border-color: color-mix(in oklch, var(--warning) 40%, transparent);
 }
 .va-pill-live,
 .va-pill.is-ok {
   background: var(--success-soft);
   color: var(--success);
-  border-color: oklch(76% 0.13 160 / 35%);
+  border-color: color-mix(in oklch, var(--success) 38%, transparent);
 }
 .va-pill-brand,
 .va-pill.is-brand {
   background: var(--brand-soft);
   color: var(--brand);
-  border-color: oklch(72% 0.14 255 / 35%);
+  border-color: color-mix(in oklch, var(--brand) 38%, transparent);
 }
 .va-pill-err,
 .va-pill.is-err {
   background: var(--danger-soft);
   color: var(--danger);
-  border-color: oklch(70% 0.16 22 / 40%);
+  border-color: color-mix(in oklch, var(--danger) 42%, transparent);
 }
 .va-pill-muted {
   background: var(--bg-hover);
@@ -3098,6 +3709,7 @@ onBeforeUnmount(() => {
 /* 审批主按钮按风险使用警告琥珀（原生工具）或品牌蓝（MCP 写操作），不使用成功绿 */
 .va-btn-approve {
   height: 30px;
+  min-width: 96px;
   padding: 0 12px;
   border: 0;
   border-radius: var(--radius-sm);
@@ -3119,6 +3731,7 @@ onBeforeUnmount(() => {
 
 .va-btn-reject {
   height: 30px;
+  min-width: 78px;
   padding: 0 12px;
   border: 1px solid var(--danger);
   border-radius: var(--radius-sm);
@@ -3141,6 +3754,7 @@ onBeforeUnmount(() => {
 }
 .va-link-btn:hover {
   text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .va-icon-btn,
@@ -3194,12 +3808,25 @@ onBeforeUnmount(() => {
   color: var(--text-faint);
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* ============================================================================
- * 响应式布局规则置底：确保不被基础面板规则覆盖（修复 P0 F1 半屏布局错乱）
+ * 响应式布局规则置底：计入全局 216px 导航栏，<=1360px（含 1280px 常见桌面）
+ * 将右栏转为右侧模态抽屉，把主对话宽度释放至 ~780px+
  * ============================================================================ */
-@media (max-width: 1120px) {
+@media (max-width: 1360px) {
   .variant-a {
-    grid-template-columns: 208px minmax(0, 1fr);
+    grid-template-columns: 224px minmax(0, 1fr);
   }
   .variant-a.no-left,
   .variant-a.no-left.no-right {
@@ -3236,7 +3863,8 @@ onBeforeUnmount(() => {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .is-spinning {
+  .is-spinning,
+  .va-thinking-dot {
     animation: none;
   }
 }

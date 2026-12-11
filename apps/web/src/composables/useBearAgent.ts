@@ -78,7 +78,32 @@ export function useBearAgent() {
   const loading = ref(false)
   const detailLoading = ref(false)
   const error = ref('')
+  const errorRetryLabel = ref('')
+  const errorRetryAction = ref<(() => Promise<unknown>) | null>(null)
   const approvingIds = ref<Record<string, boolean>>({})
+  const deletingSessionIds = ref<Record<string, boolean>>({})
+
+  function clearError(): void {
+    error.value = ''
+    errorRetryLabel.value = ''
+    errorRetryAction.value = null
+  }
+
+  function setError(
+    message: string,
+    retryAction?: () => Promise<unknown>,
+    retryLabel?: string,
+  ): void {
+    error.value = message
+    errorRetryAction.value = retryAction ?? null
+    errorRetryLabel.value = retryAction ? (retryLabel ?? '重试') : ''
+  }
+
+  async function retryLastError(): Promise<void> {
+    const action = errorRetryAction.value
+    clearError()
+    if (action) await action()
+  }
 
   const draftText = computed<string>({
     get: () => {
@@ -104,8 +129,64 @@ export function useBearAgent() {
 
   /** 按会话维度隔离的本地流式控制器（保证不同会话并行互不阻塞） */
   const streamControllers = new Map<string, AbortController>()
+  /** 切页或刷新后无本地 SSE 连接的活跃会话自动轮询定时器（避免界面卡死在生成中） */
+  const pollingTimers = new Map<string, ReturnType<typeof setTimeout>>()
   /** 正在本地执行发送/消费 SSE 的会话 ID 集合（响应式驱动 isBusy） */
   const busySessionIds = ref<Record<string, boolean>>({})
+
+  function stopSessionPolling(sessionId: string): void {
+    const timer = pollingTimers.get(sessionId)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      pollingTimers.delete(sessionId)
+    }
+  }
+
+  function ensureSessionPolling(sessionId: string, delayMs = 1_500): void {
+    if (
+      disposed ||
+      !sessionId ||
+      streamControllers.has(sessionId) ||
+      pollingTimers.has(sessionId)
+    ) {
+      return
+    }
+    const timer = setTimeout(() => {
+      pollingTimers.delete(sessionId)
+      if (disposed || streamControllers.has(sessionId)) return
+      void (async () => {
+        try {
+          const raw: unknown = await apiRequest(
+            `/api/v1/agent/sessions/${encodeURIComponent(sessionId)}`,
+          )
+          if (disposed || streamControllers.has(sessionId)) return
+          const detail = agentSessionDetailSchema.parse(raw)
+          const { messages, ...summary } = detail
+          upsertSession(summary)
+          setSessionMessages(sessionId, messages)
+          if (summary.status === 'streaming' || summary.status === 'awaiting_approval') {
+            ensureSessionPolling(sessionId, delayMs)
+          }
+        } catch {
+          // 轮询瞬断时静默退避重试，不打断用户当前操作
+          const current = sessions.value.find((item) => item.id === sessionId)
+          if (
+            !disposed &&
+            !streamControllers.has(sessionId) &&
+            (current?.status === 'streaming' || current?.status === 'awaiting_approval')
+          ) {
+            ensureSessionPolling(sessionId, Math.min(delayMs * 2, 5_000))
+          }
+        }
+      })()
+    }, delayMs)
+    pollingTimers.set(sessionId, timer)
+  }
+
+  /** 判断指定卡片是否存在于当前实时卡片列表中（区分实时快照与历史固化快照） */
+  function isCardLive(cardId: string): boolean {
+    return cards.value.some((card) => card.cardId === cardId)
+  }
 
   /** 卡片加载前收到的路由预填参数，卡片就绪后自动补做匹配 */
   let pendingPreattachQuery: AgentPreattachQuery | undefined
@@ -408,7 +489,11 @@ export function useBearAgent() {
         }
       }
     } catch (cause) {
-      error.value = cause instanceof Error ? cause.message : '加载需求上下文卡失败。'
+      setError(
+        cause instanceof Error ? cause.message : '加载需求上下文卡失败。',
+        () => refreshCards(),
+        '重试加载卡片',
+      )
     } finally {
       cardsLoading.value = false
     }
@@ -443,8 +528,17 @@ export function useBearAgent() {
       const { messages, ...summary } = detail
       upsertSession(summary)
       setSessionMessages(sessionId, messages)
+      if (summary.status === 'streaming' || summary.status === 'awaiting_approval') {
+        ensureSessionPolling(sessionId)
+      } else {
+        stopSessionPolling(sessionId)
+      }
     } catch (cause) {
-      error.value = cause instanceof Error ? cause.message : '加载会话详情失败。'
+      setError(
+        cause instanceof Error ? cause.message : '加载会话详情失败。',
+        () => selectSession(sessionId),
+        '重试加载会话',
+      )
     } finally {
       detailLoading.value = false
     }
@@ -547,7 +641,10 @@ export function useBearAgent() {
    * @returns 删除成功返回 true
    */
   async function deleteSession(sessionId: string): Promise<boolean> {
-    error.value = ''
+    if (deletingSessionIds.value[sessionId]) return false
+    clearError()
+    deletingSessionIds.value = { ...deletingSessionIds.value, [sessionId]: true }
+    stopSessionPolling(sessionId)
     streamControllers.get(sessionId)?.abort()
     streamControllers.delete(sessionId)
     setSessionLocalBusy(sessionId, false)
@@ -577,8 +674,16 @@ export function useBearAgent() {
       }
       return true
     } catch (cause) {
-      error.value = cause instanceof Error ? cause.message : '删除会话失败。'
+      setError(
+        cause instanceof Error ? cause.message : '删除会话失败。',
+        () => deleteSession(sessionId),
+        '重试删除',
+      )
       return false
+    } finally {
+      const nextDeleting = { ...deletingSessionIds.value }
+      delete nextDeleting[sessionId]
+      deletingSessionIds.value = nextDeleting
     }
   }
 
@@ -635,7 +740,8 @@ export function useBearAgent() {
       createdAt: nowIso,
     }
 
-    error.value = ''
+    clearError()
+    stopSessionPolling(targetSessionId)
     if (usingDraft) draftText.value = ''
     setSessionLocalBusy(targetSessionId, true)
     setSessionMessages(targetSessionId, [...previousMessages, optimisticUser, optimisticAssistant])
@@ -687,7 +793,7 @@ export function useBearAgent() {
             [targetSessionId]: cardIds,
           }
         }
-        error.value = message
+        setError(message)
         return
       }
 
@@ -765,7 +871,7 @@ export function useBearAgent() {
             [targetSessionId]: cardIds,
           }
         }
-        error.value = cause instanceof Error ? cause.message : '发送消息失败。'
+        setError(cause instanceof Error ? cause.message : '发送消息失败。')
       }
     } finally {
       if (streamControllers.get(targetSessionId) === controller) {
@@ -789,7 +895,7 @@ export function useBearAgent() {
   ): Promise<boolean> {
     if (!approvalId || approvingIds.value[approvalId]) return false
     approvingIds.value = { ...approvingIds.value, [approvalId]: true }
-    error.value = ''
+    clearError()
     try {
       const raw: unknown = await apiRequest(
         `/api/v1/agent/approvals/${encodeURIComponent(approvalId)}`,
@@ -842,9 +948,16 @@ export function useBearAgent() {
           status: stillPending ? 'awaiting_approval' : 'streaming',
         })
       }
+      if (!streamControllers.has(resolved.sessionId)) {
+        ensureSessionPolling(resolved.sessionId, 1_000)
+      }
       return true
     } catch (cause) {
-      error.value = cause instanceof Error ? cause.message : '提交审批决策失败。'
+      setError(
+        cause instanceof Error ? cause.message : '提交审批决策失败。',
+        () => resolveApproval(approvalId, decision, reason),
+        '重试提交审批',
+      )
       return false
     } finally {
       const next = { ...approvingIds.value }
@@ -890,9 +1003,13 @@ export function useBearAgent() {
     }
   }
 
-  /** 卸载页面时仅断开本地 SSE 读流，不触发服务端中断（后台轮次与待审批继续保持存活） */
+  /** 卸载页面时仅断开本地 SSE 读流与轮询定时器，不触发服务端中断（后台轮次与待审批继续保持存活） */
   function dispose(): void {
     disposed = true
+    for (const timer of pollingTimers.values()) {
+      clearTimeout(timer)
+    }
+    pollingTimers.clear()
     for (const controller of streamControllers.values()) {
       controller.abort()
     }
@@ -963,7 +1080,11 @@ export function useBearAgent() {
       }
       if (preattachQuery) applyRoutePreattach(preattachQuery)
     } catch (cause) {
-      error.value = cause instanceof Error ? cause.message : '初始化小熊 Agent 失败。'
+      setError(
+        cause instanceof Error ? cause.message : '初始化小熊 Agent 失败。',
+        () => initialize(preattachQuery),
+        '重试初始化',
+      )
     } finally {
       loading.value = false
     }
@@ -990,9 +1111,15 @@ export function useBearAgent() {
     isBusy,
     isSessionBusy,
     approvingIds,
+    deletingSessionIds,
     loading,
     detailLoading,
     error,
+    errorRetryLabel,
+    errorRetryAction,
+    clearError,
+    retryLastError,
+    isCardLive,
     initialize,
     refreshCards,
     refreshCatalog,

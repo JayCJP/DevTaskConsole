@@ -39,6 +39,30 @@ const categoryCounts = computed(() => {
   return counts
 })
 
+/** 仅保留非空领域分组 +「全部」，避免 0 计数空分组挤走高频 GitLab / DevOps 入口 */
+const visibleCategories = computed(() =>
+  AGENT_TOOL_CATEGORY_ORDER.filter(
+    (cat) => cat.key === 'all' || (categoryCounts.value[cat.key] ?? 0) > 0,
+  ),
+)
+
+function onTablistKeydown(event: KeyboardEvent): void {
+  const cats = visibleCategories.value
+  if (cats.length === 0) return
+  if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
+  event.preventDefault()
+  const idx = cats.findIndex((c) => c.key === activeCategory.value)
+  const delta = event.key === 'ArrowRight' ? 1 : -1
+  const next = cats[(idx + delta + cats.length) % cats.length]
+  if (next) activeCategory.value = next.key
+}
+
+function riskTitle(tool: AgentToolCatalogItem): string {
+  if (tool.risk === 'read_auto') return '只读查询，自动放行无需人工审批'
+  if (tool.risk === 'local_low') return '本地低风险动作，自动放行无需人工审批'
+  return '外部或写操作，执行前会暂停等待人工确认'
+}
+
 function onDocumentPointerDown(event: MouseEvent): void {
   if (!props.open) return
   const target = event.target as Node | null
@@ -143,9 +167,14 @@ function riskClass(tool: AgentToolCatalogItem): string {
       </button>
     </div>
 
-    <div class="mcp-cat-tabs" role="tablist" aria-label="MCP 工具领域分类">
+    <div
+      class="mcp-cat-tabs"
+      role="tablist"
+      aria-label="MCP 工具领域分类"
+      @keydown="onTablistKeydown"
+    >
       <button
-        v-for="cat in AGENT_TOOL_CATEGORY_ORDER"
+        v-for="cat in visibleCategories"
         :key="cat.key"
         type="button"
         role="tab"
@@ -184,7 +213,9 @@ function riskClass(tool: AgentToolCatalogItem): string {
         <div class="mcp-tool-top">
           <strong class="mcp-tool-zh">{{ tool.labelZh }}</strong>
           <code class="mono mcp-tool-name">{{ tool.name }}</code>
-          <span class="mcp-badge" :class="riskClass(tool)">{{ toolRiskLabel(tool.risk) }}</span>
+          <span class="mcp-badge" :class="riskClass(tool)" :title="riskTitle(tool)">
+            {{ toolRiskLabel(tool.risk) }}
+          </span>
         </div>
         <p class="mcp-tool-desc">{{ tool.description }}</p>
         <p v-if="tool.paramHint" class="mcp-tool-params">{{ tool.paramHint }}</p>
@@ -235,7 +266,7 @@ function riskClass(tool: AgentToolCatalogItem): string {
 .mcp-search-input:focus-visible {
   outline: none;
   border-color: var(--brand);
-  box-shadow: 0 0 0 3px oklch(72% 0.14 255 / 22%);
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--brand) 24%, transparent);
 }
 
 .mcp-total {
@@ -430,17 +461,17 @@ function riskClass(tool: AgentToolCatalogItem): string {
 .mcp-badge.is-ok {
   background: var(--success-soft);
   color: var(--success);
-  border-color: oklch(76% 0.13 160 / 35%);
+  border-color: color-mix(in oklch, var(--success) 38%, transparent);
 }
 .mcp-badge.is-brand {
   background: var(--brand-soft);
   color: var(--brand);
-  border-color: oklch(72% 0.14 255 / 35%);
+  border-color: color-mix(in oklch, var(--brand) 38%, transparent);
 }
 .mcp-badge.is-warn {
   background: var(--warning-soft);
   color: var(--warning);
-  border-color: oklch(80% 0.13 82 / 35%);
+  border-color: color-mix(in oklch, var(--warning) 40%, transparent);
 }
 
 .mcp-tool-desc {
