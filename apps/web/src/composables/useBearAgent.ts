@@ -3,6 +3,7 @@ import {
   agentApprovalDecisionResponseSchema,
   agentCatalogResponseSchema,
   agentSessionAbortResponseSchema,
+  agentSessionClearResponseSchema,
   agentSessionDeleteResponseSchema,
   agentSessionDetailSchema,
   agentSessionListResponseSchema,
@@ -10,8 +11,10 @@ import {
   defaultAgentModel,
   storyContextCardListResponseSchema,
   type AgentApprovalDecision,
+  type AgentAskAnswers,
   type AgentCitedCard,
   type AgentMessage,
+  type AgentModelCapability,
   type AgentPromptTemplate,
   type AgentSession,
   type AgentSseEvent,
@@ -67,6 +70,7 @@ export function useBearAgent() {
   const cardsError = ref('')
   const catalogTools = ref<AgentToolCatalogItem[]>([])
   const catalogTemplates = ref<AgentPromptTemplate[]>([])
+  const catalogModels = ref<AgentModelCapability[]>([])
   const catalogLoading = ref(false)
   const catalogError = ref('')
 
@@ -421,6 +425,11 @@ export function useBearAgent() {
       return
     }
 
+    if (event.type === 'usage_update') {
+      patchLocalSession(sessionId, { usage: event.usage })
+      return
+    }
+
     if (event.type === 'turn_done') {
       const list = messagesBySession.value[sessionId] ?? []
       const next = list.map((msg) => {
@@ -485,6 +494,7 @@ export function useBearAgent() {
       if (parsed.success) {
         catalogTools.value = parsed.data.tools
         catalogTemplates.value = parsed.data.templates
+        catalogModels.value = parsed.data.models ?? []
       } else {
         catalogError.value = 'MCP 工具目录响应格式异常。'
       }
@@ -772,33 +782,34 @@ export function useBearAgent() {
   }
 
   /**
-   * 向当前活跃会话发送消息并消费服务端 SSE 流（`fetch` + `ReadableStream` + `x-devtask-token`）。
-   * 单会话忙态时直接忽略重复发送；服务端返回 4xx/5xx 时回滚乐观占位消息并恢复草稿。
-   * @param customText 可选自定义消息正文，缺省使用 `draftText`
-   * @returns Promise<void>
+   * 共享 SSE 流式轮次执行器：供 `sendMessage` 与 `compactContext` 复用，统一处理乐观占位、
+   * 增量 SSE 帧消费、非 2xx 回滚与异常中止收尾。
    */
-  async function sendMessage(customText?: string): Promise<void> {
-    const usingDraft = customText === undefined
-    const content = (customText ?? draftText.value).trim()
-    if (!content) return
+  async function runSseTurn(params: {
+    targetSessionId: string
+    endpoint: string
+    payload: Record<string, unknown>
+    optimisticUserContent: string
+    citedSnapshots: AgentCitedCard[]
+    pinnedCardIdsToMerge: string[]
+    previousDraft?: string
+    previousCardIds?: string[]
+    restoreDraftOnError?: boolean
+    fallbackErrorMessage: string
+  }): Promise<boolean> {
+    const {
+      targetSessionId,
+      endpoint,
+      payload,
+      optimisticUserContent,
+      citedSnapshots,
+      pinnedCardIdsToMerge,
+      previousDraft,
+      previousCardIds,
+      restoreDraftOnError,
+      fallbackErrorMessage,
+    } = params
 
-    const cardIds = [...stagedCardIds.value]
-    const citedSnapshots = stagedCards.value as AgentCitedCard[]
-
-    let targetSessionId = activeSessionId.value
-    if (!targetSessionId) {
-      const created = await createSession({
-        ...(newSessionModel.value.trim() ? { model: newSessionModel.value.trim() } : {}),
-      })
-      if (!created) return
-      targetSessionId = created.id
-    }
-    if (isSessionBusy(targetSessionId)) return
-    if (pendingModelBySession.value[targetSessionId]) {
-      await flushPendingModel(targetSessionId)
-    }
-
-    const previousDraft = draftText.value
     const previousSession = sessions.value.find((item) => item.id === targetSessionId)
     const previousMessages = [...(messagesBySession.value[targetSessionId] ?? [])]
 
@@ -812,7 +823,7 @@ export function useBearAgent() {
       id: tempUserId,
       sessionId: targetSessionId,
       role: 'user',
-      content,
+      content: optimisticUserContent,
       citedCards: citedSnapshots,
       toolCalls: [],
       status: 'done',
@@ -831,11 +842,11 @@ export function useBearAgent() {
 
     clearError()
     stopSessionPolling(targetSessionId)
-    if (usingDraft) draftText.value = ''
+    if (restoreDraftOnError) draftText.value = ''
     setSessionLocalBusy(targetSessionId, true)
     setSessionMessages(targetSessionId, [...previousMessages, optimisticUser, optimisticAssistant])
     if (previousSession) {
-      const mergedPinned = [...new Set([...previousSession.pinnedCardIds, ...cardIds])]
+      const mergedPinned = [...new Set([...previousSession.pinnedCardIds, ...pinnedCardIdsToMerge])]
       patchLocalSession(targetSessionId, {
         status: 'streaming',
         pinnedCardIds: mergedPinned,
@@ -847,6 +858,21 @@ export function useBearAgent() {
     streamControllers.set(targetSessionId, controller)
     let receivedTerminalEvent = false
 
+    const rollbackOptimistic = (message: string): void => {
+      setSessionMessages(targetSessionId, previousMessages)
+      if (previousSession) upsertSession(previousSession)
+      if (restoreDraftOnError && previousDraft !== undefined) {
+        draftBySession.value = { ...draftBySession.value, [targetSessionId]: previousDraft }
+      }
+      if (previousCardIds && previousCardIds.length > 0) {
+        stagedCardIdsBySession.value = {
+          ...stagedCardIdsBySession.value,
+          [targetSessionId]: previousCardIds,
+        }
+      }
+      setError(message)
+    }
+
     try {
       const token = readConsoleToken()
       const headers = new Headers({
@@ -855,43 +881,31 @@ export function useBearAgent() {
       })
       if (token) headers.set('x-devtask-token', token)
 
-      const response = await fetch(
-        `/api/v1/agent/sessions/${encodeURIComponent(targetSessionId)}/messages`,
-        {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ content, cardIds }),
-          signal: controller.signal,
-        },
-      )
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      })
 
       if (!response.ok) {
-        const payload: unknown = await response.json().catch(() => undefined)
+        const resPayload: unknown = await response.json().catch(() => undefined)
         const message = extractHttpErrorMessage(
-          payload,
-          response.statusText || `发送消息失败（HTTP ${response.status}）。`,
+          resPayload,
+          response.statusText || `${fallbackErrorMessage}（HTTP ${response.status}）。`,
         )
-        setSessionMessages(targetSessionId, previousMessages)
-        if (previousSession) upsertSession(previousSession)
-        if (usingDraft) {
-          draftBySession.value = { ...draftBySession.value, [targetSessionId]: previousDraft }
-        }
-        if (cardIds.length > 0) {
-          stagedCardIdsBySession.value = {
-            ...stagedCardIdsBySession.value,
-            [targetSessionId]: cardIds,
-          }
-        }
-        setError(message)
-        return
+        rollbackOptimistic(message)
+        return false
       }
 
-      stagedCardIdsBySession.value = { ...stagedCardIdsBySession.value, [targetSessionId]: [] }
+      if (pinnedCardIdsToMerge.length > 0) {
+        stagedCardIdsBySession.value = { ...stagedCardIdsBySession.value, [targetSessionId]: [] }
+      }
 
       if (!response.body) {
         error.value = '对话流响应体为空。'
         patchLocalSession(targetSessionId, { status: 'idle' })
-        return
+        return false
       }
 
       const reader = response.body.getReader()
@@ -939,7 +953,9 @@ export function useBearAgent() {
         if (current && (current.status === 'streaming' || current.status === 'awaiting_approval')) {
           patchLocalSession(targetSessionId, { status: 'idle' })
         }
+        ensureSessionPolling(targetSessionId, 400)
       }
+      return true
     } catch (cause) {
       if (controller.signal.aborted) {
         if (!disposed && !receivedTerminalEvent) {
@@ -948,20 +964,10 @@ export function useBearAgent() {
             sessionId: targetSessionId,
           })
         }
-      } else {
-        setSessionMessages(targetSessionId, previousMessages)
-        if (previousSession) upsertSession(previousSession)
-        if (usingDraft) {
-          draftBySession.value = { ...draftBySession.value, [targetSessionId]: previousDraft }
-        }
-        if (cardIds.length > 0) {
-          stagedCardIdsBySession.value = {
-            ...stagedCardIdsBySession.value,
-            [targetSessionId]: cardIds,
-          }
-        }
-        setError(cause instanceof Error ? cause.message : '发送消息失败。')
+        return false
       }
+      rollbackOptimistic(cause instanceof Error ? cause.message : fallbackErrorMessage)
+      return false
     } finally {
       if (streamControllers.get(targetSessionId) === controller) {
         streamControllers.delete(targetSessionId)
@@ -971,16 +977,131 @@ export function useBearAgent() {
   }
 
   /**
+   * 向当前活跃会话发送消息并消费服务端 SSE 流（`fetch` + `ReadableStream` + `x-devtask-token`）。
+   * 单会话忙态时直接忽略重复发送；服务端返回 4xx/5xx 时回滚乐观占位消息并恢复草稿。
+   * @param customText 可选自定义消息正文，缺省使用 `draftText`
+   * @returns Promise<void>
+   */
+  async function sendMessage(customText?: string): Promise<void> {
+    const usingDraft = customText === undefined
+    const content = (customText ?? draftText.value).trim()
+    if (!content) return
+
+    const cardIds = [...stagedCardIds.value]
+    const citedSnapshots = stagedCards.value as AgentCitedCard[]
+
+    let targetSessionId = activeSessionId.value
+    if (!targetSessionId) {
+      const created = await createSession({
+        ...(newSessionModel.value.trim() ? { model: newSessionModel.value.trim() } : {}),
+      })
+      if (!created) return
+      targetSessionId = created.id
+    }
+    if (isSessionBusy(targetSessionId)) return
+    if (pendingModelBySession.value[targetSessionId]) {
+      await flushPendingModel(targetSessionId)
+    }
+
+    await runSseTurn({
+      targetSessionId,
+      endpoint: `/api/v1/agent/sessions/${encodeURIComponent(targetSessionId)}/messages`,
+      payload: { content, cardIds },
+      optimisticUserContent: content,
+      citedSnapshots,
+      pinnedCardIdsToMerge: cardIds,
+      previousDraft: draftText.value,
+      previousCardIds: cardIds,
+      restoreDraftOnError: usingDraft,
+      fallbackErrorMessage: '发送消息失败。',
+    })
+  }
+
+  /**
+   * 清空指定会话（默认当前活跃会话）的对话历史与底层 SDK 上下文绑定（`/clear`）。
+   * 保留会话标题、模型与已钉住卡片配置。
+   * @param sessionId 可选目标会话 ID
+   * @returns 清空成功返回 true
+   */
+  async function clearActiveContext(sessionId?: string): Promise<boolean> {
+    const targetId = sessionId ?? activeSessionId.value
+    if (!targetId) {
+      draftText.value = ''
+      return true
+    }
+    if (isSessionBusy(targetId)) {
+      setError('当前会话正在生成或等待审批，请等待本轮结束或先「停止生成」后再执行 /clear。')
+      return false
+    }
+    clearError()
+    try {
+      const raw: unknown = await apiRequest(
+        `/api/v1/agent/sessions/${encodeURIComponent(targetId)}/clear`,
+        { method: 'POST' },
+      )
+      const parsed = agentSessionClearResponseSchema.parse(raw)
+      stopSessionPolling(targetId)
+      upsertSession(parsed.session)
+      setSessionMessages(targetId, [])
+      return true
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '清空会话上下文失败。')
+      return false
+    }
+  }
+
+  /**
+   * 对指定会话（默认当前活跃会话）执行手动上下文压缩（`/compact`）。
+   * 需要会话已建立底层 SDK 上下文且当前处于空闲状态。
+   * @param instructions 可选压缩保留焦点要求
+   * @param sessionId 可选目标会话 ID
+   * @returns 执行完成返回 true，前置校验拦截或失败返回 false
+   */
+  async function compactContext(instructions?: string, sessionId?: string): Promise<boolean> {
+    const targetId = sessionId ?? activeSessionId.value
+    if (!targetId) {
+      setError('当前会话尚无已建立的对话上下文，无需压缩。')
+      return false
+    }
+    if (isSessionBusy(targetId)) {
+      setError('当前会话正在生成或等待审批，请等待本轮结束或先「停止生成」后再执行 /compact。')
+      return false
+    }
+    const currentSession = sessions.value.find((item) => item.id === targetId)
+    if (currentSession && !currentSession.sdkSessionId) {
+      setError('当前会话尚无已建立的对话上下文，无需压缩。')
+      return false
+    }
+    if (pendingModelBySession.value[targetId]) {
+      await flushPendingModel(targetId)
+    }
+
+    const trimmedInstructions = instructions?.trim()
+    const commandText = trimmedInstructions ? `/compact ${trimmedInstructions}` : '/compact'
+    return runSseTurn({
+      targetSessionId: targetId,
+      endpoint: `/api/v1/agent/sessions/${encodeURIComponent(targetId)}/compact`,
+      payload: trimmedInstructions ? { instructions: trimmedInstructions } : {},
+      optimisticUserContent: commandText,
+      citedSnapshots: [],
+      pinnedCardIdsToMerge: [],
+      fallbackErrorMessage: '压缩会话上下文失败。',
+    })
+  }
+
+  /**
    * 提交人工审批决策（确认执行或拒绝），唤醒服务端挂起的 `canUseTool` 回调。
    * @param approvalId 审批 ID
    * @param decision `approve` 或 `reject`
    * @param reason 可选原因说明
+   * @param answers `AskUserQuestion` 的用户答复映射
    * @returns 提交成功返回 true
    */
   async function resolveApproval(
     approvalId: string,
     decision: AgentApprovalDecision,
     reason?: string,
+    answers?: AgentAskAnswers,
   ): Promise<boolean> {
     if (!approvalId || approvingIds.value[approvalId]) return false
     approvingIds.value = { ...approvingIds.value, [approvalId]: true }
@@ -993,6 +1114,7 @@ export function useBearAgent() {
           body: JSON.stringify({
             decision,
             ...(reason?.trim() ? { reason: reason.trim() } : {}),
+            ...(answers && Object.keys(answers).length > 0 ? { answers } : {}),
           }),
         },
       )
@@ -1016,6 +1138,7 @@ export function useBearAgent() {
                       decision: resolved.decision,
                       decidedAt: resolved.decidedAt,
                       ...(resolved.reason ? { reason: resolved.reason } : {}),
+                      ...(resolved.answers ? { answers: resolved.answers } : {}),
                     }
                   : tc.approval,
               }
@@ -1044,7 +1167,7 @@ export function useBearAgent() {
     } catch (cause) {
       setError(
         cause instanceof Error ? cause.message : '提交审批决策失败。',
-        () => resolveApproval(approvalId, decision, reason),
+        () => resolveApproval(approvalId, decision, reason, answers),
         '重试提交审批',
       )
       return false
@@ -1190,6 +1313,7 @@ export function useBearAgent() {
     cardsError,
     catalogTools,
     catalogTemplates,
+    catalogModels,
     catalogLoading,
     catalogError,
     sessions,
@@ -1233,6 +1357,8 @@ export function useBearAgent() {
     toggleStageCard,
     applyRoutePreattach,
     sendMessage,
+    clearActiveContext,
+    compactContext,
     resolveApproval,
     abortCurrentTurn,
     dispose,

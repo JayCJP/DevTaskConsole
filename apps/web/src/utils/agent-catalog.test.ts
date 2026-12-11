@@ -209,5 +209,75 @@ describe('agent-catalog helpers', () => {
       labelZh: '执行 Shell 命令',
       shortName: 'Bash',
     })
+    expect(resolveToolDisplayName('AskUserQuestion', SAMPLE_TOOLS)).toEqual({
+      labelZh: '向你提问确认',
+      shortName: 'AskUserQuestion',
+    })
+  })
+
+  it('parses AskUserQuestion items from approval.questions or paramsPreview fallback', async () => {
+    const { resolveAskQuestions } = await import('./agent-catalog')
+
+    const fromApproval = resolveAskQuestions({
+      paramsPreview: '{}',
+      approval: {
+        approvalId: 'appr-1',
+        toolCallId: 'tc-1',
+        toolName: 'AskUserQuestion',
+        risk: 'native_confirm',
+        status: 'pending',
+        paramsPreview: '{}',
+        requestedAt: '2026-12-11T08:00:00.000Z',
+        questions: [
+          {
+            question: '请选择构建应用？',
+            header: '构建应用',
+            multiSelect: true,
+            options: [{ label: 'customerservice', description: '客服系统' }],
+          },
+        ],
+      },
+    })
+    expect(fromApproval).toHaveLength(1)
+    expect(fromApproval[0]?.multiSelect).toBe(true)
+
+    const fromPreview = resolveAskQuestions({
+      paramsPreview: JSON.stringify({
+        questions: [
+          {
+            question: '选择环境？',
+            header: '环境',
+            options: [{ label: 'dev', description: '开发环境' }],
+          },
+        ],
+      }),
+    })
+    expect(fromPreview).toEqual([
+      {
+        question: '选择环境？',
+        header: '环境',
+        multiSelect: false,
+        options: [{ label: 'dev', description: '开发环境' }],
+      },
+    ])
+  })
+
+  it('parses /clear and /compact slash commands cleanly while ignoring ordinary text', async () => {
+    const { parseAgentSlashCommand } = await import('./agent-catalog')
+
+    expect(parseAgentSlashCommand('/clear')).toEqual({ type: 'clear' })
+    expect(parseAgentSlashCommand('  /CLEAR  ')).toEqual({ type: 'clear' })
+    expect(parseAgentSlashCommand('/清空')).toEqual({ type: 'clear' })
+    expect(parseAgentSlashCommand('/compact')).toEqual({ type: 'compact' })
+    expect(parseAgentSlashCommand('/compact 保留 TAPD 缺陷与报错细节')).toEqual({
+      type: 'compact',
+      instructions: '保留 TAPD 缺陷与报错细节',
+    })
+    expect(parseAgentSlashCommand('/压缩 仅保留结论')).toEqual({
+      type: 'compact',
+      instructions: '仅保留结论',
+    })
+    expect(parseAgentSlashCommand('/unknown command')).toBeNull()
+    expect(parseAgentSlashCommand('请帮我排查需求')).toBeNull()
   })
 })

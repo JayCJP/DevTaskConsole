@@ -1,5 +1,7 @@
 import type {
+  AgentAskQuestion,
   AgentPromptTemplate,
+  AgentToolCall,
   AgentToolCatalogItem,
   AgentToolCategory,
   AgentToolRiskLevel,
@@ -20,6 +22,56 @@ export const AGENT_TOOL_CATEGORY_ORDER: ReadonlyArray<{
   { key: 'gitlab', label: 'GitLab' },
   { key: 'devops', label: 'DevOps' },
 ]
+
+/** 小熊 Agent 输入框内置斜杠控制指令定义 */
+export interface AgentSlashCommandItem {
+  id: 'clear' | 'compact'
+  command: '/clear' | '/compact'
+  aliases: readonly string[]
+  labelZh: string
+  argumentHint?: string
+  description: string
+}
+
+/** 内置斜杠控制指令清单（供 `/` 菜单展示与检索） */
+export const AGENT_SLASH_COMMANDS: readonly AgentSlashCommandItem[] = Object.freeze([
+  {
+    id: 'compact',
+    command: '/compact',
+    aliases: ['/压缩'],
+    labelZh: '压缩当前上下文',
+    argumentHint: '[可选：聚焦说明]',
+    description: '对当前会话历史做摘要压缩并释放上下文窗口，保留核心结论继续对话。',
+  },
+  {
+    id: 'clear',
+    command: '/clear',
+    aliases: ['/清空'],
+    labelZh: '清空当前上下文',
+    description: '清空当前会话全部对话记录并重置底层模型上下文（保留标题、模型与引用卡片）。',
+  },
+])
+
+export type ParsedAgentSlashCommand = { type: 'clear' } | { type: 'compact'; instructions?: string }
+
+/**
+ * 识别用户输入的斜杠控制指令（`/clear`、`/清空`、`/compact`、`/压缩`）。
+ * @param rawText 用户输入框原文
+ * @returns 命中控制指令时返回结构化结果，否则返回 null（按普通对话消息发送）
+ */
+export function parseAgentSlashCommand(rawText: string): ParsedAgentSlashCommand | null {
+  const trimmed = rawText.trim()
+  if (!trimmed.startsWith('/')) return null
+  if (/^\/(?:clear|清空)\s*$/i.test(trimmed)) {
+    return { type: 'clear' }
+  }
+  const compactMatch = /^\/(?:compact|压缩)(?:\s+([\s\S]+))?$/i.exec(trimmed)
+  if (compactMatch) {
+    const instructions = compactMatch[1]?.trim()
+    return instructions ? { type: 'compact', instructions } : { type: 'compact' }
+  }
+  return null
+}
 
 /**
  * 将 MCP 工具格式化为可读且模型可精确识别的提示词引用片段。
@@ -282,5 +334,71 @@ export function resolveToolDisplayName(
   if (shortName === 'Glob' || shortName === 'Grep' || shortName === 'LS') {
     return { labelZh: '检索工作区文件', shortName }
   }
+  if (shortName === 'AskUserQuestion') {
+    return { labelZh: '向你提问确认', shortName: 'AskUserQuestion' }
+  }
   return { labelZh: shortName, shortName }
+}
+
+/**
+ * 从 `AskUserQuestion` 工具调用中解析结构化问题列表（优先使用服务端透传的 `approval.questions`，
+ * 兼容旧记录回退解析 `paramsPreview` JSON）。
+ * @param tc 工具调用记录
+ * @returns 归一化后的问题列表
+ */
+export function resolveAskQuestions(
+  tc: Pick<AgentToolCall, 'approval' | 'paramsPreview'>,
+): AgentAskQuestion[] {
+  const fromApproval = tc.approval?.questions
+  if (Array.isArray(fromApproval) && fromApproval.length > 0) {
+    return fromApproval.map((q) => ({
+      question: q.question,
+      header: q.header ?? '',
+      options: (q.options ?? []).map((opt) => ({
+        label: opt.label,
+        description: opt.description ?? '',
+      })),
+      multiSelect: Boolean(q.multiSelect),
+    }))
+  }
+  try {
+    const raw = JSON.parse(tc.paramsPreview) as { questions?: unknown }
+    if (!raw || !Array.isArray(raw.questions)) return []
+    const parsed: AgentAskQuestion[] = []
+    for (let idx = 0; idx < raw.questions.length; idx += 1) {
+      const item = raw.questions[idx]
+      if (!item || typeof item !== 'object') continue
+      const record = item as Record<string, unknown>
+      const header = typeof record.header === 'string' ? record.header.trim() : ''
+      const rawQuestion = typeof record.question === 'string' ? record.question.trim() : ''
+      const question = rawQuestion || header || `Q${idx + 1}`
+      const rawOptions = Array.isArray(record.options)
+        ? record.options
+        : Array.isArray(record.answers)
+          ? record.answers
+          : []
+      const options: AgentAskQuestion['options'] = []
+      for (const opt of rawOptions) {
+        if (typeof opt === 'string') {
+          const label = opt.trim()
+          if (label) options.push({ label, description: '' })
+        } else if (opt && typeof opt === 'object') {
+          const optRecord = opt as Record<string, unknown>
+          const label = typeof optRecord.label === 'string' ? optRecord.label.trim() : ''
+          const description =
+            typeof optRecord.description === 'string' ? optRecord.description.trim() : ''
+          if (label) options.push({ label, description })
+        }
+      }
+      parsed.push({
+        question,
+        header,
+        options,
+        multiSelect: Boolean(record.multiSelect),
+      })
+    }
+    return parsed
+  } catch {
+    return []
+  }
 }

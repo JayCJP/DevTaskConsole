@@ -4,20 +4,25 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { resetDatabaseForTests } from '../storage/database.js'
 import { DevOpsAdapter, DevOpsSessionExpiredError, isDevOpsSessionExpired } from './devops.js'
 
 let server: Server | undefined
 let tempDirectory: string | undefined
 const previousConfigPath = process.env.DEVTASK_MCP_CONFIG
+const previousDataDirectory = process.env.DEVTASK_DATA_DIR
 
 afterEach(async () => {
   if (server)
     await new Promise<void>((resolve, reject) =>
       server?.close((error) => (error ? reject(error) : resolve())),
     )
+  resetDatabaseForTests()
   if (tempDirectory) await rm(tempDirectory, { recursive: true, force: true })
   if (previousConfigPath === undefined) delete process.env.DEVTASK_MCP_CONFIG
   else process.env.DEVTASK_MCP_CONFIG = previousConfigPath
+  if (previousDataDirectory === undefined) delete process.env.DEVTASK_DATA_DIR
+  else process.env.DEVTASK_DATA_DIR = previousDataDirectory
   server = undefined
   tempDirectory = undefined
 })
@@ -124,7 +129,9 @@ describe('DevOps read adapter', () => {
   })
 
   it('returns null when DevOps is not configured', async () => {
-    process.env.DEVTASK_MCP_CONFIG = join(tmpdir(), 'devtask-missing-mcp.json')
+    tempDirectory = await mkdtemp(join(tmpdir(), 'devtask-devops-empty-'))
+    process.env.DEVTASK_DATA_DIR = tempDirectory
+    process.env.DEVTASK_MCP_CONFIG = join(tempDirectory, 'devtask-missing-mcp.json')
 
     await expect(new DevOpsAdapter().getLoginUser()).resolves.toBeNull()
   })
@@ -241,6 +248,7 @@ async function configureServer(target: Server): Promise<void> {
       },
     }),
   )
+  process.env.DEVTASK_DATA_DIR = tempDirectory
   process.env.DEVTASK_MCP_CONFIG = configPath
 }
 

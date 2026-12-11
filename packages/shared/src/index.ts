@@ -1687,6 +1687,23 @@ export const agentApprovalStatusSchema = z.enum([
   'aborted',
 ])
 
+/** AskUserQuestion 工具的单个备选项 */
+export const agentAskQuestionOptionSchema = z.object({
+  label: z.string(),
+  description: z.string().optional().default(''),
+})
+
+/** AskUserQuestion 工具的单条提问 */
+export const agentAskQuestionSchema = z.object({
+  question: z.string(),
+  header: z.string().optional().default(''),
+  options: z.array(agentAskQuestionOptionSchema).default([]),
+  multiSelect: z.boolean().optional().default(false),
+})
+
+/** AskUserQuestion 用户答复映射（key 为问题文本，value 为答案文本） */
+export const agentAskAnswersSchema = z.record(z.string(), z.string())
+
 /** 工具调用关联的审批记录（落盘于消息 tool_calls_json 中供审计与回溯） */
 export const agentApprovalRecordSchema = z.object({
   approvalId: z.string().min(1),
@@ -1696,6 +1713,8 @@ export const agentApprovalRecordSchema = z.object({
   status: agentApprovalStatusSchema,
   targetLabel: z.string().optional(),
   paramsPreview: z.string(),
+  questions: z.array(agentAskQuestionSchema).optional(),
+  answers: agentAskAnswersSchema.optional(),
   requestedAt: z.string().datetime(),
   expiresAt: z.string().datetime().optional(),
   decidedAt: z.string().datetime().optional(),
@@ -1809,6 +1828,54 @@ export const agentMessageSchema = z.object({
   createdAt: z.string().datetime(),
 })
 
+/** 小熊 Agent 上下文 5 类目细拆（守恒：五项之和等于 contextUsed） */
+export const agentUsageByCategorySchema = z.object({
+  systemPrompt: z.number().int().nonnegative(),
+  conversation: z.number().int().nonnegative(),
+  tools: z.number().int().nonnegative(),
+  mcp: z.number().int().nonnegative(),
+  skills: z.number().int().nonnegative(),
+})
+
+/** 小熊 Agent 会话累计计费 Token 明细 */
+export const agentBilledTokensSchema = z.object({
+  inputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  cacheReadInputTokens: z.number().int().nonnegative(),
+  cacheCreationInputTokens: z.number().int().nonnegative(),
+})
+
+/** 积分上报完整度 */
+export const agentCreditStatusSchema = z.enum(['known', 'partial', 'unknown'])
+
+/** 小熊 Agent 会话级上下文容量与积分消耗摘要 */
+export const agentSessionUsageSchema = z.object({
+  /** 当前上下文已占用 token（主会话最新一步请求输入占用，压缩后会回落） */
+  contextUsed: z.number().int().nonnegative(),
+  /** 当前模型生效上下文窗口上限（分母，未知时省略） */
+  contextWindow: z.number().int().positive().optional(),
+  /** 上下文 5 类目构成细拆 */
+  usageByCategory: agentUsageByCategorySchema.optional(),
+  /** 会话累计消耗积分（creditStatus === 'unknown' 时省略） */
+  credits: z.number().nonnegative().optional(),
+  /** 积分上报完整度 */
+  creditStatus: agentCreditStatusSchema,
+  /** 最近一轮（当前轮）积分消耗 */
+  lastTurnCredits: z.number().nonnegative().optional(),
+  /** 会话累计计费 token */
+  billedTokens: agentBilledTokensSchema,
+  /** 已结算模型调用次数 */
+  modelCalls: z.number().int().nonnegative(),
+  /** 是否正在执行上下文压缩 */
+  compacting: z.boolean().optional(),
+  /** 刚完成压缩且底层未回报新占用值，待下一轮模型调用刷新 `contextUsed` */
+  compactedPending: z.boolean().optional(),
+  /** 实际生效模型 ID */
+  lastModelId: z.string().min(1).optional(),
+  /** 最近更新时间戳 */
+  updatedAt: z.string().datetime(),
+})
+
 /** 小熊 Agent 会话摘要 */
 export const agentSessionSchema = z.object({
   id: z.string().min(1),
@@ -1817,6 +1884,7 @@ export const agentSessionSchema = z.object({
   sdkSessionId: z.string().min(1).optional(),
   pinnedCardIds: z.array(z.string().min(1)),
   status: agentSessionStatusSchema,
+  usage: agentSessionUsageSchema.optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
 })
@@ -1867,6 +1935,7 @@ export const agentMessageSendRequestSchema = z.object({
 export const agentApprovalDecisionRequestSchema = z.object({
   decision: agentApprovalDecisionSchema,
   reason: z.string().trim().max(1_000).optional(),
+  answers: agentAskAnswersSchema.optional(),
 })
 
 /** 提交小熊 Agent 审批决策响应 */
@@ -1878,6 +1947,7 @@ export const agentApprovalDecisionResponseSchema = z.object({
   status: agentApprovalStatusSchema,
   decidedAt: z.string().datetime(),
   reason: z.string().optional(),
+  answers: agentAskAnswersSchema.optional(),
 })
 
 /** 中断小熊 Agent 会话响应 */
@@ -1887,6 +1957,17 @@ export const agentSessionAbortResponseSchema = z.object({
   status: agentSessionStatusSchema,
 })
 
+/** 清空小熊 Agent 会话上下文响应 */
+export const agentSessionClearResponseSchema = z.object({
+  cleared: z.literal(true),
+  session: agentSessionSchema,
+})
+
+/** 手动压缩小熊 Agent 会话上下文请求体 */
+export const agentSessionCompactRequestSchema = z.object({
+  instructions: z.string().trim().max(2_000).optional(),
+})
+
 /** 小熊 Agent SSE 事件名枚举 */
 export const agentSseEventTypeSchema = z.enum([
   'text_delta',
@@ -1894,6 +1975,7 @@ export const agentSseEventTypeSchema = z.enum([
   'tool_result',
   'approval_required',
   'approval_resolved',
+  'usage_update',
   'turn_done',
   'turn_error',
   'turn_aborted',
@@ -1941,6 +2023,14 @@ export const agentSseApprovalResolvedEventSchema = z.object({
   approval: agentApprovalRecordSchema,
 })
 
+/** SSE 事件：会话上下文占用或积分消耗实时更新 */
+export const agentSseUsageUpdateEventSchema = z.object({
+  type: z.literal('usage_update'),
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1),
+  usage: agentSessionUsageSchema,
+})
+
 /** SSE 事件：本轮对话正常结束并完成落盘 */
 export const agentSseTurnDoneEventSchema = z.object({
   type: z.literal('turn_done'),
@@ -1978,6 +2068,7 @@ export const agentSseEventSchema = z.discriminatedUnion('type', [
   agentSseToolResultEventSchema,
   agentSseApprovalRequiredEventSchema,
   agentSseApprovalResolvedEventSchema,
+  agentSseUsageUpdateEventSchema,
   agentSseTurnDoneEventSchema,
   agentSseTurnErrorEventSchema,
   agentSseTurnAbortedEventSchema,
@@ -1991,9 +2082,16 @@ export type AgentToolRiskLevel = z.infer<typeof agentToolRiskLevelSchema>
 export type AgentToolSource = z.infer<typeof agentToolSourceSchema>
 export type AgentApprovalDecision = z.infer<typeof agentApprovalDecisionSchema>
 export type AgentApprovalStatus = z.infer<typeof agentApprovalStatusSchema>
+export type AgentAskQuestionOption = z.infer<typeof agentAskQuestionOptionSchema>
+export type AgentAskQuestion = z.infer<typeof agentAskQuestionSchema>
+export type AgentAskAnswers = z.infer<typeof agentAskAnswersSchema>
 export type AgentApprovalRecord = z.infer<typeof agentApprovalRecordSchema>
 export type AgentToolCall = z.infer<typeof agentToolCallSchema>
 export type AgentCitedCard = z.infer<typeof agentCitedCardSchema>
+export type AgentUsageByCategory = z.infer<typeof agentUsageByCategorySchema>
+export type AgentBilledTokens = z.infer<typeof agentBilledTokensSchema>
+export type AgentCreditStatus = z.infer<typeof agentCreditStatusSchema>
+export type AgentSessionUsage = z.infer<typeof agentSessionUsageSchema>
 export type AgentMessage = z.infer<typeof agentMessageSchema>
 export type AgentSession = z.infer<typeof agentSessionSchema>
 export type AgentSessionDetail = z.infer<typeof agentSessionDetailSchema>
@@ -2005,12 +2103,15 @@ export type AgentMessageSendRequest = z.infer<typeof agentMessageSendRequestSche
 export type AgentApprovalDecisionRequest = z.infer<typeof agentApprovalDecisionRequestSchema>
 export type AgentApprovalDecisionResponse = z.infer<typeof agentApprovalDecisionResponseSchema>
 export type AgentSessionAbortResponse = z.infer<typeof agentSessionAbortResponseSchema>
+export type AgentSessionClearResponse = z.infer<typeof agentSessionClearResponseSchema>
+export type AgentSessionCompactRequest = z.infer<typeof agentSessionCompactRequestSchema>
 export type AgentSseEventType = z.infer<typeof agentSseEventTypeSchema>
 export type AgentSseTextDeltaEvent = z.infer<typeof agentSseTextDeltaEventSchema>
 export type AgentSseToolStartEvent = z.infer<typeof agentSseToolStartEventSchema>
 export type AgentSseToolResultEvent = z.infer<typeof agentSseToolResultEventSchema>
 export type AgentSseApprovalRequiredEvent = z.infer<typeof agentSseApprovalRequiredEventSchema>
 export type AgentSseApprovalResolvedEvent = z.infer<typeof agentSseApprovalResolvedEventSchema>
+export type AgentSseUsageUpdateEvent = z.infer<typeof agentSseUsageUpdateEventSchema>
 export type AgentSseTurnDoneEvent = z.infer<typeof agentSseTurnDoneEventSchema>
 export type AgentSseTurnErrorEvent = z.infer<typeof agentSseTurnErrorEventSchema>
 export type AgentSseTurnAbortedEvent = z.infer<typeof agentSseTurnAbortedEventSchema>
@@ -2061,14 +2162,25 @@ export const agentPromptTemplateSchema = z.object({
   prompt: z.string().min(1),
 })
 
+/** 小熊 Agent 模型窗口与计费倍率元信息（来自 SDK getAvailableModelsRaw） */
+export const agentModelCapabilitySchema = z.object({
+  id: z.string().min(1),
+  name: z.string().optional(),
+  maxInputTokens: z.number().int().positive().optional(),
+  maxOutputTokens: z.number().int().positive().optional(),
+  credits: z.string().optional(),
+})
+
 /** `GET /api/v1/agent/catalog` 响应体 */
 export const agentCatalogResponseSchema = z.object({
   tools: z.array(agentToolCatalogItemSchema),
   templates: z.array(agentPromptTemplateSchema),
+  models: z.array(agentModelCapabilitySchema).optional(),
 })
 
 export type AgentToolCategory = z.infer<typeof agentToolCategorySchema>
 export type AgentToolCatalogItem = z.infer<typeof agentToolCatalogItemSchema>
 export type AgentPromptTemplateRecommend = z.infer<typeof agentPromptTemplateRecommendSchema>
 export type AgentPromptTemplate = z.infer<typeof agentPromptTemplateSchema>
+export type AgentModelCapability = z.infer<typeof agentModelCapabilitySchema>
 export type AgentCatalogResponse = z.infer<typeof agentCatalogResponseSchema>

@@ -287,7 +287,10 @@ describe('board API', () => {
     })
 
     expect(removed.statusCode).toBe(200)
-    expect(removed.json()).toEqual([])
+    expect(removed.json()).toMatchObject({
+      bindings: [],
+      warnings: [],
+    })
   })
 })
 

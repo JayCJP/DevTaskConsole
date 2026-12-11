@@ -12,10 +12,12 @@ import type {
   AgentApprovalDecision,
   AgentApprovalDecisionResponse,
   AgentApprovalRecord,
+  AgentAskAnswers,
   AgentCitedCard,
   AgentMessage,
   AgentSession,
   AgentSessionAbortResponse,
+  AgentSessionUsage,
   AgentSseEvent,
   AgentToolCall,
   AgentToolRiskLevel,
@@ -31,13 +33,65 @@ import type { AgentSdkQueryHandle, AgentSdkRuntime } from './runtime.js'
 import {
   classifyAgentTool,
   deriveTargetLabel,
+  extractAskQuestions,
   formatParamsPreview,
   formatToolResultPreview,
+  normalizeAskAnswers,
   truncatePreview,
 } from './tool-policy.js'
+import { TurnUsageTracker } from './usage-tracker.js'
 
 /** 默认人工审批超时时间：5 分钟（超时自动拒绝） */
 export const DEFAULT_AGENT_APPROVAL_TIMEOUT_MS = 5 * 60 * 1000
+
+/** 当上下文占用达到或超过窗口上限的 60% 时自动触发上下文压缩 */
+export const AUTO_COMPACT_CONTEXT_RATIO = 0.6
+
+/** 判断当前用量快照是否达到 60% 自动压缩阈值 */
+function shouldAutoCompactContext(
+  usage: AgentSessionUsage | undefined,
+  modelId: string | undefined,
+  lookupContextWindow?: (modelId?: string) => number | undefined,
+): boolean {
+  if (!usage || usage.contextUsed <= 0 || usage.compactedPending) return false
+  const effectiveWindow = usage.contextWindow ?? lookupContextWindow?.(usage.lastModelId ?? modelId)
+  if (!effectiveWindow || effectiveWindow <= 0) return false
+  return usage.contextUsed / effectiveWindow >= AUTO_COMPACT_CONTEXT_RATIO
+}
+
+/** 构造压缩完成提示文案 */
+function formatCompactSummaryText(
+  prefix: string,
+  preTokens: number | undefined,
+  usage: AgentSessionUsage | undefined,
+): string {
+  const afterTokens = usage?.contextUsed
+  const pendingRefresh = Boolean(usage?.compactedPending)
+  if (
+    !pendingRefresh &&
+    typeof preTokens === 'number' &&
+    preTokens > 0 &&
+    typeof afterTokens === 'number' &&
+    afterTokens > 0
+  ) {
+    return `${prefix}（${preTokens.toLocaleString()} → ${afterTokens.toLocaleString()} tokens）。`
+  }
+  if (typeof preTokens === 'number' && preTokens > 0 && pendingRefresh) {
+    return `${prefix}（压缩前 ${preTokens.toLocaleString()} tokens，最新占用将在下一轮对话更新）。`
+  }
+  if (!pendingRefresh && typeof afterTokens === 'number' && afterTokens > 0) {
+    return `${prefix}（当前上下文 ${afterTokens.toLocaleString()} tokens）。`
+  }
+  return `${prefix}。`
+}
+
+/** 清除用量快照中遗留的 `compacting` 标记 */
+function clearCompactingFlag(usage: AgentSessionUsage | undefined): AgentSessionUsage | undefined {
+  if (!usage || !usage.compacting) return usage
+  const rest = { ...usage }
+  delete rest.compacting
+  return rest
+}
 
 /** `resume` 失效降级时最多注入 SQLite 中的最近消息条数 */
 const RESUME_FALLBACK_MAX_MESSAGES = 10
@@ -93,6 +147,22 @@ export class AgentApprovalConflictError extends Error {
   }
 }
 
+/** AskUserQuestion 审批放行缺少有效答复时抛出的参数校验错误 */
+export class AgentApprovalInvalidAnswersError extends Error {
+  constructor(approvalId: string) {
+    super(`请先填写或选择至少一项答复再提交（审批 ID：${approvalId}）。`)
+    this.name = 'AgentApprovalInvalidAnswersError'
+  }
+}
+
+/** 会话尚无底层上下文时执行 `/compact` 抛出的业务校验错误 */
+export class AgentCompactEmptyError extends Error {
+  constructor() {
+    super('当前会话尚无已建立的对话上下文，无需压缩。')
+    this.name = 'AgentCompactEmptyError'
+  }
+}
+
 /** SSE 推送回调 */
 export type AgentSseEmitter = (event: AgentSseEvent) => void
 
@@ -112,6 +182,8 @@ export interface AgentOrchestratorDeps {
   mcpServers?: Record<string, McpServerConfig> | (() => Record<string, McpServerConfig>)
   /** 可选工具风险覆盖表（供 Ticket 05 声明自定义 MCP 工具的风险等级） */
   toolRisks?: Readonly<Record<string, AgentToolRiskLevel>>
+  /** 可选：按模型 ID 同步查询上下文窗口上限（用于首轮前与未携带分母时的兜底） */
+  lookupContextWindow?: (modelId?: string) => number | undefined
   /** 人工审批超时时间（毫秒），默认 5 分钟；测试可注入更短值 */
   approvalTimeoutMs?: number
   /** 环境变量源，默认 `process.env` */
@@ -127,6 +199,8 @@ export interface SendAgentMessageInput {
 /** 已通过前置校验并持有会话串行锁的待执行轮次 */
 export interface PreparedAgentTurn {
   readonly sessionId: string
+  readonly mode: 'chat' | 'compact'
+  readonly compactInstructions?: string
   readonly userMessage: AgentMessage
   readonly assistantMessage: AgentMessage
   readonly citedCards: StoryContextCard[]
@@ -135,6 +209,7 @@ export interface PreparedAgentTurn {
   readonly internetEnv: string
   readonly maxTurns: number
   readonly resumeSessionId?: string
+  readonly priorUsage?: AgentSessionUsage
   readonly priorMessages: AgentMessage[]
   readonly activeTurn: ActiveTurnState
 }
@@ -149,6 +224,7 @@ interface ActiveTurnState {
   abortReason?: string
   toolCalls: Map<string, AgentToolCall>
   toolStartEmitted: Set<string>
+  latestUsage?: AgentSessionUsage
   emit?: AgentSseEmitter
   donePromise: Promise<void>
   resolveDone: () => void
@@ -173,6 +249,8 @@ interface PendingApprovalEntry {
 /** `executeQueryAttempt` 返回的结果摘要 */
 interface QueryAttemptOutcome {
   sdkSessionId?: string
+  usage?: AgentSessionUsage
+  compactPreTokens?: number
   errorCode?: string
   errorMessage?: string
   hasProducedOutput: boolean
@@ -390,6 +468,7 @@ export class AgentOrchestrator {
 
       return {
         sessionId,
+        mode: 'chat',
         userMessage,
         assistantMessage,
         citedCards,
@@ -398,6 +477,7 @@ export class AgentOrchestrator {
         internetEnv: config.internetEnv,
         maxTurns: config.maxTurns,
         ...(detail.sdkSessionId ? { resumeSessionId: detail.sdkSessionId } : {}),
+        ...(detail.usage ? { priorUsage: detail.usage } : {}),
         priorMessages: detail.messages,
         activeTurn,
       }
@@ -406,6 +486,120 @@ export class AgentOrchestrator {
       activeTurn.resolveDone()
       throw error
     }
+  }
+
+  /**
+   * 校验配置与上下文状态、获取单会话串行锁，并准备手动 `/compact` 压缩轮次。
+   * 必须在 `reply.hijack()` 之前调用，以便校验失败直接返回标准 JSON HTTP 状态码。
+   *
+   * @param sessionId 目标会话 ID
+   * @param instructions 可选的压缩聚焦要求
+   * @returns 待流式执行的压缩轮次上下文
+   */
+  async prepareCompactTurn(sessionId: string, instructions?: string): Promise<PreparedAgentTurn> {
+    if (this.activeTurns.has(sessionId)) {
+      throw new AgentSessionBusyError(sessionId)
+    }
+
+    const detail = await this.deps.sessions.getSessionDetail(sessionId)
+    if (!detail) {
+      throw new AgentSessionNotFoundError(sessionId)
+    }
+    if (detail.status === 'streaming' || detail.status === 'awaiting_approval') {
+      throw new AgentSessionBusyError(sessionId)
+    }
+
+    const config = await resolveAgentConfig(this.deps.appSettings, this.deps.env)
+    if (!config.hasApiKey || !config.apiKey) {
+      throw new AgentApiKeyMissingError()
+    }
+    if (!detail.sdkSessionId) {
+      throw new AgentCompactEmptyError()
+    }
+    if (this.activeTurns.has(sessionId)) {
+      throw new AgentSessionBusyError(sessionId)
+    }
+
+    let resolveDone!: () => void
+    const donePromise = new Promise<void>((resolve) => {
+      resolveDone = resolve
+    })
+    const activeTurn: ActiveTurnState = {
+      sessionId,
+      assistantMessageId: '',
+      abortController: new AbortController(),
+      aborted: false,
+      toolCalls: new Map(),
+      toolStartEmitted: new Set(),
+      donePromise,
+      resolveDone,
+    }
+    this.activeTurns.set(sessionId, activeTurn)
+
+    const trimmedInstructions = instructions?.trim()
+    const commandText = trimmedInstructions ? `/compact ${trimmedInstructions}` : '/compact'
+
+    try {
+      const userMessage = await this.deps.sessions.appendMessage(sessionId, {
+        role: 'user',
+        content: commandText,
+        citedCards: [],
+        status: 'done',
+      })
+      await this.deps.sessions.updateSession(sessionId, { status: 'streaming' })
+      const assistantMessage = await this.deps.sessions.appendMessage(sessionId, {
+        role: 'assistant',
+        content: '',
+        status: 'streaming',
+      })
+      activeTurn.assistantMessageId = assistantMessage.id
+
+      return {
+        sessionId,
+        mode: 'compact',
+        ...(trimmedInstructions ? { compactInstructions: trimmedInstructions } : {}),
+        userMessage,
+        assistantMessage,
+        citedCards: [],
+        model: detail.model || config.model || '',
+        apiKey: config.apiKey,
+        internetEnv: config.internetEnv,
+        maxTurns: config.maxTurns,
+        resumeSessionId: detail.sdkSessionId,
+        ...(detail.usage ? { priorUsage: detail.usage } : {}),
+        priorMessages: detail.messages,
+        activeTurn,
+      }
+    } catch (error) {
+      this.activeTurns.delete(sessionId)
+      activeTurn.resolveDone()
+      throw error
+    }
+  }
+
+  /**
+   * 清空指定会话的历史消息并重置底层 SDK 上下文绑定（`/clear`）。
+   * 若会话正在执行或等待审批，抛出 `AgentSessionBusyError`。
+   *
+   * @param sessionId 目标会话 ID
+   * @returns 重置后的会话摘要
+   */
+  async clearSession(sessionId: string): Promise<AgentSession> {
+    if (this.activeTurns.has(sessionId)) {
+      throw new AgentSessionBusyError(sessionId)
+    }
+    const existing = await this.deps.sessions.getSession(sessionId)
+    if (!existing) {
+      throw new AgentSessionNotFoundError(sessionId)
+    }
+    if (existing.status === 'streaming' || existing.status === 'awaiting_approval') {
+      throw new AgentSessionBusyError(sessionId)
+    }
+    const cleared = await this.deps.sessions.clearSessionContext(sessionId)
+    if (!cleared) {
+      throw new AgentSessionNotFoundError(sessionId)
+    }
+    return cleared
   }
 
   /**
@@ -428,19 +622,73 @@ export class AgentOrchestrator {
     let finalAssistantMessage: AgentMessage | undefined
 
     try {
-      const primaryPrompt = buildAgentPrompt(prepared.userMessage.content, prepared.citedCards)
+      const isCompact = prepared.mode === 'compact'
+      let effectivePrepared = prepared
+      let effectiveResumeSessionId = prepared.resumeSessionId
+      let preCompactRan = false
+
+      // 发送前阈值检测：若历史上下文已达 >= 60% 且非手动 /compact 轮次，先自动压缩再发送用户消息
+      if (
+        !isCompact &&
+        effectiveResumeSessionId &&
+        shouldAutoCompactContext(prepared.priorUsage, prepared.model, this.deps.lookupContextWindow)
+      ) {
+        const preCompactOutcome = await this.executeQueryAttempt({
+          prepared: effectivePrepared,
+          prompt: '/compact',
+          resumeSessionId: effectiveResumeSessionId,
+          sdkSessionReset: false,
+          initialCompacting: true,
+          emit: safeEmit,
+        })
+        if (activeTurn.aborted) {
+          await this.finalizeAbortedTurn(activeTurn, assistantText, safeEmit)
+          return
+        }
+        if (!preCompactOutcome.errorMessage) {
+          preCompactRan = true
+          const compactedUsage = clearCompactingFlag(preCompactOutcome.usage)
+          if (compactedUsage) {
+            effectivePrepared = { ...effectivePrepared, priorUsage: compactedUsage }
+            activeTurn.latestUsage = compactedUsage
+            await this.deps.sessions.updateSession(sessionId, { usage: compactedUsage })
+            safeEmit({
+              type: 'usage_update',
+              sessionId,
+              messageId: assistantMessage.id,
+              usage: compactedUsage,
+            })
+          }
+          if (preCompactOutcome.sdkSessionId) {
+            effectiveResumeSessionId = preCompactOutcome.sdkSessionId
+          }
+        } else if (!preCompactOutcome.hasProducedOutput) {
+          // 旧 SDK 会话不可用时直接降级，交由下方主消息 resume 降级路径处理
+          await this.deps.sessions.updateSession(sessionId, { sdkSessionId: null })
+          effectiveResumeSessionId = undefined
+        }
+      }
+
+      const primaryPrompt = isCompact
+        ? prepared.compactInstructions
+          ? `/compact ${prepared.compactInstructions}`
+          : '/compact'
+        : buildAgentPrompt(prepared.userMessage.content, prepared.citedCards)
 
       let outcome = await this.executeQueryAttempt({
-        prepared,
+        prepared: effectivePrepared,
         prompt: primaryPrompt,
-        resumeSessionId: prepared.resumeSessionId,
+        resumeSessionId: effectiveResumeSessionId,
+        sdkSessionReset: false,
+        initialCompacting: isCompact,
         emit: safeEmit,
       })
       assistantText = outcome.assistantText
 
       // SDK resume 失效降级：携带旧 sdk_session_id 尚未产出任何内容即失败且非用户中断 → 清空旧 ID 并注入近期 SQLite 摘要重启
       if (
-        prepared.resumeSessionId &&
+        !isCompact &&
+        effectiveResumeSessionId &&
         !activeTurn.aborted &&
         !outcome.hasProducedOutput &&
         outcome.errorMessage
@@ -452,9 +700,10 @@ export class AgentOrchestrator {
           prepared.priorMessages,
         )
         outcome = await this.executeQueryAttempt({
-          prepared,
+          prepared: effectivePrepared,
           prompt: fallbackPrompt,
           resumeSessionId: undefined,
+          sdkSessionReset: true,
           emit: safeEmit,
         })
         assistantText = outcome.assistantText
@@ -464,6 +713,8 @@ export class AgentOrchestrator {
         await this.finalizeAbortedTurn(activeTurn, assistantText, safeEmit)
         return
       }
+
+      let persistedUsage = clearCompactingFlag(outcome.usage ?? activeTurn.latestUsage)
 
       if (outcome.errorMessage) {
         const persistedToolCalls = [...activeTurn.toolCalls.values()]
@@ -475,6 +726,7 @@ export class AgentOrchestrator {
         finalSession = await this.deps.sessions.updateSession(sessionId, {
           status: 'idle',
           ...(outcome.sdkSessionId ? { sdkSessionId: outcome.sdkSessionId } : {}),
+          ...(persistedUsage ? { usage: persistedUsage } : {}),
         })
         safeEmit({
           type: 'turn_error',
@@ -486,6 +738,88 @@ export class AgentOrchestrator {
           ...(finalSession ? { session: finalSession } : {}),
         })
         return
+      }
+
+      if (isCompact && !assistantText.trim()) {
+        const preTokens = outcome.compactPreTokens ?? prepared.priorUsage?.contextUsed
+        assistantText = formatCompactSummaryText('已完成上下文压缩', preTokens, persistedUsage)
+        safeEmit({
+          type: 'text_delta',
+          sessionId,
+          messageId: assistantMessage.id,
+          delta: assistantText,
+        })
+      }
+
+      // 轮次结束后阈值检测：若本轮对话后上下文占用达到 >= 60%，立即自动压缩，避免下一轮再超限
+      const postCompactSdkSessionId = outcome.sdkSessionId ?? effectiveResumeSessionId
+      const postGrowthBlockedByFloor =
+        preCompactRan &&
+        persistedUsage &&
+        effectivePrepared.priorUsage &&
+        persistedUsage.contextUsed <= effectivePrepared.priorUsage.contextUsed
+      if (
+        !isCompact &&
+        !postGrowthBlockedByFloor &&
+        postCompactSdkSessionId &&
+        shouldAutoCompactContext(persistedUsage, prepared.model, this.deps.lookupContextWindow)
+      ) {
+        const preTokens = persistedUsage?.contextUsed
+        const postCompactOutcome = await this.executeQueryAttempt({
+          prepared: {
+            ...effectivePrepared,
+            ...(persistedUsage ? { priorUsage: persistedUsage } : {}),
+          },
+          prompt: '/compact',
+          resumeSessionId: postCompactSdkSessionId,
+          sdkSessionReset: false,
+          initialCompacting: true,
+          emit: safeEmit,
+        })
+        if (activeTurn.aborted) {
+          await this.finalizeAbortedTurn(activeTurn, assistantText, safeEmit)
+          return
+        }
+        if (!postCompactOutcome.errorMessage) {
+          const compactedUsage = clearCompactingFlag(
+            postCompactOutcome.usage ?? activeTurn.latestUsage,
+          )
+          if (compactedUsage) {
+            persistedUsage = compactedUsage
+            activeTurn.latestUsage = compactedUsage
+            safeEmit({
+              type: 'usage_update',
+              sessionId,
+              messageId: assistantMessage.id,
+              usage: compactedUsage,
+            })
+          }
+          const resolvedPre = postCompactOutcome.compactPreTokens ?? preTokens
+          const autoNotice = formatCompactSummaryText(
+            '上下文已达 60%，已自动压缩',
+            resolvedPre,
+            compactedUsage,
+          )
+          const appended = assistantText.trim() ? `\n\n---\n_${autoNotice}_` : autoNotice
+          assistantText += appended
+          safeEmit({
+            type: 'text_delta',
+            sessionId,
+            messageId: assistantMessage.id,
+            delta: appended,
+          })
+        } else if (persistedUsage) {
+          persistedUsage = clearCompactingFlag(persistedUsage)
+          if (persistedUsage) {
+            activeTurn.latestUsage = persistedUsage
+            safeEmit({
+              type: 'usage_update',
+              sessionId,
+              messageId: assistantMessage.id,
+              usage: persistedUsage,
+            })
+          }
+        }
       }
 
       const persistedToolCalls = [...activeTurn.toolCalls.values()]
@@ -503,6 +837,7 @@ export class AgentOrchestrator {
         (await this.deps.sessions.updateSession(sessionId, {
           status: 'idle',
           ...(outcome.sdkSessionId ? { sdkSessionId: outcome.sdkSessionId } : {}),
+          ...(persistedUsage ? { usage: persistedUsage } : {}),
         })) ?? (await this.deps.sessions.getSession(sessionId))
 
       if (finalSession) {
@@ -527,6 +862,7 @@ export class AgentOrchestrator {
         })
         const updatedSession = await this.deps.sessions.updateSession(sessionId, {
           status: 'idle',
+          ...(activeTurn.latestUsage ? { usage: activeTurn.latestUsage } : {}),
         })
         safeEmit({
           type: 'turn_error',
@@ -565,12 +901,14 @@ export class AgentOrchestrator {
    * @param approvalId 审批 ID
    * @param decision `'approve'` 或 `'reject'`
    * @param reason 可选说明
+   * @param answers `AskUserQuestion` 提交的用户答复映射
    * @returns 审批结算结果
    */
   async submitApproval(
     approvalId: string,
     decision: AgentApprovalDecision,
     reason?: string,
+    answers?: AgentAskAnswers,
   ): Promise<AgentApprovalDecisionResponse> {
     if (this.resolvedApprovals.has(approvalId)) {
       throw new AgentApprovalConflictError(approvalId)
@@ -581,6 +919,12 @@ export class AgentOrchestrator {
       throw new AgentApprovalNotFoundError(approvalId)
     }
 
+    const isAskQuestion = entry.toolName === 'AskUserQuestion'
+    const normalizedAnswers = isAskQuestion ? normalizeAskAnswers(answers) : undefined
+    if (isAskQuestion && decision === 'approve' && !normalizedAnswers) {
+      throw new AgentApprovalInvalidAnswersError(approvalId)
+    }
+
     const decidedAt = new Date().toISOString()
     const status = decision === 'approve' ? 'approved' : 'rejected'
     const resolvedRecord: AgentApprovalRecord = {
@@ -589,7 +933,16 @@ export class AgentOrchestrator {
       decision,
       decidedAt,
       ...(reason ? { reason } : {}),
+      ...(normalizedAnswers ? { answers: normalizedAnswers } : {}),
     }
+
+    const denyMessage = isAskQuestion
+      ? reason
+        ? `用户拒绝回答问题：${reason}`
+        : '用户跳过或拒绝回答该问题，请基于已知信息继续或直接向用户说明。'
+      : reason
+        ? `用户拒绝执行该操作：${reason}`
+        : '用户拒绝执行该操作。'
 
     this.settleApprovalEntry(entry, resolvedRecord, {
       toolCallStatus: decision === 'approve' ? 'approved' : 'rejected',
@@ -598,12 +951,15 @@ export class AgentOrchestrator {
         decision === 'approve'
           ? {
               behavior: 'allow',
-              updatedInput: entry.input,
+              updatedInput:
+                isAskQuestion && normalizedAnswers
+                  ? { ...entry.input, answers: normalizedAnswers }
+                  : entry.input,
               toolUseID: entry.toolUseID,
             }
           : {
               behavior: 'deny',
-              message: reason ? `用户拒绝执行该操作：${reason}` : '用户拒绝执行该操作。',
+              message: denyMessage,
               toolUseID: entry.toolUseID,
             },
     })
@@ -618,6 +974,7 @@ export class AgentOrchestrator {
       status,
       decidedAt,
       ...(reason ? { reason } : {}),
+      ...(normalizedAnswers ? { answers: normalizedAnswers } : {}),
     }
   }
 
@@ -708,10 +1065,29 @@ export class AgentOrchestrator {
     prepared: PreparedAgentTurn
     prompt: string
     resumeSessionId?: string
+    sdkSessionReset?: boolean
+    initialCompacting?: boolean
     emit: AgentSseEmitter
   }): Promise<QueryAttemptOutcome> {
-    const { prepared, prompt, resumeSessionId, emit } = params
+    const { prepared, prompt, resumeSessionId, sdkSessionReset, initialCompacting, emit } = params
     const { activeTurn, sessionId, assistantMessage } = prepared
+    const usageTracker = new TurnUsageTracker(prepared.priorUsage, {
+      defaultModelId: prepared.model,
+      lookupContextWindow: this.deps.lookupContextWindow,
+      sdkSessionReset,
+      initialCompacting,
+    })
+
+    if (initialCompacting) {
+      const initialSnapshot = usageTracker.buildSnapshot()
+      activeTurn.latestUsage = initialSnapshot
+      emit({
+        type: 'usage_update',
+        sessionId,
+        messageId: assistantMessage.id,
+        usage: initialSnapshot,
+      })
+    }
 
     let assistantText = ''
     let stepStreamedText = ''
@@ -720,6 +1096,7 @@ export class AgentOrchestrator {
     const emittedTextByMessageId = new Map<string, string>()
     let hasProducedOutput = false
     let capturedSdkSessionId: string | undefined
+    let compactPreTokens: number | undefined
     let errorCode: string | undefined
     let errorMessage: string | undefined
 
@@ -772,6 +1149,33 @@ export class AgentOrchestrator {
           await this.deps.sessions.updateSession(sessionId, {
             sdkSessionId: capturedSdkSessionId,
           })
+        }
+
+        if (usageTracker.observe(msg)) {
+          const snapshot = usageTracker.buildSnapshot()
+          activeTurn.latestUsage = snapshot
+          emit({
+            type: 'usage_update',
+            sessionId,
+            messageId: assistantMessage.id,
+            usage: snapshot,
+          })
+        }
+
+        if (
+          msg.type === 'system' &&
+          'subtype' in msg &&
+          msg.subtype === 'compact_boundary' &&
+          'compact_metadata' in msg &&
+          msg.compact_metadata &&
+          typeof msg.compact_metadata === 'object'
+        ) {
+          hasProducedOutput = true
+          const preTokens = (msg.compact_metadata as { pre_tokens?: unknown }).pre_tokens
+          if (typeof preTokens === 'number' && Number.isFinite(preTokens) && preTokens >= 0) {
+            compactPreTokens = Math.trunc(preTokens)
+          }
+          continue
         }
 
         if (msg.type === 'stream_event') {
@@ -906,8 +1310,15 @@ export class AgentOrchestrator {
       }
     }
 
+    const finalUsage = usageTracker.hasAnyObservation() ? usageTracker.buildSnapshot() : undefined
+    if (finalUsage) {
+      activeTurn.latestUsage = finalUsage
+    }
+
     return {
       ...(capturedSdkSessionId ? { sdkSessionId: capturedSdkSessionId } : {}),
+      ...(finalUsage ? { usage: finalUsage } : {}),
+      ...(compactPreTokens !== undefined ? { compactPreTokens } : {}),
       ...(errorCode ? { errorCode } : {}),
       ...(errorMessage ? { errorMessage } : {}),
       hasProducedOutput,
@@ -976,6 +1387,7 @@ export class AgentOrchestrator {
 
     const approvalId = randomUUID()
     const expiresAt = new Date(Date.now() + this.approvalTimeoutMs).toISOString()
+    const askQuestions = toolName === 'AskUserQuestion' ? extractAskQuestions(input) : undefined
     const approvalRecord: AgentApprovalRecord = {
       approvalId,
       toolCallId: options.toolUseID,
@@ -984,6 +1396,7 @@ export class AgentOrchestrator {
       status: 'pending',
       ...(targetLabel ? { targetLabel } : {}),
       paramsPreview,
+      ...(askQuestions ? { questions: askQuestions } : {}),
       requestedAt: now,
       expiresAt,
     }
@@ -1277,6 +1690,7 @@ export class AgentOrchestrator {
     })
     const updatedSession = await this.deps.sessions.updateSession(activeTurn.sessionId, {
       status: 'aborted',
+      ...(activeTurn.latestUsage ? { usage: activeTurn.latestUsage } : {}),
     })
 
     emit({

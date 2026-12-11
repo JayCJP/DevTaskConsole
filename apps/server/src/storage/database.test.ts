@@ -131,6 +131,7 @@ describe('database adapter', () => {
       'sdk_session_id',
       'pinned_card_ids_json',
       'status',
+      'usage_json',
       'created_at',
       'updated_at',
     ])

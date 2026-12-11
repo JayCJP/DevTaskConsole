@@ -81,6 +81,7 @@ import { restoreCronOwners } from './services/cron-recovery.js'
 import { initializeStorage } from './storage/database.js'
 import { AgentSessionStore } from './storage/agent-sessions-store.js'
 import { AgentOrchestrator } from './agent/orchestrator.js'
+import { AgentModelCapabilitiesCache } from './agent/model-capabilities.js'
 import {
   createDevtaskMcpServer,
   DEVTASK_MCP_SERVER_NAME,
@@ -531,15 +532,23 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     ? { ...DEVTASK_MCP_TOOL_RISKS, ...options.agentToolRisks }
     : DEVTASK_MCP_TOOL_RISKS
 
+  const agentRuntime = options.agentRuntime ?? createDefaultAgentSdkRuntime()
+  const agentModelCapabilities = new AgentModelCapabilitiesCache({
+    runtime: agentRuntime,
+    appSettings,
+    workspacesRoot,
+  })
+
   const agentOrchestrator = new AgentOrchestrator({
     sessions: agentSessions,
     appSettings,
     workspacesRoot,
     loadStoryContextCardsByIds: (cardIds) =>
       loadStoryContextCardsByIds(cardIds, storyContextCardsProvider),
-    runtime: options.agentRuntime ?? createDefaultAgentSdkRuntime(),
+    runtime: agentRuntime,
     mcpServers: agentMcpServers,
     toolRisks: agentToolRisks,
+    lookupContextWindow: (modelId) => agentModelCapabilities.getCachedMaxInputTokens(modelId),
     ...(options.agentApprovalTimeoutMs !== undefined
       ? { approvalTimeoutMs: options.agentApprovalTimeoutMs }
       : {}),
@@ -596,7 +605,10 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   registerSetupRoutes(app, {
     appSettings,
     injectedToken: options.token,
-    onAgentConfigChanged: () => invalidateCachedChannel('agent'),
+    onAgentConfigChanged: () => {
+      invalidateCachedChannel('agent')
+      agentModelCapabilities.invalidate()
+    },
   })
   registerBoardRoutes(app, { boardProvider, settings })
   registerApplicationMappingRoutes(app, { mappings: applicationMappings })
@@ -605,7 +617,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   registerPageDataRoutes(app, { pageDataProvider })
   registerChannelsRoutes(app, { channelStatusProvider })
   registerAgentCardRoutes(app, { listCards: storyContextCardsProvider })
-  registerAgentCatalogRoutes(app)
+  registerAgentCatalogRoutes(app, {
+    modelsProvider: () => agentModelCapabilities.listModels(),
+  })
   registerAgentSessionRoutes(app, {
     sessions: agentSessions,
     appSettings,

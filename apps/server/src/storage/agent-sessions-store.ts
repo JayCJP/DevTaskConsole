@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import {
+  agentSessionUsageSchema,
   defaultAgentSessionTitle,
   type AgentCitedCard,
   type AgentMessage,
@@ -8,6 +9,7 @@ import {
   type AgentSession,
   type AgentSessionDetail,
   type AgentSessionStatus,
+  type AgentSessionUsage,
   type AgentToolCall,
 } from '@devtask/shared'
 import { getDataDirectory } from '../security/token-store.js'
@@ -29,6 +31,7 @@ interface AgentSessionRow {
   sdk_session_id: string | null
   pinned_card_ids_json: string
   status: AgentSessionStatus
+  usage_json: string | null
   created_at: string
   updated_at: string
 }
@@ -73,6 +76,7 @@ export interface UpdateAgentSessionPatch {
   sdkSessionId?: string | null
   pinnedCardIds?: string[]
   status?: AgentSessionStatus
+  usage?: AgentSessionUsage | null
 }
 
 /** 更新小熊 Agent 消息的可选字段 */
@@ -109,11 +113,27 @@ function parseJsonArray<T>(raw: string): T[] {
 }
 
 /**
+ * 安全反序列化并校验会话用量 JSON 列；格式异常或未写入时返回 undefined。
+ * @param raw 数据库 JSON 文本
+ * @returns 校验通过的用量快照或 undefined
+ */
+function parseSessionUsage(raw: string | null): AgentSessionUsage | undefined {
+  if (!raw) return undefined
+  try {
+    const parsed = agentSessionUsageSchema.safeParse(JSON.parse(raw) as unknown)
+    return parsed.success ? parsed.data : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * 把 `agent_sessions` 数据库行映射为领域对象。
  * @param row 数据库行
  * @returns 小熊 Agent 会话对象
  */
 function rowToSession(row: AgentSessionRow): AgentSession {
+  const usage = parseSessionUsage(row.usage_json)
   return {
     id: row.id,
     title: row.title,
@@ -121,6 +141,7 @@ function rowToSession(row: AgentSessionRow): AgentSession {
     ...(row.sdk_session_id === null ? {} : { sdkSessionId: row.sdk_session_id }),
     pinnedCardIds: parseJsonArray<string>(row.pinned_card_ids_json),
     status: row.status,
+    ...(usage ? { usage } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }
@@ -204,7 +225,7 @@ export class AgentSessionStore {
   async listSessions(): Promise<AgentSession[]> {
     const rows = getDatabase(this.dataDirectory)
       .prepare(
-        `SELECT id, title, model, sdk_session_id, pinned_card_ids_json, status, created_at, updated_at
+        `SELECT id, title, model, sdk_session_id, pinned_card_ids_json, status, usage_json, created_at, updated_at
          FROM agent_sessions
          ORDER BY updated_at DESC, created_at DESC, rowid DESC`,
       )
@@ -264,7 +285,7 @@ export class AgentSessionStore {
   async getSession(sessionId: string): Promise<AgentSession | undefined> {
     const row = getDatabase(this.dataDirectory)
       .prepare(
-        `SELECT id, title, model, sdk_session_id, pinned_card_ids_json, status, created_at, updated_at
+        `SELECT id, title, model, sdk_session_id, pinned_card_ids_json, status, usage_json, created_at, updated_at
          FROM agent_sessions
          WHERE id = ?`,
       )
@@ -363,7 +384,7 @@ export class AgentSessionStore {
     return withTransaction((database) => {
       const existing = database
         .prepare(
-          `SELECT id, title, model, sdk_session_id, pinned_card_ids_json, status, created_at, updated_at
+          `SELECT id, title, model, sdk_session_id, pinned_card_ids_json, status, usage_json, created_at, updated_at
            FROM agent_sessions
            WHERE id = ?`,
         )
@@ -379,11 +400,17 @@ export class AgentSessionStore {
           ? JSON.stringify([...new Set(patch.pinnedCardIds)])
           : existing.pinned_card_ids_json
       const nextStatus = patch.status ?? existing.status
+      const nextUsageJson =
+        patch.usage === undefined
+          ? existing.usage_json
+          : patch.usage === null
+            ? null
+            : JSON.stringify(patch.usage)
 
       database
         .prepare(
           `UPDATE agent_sessions
-           SET title = ?, model = ?, sdk_session_id = ?, pinned_card_ids_json = ?, status = ?, updated_at = ?
+           SET title = ?, model = ?, sdk_session_id = ?, pinned_card_ids_json = ?, status = ?, usage_json = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
@@ -392,6 +419,7 @@ export class AgentSessionStore {
           nextSdkSessionId,
           nextPinnedCardIdsJson,
           nextStatus,
+          nextUsageJson,
           now,
           sessionId,
         )
@@ -403,6 +431,7 @@ export class AgentSessionStore {
         sdk_session_id: nextSdkSessionId,
         pinned_card_ids_json: nextPinnedCardIdsJson,
         status: nextStatus,
+        usage_json: nextUsageJson,
         created_at: existing.created_at,
         updated_at: now,
       })
@@ -477,6 +506,47 @@ export class AgentSessionStore {
       database.prepare('DELETE FROM agent_messages WHERE session_id = ?').run(sessionId)
       database.prepare('DELETE FROM agent_sessions WHERE id = ?').run(sessionId)
       return true
+    }, this.dataDirectory)
+  }
+
+  /**
+   * 清空指定会话的对话上下文：删除其全部历史消息并重置 `sdk_session_id` 与 `usage_json`，
+   * 保留会话 ID、标题、模型与已钉住卡片配置，使下一轮对话从全新上下文开始。
+   * @param sessionId 会话 ID
+   * @returns 更新后的会话摘要；不存在时返回 undefined
+   */
+  async clearSessionContext(sessionId: string): Promise<AgentSession | undefined> {
+    const now = new Date().toISOString()
+    return withTransaction((database) => {
+      const existing = database
+        .prepare(
+          `SELECT id, title, model, sdk_session_id, pinned_card_ids_json, status, usage_json, created_at, updated_at
+           FROM agent_sessions
+           WHERE id = ?`,
+        )
+        .get(sessionId) as unknown as AgentSessionRow | undefined
+      if (!existing) return undefined
+
+      database.prepare('DELETE FROM agent_messages WHERE session_id = ?').run(sessionId)
+      database
+        .prepare(
+          `UPDATE agent_sessions
+           SET sdk_session_id = NULL, usage_json = NULL, status = 'idle', updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(now, sessionId)
+
+      return rowToSession({
+        id: existing.id,
+        title: existing.title,
+        model: existing.model,
+        sdk_session_id: null,
+        pinned_card_ids_json: existing.pinned_card_ids_json,
+        status: 'idle',
+        usage_json: null,
+        created_at: existing.created_at,
+        updated_at: now,
+      })
     }, this.dataDirectory)
   }
 

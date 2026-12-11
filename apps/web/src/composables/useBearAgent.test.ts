@@ -593,6 +593,86 @@ describe('useBearAgent — 审批、中断与单会话串行保护', () => {
     expect(agent.activeMessages.value[1]?.content).toBe('工作区干净。')
   })
 
+  it('提交 AskUserQuestion 答复时携带 answers 并写回本地审批记录', async () => {
+    const sess = makeSession({ pinnedCardIds: [] })
+    mockedApiRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/v1/agent/cards') return { cards: [], snapshotAt: nowIso }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
+      if (path === '/api/v1/agent/sessions/sess-1') return { ...sess, messages: [] }
+      if (path === '/api/v1/agent/approvals/appr-ask' && init?.method === 'POST') {
+        expect(JSON.parse(String(init.body))).toEqual({
+          decision: 'approve',
+          answers: { '构建哪个应用？': 'customerservice' },
+        })
+        return {
+          approvalId: 'appr-ask',
+          sessionId: 'sess-1',
+          toolCallId: 'tc-ask',
+          decision: 'approve',
+          status: 'approved',
+          decidedAt: nowIso,
+          answers: { '构建哪个应用？': 'customerservice' },
+        }
+      }
+      throw new Error(`Unexpected ${init?.method ?? 'GET'} ${path}`)
+    })
+
+    const sse = createControllableSseStream()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => sse.response),
+    )
+
+    const agent = useBearAgent()
+    await agent.initialize()
+    const sendPromise = agent.sendMessage('构建一下')
+    await flushMicrotasks()
+
+    sse.push({
+      type: 'approval_required',
+      sessionId: 'sess-1',
+      messageId: 'msg-a1',
+      toolCall: {
+        id: 'tc-ask',
+        toolName: 'AskUserQuestion',
+        source: 'native',
+        risk: 'native_confirm',
+        status: 'awaiting_approval',
+        paramsPreview: '{}',
+        approvalId: 'appr-ask',
+      },
+      approval: {
+        approvalId: 'appr-ask',
+        toolCallId: 'tc-ask',
+        toolName: 'AskUserQuestion',
+        risk: 'native_confirm',
+        status: 'pending',
+        paramsPreview: '{}',
+        questions: [
+          {
+            question: '构建哪个应用？',
+            header: '构建应用',
+            multiSelect: false,
+            options: [{ label: 'customerservice', description: '客服系统' }],
+          },
+        ],
+        requestedAt: nowIso,
+      },
+    })
+    await flushMicrotasks()
+
+    const ok = await agent.resolveApproval('appr-ask', 'approve', undefined, {
+      '构建哪个应用？': 'customerservice',
+    })
+    expect(ok).toBe(true)
+    expect(agent.activeMessages.value[1]?.toolCalls[0]?.approval?.answers).toEqual({
+      '构建哪个应用？': 'customerservice',
+    })
+
+    sse.close()
+    await sendPromise
+  })
+
   it('点击停止生成调用 /abort 并按 turn_aborted 收尾，且不同会话互不阻塞', async () => {
     const sess1 = makeSession({ id: 'sess-1', title: '会话 1', pinnedCardIds: [] })
     const sess2 = makeSession({ id: 'sess-2', title: '会话 2', pinnedCardIds: [] })
@@ -1001,6 +1081,236 @@ describe('useBearAgent — 按会话草稿隔离、加载态与目录错误重�
     expect(patchedModelBody).toEqual({ model: 'kimi-k3.1-pro-hi' })
     expect(agent.activeModel.value).toBe('kimi-k3.1-pro-hi')
     expect(agent.pendingModel.value).toBe('')
+    agent.dispose()
+  })
+
+  it('消费 usage_update SSE 实时刷新会话上下文容量与积分，并在 catalog 加载模型上限', async () => {
+    const sess = makeSession({ id: 'sess-usage', model: 'glm-5.3' })
+    mockedApiRequest.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/agent/cards') return { cards: [], snapshotAt: nowIso }
+      if (path === '/api/v1/agent/catalog') {
+        return {
+          tools: [],
+          templates: [],
+          models: [{ id: 'glm-5.3', maxInputTokens: 200_000, credits: 'x1.00' }],
+        }
+      }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
+      if (path === '/api/v1/agent/sessions/sess-usage') return { ...sess, messages: [] }
+      throw new Error(`Unexpected path: ${path}`)
+    })
+
+    const ssePayload = [
+      `event: usage_update\ndata: ${JSON.stringify({
+        type: 'usage_update',
+        sessionId: 'sess-usage',
+        messageId: 'asst-1',
+        usage: {
+          contextUsed: 42_000,
+          contextWindow: 200_000,
+          credits: 1.5,
+          creditStatus: 'known',
+          lastTurnCredits: 1.5,
+          billedTokens: {
+            inputTokens: 42_000,
+            outputTokens: 300,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+          },
+          modelCalls: 1,
+          updatedAt: nowIso,
+        },
+      } satisfies AgentSseEvent)}\n\n`,
+      `event: turn_done\ndata: ${JSON.stringify({
+        type: 'turn_done',
+        sessionId: 'sess-usage',
+        userMessage: {
+          id: 'user-1',
+          sessionId: 'sess-usage',
+          role: 'user',
+          content: '检查状态',
+          citedCards: [],
+          toolCalls: [],
+          status: 'done',
+          createdAt: nowIso,
+        },
+        assistantMessage: {
+          id: 'asst-1',
+          sessionId: 'sess-usage',
+          role: 'assistant',
+          content: '已完成',
+          citedCards: [],
+          toolCalls: [],
+          status: 'done',
+          createdAt: nowIso,
+        },
+        session: {
+          ...sess,
+          usage: {
+            contextUsed: 42_500,
+            contextWindow: 200_000,
+            credits: 1.5,
+            creditStatus: 'known',
+            lastTurnCredits: 1.5,
+            billedTokens: {
+              inputTokens: 42_000,
+              outputTokens: 350,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+            },
+            modelCalls: 1,
+            updatedAt: nowIso,
+          },
+        },
+      } satisfies AgentSseEvent)}\n\n`,
+    ].join('')
+
+    const encoder = new TextEncoder()
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(ssePayload))
+        controller.close()
+      },
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(stream, { status: 200 })),
+    )
+
+    const agent = useBearAgent()
+    await agent.initialize()
+    expect(agent.catalogModels.value).toEqual([
+      { id: 'glm-5.3', maxInputTokens: 200_000, credits: 'x1.00' },
+    ])
+
+    await agent.sendMessage('检查状态')
+    expect(agent.activeSession.value?.usage?.contextUsed).toBe(42_500)
+    expect(agent.activeSession.value?.usage?.contextWindow).toBe(200_000)
+    expect(agent.activeSession.value?.usage?.credits).toBe(1.5)
+    agent.dispose()
+  })
+
+  it('支持 /compact 上下文压缩与 /clear 清空会话上下文', async () => {
+    const sess = makeSession({
+      sdkSessionId: 'sdk-s1',
+      pinnedCardIds: ['tapd:100'],
+      usage: {
+        contextUsed: 95_000,
+        contextWindow: 200_000,
+        creditStatus: 'known',
+        credits: 2,
+        billedTokens: {
+          inputTokens: 95_000,
+          outputTokens: 500,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 0,
+        },
+        modelCalls: 3,
+        updatedAt: nowIso,
+      },
+    })
+
+    mockedApiRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/v1/agent/cards') return { cards: [], snapshotAt: nowIso }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
+      if (path === '/api/v1/agent/sessions/sess-1') {
+        return {
+          ...sess,
+          messages: [
+            {
+              id: 'm1',
+              sessionId: 'sess-1',
+              role: 'user',
+              content: 'hello',
+              citedCards: [],
+              toolCalls: [],
+              status: 'done',
+              createdAt: nowIso,
+            },
+          ],
+        }
+      }
+      if (path === '/api/v1/agent/sessions/sess-1/clear' && init?.method === 'POST') {
+        return {
+          cleared: true,
+          session: {
+            ...sess,
+            sdkSessionId: undefined,
+            usage: undefined,
+          },
+        }
+      }
+      throw new Error(`Unexpected ${init?.method ?? 'GET'} ${path}`)
+    })
+
+    const compactDoneEvent: AgentSseEvent = {
+      type: 'turn_done',
+      sessionId: 'sess-1',
+      userMessage: {
+        id: 'u-cmp',
+        sessionId: 'sess-1',
+        role: 'user',
+        content: '/compact 保留关键报错',
+        citedCards: [],
+        toolCalls: [],
+        status: 'done',
+        createdAt: nowIso,
+      },
+      assistantMessage: {
+        id: 'a-cmp',
+        sessionId: 'sess-1',
+        role: 'assistant',
+        content: '已完成上下文压缩（95,000 → 12,000 tokens）。',
+        citedCards: [],
+        toolCalls: [],
+        status: 'done',
+        createdAt: nowIso,
+      },
+      session: {
+        ...sess,
+        usage: {
+          ...sess.usage!,
+          contextUsed: 12_000,
+        },
+      },
+    }
+
+    const encoder = new TextEncoder()
+    const compactStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(`event: turn_done\ndata: ${JSON.stringify(compactDoneEvent)}\n\n`),
+        )
+        controller.close()
+      },
+    })
+    const fetchMock = vi.fn(async () => new Response(compactStream, { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const agent = useBearAgent()
+    await agent.initialize()
+
+    const compactOk = await agent.compactContext('保留关键报错')
+    expect(compactOk).toBe(true)
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/agent/sessions/sess-1/compact',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ instructions: '保留关键报错' }),
+      }),
+    )
+    expect(agent.activeSession.value?.usage?.contextUsed).toBe(12_000)
+
+    const clearOk = await agent.clearActiveContext()
+    expect(clearOk).toBe(true)
+    expect(agent.activeMessages.value).toHaveLength(0)
+    expect(agent.activeSession.value?.sdkSessionId).toBeUndefined()
+    expect(agent.activeSession.value?.usage).toBeUndefined()
+
+    // 清空后无 sdkSessionId，执行 /compact 应拦截并提示
+    const blockedCompact = await agent.compactContext()
+    expect(blockedCompact).toBe(false)
+    expect(agent.error.value).toContain('尚无已建立的对话上下文')
     agent.dispose()
   })
 })

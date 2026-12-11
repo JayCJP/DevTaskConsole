@@ -28,16 +28,20 @@ import {
   Timer,
   WarningFilled,
 } from '@element-plus/icons-vue'
-import {
-  defaultAgentModel,
-  type AgentPromptTemplate,
-  type AgentSession,
-  type AgentToolCall,
-  type AgentToolCatalogItem,
+import type {
+  AgentAskAnswers,
+  AgentAskQuestion,
+  AgentPromptTemplate,
+  AgentSession,
+  AgentToolCall,
+  AgentToolCatalogItem,
 } from '@devtask/shared'
+import { defaultAgentModel } from '@devtask/shared'
+import AgentAskQuestionPanel from '../components/AgentAskQuestionPanel.vue'
 import AgentMcpPickerPopover from '../components/AgentMcpPickerPopover.vue'
 import AgentModelPickerPopover from '../components/AgentModelPickerPopover.vue'
 import AgentPromptTemplateBar from '../components/AgentPromptTemplateBar.vue'
+import AgentUsageIndicator from '../components/AgentUsageIndicator.vue'
 import { useBearAgent } from '../composables/useBearAgent'
 import { CHANNELS_UPDATED_EVENT, useChannelStatus } from '../composables/useChannelStatus'
 import { useConsoleContext } from '../composables/useConsoleContext'
@@ -50,8 +54,11 @@ import {
   formatToolResultDisplay,
   insertTextAtCursor,
   isEmptyToolParams,
+  parseAgentSlashCommand,
   rankPromptTemplates,
+  resolveAskQuestions,
   resolveToolDisplayName,
+  type AgentSlashCommandItem,
 } from '../utils/agent-catalog'
 import {
   cardKindLabel,
@@ -404,6 +411,14 @@ const showDrawerBackdrop = computed(
     (isCompactViewport.value && leftRailOpen.value),
 )
 
+const canCompactContext = computed(() => Boolean(agent.activeSession.value?.sdkSessionId))
+const canClearContext = computed(
+  () =>
+    agent.activeMessages.value.length > 0 ||
+    Boolean(agent.activeSession.value?.sdkSessionId) ||
+    Boolean(agent.draftText.value.trim()),
+)
+
 const starterTemplates = computed(() =>
   rankPromptTemplates(agent.catalogTemplates.value, agent.stagedCards.value).slice(0, 4),
 )
@@ -637,16 +652,27 @@ function approvalRiskNotice(tc: AgentToolCall): string {
   return '外部写操作风险：将调用控制台 MCP 变更工作区、GitLab 或 DevOps 状态，请核对参数后再批准（超时未确认将自动拒绝）。'
 }
 
+function isAskUserQuestionTool(tc: AgentToolCall): boolean {
+  return tc.toolName === 'AskUserQuestion'
+}
+
+function getAskQuestions(tc: AgentToolCall): AgentAskQuestion[] {
+  return resolveAskQuestions(tc)
+}
+
 async function submitApprovalDecision(
   tc: AgentToolCall,
   decision: 'approve' | 'reject',
+  answers?: AgentAskAnswers,
+  explicitReason?: string,
 ): Promise<void> {
   const approvalId = getApprovalId(tc)
   if (!approvalId || isApprovalExpired(tc)) return
-  const reason = decision === 'reject' ? rejectReasonByApproval.value[approvalId] : undefined
+  const reason =
+    decision === 'reject' ? (explicitReason ?? rejectReasonByApproval.value[approvalId]) : undefined
   approvalSubmittingDecision.value = { ...approvalSubmittingDecision.value, [approvalId]: decision }
   try {
-    const ok = await agent.resolveApproval(approvalId, decision, reason)
+    const ok = await agent.resolveApproval(approvalId, decision, reason, answers)
     if (ok && decision === 'reject') {
       const next = { ...rejectReasonByApproval.value }
       delete next[approvalId]
@@ -925,8 +951,55 @@ function applyPromptTemplate(template: AgentPromptTemplate): void {
   })
 }
 
+async function runSlashCommand(
+  commandId: AgentSlashCommandItem['id'],
+  options: { instructions?: string; fromDraft?: boolean; stripSlashTrigger?: boolean } = {},
+): Promise<void> {
+  const previousDraft = agent.draftText.value
+  if (options.stripSlashTrigger) {
+    const start = Math.max(0, Math.min(savedCursorStart, previousDraft.length))
+    if (start > 0 && previousDraft[start - 1] === '/') {
+      agent.draftText.value = `${previousDraft.slice(0, start - 1)}${previousDraft.slice(start)}`
+    }
+  } else if (options.fromDraft) {
+    agent.draftText.value = ''
+  }
+
+  closeAllComposerPopovers()
+
+  if (commandId === 'clear') {
+    const ok = await agent.clearActiveContext()
+    if (ok) {
+      agent.draftText.value = ''
+      liveAnnouncement.value = '已清空当前会话上下文'
+      focusComposer()
+    } else if (options.fromDraft) {
+      agent.draftText.value = previousDraft
+    }
+    return
+  }
+
+  isNearBottom.value = true
+  const ok = await agent.compactContext(options.instructions)
+  if (!ok && options.fromDraft) {
+    agent.draftText.value = previousDraft
+  }
+  if (ok) {
+    liveAnnouncement.value = '已完成当前会话上下文压缩'
+    scrollStreamToBottom(true)
+  }
+}
+
 async function handleSendMessage(): Promise<void> {
   if (!canSendMessage.value) return
+  const parsedCommand = parseAgentSlashCommand(agent.draftText.value)
+  if (parsedCommand) {
+    await runSlashCommand(parsedCommand.type, {
+      instructions: parsedCommand.type === 'compact' ? parsedCommand.instructions : undefined,
+      fromDraft: true,
+    })
+    return
+  }
   closeAllComposerPopovers()
   isNearBottom.value = true
   await agent.sendMessage()
@@ -1026,14 +1099,16 @@ function focusInspectorCard(cardId: string): void {
 }
 
 function toolStatusLabel(tc: AgentToolCall): string {
+  const isAsk = isAskUserQuestionTool(tc)
   if (tc.status === 'awaiting_approval') {
     const remaining = getApprovalRemaining(tc)
-    if (remaining === undefined) return '等待确认'
-    return remaining > 0 ? `等待确认 ${remaining}s` : '已超时处理中…'
+    if (remaining === undefined) return isAsk ? '等待答复' : '等待确认'
+    const prefix = isAsk ? '等待答复' : '等待确认'
+    return remaining > 0 ? `${prefix} ${remaining}s` : '已超时处理中…'
   }
   if (tc.approval?.status === 'timed_out') return '已超时拒绝'
-  if (tc.status === 'approved') return '已批准执行'
-  if (tc.status === 'rejected') return '已拒绝'
+  if (tc.status === 'approved') return isAsk ? '已提交答复' : '已批准执行'
+  if (tc.status === 'rejected') return isAsk ? '已跳过' : '已拒绝'
   if (tc.status === 'aborted') return '已中断'
   if (tc.status === 'running') return '执行中…'
   return tc.risk === 'read_auto' || tc.risk === 'local_low' ? '自动完成' : '已完成'
@@ -1494,6 +1569,17 @@ onBeforeUnmount(() => {
           </span>
         </div>
         <div class="va-chat-controls">
+          <AgentUsageIndicator
+            :usage="agent.activeSession.value?.usage"
+            :active-model="agent.activeModel.value"
+            :model-capabilities="agent.catalogModels.value"
+            :model-options="agent.availableModels.value"
+            :busy="agent.isBusy.value"
+            :can-compact="canCompactContext"
+            :can-clear="canClearContext"
+            @compact="runSlashCommand('compact')"
+            @clear="runSlashCommand('clear')"
+          />
           <button
             ref="rightToggleBtnRef"
             type="button"
@@ -1528,14 +1614,22 @@ onBeforeUnmount(() => {
       >
         <el-icon aria-hidden="true"><WarningFilled /></el-icon>
         <span class="va-banner-approval-text">
-          <strong>{{ agent.pendingApprovals.value.length }} 项高风险操作待审批：</strong>
+          <strong>
+            {{
+              isAskUserQuestionTool(firstPendingApproval.toolCall)
+                ? `${agent.pendingApprovals.value.length} 项提问待你答复：`
+                : `${agent.pendingApprovals.value.length} 项高风险操作待审批：`
+            }}
+          </strong>
           {{ getToolDisplay(firstPendingApproval.toolCall).labelZh }}
           <span class="mono tabular" aria-live="off">
             ({{ toolStatusLabel(firstPendingApproval.toolCall) }})
           </span>
         </span>
         <button type="button" class="va-btn-mini" @click="scrollToPendingApproval">
-          定位到审批卡
+          {{
+            isAskUserQuestionTool(firstPendingApproval.toolCall) ? '定位到提问卡' : '定位到审批卡'
+          }}
         </button>
       </div>
 
@@ -1839,32 +1933,50 @@ onBeforeUnmount(() => {
                   </component>
 
                   <div v-if="isToolExpanded(tc)" class="va-tool-body">
-                    <p v-if="tc.status === 'awaiting_approval'" class="va-approval-risk-note">
-                      {{ approvalRiskNotice(tc) }}
-                    </p>
-                    <p v-if="tc.summary" class="va-tool-summary">{{ tc.summary }}</p>
+                    <template v-if="isAskUserQuestionTool(tc)">
+                      <AgentAskQuestionPanel
+                        :approval-id="getApprovalId(tc)"
+                        :questions="getAskQuestions(tc)"
+                        :status="tc.status"
+                        :submitted-answers="tc.approval?.answers"
+                        :expired="isApprovalExpired(tc)"
+                        :submitting="Boolean(agent.approvingIds.value[getApprovalId(tc)])"
+                        :submitting-decision="approvalSubmittingDecision[getApprovalId(tc)]"
+                        @submit="(answers) => submitApprovalDecision(tc, 'approve', answers)"
+                        @reject="
+                          (reason) => submitApprovalDecision(tc, 'reject', undefined, reason)
+                        "
+                      />
+                    </template>
 
-                    <div v-if="!isEmptyToolParams(tc.paramsPreview)" class="va-tool-inset-group">
-                      <div class="va-inset-head">
-                        <span class="va-inset-label">调用参数</span>
-                        <button
-                          type="button"
-                          class="va-copy-mini"
-                          @click="
-                            copyText(`params-${tc.id}`, formatToolParamsDisplay(tc.paramsPreview))
-                          "
-                        >
-                          <el-icon>
-                            <Check v-if="copiedKey === `params-${tc.id}`" />
-                            <CopyDocument v-else />
-                          </el-icon>
-                          <span>{{ copiedKey === `params-${tc.id}` ? '已复制' : '复制' }}</span>
-                        </button>
+                    <template v-else>
+                      <p v-if="tc.status === 'awaiting_approval'" class="va-approval-risk-note">
+                        {{ approvalRiskNotice(tc) }}
+                      </p>
+                      <p v-if="tc.summary" class="va-tool-summary">{{ tc.summary }}</p>
+
+                      <div v-if="!isEmptyToolParams(tc.paramsPreview)" class="va-tool-inset-group">
+                        <div class="va-inset-head">
+                          <span class="va-inset-label">调用参数</span>
+                          <button
+                            type="button"
+                            class="va-copy-mini"
+                            @click="
+                              copyText(`params-${tc.id}`, formatToolParamsDisplay(tc.paramsPreview))
+                            "
+                          >
+                            <el-icon>
+                              <Check v-if="copiedKey === `params-${tc.id}`" />
+                              <CopyDocument v-else />
+                            </el-icon>
+                            <span>{{ copiedKey === `params-${tc.id}` ? '已复制' : '复制' }}</span>
+                          </button>
+                        </div>
+                        <pre class="va-tool-pre mono">{{
+                          formatToolParamsDisplay(tc.paramsPreview)
+                        }}</pre>
                       </div>
-                      <pre class="va-tool-pre mono">{{
-                        formatToolParamsDisplay(tc.paramsPreview)
-                      }}</pre>
-                    </div>
+                    </template>
 
                     <div v-if="tc.resultPreview" class="va-tool-inset-group">
                       <div class="va-inset-head">
@@ -1898,7 +2010,11 @@ onBeforeUnmount(() => {
 
                     <!-- 高风险审批决策区：支持可选拒绝原因，超时归零后禁用按钮 -->
                     <div
-                      v-if="tc.status === 'awaiting_approval' && getApprovalId(tc)"
+                      v-if="
+                        !isAskUserQuestionTool(tc) &&
+                        tc.status === 'awaiting_approval' &&
+                        getApprovalId(tc)
+                      "
                       class="va-approval-panel"
                     >
                       <input
@@ -2082,40 +2198,29 @@ onBeforeUnmount(() => {
           @close="closePopoversAndRestoreFocus"
         />
 
-        <!-- 预设提示词模板快捷栏：空会话时隐藏重复胶囊，仅留「全部模板 (/)」 -->
+        <!-- 预设提示词模板与控制指令快捷栏：空会话时隐藏重复胶囊，仅留「指令 / 模板 (/)」 -->
         <AgentPromptTemplateBar
           :templates="agent.catalogTemplates.value"
           :staged-cards="agent.stagedCards.value"
           :open="templatePickerOpen"
           :disabled="composerInputDisabled"
+          :busy="agent.isBusy.value"
+          :can-compact="canCompactContext"
+          :can-clear="canClearContext"
           :hide-quick-strip="agent.activeMessages.value.length === 0"
           @apply="applyPromptTemplate"
+          @run-command="
+            (cmdId) =>
+              runSlashCommand(cmdId, {
+                stripSlashTrigger: templateOpenedBySlash,
+              })
+          "
           @toggle-open="toggleTemplatePicker"
           @close="closePopoversAndRestoreFocus"
         />
 
-        <!-- 发送前配置带：引用需求 (@) + MCP 工具 (#) + 已附着卡片 Chips + 右侧会话模型选择器 -->
-        <div class="va-chip-tray">
-          <button
-            type="button"
-            class="va-btn-mini"
-            :class="{ 'is-active': pickerOpen }"
-            :disabled="composerInputDisabled"
-            @mousedown.stop
-            @click="togglePicker"
-          >
-            <el-icon><Plus /></el-icon>引用需求 (@)
-          </button>
-          <button
-            type="button"
-            class="va-btn-mini"
-            :class="{ 'is-active': mcpPickerOpen }"
-            :disabled="composerInputDisabled"
-            @mousedown.stop
-            @click="toggleMcpPicker"
-          >
-            <el-icon><Operation /></el-icon>MCP 工具 (#)
-          </button>
+        <!-- 已附着的需求上下文卡 Chips -->
+        <div v-if="agent.stagedCards.value.length > 0" class="va-chip-tray">
           <span v-for="card in agent.stagedCards.value" :key="card.cardId" class="va-staged-chip">
             <button
               type="button"
@@ -2135,36 +2240,6 @@ onBeforeUnmount(() => {
               <el-icon><Close /></el-icon>
             </button>
           </span>
-
-          <button
-            type="button"
-            class="va-model-trigger"
-            :class="{
-              'is-active': modelPickerOpen,
-              'is-explicit': isCustomOrExplicitModel,
-              'is-queued': Boolean(agent.pendingModel.value),
-            }"
-            :aria-expanded="modelPickerOpen"
-            aria-haspopup="dialog"
-            :title="
-              agent.pendingModel.value
-                ? `当前轮次使用 ${activeModelLabel}，已预约下轮切换为 ${pendingModelLabel}`
-                : `当前会话模型：${activeModelLabel}（点击切换预设或输入自定义模型 ID）`
-            "
-            @mousedown.stop
-            @click="toggleModelPicker"
-          >
-            <el-icon class="va-model-icon" aria-hidden="true"><Cpu /></el-icon>
-            <span class="va-model-label">
-              {{
-                agent.pendingModel.value
-                  ? `${activeModelLabel} → ${pendingModelLabel}`
-                  : activeModelLabel
-              }}
-            </span>
-            <span v-if="agent.pendingModel.value" class="va-model-queued-badge">下轮</span>
-            <el-icon class="va-model-caret" aria-hidden="true"><ArrowDown /></el-icon>
-          </button>
         </div>
 
         <div class="va-input-row">
@@ -2183,7 +2258,7 @@ onBeforeUnmount(() => {
                   ? '当前有待审批操作：你可先起草下一条指令，审批完成后即可发送…'
                   : agent.isBusy.value
                     ? '当前会话生成中：你可先起草下一条指令，待本轮结束后发送…'
-                    : '输入指令：@ 引用需求卡，# 引用 MCP 工具，/ 选提示词模板（Enter 发送，Shift+Enter 换行）…'
+                    : '输入指令：@ 引用需求卡，# 引用 MCP 工具，/ 选模板或 /clear · /compact（Enter 发送，Shift+Enter 换行）…'
             "
             @input="handleComposerInput"
             @click="syncComposerCursor"
@@ -2191,26 +2266,87 @@ onBeforeUnmount(() => {
             @keydown="onComposerKeydown"
             @mouseup="syncNativeTextareaHeight"
           />
-          <button
-            v-if="agent.isBusy.value"
-            type="button"
-            class="va-btn-stop"
-            :title="
-              isAwaitingApproval ? '中止本轮对话并自动取消当前待审批操作' : '停止当前流式生成'
-            "
-            @click="agent.abortCurrentTurn()"
-          >
-            {{ isAwaitingApproval ? '中止本轮' : '停止生成' }}
-          </button>
-          <button
-            v-else
-            type="button"
-            class="va-btn-send"
-            :disabled="!canSendMessage"
-            @click="handleSendMessage"
-          >
-            发送 <el-icon><Promotion /></el-icon>
-          </button>
+        </div>
+
+        <!-- 输入框底部单行操作栏：引用需求 (@) + MCP 工具 (#) + 模型选择 + 发送按钮 -->
+        <div class="va-composer-toolbar">
+          <div class="va-composer-tools">
+            <button
+              type="button"
+              class="va-btn-mini"
+              :class="{ 'is-active': pickerOpen }"
+              :disabled="composerInputDisabled"
+              @mousedown.stop
+              @click="togglePicker"
+            >
+              <el-icon><Plus /></el-icon
+              ><span>引用需求<span class="va-btn-shortcut"> (@)</span></span>
+            </button>
+            <button
+              type="button"
+              class="va-btn-mini"
+              :class="{ 'is-active': mcpPickerOpen }"
+              :disabled="composerInputDisabled"
+              @mousedown.stop
+              @click="toggleMcpPicker"
+            >
+              <el-icon><Operation /></el-icon
+              ><span>MCP 工具<span class="va-btn-shortcut"> (#)</span></span>
+            </button>
+          </div>
+
+          <div class="va-composer-submit">
+            <button
+              type="button"
+              class="va-model-trigger"
+              :class="{
+                'is-active': modelPickerOpen,
+                'is-explicit': isCustomOrExplicitModel,
+                'is-queued': Boolean(agent.pendingModel.value),
+              }"
+              :aria-expanded="modelPickerOpen"
+              aria-haspopup="dialog"
+              :title="
+                agent.pendingModel.value
+                  ? `当前轮次使用 ${activeModelLabel}，已预约下轮切换为 ${pendingModelLabel}`
+                  : `当前会话模型：${activeModelLabel}（点击切换预设或输入自定义模型 ID）`
+              "
+              @mousedown.stop
+              @click="toggleModelPicker"
+            >
+              <el-icon class="va-model-icon" aria-hidden="true"><Cpu /></el-icon>
+              <span class="va-model-label">
+                {{
+                  agent.pendingModel.value
+                    ? `${activeModelLabel} → ${pendingModelLabel}`
+                    : activeModelLabel
+                }}
+              </span>
+              <span v-if="agent.pendingModel.value" class="va-model-queued-badge">下轮</span>
+              <el-icon class="va-model-caret" aria-hidden="true"><ArrowDown /></el-icon>
+            </button>
+
+            <button
+              v-if="agent.isBusy.value"
+              type="button"
+              class="va-btn-stop"
+              :title="
+                isAwaitingApproval ? '中止本轮对话并自动取消当前待审批操作' : '停止当前流式生成'
+              "
+              @click="agent.abortCurrentTurn()"
+            >
+              {{ isAwaitingApproval ? '中止本轮' : '停止生成' }}
+            </button>
+            <button
+              v-else
+              type="button"
+              class="va-btn-send"
+              :disabled="!canSendMessage"
+              @click="handleSendMessage"
+            >
+              发送 <el-icon><Promotion /></el-icon>
+            </button>
+          </div>
         </div>
       </footer>
     </section>
@@ -3926,6 +4062,7 @@ onBeforeUnmount(() => {
 
 .va-composer {
   position: relative;
+  container-type: inline-size;
   border-top: 1px solid var(--line-subtle);
   padding: 10px 14px;
   background: var(--bg-raised);
@@ -4130,8 +4267,43 @@ onBeforeUnmount(() => {
 
 .va-input-row {
   display: flex;
+}
+
+.va-composer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  align-items: flex-end;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.va-composer-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.va-composer-tools .va-btn-mini {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.va-composer-submit {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+@container (max-width: 460px) {
+  .va-btn-shortcut {
+    display: none;
+  }
 }
 
 .va-textarea {
@@ -4164,13 +4336,13 @@ onBeforeUnmount(() => {
   cursor: not-allowed;
 }
 
-/* 中间输入台工具栏右侧的模型选择器触发器 */
+/* 输入框底部操作栏右侧的模型选择器触发器 */
 .va-model-trigger {
-  margin-left: auto;
   display: inline-flex;
   align-items: center;
   gap: 5px;
   height: 28px;
+  min-width: 0;
   max-width: 240px;
   padding: 0 9px;
   border: 1px solid var(--line);
@@ -4179,7 +4351,7 @@ onBeforeUnmount(() => {
   color: var(--text);
   font-size: var(--text-xs);
   cursor: pointer;
-  flex-shrink: 0;
+  flex: 0 1 auto;
   transition:
     border-color 0.12s,
     background 0.12s,
@@ -4709,15 +4881,16 @@ onBeforeUnmount(() => {
 .va-btn-send {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 36px;
-  padding: 0 14px;
+  gap: 5px;
+  height: 28px;
+  padding: 0 12px;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: var(--brand);
   color: var(--text-inverse);
   font-size: var(--text-sm);
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
   flex-shrink: 0;
 }
@@ -4733,7 +4906,10 @@ onBeforeUnmount(() => {
 }
 
 .va-btn-stop {
-  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
   padding: 0 12px;
   border: 1px solid var(--danger);
   border-radius: var(--radius-sm);
@@ -4741,6 +4917,7 @@ onBeforeUnmount(() => {
   color: var(--danger);
   font-size: var(--text-sm);
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
   flex-shrink: 0;
 }

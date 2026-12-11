@@ -150,7 +150,7 @@ const SCHEMA_STATEMENTS = [
     value TEXT NOT NULL
   )`,
 
-  // 小熊 Agent 会话：保存多会话元信息、SDK 续聊 ID、钉住的卡片逻辑 ID 与运行态
+  // 小熊 Agent 会话：保存多会话元信息、SDK 续聊 ID、钉住的卡片逻辑 ID、运行态与上下文/积分用量快照
   `CREATE TABLE IF NOT EXISTS agent_sessions (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
@@ -158,6 +158,7 @@ const SCHEMA_STATEMENTS = [
     sdk_session_id TEXT,
     pinned_card_ids_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('idle','streaming','awaiting_approval','aborted')),
+    usage_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`,
@@ -211,6 +212,22 @@ export function ensureWorkspacesMissingProjectsColumn(database: DatabaseSync): v
 }
 
 /**
+ * 为旧库补加 `agent_sessions.usage_json` 列（幂等）。
+ *
+ * 用于持久化小熊 Agent 会话的上下文占用与积分/计费 token 统计。
+ * 列已存在时 SQLite 报 "duplicate column name"，视为迁移已完成并忽略。
+ * @param database 已打开、已建表的数据库实例
+ */
+export function ensureAgentSessionsUsageColumn(database: DatabaseSync): void {
+  try {
+    database.exec('ALTER TABLE agent_sessions ADD COLUMN usage_json TEXT')
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('duplicate column name')) return
+    throw error
+  }
+}
+
+/**
  * 返回数据目录对应的数据库单例，首次调用时打开文件并幂等建表。
  *
  * 这是全工程唯一 import `node:sqlite` 的模块；替换驱动只需改这一个文件。
@@ -236,6 +253,8 @@ export function getDatabase(dataDirectory = getDataDirectory()): DatabaseSync {
     ensureTapdSourceBugsColumn(database)
     // 旧库 workspaces 表缺 missing_projects_json 时补列，兼容工作区列表改走 DB 读之前创建的库
     ensureWorkspacesMissingProjectsColumn(database)
+    // 旧库 agent_sessions 表缺 usage_json 时补列，兼容上下文/积分统计上线前创建的库
+    ensureAgentSessionsUsageColumn(database)
   } catch (error) {
     database.close()
     throw error

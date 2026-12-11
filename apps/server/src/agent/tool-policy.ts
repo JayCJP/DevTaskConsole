@@ -1,5 +1,10 @@
 import type { ContentBlock } from '@tencent-ai/agent-sdk'
-import type { AgentToolRiskLevel, AgentToolSource } from '@devtask/shared'
+import type {
+  AgentAskAnswers,
+  AgentAskQuestion,
+  AgentToolRiskLevel,
+  AgentToolSource,
+} from '@devtask/shared'
 
 /** 进程内 `devtask` MCP 服务器在 SDK 工具名中的标准前缀 */
 export const DEVTASK_MCP_PREFIX = 'mcp__devtask__'
@@ -197,6 +202,14 @@ export function deriveTargetLabel(
   input: Record<string, unknown> | undefined,
 ): string | undefined {
   if (!input) return undefined
+  if (toolName === 'AskUserQuestion') {
+    const questions = extractAskQuestions(input)
+    if (questions && questions.length > 0) {
+      const first = questions[0]!
+      const label = first.header ? `${first.header}：${first.question}` : first.question
+      return truncatePreview(label, 120)
+    }
+  }
   const stringField = (keys: string[]): string | undefined => {
     for (const key of keys) {
       const value = input[key]
@@ -247,4 +260,68 @@ export function formatToolResultPreview(content: string | ContentBlock[] | undef
     else parts.push(`[${block.type}]`)
   }
   return truncatePreview(parts.join('\n'))
+}
+
+/**
+ * 从 `AskUserQuestion` 工具入参中提取结构化问题列表（避免长问题被 `paramsPreview` 截断）。
+ * @param input 工具入参对象
+ * @returns 归一化后的问题数组；无有效问题时返回 undefined
+ */
+export function extractAskQuestions(
+  input: Record<string, unknown> | undefined,
+): AgentAskQuestion[] | undefined {
+  if (!input || !Array.isArray(input.questions)) return undefined
+  const parsed: AgentAskQuestion[] = []
+  for (let idx = 0; idx < input.questions.length; idx += 1) {
+    const item = input.questions[idx]
+    if (!item || typeof item !== 'object') continue
+    const record = item as Record<string, unknown>
+    const header = typeof record.header === 'string' ? record.header.trim() : ''
+    const rawQuestion = typeof record.question === 'string' ? record.question.trim() : ''
+    const question = rawQuestion || header || `Q${idx + 1}`
+    const rawOptions = Array.isArray(record.options)
+      ? record.options
+      : Array.isArray(record.answers)
+        ? record.answers
+        : []
+    const options: AgentAskQuestion['options'] = []
+    for (const opt of rawOptions) {
+      if (typeof opt === 'string') {
+        const label = opt.trim()
+        if (label) options.push({ label, description: '' })
+      } else if (opt && typeof opt === 'object') {
+        const optRecord = opt as Record<string, unknown>
+        const label = typeof optRecord.label === 'string' ? optRecord.label.trim() : ''
+        const description =
+          typeof optRecord.description === 'string' ? optRecord.description.trim() : ''
+        if (label) options.push({ label, description })
+      }
+    }
+    parsed.push({
+      question,
+      header,
+      options,
+      multiSelect: Boolean(record.multiSelect),
+    })
+  }
+  return parsed.length > 0 ? parsed : undefined
+}
+
+/**
+ * 清洗用户提交的 `AskUserQuestion` 答复映射，剔除空白答案与内部保留键。
+ * @param answers 原始答复映射
+ * @returns 有效答复映射；无有效答案时返回 undefined
+ */
+export function normalizeAskAnswers(
+  answers: Record<string, string> | undefined,
+): AgentAskAnswers | undefined {
+  if (!answers) return undefined
+  const normalized: AgentAskAnswers = {}
+  for (const [rawKey, rawValue] of Object.entries(answers)) {
+    const key = rawKey.trim()
+    const value = typeof rawValue === 'string' ? rawValue.trim() : ''
+    if (!key || key.startsWith('_') || !value) continue
+    normalized[key] = value
+  }
+  return Object.keys(normalized).length > 0 ? normalized : undefined
 }

@@ -2,20 +2,25 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { resetDatabaseForTests } from '../storage/database.js'
 import { isTransportFailure, McpClientRegistry } from './mcp-client.js'
 
 let tempDirectory: string | undefined
 const previousConfigPath = process.env.DEVTASK_MCP_CONFIG
+const previousDataDirectory = process.env.DEVTASK_DATA_DIR
 
 afterEach(async () => {
+  resetDatabaseForTests()
   if (tempDirectory) await rm(tempDirectory, { recursive: true, force: true })
   if (previousConfigPath === undefined) delete process.env.DEVTASK_MCP_CONFIG
   else process.env.DEVTASK_MCP_CONFIG = previousConfigPath
+  if (previousDataDirectory === undefined) delete process.env.DEVTASK_DATA_DIR
+  else process.env.DEVTASK_DATA_DIR = previousDataDirectory
   tempDirectory = undefined
 })
 
 /**
- * 写入一份临时 MCP 配置并指向它。
+ * 写入一份临时 MCP 配置并指向它（同步隔离 DEVTASK_DATA_DIR 避免受本机 app_settings 影响）。
  * @param servers mcpServers 内容
  * @returns Promise<void>
  */
@@ -23,13 +28,16 @@ async function useConfig(servers: Record<string, unknown>): Promise<void> {
   tempDirectory = await mkdtemp(join(tmpdir(), 'devtask-mcp-client-'))
   const configPath = join(tempDirectory, 'mcp.json')
   await writeFile(configPath, JSON.stringify({ mcpServers: servers }), 'utf8')
+  process.env.DEVTASK_DATA_DIR = tempDirectory
   process.env.DEVTASK_MCP_CONFIG = configPath
 }
 
 describe('MCP transport failure classification', () => {
   it('rebuilds the connection only for transport-level failures', () => {
     // 子进程退出 / 管道断开：需要重连
-    expect(isTransportFailure(new Error('McpError: MCP error -32000: Connection closed'))).toBe(true)
+    expect(isTransportFailure(new Error('McpError: MCP error -32000: Connection closed'))).toBe(
+      true,
+    )
     expect(isTransportFailure(new Error('socket hang up'))).toBe(true)
     expect(isTransportFailure(new Error('read EPIPE'))).toBe(true)
     expect(isTransportFailure(new Error('client is closed'))).toBe(true)
@@ -52,7 +60,10 @@ describe('MCP client registry', () => {
     await useConfig({
       Fake_Server: {
         command: process.execPath,
-        args: ['-e', `console.error('Error: HTTPError 429 TooManyRequest ${secret}');process.exit(1)`],
+        args: [
+          '-e',
+          `console.error('Error: HTTPError 429 TooManyRequest ${secret}');process.exit(1)`,
+        ],
         env: { FAKE_TOKEN: secret },
       },
     })

@@ -7,18 +7,26 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { Close, DocumentCopy, Search } from '@element-plus/icons-vue'
 import type { AgentPromptTemplate, StoryContextCard } from '@devtask/shared'
-import { rankPromptTemplates } from '../utils/agent-catalog'
+import {
+  AGENT_SLASH_COMMANDS,
+  rankPromptTemplates,
+  type AgentSlashCommandItem,
+} from '../utils/agent-catalog'
 
 const props = defineProps<{
   templates: readonly AgentPromptTemplate[]
   stagedCards: readonly StoryContextCard[]
   open: boolean
   disabled?: boolean
+  busy?: boolean
+  canCompact?: boolean
+  canClear?: boolean
   hideQuickStrip?: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'apply', template: AgentPromptTemplate): void
+  (e: 'run-command', commandId: AgentSlashCommandItem['id']): void
   (e: 'toggle-open'): void
   (e: 'close'): void
 }>()
@@ -34,6 +42,18 @@ const rankedTemplates = computed(() => rankPromptTemplates(props.templates, prop
 /** 单行最多呈现 3 个高相关快捷模板，确保 1280px 下与「全部模板」同屏可见不拥挤 */
 const quickTemplates = computed(() => rankedTemplates.value.slice(0, 3))
 
+const filteredCommands = computed(() => {
+  const q = query.value.trim().toLowerCase()
+  if (!q) return AGENT_SLASH_COMMANDS
+  return AGENT_SLASH_COMMANDS.filter(
+    (cmd) =>
+      cmd.command.toLowerCase().includes(q) ||
+      cmd.aliases.some((alias) => alias.toLowerCase().includes(q)) ||
+      cmd.labelZh.toLowerCase().includes(q) ||
+      cmd.description.toLowerCase().includes(q),
+  )
+})
+
 const filteredTemplates = computed(() => {
   const q = query.value.trim().toLowerCase()
   if (!q) return rankedTemplates.value
@@ -45,6 +65,17 @@ const filteredTemplates = computed(() => {
       tpl.toolNames.some((name) => name.toLowerCase().includes(q)),
   )
 })
+
+function isCommandDisabled(cmd: AgentSlashCommandItem): boolean {
+  if (props.disabled || props.busy) return true
+  if (cmd.id === 'compact') return props.canCompact === false
+  if (cmd.id === 'clear') return props.canClear === false
+  return false
+}
+
+const totalSelectableItems = computed(
+  () => filteredCommands.value.length + filteredTemplates.value.length,
+)
 
 function onDocumentPointerDown(event: MouseEvent): void {
   if (!props.open) return
@@ -96,33 +127,40 @@ function scrollHighlightedIntoView(): void {
 }
 
 function onSearchKeydown(event: KeyboardEvent): void {
-  const list = filteredTemplates.value
+  const total = totalSelectableItems.value
   if (event.key === 'Escape') {
     event.preventDefault()
     emit('close')
     return
   }
-  if (list.length === 0) return
+  if (total === 0) return
   if (event.key === 'ArrowDown') {
     event.preventDefault()
-    highlightedIndex.value = (highlightedIndex.value + 1) % list.length
+    highlightedIndex.value = (highlightedIndex.value + 1) % total
     scrollHighlightedIntoView()
   } else if (event.key === 'ArrowUp') {
     event.preventDefault()
-    highlightedIndex.value = (highlightedIndex.value - 1 + list.length) % list.length
+    highlightedIndex.value = (highlightedIndex.value - 1 + total) % total
     scrollHighlightedIntoView()
   } else if (event.key === 'Enter') {
     event.preventDefault()
-    const picked = list[highlightedIndex.value] ?? list[0]
+    const cmdCount = filteredCommands.value.length
+    if (highlightedIndex.value < cmdCount) {
+      const cmd = filteredCommands.value[highlightedIndex.value]
+      if (cmd && !isCommandDisabled(cmd)) emit('run-command', cmd.id)
+      return
+    }
+    const picked =
+      filteredTemplates.value[highlightedIndex.value - cmdCount] ?? filteredTemplates.value[0]
     if (picked) emit('apply', picked)
   }
 }
 </script>
 
 <template>
-  <div v-if="templates.length > 0" class="tpl-wrap">
-    <!-- 全部模板弹层 -->
-    <div v-if="open" ref="popRef" class="tpl-pop" role="dialog" aria-label="快捷提示词模板库">
+  <div class="tpl-wrap">
+    <!-- 全部指令与模板弹层 -->
+    <div v-if="open" ref="popRef" class="tpl-pop" role="dialog" aria-label="会话指令与提示词模板库">
       <div class="tpl-pop-head">
         <el-icon class="tpl-search-icon"><Search /></el-icon>
         <input
@@ -130,25 +168,55 @@ function onSearchKeydown(event: KeyboardEvent): void {
           v-model="query"
           type="text"
           class="tpl-search-input"
-          aria-label="搜索提示词模板"
-          placeholder="搜索模板名称、领域或工具名（↑↓ 选择，Enter 预填）…"
+          aria-label="搜索会话指令或提示词模板"
+          placeholder="搜索 /clear、/compact 或提示词模板（↑↓ 选择，Enter 执行或预填）…"
           @keydown="onSearchKeydown"
         />
-        <button type="button" class="tpl-close-btn" aria-label="关闭模板库" @click="emit('close')">
+        <button
+          type="button"
+          class="tpl-close-btn"
+          aria-label="关闭指令与模板库"
+          @click="emit('close')"
+        >
           <el-icon><Close /></el-icon>
         </button>
       </div>
 
       <div ref="listRef" class="tpl-list">
-        <div v-if="filteredTemplates.length === 0" class="tpl-empty">未找到匹配的提示词模板。</div>
+        <template v-if="filteredCommands.length > 0">
+          <div class="tpl-section-label">会话控制指令</div>
+          <button
+            v-for="(cmd, idx) in filteredCommands"
+            :key="cmd.id"
+            type="button"
+            class="tpl-item tpl-cmd-item"
+            :class="{ highlighted: idx === highlightedIndex }"
+            :disabled="isCommandDisabled(cmd)"
+            @mouseenter="highlightedIndex = idx"
+            @click="!isCommandDisabled(cmd) && emit('run-command', cmd.id)"
+          >
+            <div class="tpl-item-head">
+              <code class="mono tpl-cmd-code">{{ cmd.command }}</code>
+              <strong>{{ cmd.labelZh }}</strong>
+              <span v-if="cmd.argumentHint" class="tpl-cat">{{ cmd.argumentHint }}</span>
+              <span class="tpl-risk is-cmd">本地指令</span>
+            </div>
+            <p class="tpl-summary">{{ cmd.description }}</p>
+          </button>
+        </template>
+
+        <div v-if="filteredTemplates.length > 0" class="tpl-section-label">快捷提示词模板</div>
+        <div v-if="totalSelectableItems === 0" class="tpl-empty">
+          未找到匹配的指令或提示词模板。
+        </div>
         <button
           v-for="(tpl, idx) in filteredTemplates"
           :key="tpl.id"
           type="button"
           class="tpl-item"
-          :class="{ highlighted: idx === highlightedIndex }"
+          :class="{ highlighted: filteredCommands.length + idx === highlightedIndex }"
           :disabled="disabled"
-          @mouseenter="highlightedIndex = idx"
+          @mouseenter="highlightedIndex = filteredCommands.length + idx"
           @click="emit('apply', tpl)"
         >
           <div class="tpl-item-head">
@@ -167,10 +235,12 @@ function onSearchKeydown(event: KeyboardEvent): void {
         </button>
       </div>
 
-      <div class="tpl-pop-foot">点击后预填至输入框并自动选中首个 [占位符]，支持改写后再发送</div>
+      <div class="tpl-pop-foot">
+        可直接输入 /clear 清空或 /compact 压缩上下文；模板点击后预填至输入框
+      </div>
     </div>
 
-    <!-- 输入框上方单行快捷模板条：空会话时隐藏重复胶囊（仅留「全部模板 (/)」） -->
+    <!-- 输入框上方单行快捷模板条：空会话时隐藏重复胶囊（仅留「指令 / 模板 (/)」） -->
     <div class="tpl-bar" :class="{ 'is-compact': hideQuickStrip }" aria-label="常用提示词模板">
       <div v-if="!hideQuickStrip" class="tpl-strip">
         <span class="tpl-strip-label">快捷模板</span>
@@ -192,19 +262,21 @@ function onSearchKeydown(event: KeyboardEvent): void {
           <span class="sr-only">{{ tpl.requiresApproval ? '（含审批动作）' : '（纯只读）' }}</span>
         </button>
       </div>
-      <span v-else class="tpl-strip-hint">点击上方推荐模板或键入 / 打开完整模板库</span>
+      <span v-else class="tpl-strip-hint"
+        >支持 /clear 清空、/compact 压缩，或键入 / 打开指令与模板库</span
+      >
 
       <button
         type="button"
         class="tpl-more-btn"
         :class="{ active: open }"
         :disabled="disabled"
-        title="查看全部提示词模板（在输入框键入 / 也可唤起）"
+        title="查看会话指令 (/clear, /compact) 与提示词模板（在输入框键入 / 也可唤起）"
         @mousedown.stop
         @click="emit('toggle-open')"
       >
         <el-icon><DocumentCopy /></el-icon>
-        <span>全部模板 (/)</span>
+        <span>指令 / 模板 (/)</span>
       </button>
     </div>
   </div>
@@ -452,6 +524,34 @@ function onSearchKeydown(event: KeyboardEvent): void {
   background: var(--warning-soft);
   color: var(--warning);
   border-color: color-mix(in oklch, var(--warning) 40%, transparent);
+}
+.tpl-risk.is-cmd {
+  background: var(--brand-soft);
+  color: var(--brand);
+  border-color: color-mix(in oklch, var(--brand) 38%, transparent);
+}
+
+.tpl-section-label {
+  padding: 6px 12px 4px;
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  color: var(--text-faint);
+  background: var(--bg-raised);
+  border-bottom: 1px solid var(--line-subtle);
+}
+
+.tpl-cmd-code {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--brand-soft);
+  color: var(--brand);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+.tpl-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .tpl-summary {

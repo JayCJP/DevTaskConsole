@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   agentApprovalDecisionResponseSchema,
   agentSessionAbortResponseSchema,
+  agentSessionClearResponseSchema,
   agentSessionDetailSchema,
   agentSessionSchema,
   agentSseEventSchema,
@@ -1492,6 +1493,933 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
         ).json(),
       )
       expect(detail.messages[1]?.content).toBe('当前共有 0 张卡片。')
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('streams usage_update SSE, persists session usage across resume fallback, and exposes model capabilities in catalog', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const settings = new AppSettingsStore(dataDirectory)
+    await settings.set('agentApiKey', 'cb-test-usage-key')
+
+    let turnNumber = 0
+    const fakeRuntime: AgentSdkRuntime = {
+      async listAvailableModels() {
+        return [
+          {
+            id: 'glm-5.3',
+            name: 'GLM-5.3',
+            maxInputTokens: 200_000,
+            maxOutputTokens: 16_384,
+            credits: 'x1.00',
+          },
+        ]
+      },
+      startQuery(req: AgentSdkQueryRequest): AgentSdkQueryHandle {
+        turnNumber += 1
+        return {
+          async interrupt() {},
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            if (turnNumber === 1) {
+              yield {
+                type: 'system',
+                subtype: 'init',
+                uuid: 'init-1',
+                session_id: 'sdk-usage-1',
+                tools: [],
+                model: 'glm-5.3',
+                permissionMode: 'default',
+              }
+              yield {
+                type: 'system',
+                subtype: 'usage_update',
+                uuid: 'uu-1',
+                session_id: 'sdk-usage-1',
+                _requestId: 'req-1',
+                _meta: {
+                  'codebuddy.ai/turnUsage': {
+                    version: 1,
+                    scope: 'turn',
+                    kind: 'stage',
+                    requestId: 'req-1',
+                    stage: {
+                      id: 'model:m1',
+                      source: 'model',
+                      messageId: 'm1',
+                      model: 'glm-5.3',
+                      usage: {
+                        input_tokens: 5000,
+                        output_tokens: 200,
+                        cache_read_input_tokens: 0,
+                        cache_creation_input_tokens: 0,
+                      },
+                      credits: 1.5,
+                    },
+                    total: {
+                      usage: {
+                        input_tokens: 5000,
+                        output_tokens: 200,
+                        cache_read_input_tokens: 0,
+                        cache_creation_input_tokens: 0,
+                      },
+                      credits: 1.5,
+                      creditStatus: 'known',
+                    },
+                  },
+                },
+              } as never
+              yield {
+                type: 'assistant',
+                uuid: 'asst-1',
+                session_id: 'sdk-usage-1',
+                parent_tool_use_id: null,
+                message: {
+                  id: 'm1',
+                  type: 'message',
+                  role: 'assistant',
+                  model: 'glm-5.3',
+                  content: [{ type: 'text', text: '第一轮完成' }],
+                  stop_reason: 'end_turn',
+                  stop_sequence: null,
+                  usage: {
+                    input_tokens: 5000,
+                    output_tokens: 200,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                  },
+                },
+              }
+              yield {
+                type: 'result',
+                subtype: 'success',
+                uuid: 'res-1',
+                session_id: 'sdk-usage-1',
+                duration_ms: 20,
+                duration_api_ms: 15,
+                is_error: false,
+                num_turns: 1,
+                result: '第一轮完成',
+                total_cost_usd: 0,
+                usage: { input_tokens: 5000, output_tokens: 200 },
+                permission_denials: [],
+                modelUsage: {
+                  'glm-5.3': {
+                    inputTokens: 5000,
+                    outputTokens: 200,
+                    cacheReadInputTokens: 0,
+                    cacheCreationInputTokens: 0,
+                    contextWindow: 200_000,
+                    maxOutputTokens: 16_384,
+                  },
+                },
+                _meta: {
+                  'codebuddy.ai/contextUsed': 5200,
+                  'codebuddy.ai/contextWindow': 200_000,
+                  'codebuddy.ai/usageByCategory': {
+                    systemPrompt: 1500,
+                    conversation: 2700,
+                    tools: 800,
+                    mcp: 200,
+                    skills: 0,
+                  },
+                },
+              } as never
+              return
+            }
+
+            // 第二轮：模拟旧 sdkSessionId 失效，先失败一次触发降级重建，再走新 SDK 会话
+            if (req.resumeSessionId) {
+              yield {
+                type: 'error',
+                error: 'session expired',
+                session_id: req.resumeSessionId,
+              }
+              return
+            }
+
+            yield {
+              type: 'system',
+              subtype: 'usage_update',
+              uuid: 'uu-2',
+              session_id: 'sdk-usage-2',
+              _requestId: 'req-2',
+              _meta: {
+                'codebuddy.ai/contextUsed': 2100,
+                'codebuddy.ai/turnUsage': {
+                  version: 1,
+                  scope: 'turn',
+                  kind: 'snapshot',
+                  requestId: 'req-2',
+                  stages: [
+                    {
+                      id: 'model:m2',
+                      source: 'model',
+                      messageId: 'm2',
+                      model: 'glm-5.3',
+                      usage: {
+                        input_tokens: 2000,
+                        output_tokens: 100,
+                        cache_read_input_tokens: 0,
+                        cache_creation_input_tokens: 0,
+                      },
+                      credits: 0.75,
+                    },
+                  ],
+                  total: {
+                    usage: {
+                      input_tokens: 2000,
+                      output_tokens: 100,
+                      cache_read_input_tokens: 0,
+                      cache_creation_input_tokens: 0,
+                    },
+                    credits: 0.75,
+                    creditStatus: 'known',
+                  },
+                },
+              },
+            } as never
+            yield {
+              type: 'assistant',
+              uuid: 'asst-2',
+              session_id: 'sdk-usage-2',
+              parent_tool_use_id: null,
+              message: {
+                id: 'm2',
+                type: 'message',
+                role: 'assistant',
+                model: 'glm-5.3',
+                content: [{ type: 'text', text: '续聊完成' }],
+                stop_reason: 'end_turn',
+                stop_sequence: null,
+                usage: { input_tokens: 2000, output_tokens: 100 },
+              },
+            }
+            yield {
+              type: 'result',
+              subtype: 'success',
+              uuid: 'res-2',
+              session_id: 'sdk-usage-2',
+              duration_ms: 15,
+              duration_api_ms: 10,
+              is_error: false,
+              num_turns: 1,
+              result: '续聊完成',
+              total_cost_usd: 0,
+              usage: { input_tokens: 2000, output_tokens: 100 },
+              permission_denials: [],
+              _meta: {
+                'codebuddy.ai/contextUsed': 2100,
+              },
+            } as never
+          },
+        }
+      },
+    }
+
+    const app = buildServer({
+      token: TOKEN,
+      logger: false,
+      dataDirectory,
+      agentRuntime: fakeRuntime,
+    })
+
+    try {
+      const baseUrl = await startLoopback(app)
+
+      const catalogRes = await fetch(`${baseUrl}/api/v1/agent/catalog`, {
+        headers: authHeaders(),
+      })
+      const catalogJson = (await catalogRes.json()) as {
+        models?: Array<{ id: string; maxInputTokens?: number; credits?: string }>
+      }
+      expect(catalogJson.models).toEqual([
+        {
+          id: 'glm-5.3',
+          name: 'GLM-5.3',
+          maxInputTokens: 200_000,
+          maxOutputTokens: 16_384,
+          credits: 'x1.00',
+        },
+      ])
+
+      const session = agentSessionSchema.parse(
+        await (
+          await fetch(`${baseUrl}/api/v1/agent/sessions`, {
+            method: 'POST',
+            headers: authHeaders({ 'content-type': 'application/json' }),
+            body: JSON.stringify({ title: '用量统计验证', model: 'glm-5.3' }),
+          })
+        ).json(),
+      )
+
+      const turn1Res = await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}/messages`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ content: '第一轮' }),
+      })
+      const turn1Events = await readSseEvents(turn1Res)
+      const turn1UsageEvents = turn1Events.filter(
+        (e): e is Extract<AgentSseEvent, { type: 'usage_update' }> => e.type === 'usage_update',
+      )
+      expect(turn1UsageEvents.length).toBeGreaterThanOrEqual(2)
+      const turn1Done = turn1Events.find(
+        (e): e is Extract<AgentSseEvent, { type: 'turn_done' }> => e.type === 'turn_done',
+      )
+      expect(turn1Done?.session.usage).toMatchObject({
+        contextUsed: 5200,
+        contextWindow: 200_000,
+        credits: 1.5,
+        creditStatus: 'known',
+        lastTurnCredits: 1.5,
+        modelCalls: 1,
+      })
+
+      // 第二轮触发 resume 降级重建，验证累计积分与 token 不会清零，且可用缓存窗口分母
+      const turn2Res = await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}/messages`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ content: '第二轮' }),
+      })
+      const turn2Events = await readSseEvents(turn2Res)
+      const turn2Done = turn2Events.find(
+        (e): e is Extract<AgentSseEvent, { type: 'turn_done' }> => e.type === 'turn_done',
+      )
+      expect(turn2Done?.session.usage).toMatchObject({
+        contextUsed: 2100,
+        contextWindow: 200_000,
+        credits: 2.25,
+        creditStatus: 'known',
+        lastTurnCredits: 0.75,
+        modelCalls: 2,
+        billedTokens: {
+          inputTokens: 7000,
+          outputTokens: 300,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 0,
+        },
+      })
+
+      const detail = agentSessionDetailSchema.parse(
+        await (
+          await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}`, {
+            headers: authHeaders(),
+          })
+        ).json(),
+      )
+      expect(detail.usage?.credits).toBe(2.25)
+      expect(detail.usage?.contextUsed).toBe(2100)
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('requires answers when approving AskUserQuestion, injects updatedInput.answers into canUseTool, and persists answers', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const appSettings = new AppSettingsStore(dataDirectory)
+    await appSettings.set('agentApiKey', 'cb-ask-key')
+    let capturedPermission: unknown
+    const runtime: AgentSdkRuntime = {
+      startQuery(request: AgentSdkQueryRequest): AgentSdkQueryHandle {
+        return {
+          async interrupt() {},
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            const perm = await request.canUseTool(
+              'AskUserQuestion',
+              {
+                questions: [
+                  {
+                    question: 'agent-group 工作区要构建哪些应用的 dev 制品？',
+                    header: '构建应用',
+                    multiSelect: true,
+                    options: [
+                      { label: 'customerservice', description: '客服系统' },
+                      { label: 'vzanlivemobile', description: '新微信端h5' },
+                    ],
+                  },
+                ],
+              },
+              {
+                signal: request.abortController.signal,
+                toolUseID: 'tc-ask-1',
+              },
+            )
+            capturedPermission = perm
+            yield {
+              type: 'assistant',
+              uuid: 'u-ask-1',
+              session_id: 'sdk-ask-1',
+              parent_tool_use_id: null,
+              message: {
+                id: 'm-ask-1',
+                type: 'message',
+                role: 'assistant',
+                model: 'hy4flash-free',
+                content: [
+                  {
+                    type: 'tool_result',
+                    tool_use_id: 'tc-ask-1',
+                    content:
+                      ' · agent-group 工作区要构建哪些应用的 dev 制品？ → customerservice, vzanlivemobile',
+                  },
+                  { type: 'text', text: '已收到选择，正在为你构建两个应用。' },
+                ],
+                stop_reason: 'end_turn',
+                stop_sequence: null,
+                usage: { input_tokens: 100, output_tokens: 20 },
+              },
+            } as unknown as Parameters<typeof Object>[0]
+            yield {
+              type: 'result',
+              subtype: 'success',
+              is_error: false,
+              uuid: 'u-ask-res',
+              session_id: 'sdk-ask-1',
+              duration_ms: 10,
+              duration_api_ms: 8,
+              num_turns: 1,
+              result: '已收到选择，正在为你构建两个应用。',
+              total_cost_usd: 0,
+              usage: { input_tokens: 100, output_tokens: 20 },
+              modelUsage: {},
+              permission_denials: [],
+            } as unknown as Parameters<typeof Object>[0]
+          },
+        }
+      },
+    }
+
+    const app = buildServer({
+      token: TOKEN,
+      logger: false,
+      dataDirectory,
+      agentRuntime: runtime,
+    })
+    const baseUrl = await startLoopback(app)
+    try {
+      const created = agentSessionSchema.parse(
+        await (
+          await fetch(`${baseUrl}/api/v1/agent/sessions`, {
+            method: 'POST',
+            headers: authHeaders({ 'content-type': 'application/json' }),
+            body: JSON.stringify({ title: 'AskUserQuestion 验证' }),
+          })
+        ).json(),
+      )
+
+      const msgRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${created.id}/messages`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ content: '构建一下 dev 制品' }),
+      })
+
+      let rejectedEmptyStatus = 0
+      const events = await readSseEvents(msgRes, async (event) => {
+        if (event.type !== 'approval_required') return
+        expect(event.approval.questions).toHaveLength(1)
+        expect(event.approval.questions?.[0]?.header).toBe('构建应用')
+
+        // 不带 answers 直接放行应返回 400 且保持审批挂起
+        const emptyRes = await fetch(
+          `${baseUrl}/api/v1/agent/approvals/${event.approval.approvalId}`,
+          {
+            method: 'POST',
+            headers: authHeaders({ 'content-type': 'application/json' }),
+            body: JSON.stringify({ decision: 'approve' }),
+          },
+        )
+        rejectedEmptyStatus = emptyRes.status
+
+        const okRes = await fetch(
+          `${baseUrl}/api/v1/agent/approvals/${event.approval.approvalId}`,
+          {
+            method: 'POST',
+            headers: authHeaders({ 'content-type': 'application/json' }),
+            body: JSON.stringify({
+              decision: 'approve',
+              answers: {
+                'agent-group 工作区要构建哪些应用的 dev 制品？': 'customerservice, vzanlivemobile',
+              },
+            }),
+          },
+        )
+        expect(okRes.status).toBe(200)
+        const parsedDecision = agentApprovalDecisionResponseSchema.parse(await okRes.json())
+        expect(parsedDecision.answers).toEqual({
+          'agent-group 工作区要构建哪些应用的 dev 制品？': 'customerservice, vzanlivemobile',
+        })
+      })
+
+      expect(rejectedEmptyStatus).toBe(400)
+      expect(capturedPermission).toEqual({
+        behavior: 'allow',
+        toolUseID: 'tc-ask-1',
+        updatedInput: {
+          questions: [
+            {
+              question: 'agent-group 工作区要构建哪些应用的 dev 制品？',
+              header: '构建应用',
+              multiSelect: true,
+              options: [
+                { label: 'customerservice', description: '客服系统' },
+                { label: 'vzanlivemobile', description: '新微信端h5' },
+              ],
+            },
+          ],
+          answers: {
+            'agent-group 工作区要构建哪些应用的 dev 制品？': 'customerservice, vzanlivemobile',
+          },
+        },
+      })
+
+      const resolvedEvent = events.find(
+        (e): e is Extract<AgentSseEvent, { type: 'approval_resolved' }> =>
+          e.type === 'approval_resolved',
+      )
+      expect(resolvedEvent?.approval.answers).toEqual({
+        'agent-group 工作区要构建哪些应用的 dev 制品？': 'customerservice, vzanlivemobile',
+      })
+
+      const detail = agentSessionDetailSchema.parse(
+        await (
+          await fetch(`${baseUrl}/api/v1/agent/sessions/${created.id}`, {
+            headers: authHeaders(),
+          })
+        ).json(),
+      )
+      expect(detail.status).toBe('idle')
+      expect(detail.messages[1]?.toolCalls[0]?.approval?.answers).toEqual({
+        'agent-group 工作区要构建哪些应用的 dev 制品？': 'customerservice, vzanlivemobile',
+      })
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('supports POST /compact (requires sdkSessionId, emits compacting usage_update, handles compact_boundary, and shrinks contextUsed) and POST /clear (resets messages, sdkSessionId, and usage)', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const appSettings = new AppSettingsStore(dataDirectory)
+    await appSettings.set('agentApiKey', 'cb-cmd-key')
+
+    const seenQueries: Array<{ prompt: string; resumeSessionId?: string }> = []
+    let seq = 0
+
+    const runtime: AgentSdkRuntime = {
+      startQuery(request: AgentSdkQueryRequest): AgentSdkQueryHandle {
+        seenQueries.push({
+          prompt: request.prompt,
+          resumeSessionId: request.resumeSessionId,
+        })
+        const turnNo = ++seq
+        return {
+          async interrupt() {},
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            if (turnNo === 1) {
+              yield {
+                type: 'system',
+                subtype: 'init',
+                uuid: 'sys-cmd-1',
+                session_id: 'sdk-cmd-sess-1',
+                tools: ['Read'],
+                model: 'hy4flash-free',
+                permissionMode: 'default',
+              }
+              yield {
+                type: 'assistant',
+                uuid: 'asst-cmd-1',
+                session_id: 'sdk-cmd-sess-1',
+                parent_tool_use_id: null,
+                message: {
+                  id: 'm-cmd-1',
+                  type: 'message',
+                  role: 'assistant',
+                  model: 'hy4flash-free',
+                  content: [{ type: 'text', text: '首轮完成' }],
+                  stop_reason: 'end_turn',
+                  stop_sequence: null,
+                  usage: { input_tokens: 120_000, output_tokens: 300 },
+                },
+              }
+              yield {
+                type: 'result',
+                subtype: 'success',
+                uuid: 'res-cmd-1',
+                session_id: 'sdk-cmd-sess-1',
+                duration_ms: 12,
+                duration_api_ms: 10,
+                is_error: false,
+                num_turns: 1,
+                result: '首轮完成',
+                total_cost_usd: 0,
+                usage: { input_tokens: 120_000, output_tokens: 300 },
+                permission_denials: [],
+                _meta: {
+                  'codebuddy.ai/contextUsed': 120_000,
+                },
+              } as never
+              return
+            }
+
+            if (turnNo === 2) {
+              yield {
+                type: 'system',
+                subtype: 'init',
+                uuid: 'sys-compact-init',
+                session_id: 'sdk-cmd-sess-1',
+                tools: [],
+                model: 'hy4flash-free',
+                permissionMode: 'default',
+              }
+              yield {
+                type: 'system',
+                subtype: 'compact_boundary',
+                uuid: 'cb-1',
+                session_id: 'sdk-cmd-sess-1',
+                compact_metadata: { trigger: 'manual', pre_tokens: 120_000 },
+              } as never
+              yield {
+                type: 'result',
+                subtype: 'success',
+                uuid: 'res-compact',
+                session_id: 'sdk-cmd-sess-1',
+                duration_ms: 20,
+                duration_api_ms: 15,
+                is_error: false,
+                num_turns: 1,
+                result: '',
+                total_cost_usd: 0,
+                usage: { input_tokens: 0, output_tokens: 0 },
+                permission_denials: [],
+                _meta: {
+                  'codebuddy.ai/contextUsed': 14_500,
+                },
+              } as never
+              return
+            }
+
+            // 第 3 次查询（/clear 之后）：不应携带旧 sdkSessionId
+            yield {
+              type: 'system',
+              subtype: 'init',
+              uuid: 'sys-after-clear',
+              session_id: 'sdk-cmd-sess-2',
+              tools: ['Read'],
+              model: 'hy4flash-free',
+              permissionMode: 'default',
+            }
+            yield {
+              type: 'assistant',
+              uuid: 'asst-after-clear',
+              session_id: 'sdk-cmd-sess-2',
+              parent_tool_use_id: null,
+              message: {
+                id: 'm-after-clear',
+                type: 'message',
+                role: 'assistant',
+                model: 'hy4flash-free',
+                content: [{ type: 'text', text: '全新会话已回复' }],
+                stop_reason: 'end_turn',
+                stop_sequence: null,
+                usage: { input_tokens: 800, output_tokens: 50 },
+              },
+            }
+            yield {
+              type: 'result',
+              subtype: 'success',
+              uuid: 'res-after-clear',
+              session_id: 'sdk-cmd-sess-2',
+              duration_ms: 8,
+              duration_api_ms: 5,
+              is_error: false,
+              num_turns: 1,
+              result: '全新会话已回复',
+              total_cost_usd: 0,
+              usage: { input_tokens: 800, output_tokens: 50 },
+              permission_denials: [],
+            }
+          },
+        }
+      },
+    }
+
+    const app = buildServer({
+      token: TOKEN,
+      logger: false,
+      dataDirectory,
+      agentRuntime: runtime,
+    })
+    const baseUrl = await startLoopback(app)
+
+    try {
+      const created = agentSessionSchema.parse(
+        await (
+          await fetch(`${baseUrl}/api/v1/agent/sessions`, {
+            method: 'POST',
+            headers: authHeaders({ 'content-type': 'application/json' }),
+            body: JSON.stringify({
+              title: '指令验证会话',
+              model: 'hy4flash-free',
+              pinnedCardIds: ['tapd:100'],
+            }),
+          })
+        ).json(),
+      )
+
+      // 尚无 sdkSessionId 时执行 /compact 应返回 400
+      const emptyCompactRes = await fetch(
+        `${baseUrl}/api/v1/agent/sessions/${created.id}/compact`,
+        {
+          method: 'POST',
+          headers: authHeaders({ 'content-type': 'application/json' }),
+          body: JSON.stringify({}),
+        },
+      )
+      expect(emptyCompactRes.status).toBe(400)
+
+      // 第 1 轮建立上下文
+      const turn1Res = await fetch(`${baseUrl}/api/v1/agent/sessions/${created.id}/messages`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ content: '分析一下现状' }),
+      })
+      await readSseEvents(turn1Res)
+
+      // 执行 /compact（带聚焦说明）
+      const compactRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${created.id}/compact`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ instructions: '保留关键报错信息' }),
+      })
+      expect(compactRes.status).toBe(200)
+      const compactEvents = await readSseEvents(compactRes)
+      expect(seenQueries[1]).toEqual({
+        prompt: '/compact 保留关键报错信息',
+        resumeSessionId: 'sdk-cmd-sess-1',
+      })
+
+      const compactingUsageEvent = compactEvents.find(
+        (e): e is Extract<AgentSseEvent, { type: 'usage_update' }> =>
+          e.type === 'usage_update' && e.usage.compacting === true,
+      )
+      expect(compactingUsageEvent).toBeDefined()
+
+      const compactDone = compactEvents.find(
+        (e): e is Extract<AgentSseEvent, { type: 'turn_done' }> => e.type === 'turn_done',
+      )
+      expect(compactDone?.session.usage?.contextUsed).toBe(14_500)
+      expect(compactDone?.session.usage?.compacting).toBeUndefined()
+      expect(compactDone?.assistantMessage.content).toContain('已完成上下文压缩')
+      expect(compactDone?.assistantMessage.content).toContain('120,000')
+      expect(compactDone?.assistantMessage.content).toContain('14,500')
+
+      // 执行 /clear：删除消息并清空 sdkSessionId 与 usage，保留标题/模型/置顶卡
+      const clearRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${created.id}/clear`, {
+        method: 'POST',
+        headers: authHeaders(),
+      })
+      expect(clearRes.status).toBe(200)
+      const cleared = agentSessionClearResponseSchema.parse(await clearRes.json())
+      expect(cleared.session.title).toBe('指令验证会话')
+      expect(cleared.session.model).toBe('hy4flash-free')
+      expect(cleared.session.pinnedCardIds).toEqual(['tapd:100'])
+      expect(cleared.session.sdkSessionId).toBeUndefined()
+      expect(cleared.session.usage).toBeUndefined()
+
+      const afterClearDetail = agentSessionDetailSchema.parse(
+        await (
+          await fetch(`${baseUrl}/api/v1/agent/sessions/${created.id}`, {
+            headers: authHeaders(),
+          })
+        ).json(),
+      )
+      expect(afterClearDetail.messages).toHaveLength(0)
+
+      // /clear 后继续发消息，不再携带旧 sdkSessionId
+      const turn3Res = await fetch(`${baseUrl}/api/v1/agent/sessions/${created.id}/messages`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ content: '重新开始' }),
+      })
+      await readSseEvents(turn3Res)
+      expect(seenQueries[2]).toEqual({
+        prompt: '重新开始',
+        resumeSessionId: undefined,
+      })
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('automatically triggers /compact when context usage reaches 60% of contextWindow', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const appSettings = new AppSettingsStore(dataDirectory)
+    await appSettings.set('agentApiKey', 'cb-autocompact-key')
+
+    const seenQueries: Array<{ prompt: string; resumeSessionId?: string }> = []
+    let callIndex = 0
+
+    const runtime: AgentSdkRuntime = {
+      startQuery(request: AgentSdkQueryRequest): AgentSdkQueryHandle {
+        seenQueries.push({
+          prompt: request.prompt,
+          resumeSessionId: request.resumeSessionId,
+        })
+        const idx = ++callIndex
+        return {
+          async interrupt() {},
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            if (idx === 1) {
+              // 正常对话结束时上下文达到 130,000 / 200,000 (65% >= 60%)
+              yield {
+                type: 'system',
+                subtype: 'init',
+                uuid: 'sys-auto-1',
+                session_id: 'sdk-auto-1',
+                tools: ['Read'],
+                model: 'glm-5.3',
+                permissionMode: 'default',
+              }
+              yield {
+                type: 'assistant',
+                uuid: 'asst-auto-1',
+                session_id: 'sdk-auto-1',
+                parent_tool_use_id: null,
+                message: {
+                  id: 'm-auto-1',
+                  type: 'message',
+                  role: 'assistant',
+                  model: 'glm-5.3',
+                  content: [{ type: 'text', text: '本轮分析已完成。' }],
+                  stop_reason: 'end_turn',
+                  stop_sequence: null,
+                  usage: { input_tokens: 130_000, output_tokens: 400 },
+                },
+              }
+              yield {
+                type: 'result',
+                subtype: 'success',
+                uuid: 'res-auto-1',
+                session_id: 'sdk-auto-1',
+                duration_ms: 15,
+                duration_api_ms: 12,
+                is_error: false,
+                num_turns: 1,
+                result: '本轮分析已完成。',
+                total_cost_usd: 0,
+                usage: { input_tokens: 130_000, output_tokens: 400 },
+                modelUsage: {
+                  'glm-5.3': {
+                    inputTokens: 130_000,
+                    outputTokens: 400,
+                    cacheReadInputTokens: 0,
+                    cacheCreationInputTokens: 0,
+                    contextWindow: 200_000,
+                    maxOutputTokens: 16_384,
+                  },
+                },
+                permission_denials: [],
+                _meta: {
+                  'codebuddy.ai/contextUsed': 130_000,
+                },
+              } as never
+              return
+            }
+
+            // 第 2 次由 60% 阈值自动触发的 /compact
+            yield {
+              type: 'system',
+              subtype: 'init',
+              uuid: 'sys-auto-cmp',
+              session_id: 'sdk-auto-1',
+              tools: [],
+              model: 'glm-5.3',
+              permissionMode: 'default',
+            }
+            yield {
+              type: 'system',
+              subtype: 'compact_boundary',
+              uuid: 'cb-auto-1',
+              session_id: 'sdk-auto-1',
+              compact_metadata: { trigger: 'auto', pre_tokens: 130_000 },
+            } as never
+            yield {
+              type: 'result',
+              subtype: 'success',
+              uuid: 'res-auto-cmp',
+              session_id: 'sdk-auto-1',
+              duration_ms: 10,
+              duration_api_ms: 8,
+              is_error: false,
+              num_turns: 1,
+              result: '',
+              total_cost_usd: 0,
+              usage: { input_tokens: 0, output_tokens: 0 },
+              modelUsage: {
+                'glm-5.3': {
+                  inputTokens: 0,
+                  outputTokens: 0,
+                  cacheReadInputTokens: 0,
+                  cacheCreationInputTokens: 0,
+                  contextWindow: 200_000,
+                  maxOutputTokens: 16_384,
+                },
+              },
+              permission_denials: [],
+              _meta: {
+                'codebuddy.ai/contextUsed': 18_000,
+              },
+            } as never
+          },
+        }
+      },
+    }
+
+    const app = buildServer({
+      token: TOKEN,
+      logger: false,
+      dataDirectory,
+      agentRuntime: runtime,
+    })
+    const baseUrl = await startLoopback(app)
+
+    try {
+      const created = agentSessionSchema.parse(
+        await (
+          await fetch(`${baseUrl}/api/v1/agent/sessions`, {
+            method: 'POST',
+            headers: authHeaders({ 'content-type': 'application/json' }),
+            body: JSON.stringify({ title: '自动压缩验证', model: 'glm-5.3' }),
+          })
+        ).json(),
+      )
+
+      const res = await fetch(`${baseUrl}/api/v1/agent/sessions/${created.id}/messages`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ content: '帮我分析全部模块' }),
+      })
+      const events = await readSseEvents(res)
+
+      expect(seenQueries).toEqual([
+        { prompt: '帮我分析全部模块', resumeSessionId: undefined },
+        { prompt: '/compact', resumeSessionId: 'sdk-auto-1' },
+      ])
+      expect(events.some((e) => e.type === 'usage_update' && e.usage.compacting === true)).toBe(
+        true,
+      )
+
+      const done = events.find(
+        (e): e is Extract<AgentSseEvent, { type: 'turn_done' }> => e.type === 'turn_done',
+      )
+      expect(done?.session.usage?.contextUsed).toBe(18_000)
+      expect(done?.session.usage?.compacting).toBeUndefined()
+      expect(done?.assistantMessage.content).toContain('本轮分析已完成。')
+      expect(done?.assistantMessage.content).toContain('上下文已达 60%，已自动压缩')
+      expect(done?.assistantMessage.content).toContain('130,000 → 18,000 tokens')
     } finally {
       await app.close()
     }

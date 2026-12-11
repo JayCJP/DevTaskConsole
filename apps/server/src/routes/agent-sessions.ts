@@ -3,6 +3,7 @@ import { z } from 'zod'
 import {
   agentApprovalDecisionRequestSchema,
   agentMessageSendRequestSchema,
+  agentSessionCompactRequestSchema,
   agentSessionCreateRequestSchema,
   agentSessionUpdateRequestSchema,
   defaultAgentModel,
@@ -11,9 +12,12 @@ import {
 import {
   AgentApiKeyMissingError,
   AgentApprovalConflictError,
+  AgentApprovalInvalidAnswersError,
   AgentApprovalNotFoundError,
+  AgentCompactEmptyError,
   AgentSessionBusyError,
   type AgentOrchestrator,
+  type PreparedAgentTurn,
 } from '../agent/orchestrator.js'
 import { resolveAgentConfig } from '../settings/agent-config.js'
 import type { AppSettingsStore } from '../settings/app-settings-store.js'
@@ -55,6 +59,63 @@ function sessionNotFound(reply: FastifyReply): FastifyReply {
   return reply.code(404).send({
     error: { code: 'AGENT_SESSION_NOT_FOUND', message: '小熊 Agent 会话不存在。' },
   })
+}
+
+function handleTurnPrepareError(reply: FastifyReply, error: unknown): FastifyReply {
+  if (error instanceof AgentSessionNotFoundError) return sessionNotFound(reply)
+  if (error instanceof AgentApiKeyMissingError) {
+    return reply.code(503).send({
+      error: { code: 'AGENT_API_KEY_MISSING', message: error.message },
+    })
+  }
+  if (error instanceof AgentSessionBusyError) {
+    return reply.code(409).send({
+      error: { code: 'AGENT_SESSION_BUSY', message: error.message },
+    })
+  }
+  if (error instanceof AgentCompactEmptyError) {
+    return reply.code(400).send({
+      error: { code: 'AGENT_COMPACT_EMPTY', message: error.message },
+    })
+  }
+  throw error
+}
+
+async function streamPreparedTurnSse(
+  reply: FastifyReply,
+  sessionId: string,
+  orchestrator: AgentOrchestrator,
+  prepared: PreparedAgentTurn,
+): Promise<void> {
+  reply.hijack()
+  reply.raw.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+  })
+  reply.raw.flushHeaders()
+
+  let clientClosed = false
+  const onClientClose = (): void => {
+    clientClosed = true
+    orchestrator.detachStream(sessionId)
+  }
+  reply.raw.once('close', onClientClose)
+
+  try {
+    await orchestrator.runTurn(prepared, (event) => {
+      if (clientClosed) return
+      if (!writeSseEvent(reply, event)) {
+        clientClosed = true
+        orchestrator.detachStream(sessionId)
+      }
+    })
+  } finally {
+    reply.raw.off('close', onClientClose)
+    if (!clientClosed && !reply.raw.writableEnded && !reply.raw.destroyed) {
+      reply.raw.end()
+    }
+  }
 }
 
 /** 小熊 Agent 会话与对话流路由依赖 */
@@ -161,53 +222,44 @@ export function registerAgentSessionRoutes(
     const body = agentMessageSendRequestSchema.safeParse(request.body)
     if (!params.success || !body.success) return invalidParameters(reply)
 
-    let prepared
+    let prepared: PreparedAgentTurn
     try {
       prepared = await deps.orchestrator.prepareTurn(params.data.sessionId, body.data)
     } catch (error) {
-      if (error instanceof AgentSessionNotFoundError) return sessionNotFound(reply)
-      if (error instanceof AgentApiKeyMissingError) {
-        return reply.code(503).send({
-          error: { code: 'AGENT_API_KEY_MISSING', message: error.message },
-        })
-      }
-      if (error instanceof AgentSessionBusyError) {
-        return reply.code(409).send({
-          error: { code: 'AGENT_SESSION_BUSY', message: error.message },
-        })
-      }
-      throw error
+      return handleTurnPrepareError(reply, error)
     }
 
-    reply.hijack()
-    reply.raw.writeHead(200, {
-      'content-type': 'text/event-stream; charset=utf-8',
-      'cache-control': 'no-cache, no-transform',
-      connection: 'keep-alive',
-    })
-    reply.raw.flushHeaders()
+    await streamPreparedTurnSse(reply, params.data.sessionId, deps.orchestrator, prepared)
+  })
 
-    let clientClosed = false
-    const onClientClose = (): void => {
-      clientClosed = true
-      deps.orchestrator.detachStream(params.data.sessionId)
-    }
-    reply.raw.once('close', onClientClose)
+  app.post('/api/v1/agent/sessions/:sessionId/clear', async (request, reply) => {
+    const params = sessionParamsSchema.safeParse(request.params)
+    if (!params.success) return invalidParameters(reply)
 
     try {
-      await deps.orchestrator.runTurn(prepared, (event) => {
-        if (clientClosed) return
-        if (!writeSseEvent(reply, event)) {
-          clientClosed = true
-          deps.orchestrator.detachStream(params.data.sessionId)
-        }
-      })
-    } finally {
-      reply.raw.off('close', onClientClose)
-      if (!clientClosed && !reply.raw.writableEnded && !reply.raw.destroyed) {
-        reply.raw.end()
-      }
+      const session = await deps.orchestrator.clearSession(params.data.sessionId)
+      return { cleared: true, session }
+    } catch (error) {
+      return handleTurnPrepareError(reply, error)
     }
+  })
+
+  app.post('/api/v1/agent/sessions/:sessionId/compact', async (request, reply) => {
+    const params = sessionParamsSchema.safeParse(request.params)
+    const body = agentSessionCompactRequestSchema.safeParse(request.body ?? {})
+    if (!params.success || !body.success) return invalidParameters(reply)
+
+    let prepared: PreparedAgentTurn
+    try {
+      prepared = await deps.orchestrator.prepareCompactTurn(
+        params.data.sessionId,
+        body.data.instructions,
+      )
+    } catch (error) {
+      return handleTurnPrepareError(reply, error)
+    }
+
+    await streamPreparedTurnSse(reply, params.data.sessionId, deps.orchestrator, prepared)
   })
 
   app.post('/api/v1/agent/approvals/:approvalId', async (request, reply) => {
@@ -220,8 +272,14 @@ export function registerAgentSessionRoutes(
         params.data.approvalId,
         body.data.decision,
         body.data.reason,
+        body.data.answers,
       )
     } catch (error) {
+      if (error instanceof AgentApprovalInvalidAnswersError) {
+        return reply.code(400).send({
+          error: { code: 'AGENT_APPROVAL_ANSWERS_REQUIRED', message: error.message },
+        })
+      }
       if (error instanceof AgentApprovalNotFoundError) {
         return reply.code(404).send({
           error: { code: 'AGENT_APPROVAL_NOT_FOUND', message: error.message },

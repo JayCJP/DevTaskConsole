@@ -1,9 +1,14 @@
+import type { AgentModelCapability } from '@devtask/shared'
 import {
   query,
+  unstable_v2_createSession,
   type CanUseTool,
   type McpServerConfig,
   type Message,
   type Options,
+  type RawLanguageModel,
+  type Session,
+  type SessionOptions,
 } from '@tencent-ai/agent-sdk'
 
 /** 活跃 SDK 查询句柄（对 `@tencent-ai/agent-sdk` `Query` 的最小抽象，便于测试注入替身） */
@@ -40,6 +45,13 @@ export interface AgentSdkQueryRequest {
   abortController: AbortController
 }
 
+/** 查询可用模型容量列表的统一入参 */
+export interface AgentSdkListModelsRequest {
+  cwd: string
+  apiKey: string
+  internetEnv: string
+}
+
 /**
  * 小熊 Agent 唯一的外部运行时边界接缝（遵循 ADR-0009）。
  *
@@ -48,6 +60,8 @@ export interface AgentSdkQueryRequest {
  */
 export interface AgentSdkRuntime {
   startQuery(request: AgentSdkQueryRequest): AgentSdkQueryHandle
+  /** 可选：读取底层 CLI 支持的模型完整能力列表（含 maxInputTokens 与 credits） */
+  listAvailableModels?(request: AgentSdkListModelsRequest): Promise<AgentModelCapability[]>
 }
 
 /** `@tencent-ai/agent-sdk` `query` 函数签名（供单测验证 Options 组装而不拉起真实子进程） */
@@ -55,6 +69,39 @@ export type AgentSdkQueryFn = (params: {
   prompt?: string
   options?: Options
 }) => AgentSdkQueryHandle
+
+/** `@tencent-ai/agent-sdk` `unstable_v2_createSession` 函数签名（供单测注入） */
+export type AgentSdkCreateSessionFn = (
+  options: SessionOptions,
+) => Pick<Session, 'getAvailableModelsRaw' | 'close'>
+
+function mapRawLanguageModel(raw: RawLanguageModel): AgentModelCapability | undefined {
+  const id = raw.id?.trim()
+  if (!id) return undefined
+  const maxInputTokens =
+    typeof raw.maxInputTokens === 'number' &&
+    Number.isFinite(raw.maxInputTokens) &&
+    raw.maxInputTokens > 0
+      ? Math.trunc(raw.maxInputTokens)
+      : typeof raw.contextWindow?.defaultLength === 'number' &&
+          Number.isFinite(raw.contextWindow.defaultLength) &&
+          raw.contextWindow.defaultLength > 0
+        ? Math.trunc(raw.contextWindow.defaultLength)
+        : undefined
+  const maxOutputTokens =
+    typeof raw.maxOutputTokens === 'number' &&
+    Number.isFinite(raw.maxOutputTokens) &&
+    raw.maxOutputTokens > 0
+      ? Math.trunc(raw.maxOutputTokens)
+      : undefined
+  return {
+    id,
+    ...(raw.name?.trim() ? { name: raw.name.trim() } : {}),
+    ...(maxInputTokens !== undefined ? { maxInputTokens } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+    ...(raw.credits?.trim() ? { credits: raw.credits.trim() } : {}),
+  }
+}
 
 /**
  * 构造默认的 `@tencent-ai/agent-sdk` 运行时适配器。
@@ -66,9 +113,13 @@ export type AgentSdkQueryFn = (params: {
  * - 不限制 `tools`，保留原生文件与 Shell 工具，并由 `canUseTool` 统一门控。
  *
  * @param queryFn 底层 SDK `query` 函数，默认 `@tencent-ai/agent-sdk` 的 `query`
+ * @param createSessionFn 底层 SDK `unstable_v2_createSession` 函数，默认 `@tencent-ai/agent-sdk`
  * @returns `AgentSdkRuntime` 实例
  */
-export function createDefaultAgentSdkRuntime(queryFn: AgentSdkQueryFn = query): AgentSdkRuntime {
+export function createDefaultAgentSdkRuntime(
+  queryFn: AgentSdkQueryFn = query,
+  createSessionFn: AgentSdkCreateSessionFn = unstable_v2_createSession,
+): AgentSdkRuntime {
   return {
     startQuery(request: AgentSdkQueryRequest): AgentSdkQueryHandle {
       const env: Record<string, string | undefined> = {
@@ -92,6 +143,26 @@ export function createDefaultAgentSdkRuntime(queryFn: AgentSdkQueryFn = query): 
         permissionMode: 'default',
       }
       return queryFn({ prompt: request.prompt, options })
+    },
+    async listAvailableModels(request: AgentSdkListModelsRequest): Promise<AgentModelCapability[]> {
+      const session = createSessionFn({
+        cwd: request.cwd,
+        env: {
+          CODEBUDDY_API_KEY: request.apiKey,
+          CODEBUDDY_INTERNET_ENVIRONMENT: request.internetEnv,
+        },
+        settingSources: [],
+        persistSession: false,
+        requestTimeoutMs: 8_000,
+      })
+      try {
+        const rawModels = await session.getAvailableModelsRaw()
+        return rawModels
+          .map(mapRawLanguageModel)
+          .filter((item): item is AgentModelCapability => Boolean(item))
+      } finally {
+        session.close()
+      }
     },
   }
 }
