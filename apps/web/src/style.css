@@ -2131,6 +2131,13 @@
 .detail-grid strong {
   font-weight: 550;
 }
+/* 会话校验挂起占位：本地已有令牌、等待服务端确认期间显示，与页面同底色。
+   避免默认渲染登录卡片再切走造成「闪一下登录页」。 */
+.session-pending {
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: var(--page);
+}
 /* 登录页：借鉴参考图的高空蓝色谱，用低饱和渐变做背景光晕。
    暗色主题下光晕叠在深色底上、亮色主题下叠在浅色底上，均不破坏正文对比度。 */
 .login-screen {

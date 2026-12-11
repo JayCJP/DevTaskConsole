@@ -16,7 +16,7 @@ import {
   SwitchButton,
   Timer,
 } from '@element-plus/icons-vue'
-import { apiRequest, clearConsoleToken, saveConsoleToken } from './api/client'
+import { apiRequest, clearConsoleToken, readConsoleToken, saveConsoleToken } from './api/client'
 import { navItems } from './router'
 import { CHANNELS_UPDATED_EVENT, useChannelStatus } from './composables/useChannelStatus'
 import { useConsoleStore } from './stores/console'
@@ -42,6 +42,12 @@ const icons = {
 }
 const token = ref('')
 const authenticated = ref(false)
+/**
+ * 会话校验中：本地已有令牌时需要异步请求服务端确认有效性。
+ * 此期间渲染空白占位，避免默认落入登录卡片再被切走造成「闪一下登录页」。
+ * 无令牌时初始为 false，直接进入登录页。
+ */
+const sessionPending = ref(Boolean(readConsoleToken()))
 const loginError = ref('')
 const commandOpen = ref(false)
 const commandQuery = ref('')
@@ -125,9 +131,14 @@ async function login(): Promise<void> {
  * @returns Promise<void>
  */
 async function validateSession(): Promise<void> {
-  const valid = await useSessionValidation()
-  // 只有服务端确认令牌有效才进入主界面；401（令牌已失效）会由 composable 清除本地令牌
-  authenticated.value = valid
+  try {
+    const valid = await useSessionValidation()
+    // 只有服务端确认令牌有效才进入主界面；401（令牌已失效）会由 composable 清除本地令牌
+    authenticated.value = valid
+  } finally {
+    // 无论成功失败都结束挂起态：成功进主界面，失败落登录页
+    sessionPending.value = false
+  }
 }
 
 function openCommand(): void {
@@ -278,6 +289,8 @@ onBeforeUnmount(() => {
 
 <template>
   <RouterView v-if="showSetup" />
+  <!-- 会话校验挂起：本地有令牌但尚未确认有效性。渲染同背景占位，避免闪登录页 -->
+  <div v-else-if="sessionPending" class="session-pending" />
   <div v-else-if="!authenticated" class="login-screen">
     <form class="login-card" @submit.prevent="login">
       <div class="brand-mark">DT</div>
