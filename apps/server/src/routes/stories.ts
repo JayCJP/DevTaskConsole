@@ -2,15 +2,20 @@ import { access, mkdir, open } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
-import { defaultTapdWorkspaceId, type WorkspaceSummary } from '@devtask/shared'
+import {
+  defaultTapdWorkspaceId,
+  isValidWorkspaceName,
+  type WorkspaceSummary,
+} from '@devtask/shared'
 import { listWorkspaces } from '../workspaces/registry.js'
 import { invalidParameters } from './support.js'
 
 /**
  * 新建 Story 身份卡请求体。
  *
- * storyId 与 workspaceName 均使用严格正则：只允许字母、数字、点、下划线、连字符，
- * 禁止路径分隔符与 `..`，从源头阻断路径穿越；落盘前再做一次 relative 越界兜底。
+ * storyId 使用严格正则（只允许字母、数字、点、下划线、连字符），禁止路径分隔符与 `..`，
+ * 从源头阻断路径穿越；落盘前再做一次 relative 越界兜底。
+ * workspaceName 与工作区初始化保持同口径（允许中文等 Unicode 字符，禁止非法路径字符与相对路径段）。
  * mode / initialPhase 为兼容旧调用保留，写文件时强制默认 run / 0。
  * sources 由前端从看板「工作区 ↔ TAPD 需求」绑定自动推导后传入，后端不主动查 TAPD。
  */
@@ -31,7 +36,7 @@ export const storyCreateRequestSchema = z.object({
     .trim()
     .min(1)
     .max(200)
-    .regex(/^[A-Za-z0-9._-]+$/, '工作区名含非法字符'),
+    .refine(isValidWorkspaceName, '工作区名含非法字符或为相对路径段。'),
   /** 兼容旧调用保留；写文件时强制默认 run，不随入参变化 */
   mode: z.enum(['run', 'fixbugs']).optional(),
   /** 兼容旧调用保留；写文件时强制默认 0，不随入参变化 */

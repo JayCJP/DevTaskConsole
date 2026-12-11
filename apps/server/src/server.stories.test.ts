@@ -256,6 +256,77 @@ describe('story creation API', () => {
     },
   )
 
+  it('中文工作区名可正常创建 Story 并落盘 story-info.json', async () => {
+    const chineseWorkspace = '客服敏感词库'
+    await mkdir(join(workspacesRoot, chineseWorkspace, 'CustomerServiceSystem', '.git'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(workspacesRoot, chineseWorkspace, 'CustomerServiceSystem', '.git', 'HEAD'),
+      `ref: refs/heads/feat/${chineseWorkspace}\n`,
+      'utf8',
+    )
+    await writeFile(
+      join(workspacesRoot, chineseWorkspace, `${chineseWorkspace}.code-workspace`),
+      JSON.stringify({ folders: [{ path: 'CustomerServiceSystem' }], settings: {} }),
+      'utf8',
+    )
+    const bindings = new WorkspaceBindingStore(dataDirectory)
+    for (const summary of await listWorkspaces(workspacesRoot)) {
+      await bindings.upsertScan({
+        name: summary.name,
+        path: summary.path,
+        ...(summary.workspaceFile ? { workspaceFile: summary.workspaceFile } : {}),
+        projectsJson: JSON.stringify(summary.projects),
+        missingProjectsJson: JSON.stringify(summary.missingProjects),
+        ...(summary.updatedAt ? { updatedAt: summary.updatedAt } : {}),
+      })
+    }
+
+    const response = await createStory({
+      storyId: 'sensitiveword',
+      title: 'sensitiveword',
+      workspaceName: chineseWorkspace,
+    })
+
+    expect(response.statusCode).toBe(201)
+    expect(response.json()).toMatchObject({
+      storyId: 'sensitiveword',
+      title: 'sensitiveword',
+      workspaceName: chineseWorkspace,
+      created: true,
+    })
+    const written = await readFile(
+      join(
+        workspacesRoot,
+        chineseWorkspace,
+        'CustomerServiceSystem',
+        '.codebuddy',
+        'plans',
+        'sensitiveword',
+        'story-info.json',
+      ),
+      'utf8',
+    )
+    expect(JSON.parse(written)).toMatchObject({
+      storyId: 'sensitiveword',
+      title: 'sensitiveword',
+      repos: { primary: 'CustomerServiceSystem', names: ['CustomerServiceSystem'] },
+    })
+  })
+
+  it.each(['../evil', 'a/b', '..', '.', 'foo.', 'foo:bar', ''])(
+    '非法 workspaceName %j 返回 400',
+    async (badWorkspaceName) => {
+      const response = await createStory({
+        storyId: 'valid-story',
+        title: '标题',
+        workspaceName: badWorkspaceName,
+      })
+      expect(response.statusCode).toBe(400)
+    },
+  )
+
   it('工作区不存在返回 404', async () => {
     const response = await createStory({ storyId: 's1', title: '标题', workspaceName: 'nope' })
     expect(response.statusCode).toBe(404)

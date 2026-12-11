@@ -9,6 +9,7 @@ import { useRouter } from 'vue-router'
 import {
   defaultAgentInternetEnv,
   defaultAgentMaxTurns,
+  defaultAgentModel,
   type SetupConfig,
   type StoryLauncher,
 } from '@devtask/shared'
@@ -89,8 +90,8 @@ watch(
 const agentDraft = reactive({
   apiKey: '',
   internetEnv: defaultAgentInternetEnv,
-  model: '',
-  maxTurns: '',
+  model: defaultAgentModel,
+  maxTurns: String(defaultAgentMaxTurns),
 })
 /** 小熊 Agent 配置保存中 */
 const agentSaving = ref(false)
@@ -107,8 +108,8 @@ watch(
     startupDraft.storyLauncher = value.storyLauncher ?? 'app-hc'
     agentDraft.internetEnv =
       value.agentInternetEnv !== undefined ? value.agentInternetEnv : defaultAgentInternetEnv
-    agentDraft.model = value.agentModel ?? ''
-    agentDraft.maxTurns = value.agentMaxTurns !== undefined ? String(value.agentMaxTurns) : ''
+    agentDraft.model = value.agentModel?.trim() || defaultAgentModel
+    agentDraft.maxTurns = String(value.agentMaxTurns ?? defaultAgentMaxTurns)
   },
   { immediate: true },
 )
@@ -120,10 +121,7 @@ const agentApiKeyStatusText = computed(() => {
   if (source === 'settings') {
     return mask ? `已保存（配置表，${mask}）` : '已保存（配置表）'
   }
-  if (source === 'env') {
-    return mask ? `已回退环境变量 CODEBUDDY_API_KEY（${mask}）` : '已回退环境变量 CODEBUDDY_API_KEY'
-  }
-  return '未配置 CODEBUDDY_API_KEY'
+  return '未配置 CodeBuddykey'
 })
 
 /** 是否存在保存在配置表中的 API Key（仅配置表来源支持显式清除） */
@@ -135,11 +133,8 @@ const agentDirty = computed(() => {
     settingsConfig.value.agentInternetEnv !== undefined
       ? settingsConfig.value.agentInternetEnv
       : defaultAgentInternetEnv
-  const savedModel = settingsConfig.value.agentModel ?? ''
-  const savedMaxTurns =
-    settingsConfig.value.agentMaxTurns !== undefined
-      ? String(settingsConfig.value.agentMaxTurns)
-      : ''
+  const savedModel = settingsConfig.value.agentModel?.trim() || defaultAgentModel
+  const savedMaxTurns = String(settingsConfig.value.agentMaxTurns ?? defaultAgentMaxTurns)
   return (
     agentDraft.apiKey.trim().length > 0 ||
     agentDraft.internetEnv.trim() !== savedInternetEnv ||
@@ -196,7 +191,7 @@ async function onSaveAgentSettings(): Promise<void> {
 }
 
 /**
- * 显式清除配置表中已保存的 API Key（若服务端设置了环境变量则自动回退）。
+ * 显式清除配置表中已保存的 API Key（清除后小熊 Agent 需重新配置方可使用）。
  * @returns Promise<void>
  */
 async function onClearAgentApiKey(): Promise<void> {
@@ -519,7 +514,7 @@ async function onChangePassword(): Promise<void> {
       </div>
       <div class="settings-fields">
         <label class="settings-field">
-          <span>CODEBUDDY_API_KEY</span>
+          <span>CodeBuddykey（CODEBUDDY_API_KEY）</span>
           <el-input
             v-model="agentDraft.apiKey"
             type="password"
@@ -527,7 +522,7 @@ async function onChangePassword(): Promise<void> {
             autocomplete="new-password"
             placeholder="留空保持现有 Key 不变；输入新 Key 将覆盖保存"
           />
-          <small>配置表优先，未保存时自动回退服务端环境变量 <code>CODEBUDDY_API_KEY</code>。</small>
+          <small>仅读取配置表中的 CodeBuddykey，不回退服务端环境变量。</small>
         </label>
         <label class="settings-field">
           <span>网络环境标识（CODEBUDDY_INTERNET_ENVIRONMENT）</span>
@@ -548,9 +543,12 @@ async function onChangePassword(): Promise<void> {
           <el-input
             v-model="agentDraft.model"
             clearable
-            placeholder="例如 claude-sonnet-4；留空沿用环境变量或默认模型"
+            :placeholder="`默认 ${defaultAgentModel}；留空回退环境变量或默认模型`"
           />
-          <small>新会话默认使用的模型标识，对话顶栏仍可按会话随时切换。</small>
+          <small
+            >新会话默认使用的模型标识（默认
+            <code>{{ defaultAgentModel }}</code>），对话顶栏仍可按会话随时切换。</small
+          >
         </label>
         <label class="settings-field">
           <span>单轮最大轮数</span>
@@ -559,7 +557,10 @@ async function onChangePassword(): Promise<void> {
             clearable
             :placeholder="`默认 ${defaultAgentMaxTurns}（允许 1-200）`"
           />
-          <small>单次用户消息触发工具调用的最大推理轮数；留空回退环境变量或默认值。</small>
+          <small
+            >单次用户消息触发工具调用的最大推理轮数（默认
+            {{ defaultAgentMaxTurns }}）；留空回退环境变量或默认值。</small
+          >
         </label>
       </div>
       <p v-if="agentValidationError" class="mapping-footnote">{{ agentValidationError }}</p>

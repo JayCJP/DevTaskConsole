@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
-import { setupConfigSchema, setupConfigUpdateSchema } from '@devtask/shared'
+import { defaultAgentModel, setupConfigSchema, setupConfigUpdateSchema } from '@devtask/shared'
 import { z } from 'zod'
 import type { AppSettingsStore } from '../settings/app-settings-store.js'
 import { AGENT_SETTING_KEYS, resolveAgentConfig } from '../settings/agent-config.js'
@@ -98,16 +98,13 @@ async function readPublicConfig(deps: SetupRouteDeps): Promise<Record<string, un
       if (value === undefined || value === '') continue
       result[key] = key === 'tapdWorkspaceId' ? Number(value) : value
     }
-    const [agent, rawAgentModel] = await Promise.all([
-      resolveAgentConfig(deps.appSettings),
-      deps.appSettings.get(AGENT_SETTING_KEYS.model),
-    ])
+    const agent = await resolveAgentConfig(deps.appSettings)
     // API Key 永不以明文回传前端，只返回可用标记、脱敏摘要与来源
     result.hasAgentApiKey = agent.hasApiKey
     result.agentApiKeySource = agent.apiKeySource
     if (agent.apiKeyMask) result.agentApiKeyMask = agent.apiKeyMask
     result.agentInternetEnv = agent.internetEnv
-    if (rawAgentModel?.trim()) result.agentModel = rawAgentModel.trim()
+    result.agentModel = agent.model ?? defaultAgentModel
     if (agent.storedMaxTurns !== undefined) result.agentMaxTurns = agent.storedMaxTurns
     return result
   } catch {
@@ -146,9 +143,13 @@ export function registerSetupRoutes(app: FastifyInstance, deps: SetupRouteDeps):
       }
       if (config.cacheDirectory !== undefined) entries.cacheDirectory = config.cacheDirectory
       else await deps.appSettings.set('cacheDirectory', '')
+      // 仅当提交了非空 CodeBuddykey 时写入/覆盖，留空保留配置表中原有 Key
+      const nextAgentApiKey = config.agentApiKey?.trim()
+      if (nextAgentApiKey) entries[AGENT_SETTING_KEYS.apiKey] = nextAgentApiKey
       for (const [key, value] of Object.entries(entries)) {
         await deps.appSettings.set(key, value)
       }
+      if (nextAgentApiKey) deps.onAgentConfigChanged?.()
       return { initialized: true }
     } catch (error) {
       request.log.error(

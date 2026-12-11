@@ -165,7 +165,7 @@ describe('channels API', () => {
         },
       })
 
-      // 显式清除已存 Key 后，若存在服务端环境变量则自动回退并反映 source='env'
+      // 显式清除已存 Key 后，即使存在服务端环境变量 CODEBUDDY_API_KEY 也不回退，反映 source='none'
       const envKey = 'cb_env_channel_secret_1122'
       process.env.CODEBUDDY_API_KEY = envKey
       const clearRes = await server.inject({
@@ -185,10 +185,10 @@ describe('channels API', () => {
       const afterClearBody = afterClear.json()
       expect(JSON.stringify(afterClearBody)).not.toContain(envKey)
       expect(afterClearBody.channels.agent).toMatchObject({
-        ok: true,
+        ok: false,
         meta: {
-          configured: true,
-          source: 'env',
+          configured: false,
+          source: 'none',
           internetEnv: '',
         },
       })

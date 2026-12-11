@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     为一组 Git 仓库创建「新需求工作区」：worktree + .code-workspace + npm install + graphify 建图。
 
@@ -25,7 +25,7 @@
     Remove（从工作区移除项目）。Remove 时 -Async 无副作用。
 
 .PARAMETER Workspace
-    工作区名，同时作为工作区目录名与默认分支名后缀（feat/<Workspace>）。仅允许字母、数字、`.`、`_`、`-`。
+    工作区名，同时作为工作区目录名与默认分支名后缀（feat/<Workspace>）。支持中文及 Unicode 字符；不能是 . 或 ..、不能以点结尾或含首尾空格，且不能包含 \ / : * ? " < > | 等字符。
 
 .PARAMETER Repos
     参与工作区的仓库名（SourceRoot 下的目录名），必填，例如 CustomerServiceSystem,supply_admin。

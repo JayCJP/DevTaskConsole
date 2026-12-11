@@ -41,7 +41,12 @@ import { listRepositoryCandidates } from './workspaces/repository-candidates.js'
 import { WorkspaceInitializer } from './workspaces/initializer.js'
 import { WorkspaceBindingStore } from './workspaces/bindings.js'
 import { syncWorkspaceScanOnStartup } from './workspaces/bootstrap.js'
-import { StoryServiceSupervisor, type StoryService } from './services/story-service-supervisor.js'
+import {
+  StoryServiceStoppedError,
+  StoryServiceSupervisor,
+  type EnsureRunningOptions,
+  type StoryService,
+} from './services/story-service-supervisor.js'
 import {
   createHerdrLifecycle,
   createHerdrRunner,
@@ -437,18 +442,43 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     listRepositoryCandidates(sourceRoot),
   )
   const webDist = resolve(dirname(fileURLToPath(import.meta.url)), '../../web/dist')
-  const ensureStoryService = async (storyId: string): Promise<StoryService> => {
+  const ensureStoryService = async (
+    storyId: string,
+    options?: { allowStopped?: boolean },
+  ): Promise<StoryService> => {
+    // 在读取慢速快照之前先记录停服代次：若请求在途期间用户触发了停服，后续不得唤醒该服务
+    const stopGeneration = storyServiceSupervisor.getStopGeneration?.(storyId)
+    if (options?.allowStopped === false) {
+      const existing = await storyServiceSupervisor.get?.(storyId)
+      if (existing?.status === 'stopped') {
+        throw new StoryServiceStoppedError(storyId)
+      }
+    }
     // 显式传 false：与快照接口的非强制请求共用同一次构建（单飞按参数区分）
     const snapshot = await snapshotProvider(false)
     const requirement = snapshot.requirements.find((item) => item.storyId === storyId)
     if (!requirement?.workspacePath) {
       throw new StoryWorkspaceUnavailableError()
     }
-    return storyServiceSupervisor.ensureRunning(
-      storyId,
-      resolve(workspacesRoot, requirement.workspacePath),
-      workspacesRoot,
-    )
+    const ensureOptions: EnsureRunningOptions | undefined =
+      options?.allowStopped === false || stopGeneration !== undefined
+        ? {
+            ...(options?.allowStopped === false ? { allowStopped: false } : {}),
+            ...(stopGeneration !== undefined ? { ifStopGeneration: stopGeneration } : {}),
+          }
+        : undefined
+    return ensureOptions
+      ? storyServiceSupervisor.ensureRunning(
+          storyId,
+          resolve(workspacesRoot, requirement.workspacePath),
+          workspacesRoot,
+          ensureOptions,
+        )
+      : storyServiceSupervisor.ensureRunning(
+          storyId,
+          resolve(workspacesRoot, requirement.workspacePath),
+          workspacesRoot,
+        )
   }
   const scheduledTasks = options.scheduledTaskClient ?? new ScheduledTaskClient(codeBuddyApi)
   const cronExecutions =

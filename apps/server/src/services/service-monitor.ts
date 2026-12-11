@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { ServiceEvent } from '@devtask/shared'
-import { StoryServiceSupervisor } from './story-service-supervisor.js'
+import {
+  StoryServiceStoppedError,
+  StoryServiceSupervisor,
+  type EnsureRunningOptions,
+} from './story-service-supervisor.js'
 
 interface ServiceMonitorOptions {
   /** 服务登记与生命周期实现的拥有者 */
@@ -122,7 +126,7 @@ export class ServiceMonitor {
         services.map(async (service) => {
           if (service.status === 'stopped') return
           const inspected = await this.supervisor.inspect(service.storyId)
-          if (!inspected) return
+          if (!inspected || inspected.status === 'stopped') return
           if (inspected.status === 'running') {
             if ((this.failures.get(service.storyId) ?? 0) > 0) {
               this.failures.delete(service.storyId)
@@ -154,12 +158,31 @@ export class ServiceMonitor {
     cwd: string,
     previousPid?: number | string,
   ): Promise<void> {
+    const stopGeneration = this.supervisor.getStopGeneration?.(storyId)
     let lastError: unknown
     for (let attempt = 0; attempt <= this.retryDelays.length; attempt += 1) {
       const retryDelay = this.retryDelays[attempt - 1]
       if (retryDelay !== undefined) await this.wait(retryDelay)
+      // 退避等待期间若用户主动停止了该服务，必须立刻退出重启循环，避免复活已停服实例
+      if (
+        stopGeneration !== undefined &&
+        this.supervisor.getStopGeneration?.(storyId) !== stopGeneration
+      ) {
+        return
+      }
+      const current = await this.supervisor.get?.(storyId)
+      if (current?.status === 'stopped') return
       try {
-        const service = await this.supervisor.ensureRunning(storyId, cwd, this.workspacesRoot)
+        const ensureOptions: EnsureRunningOptions = {
+          allowStopped: false,
+          ...(stopGeneration !== undefined ? { ifStopGeneration: stopGeneration } : {}),
+        }
+        const service = await this.supervisor.ensureRunning(
+          storyId,
+          cwd,
+          this.workspacesRoot,
+          ensureOptions,
+        )
         this.failures.delete(storyId)
         // 重启成功后重新开启提示，后续真实故障仍会通知用户
         this.dismissedStories.delete(storyId)
@@ -172,6 +195,7 @@ export class ServiceMonitor {
         )
         return
       } catch (error) {
+        if (error instanceof StoryServiceStoppedError) return
         lastError = error
         this.push(
           storyId,

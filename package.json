@@ -9,7 +9,9 @@
   },
   "scripts": {
     "dev": "pnpm --parallel --filter @devtask/server --filter @devtask/web dev",
+    "dev:nowatch": "pnpm --parallel --filter @devtask/server --filter @devtask/web dev:nowatch",
     "dev:server": "pnpm --filter @devtask/server dev",
+    "dev:server:nowatch": "pnpm --filter @devtask/server dev:nowatch",
     "dev:web": "pnpm --filter @devtask/web dev",
     "build": "pnpm --recursive --if-present build",
     "start": "pnpm --filter @devtask/server start",

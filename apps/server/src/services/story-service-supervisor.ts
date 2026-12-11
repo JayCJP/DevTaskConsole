@@ -44,6 +44,25 @@ export class StoryServiceRemoveError extends Error {
   }
 }
 
+/** 服务已停止且本次调用不允许唤醒（或启动期间已被用户停止）时的错误 */
+export class StoryServiceStoppedError extends Error {
+  constructor(
+    storyId: string,
+    message = `Story service ${storyId} is stopped; start it explicitly before accessing it.`,
+  ) {
+    super(message)
+    this.name = 'StoryServiceStoppedError'
+  }
+}
+
+/** ensureRunning 可选控制参数 */
+export interface EnsureRunningOptions {
+  /** 是否允许唤醒已处于 stopped 状态的服务；显式启动为 true，被动读/后台恢复传 false */
+  allowStopped?: boolean
+  /** 发起前记录的 stopGeneration；若期间触发过 stop() 则中止启动，防止并发唤醒已停服实例 */
+  ifStopGeneration?: number
+}
+
 /** story_services 表的一行（列名 snake_case，读出时还原领域对象） */
 interface StoryServiceRow {
   story_id: string
@@ -93,6 +112,7 @@ export class StoryServiceSupervisor {
   private readonly killProcessTree: (pid: number | string, storyId?: string) => Promise<void>
   private readonly startupTimeoutMs: number
   private readonly stopTimeoutMs: number
+  private readonly stopGenerations = new Map<string, number>()
   private queue: Promise<void> = Promise.resolve()
 
   constructor(options: StoryServiceSupervisorOptions = {}) {
@@ -134,15 +154,27 @@ export class StoryServiceSupervisor {
     const retryDelays = [5_000, 15_000, 30_000]
     for (const service of services) {
       if (service.status === 'stopped') continue
+      const generation = this.getStopGeneration(service.storyId)
       let lastError: unknown
       for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
         const retryDelay = retryDelays[attempt - 1]
         if (retryDelay !== undefined) await this.retryWait(retryDelay)
+        if (this.getStopGeneration(service.storyId) !== generation) {
+          lastError = undefined
+          break
+        }
         try {
-          await this.ensureRunning(service.storyId, service.cwd, workspacesRoot)
+          await this.ensureRunning(service.storyId, service.cwd, workspacesRoot, {
+            allowStopped: false,
+            ifStopGeneration: generation,
+          })
           lastError = undefined
           break
         } catch (error) {
+          if (error instanceof StoryServiceStoppedError) {
+            lastError = undefined
+            break
+          }
           lastError = error
         }
       }
@@ -167,12 +199,24 @@ export class StoryServiceSupervisor {
   }
 
   /**
+   * 读取指定 Story 的停服代次；每次调用 stop() 都会立即递增，
+   * 供并发请求与后台退避任务在真正启动前校验「期间是否已被用户停止」。
+   * @param storyId Story 标识
+   * @returns 当前停服代次（从 0 开始）
+   */
+  getStopGeneration(storyId: string): number {
+    return this.stopGenerations.get(storyId) ?? 0
+  }
+
+  /**
    * 停止 Story 服务：结束整棵进程树并轮询端口释放。
    * 端口未在超时内释放时抛错并保持原登记不变，绝不谎报「已停止」。
    * @param storyId Story 标识
    * @returns 停止后的服务登记（status = stopped）
    */
   async stop(storyId: string): Promise<StoryService> {
+    // 进入串行队列前先递增停服代次，让正在等待快照/退避/健康检查的并发启动立刻感知停服意图
+    this.stopGenerations.set(storyId, this.getStopGeneration(storyId) + 1)
     return this.serialize(async () => {
       const services = await this.readRegistry()
       const service = services.find((item) => item.storyId === storyId)
@@ -273,14 +317,28 @@ export class StoryServiceSupervisor {
     })
   }
 
-  async ensureRunning(storyId: string, cwd: string, workspacesRoot: string): Promise<StoryService> {
+  async ensureRunning(
+    storyId: string,
+    cwd: string,
+    workspacesRoot: string,
+    options: EnsureRunningOptions = {},
+  ): Promise<StoryService> {
     if (!storyId.trim()) throw new Error('Story ID is required.')
     const workspace = await validateWorkspace(cwd, workspacesRoot)
     return this.serialize(async () => {
+      if (
+        options.ifStopGeneration !== undefined &&
+        this.getStopGeneration(storyId) !== options.ifStopGeneration
+      ) {
+        throw new StoryServiceStoppedError(storyId)
+      }
       const services = await this.readRegistry()
       let service = services.find((item) => item.storyId === storyId)
       if (service && resolve(service.cwd).toLowerCase() !== workspace.toLowerCase()) {
         throw new Error(`Story ${storyId} is already mapped to a different workspace.`)
+      }
+      if (service?.status === 'stopped' && options.allowStopped === false) {
+        throw new StoryServiceStoppedError(storyId)
       }
       if (service && (await this.isHealthy(service.port))) {
         if (service.status !== 'running') {
@@ -315,13 +373,24 @@ export class StoryServiceSupervisor {
         await this.upsert(services, service)
       }
 
+      const launchGeneration = this.getStopGeneration(storyId)
       // 已启动进程的句柄必须在失败分支可见：局部变量 service 永远不会带上 pid
       let launchedPid: number | string | undefined
       try {
         launchedPid = await this.launch(service.cwd, service.port, service.storyId)
         service = { ...service, pid: launchedPid, updatedAt: new Date().toISOString() }
         await this.upsert(services, service)
-        await this.waitUntilHealthy(service.port)
+        if (this.getStopGeneration(storyId) !== launchGeneration) {
+          throw new StoryServiceStoppedError(storyId)
+        }
+        await this.waitUntilHealthy(service.port, () => {
+          if (this.getStopGeneration(storyId) !== launchGeneration) {
+            throw new StoryServiceStoppedError(storyId)
+          }
+        })
+        if (this.getStopGeneration(storyId) !== launchGeneration) {
+          throw new StoryServiceStoppedError(storyId)
+        }
         const running: StoryService = {
           ...service,
           pid: launchedPid,
@@ -332,7 +401,7 @@ export class StoryServiceSupervisor {
         return running
       } catch (error) {
         const reason = error instanceof Error ? error.message : 'CodeBuddy service failed to start.'
-        // 启动失败（含健康检查超时）时必须清理已拉起的进程树，
+        // 启动失败（含健康检查超时或启动期间被停止）时必须清理已拉起的进程树，
         // 否则端口一直被占用，停止流程无从下手，重启也会不断叠出新进程
         const leftover = await this.cleanupFailedLaunch(service.port, launchedPid, service.storyId)
         const failed: StoryService = {
@@ -380,9 +449,10 @@ export class StoryServiceSupervisor {
     throw new Error(`No free Story service port is available in ${this.portStart}-${this.portEnd}.`)
   }
 
-  private async waitUntilHealthy(port: number): Promise<void> {
+  private async waitUntilHealthy(port: number, beforePoll?: () => void): Promise<void> {
     const deadline = Date.now() + this.startupTimeoutMs
     while (Date.now() < deadline) {
+      beforePoll?.()
       if (await this.isHealthy(port)) return
       await this.wait(250)
     }

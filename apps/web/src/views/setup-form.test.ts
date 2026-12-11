@@ -12,6 +12,7 @@ const validDraft: SetupFormDraft = {
   tapdOwner: '蔡杰鹏',
   cacheDirectory: '',
   storyLauncher: 'app-hc',
+  agentApiKey: '',
 }
 
 describe('setup 表单校验', () => {
@@ -69,5 +70,19 @@ describe('setup 表单校验', () => {
     const result = validateSetupForm(validDraft, { tapd: false })
     expect(result.errors).toEqual({})
     expect(result.config).not.toBeNull()
+  })
+
+  it('CodeBuddykey 选填，填写时 trim 后透传且空白不写入字段', () => {
+    const empty = validateSetupForm({ ...validDraft, agentApiKey: '   ' })
+    expect(empty.errors).toEqual({})
+    expect((empty.config as SetupConfig).agentApiKey).toBeUndefined()
+
+    const filled = validateSetupForm({ ...validDraft, agentApiKey: '  cb_live_key_123  ' })
+    expect(filled.errors).toEqual({})
+    expect((filled.config as SetupConfig).agentApiKey).toBe('cb_live_key_123')
+
+    const tooLong = validateSetupForm({ ...validDraft, agentApiKey: 'x'.repeat(501) })
+    expect(tooLong.errors.agentApiKey).toBeTruthy()
+    expect(tooLong.config).toBeNull()
   })
 })

@@ -404,6 +404,7 @@ export function useConsole() {
   const resumableSessions = ref<z.infer<typeof resumableSessionSchema>[]>([])
   const selectedResumableSession = ref('')
   const resumableLoading = ref(false)
+  let resumableController: AbortController | null = null
   /**
    * 下拉框展示用的会话选项：把 label（或旧 name、sessionId）与相对更新时间拼成一行。
    * @returns 与 resumableSessions 同序的选项数组，每项含 sessionId、展示文案与摘要
@@ -1585,6 +1586,7 @@ export function useConsole() {
     cancelWorkspacePolling()
     if (jobsPollTimer) clearInterval(jobsPollTimer)
     jobStreamController?.abort()
+    resumableController?.abort()
     jobExtras.clearDetail()
     inboxAnswers.flushPending()
   })
@@ -1812,6 +1814,12 @@ export function useConsole() {
    * @returns Promise<void>
    */
   async function stopStoryService(storyId: string): Promise<void> {
+    if (selectedStoryId.value === storyId) {
+      clearResumableSessions()
+    }
+    if (selectedJob.value?.storyId === storyId) {
+      closeCurrentJob()
+    }
     await lifecycle.stop(storyId)
     await loadStoryJobs()
   }
@@ -1867,10 +1875,13 @@ export function useConsole() {
   )
 
   /**
-   * 清空可恢复会话列表与选中项，用于切换实例或准备新建轮次时避免串数据。
+   * 清空可恢复会话列表与选中项，并中止在途的拉取请求，避免切换实例、新建轮次或停服后串数据或报错。
    * @returns 无返回值
    */
   function clearResumableSessions(): void {
+    resumableController?.abort()
+    resumableController = null
+    resumableLoading.value = false
     resumableSessions.value = []
     selectedResumableSession.value = ''
   }
@@ -1889,18 +1900,27 @@ export function useConsole() {
 
   async function loadResumableSessions(requirement: Requirement): Promise<void> {
     selectedStoryId.value = requirement.storyId
+    resumableController?.abort()
+    const controller = new AbortController()
+    resumableController = controller
     resumableLoading.value = true
     jobError.value = ''
     try {
       const result: unknown = await apiRequest(
         `/api/v1/stories/${encodeURIComponent(requirement.storyId)}/jobs/resumable`,
+        { signal: controller.signal },
       )
+      if (controller.signal.aborted || resumableController !== controller) return
       resumableSessions.value = resumableSessionSchema.array().parse(result)
       selectedResumableSession.value = resumableSessions.value[0]?.sessionId ?? ''
     } catch (cause) {
+      if (controller.signal.aborted || resumableController !== controller) return
       jobError.value = cause instanceof Error ? cause.message : 'Unable to list resumable sessions.'
     } finally {
-      resumableLoading.value = false
+      if (resumableController === controller) {
+        resumableController = null
+        resumableLoading.value = false
+      }
     }
   }
 

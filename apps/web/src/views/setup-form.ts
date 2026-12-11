@@ -21,6 +21,8 @@ export interface SetupFormDraft {
   cacheDirectory: string
   /** 进程托管方式 */
   storyLauncher: StoryLauncher
+  /** CodeBuddykey（选填） */
+  agentApiKey: string
 }
 
 /** 表单字段级错误信息，键为字段名 */
@@ -66,9 +68,14 @@ export function validateSetupForm(
     errors.tapdWorkspaceId = 'TAPD 项目 id 必须为正整数'
   }
 
+  const cacheDirectory = draft.cacheDirectory.trim()
+  const agentApiKey = draft.agentApiKey.trim()
+  if (agentApiKey.length > 500) {
+    errors.agentApiKey = 'CodeBuddykey 长度不能超过 500 个字符'
+  }
+
   if (Object.keys(errors).length > 0) return { errors, config: null }
 
-  const cacheDirectory = draft.cacheDirectory.trim()
   const parsed = setupConfigSchema.safeParse({
     password: draft.password,
     mcpConfigPath: draft.mcpConfigPath.trim(),
@@ -78,6 +85,7 @@ export function validateSetupForm(
     tapdOwner: draft.tapdOwner.trim(),
     ...(cacheDirectory ? { cacheDirectory } : {}),
     storyLauncher: draft.storyLauncher,
+    ...(agentApiKey ? { agentApiKey } : {}),
   })
   if (!parsed.success) {
     // schema 失败说明前端与 schema 不同步，给出通用的拦截错误，避免脏数据入库

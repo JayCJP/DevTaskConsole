@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { defaultAgentModel } from '@devtask/shared'
 import { buildServer } from './server.js'
 import { AppSettingsStore } from './settings/app-settings-store.js'
 import { resetDatabaseForTests } from './storage/database.js'
@@ -153,6 +154,46 @@ describe('setup API', () => {
     }
   })
 
+  it('saves optional agentApiKey via POST /api/v1/setup and preserves existing key when omitted on re-setup', async () => {
+    const { store } = await createStore()
+    const server = createServer(store)
+    try {
+      const initialKey = 'cb_setup_secret_112233'
+      const first = await server.inject({
+        method: 'POST',
+        url: '/api/v1/setup',
+        payload: { ...validSetup, agentApiKey: initialKey },
+      })
+      expect(first.statusCode).toBe(200)
+      expect(await store.get('agentApiKey')).toBe(initialKey)
+
+      const configAfterFirst = await server.inject({
+        method: 'GET',
+        url: '/api/v1/setup-config',
+        headers: { 'x-devtask-token': validSetup.password },
+      })
+      expect(configAfterFirst.statusCode).toBe(200)
+      expect(configAfterFirst.json()).toMatchObject({
+        hasAgentApiKey: true,
+        agentApiKeySource: 'settings',
+        agentApiKeyMask: 'cb_s****2233',
+      })
+      expect(configAfterFirst.json()).not.toHaveProperty('agentApiKey')
+
+      // 从设置页重新提交初始化但留空 CodeBuddykey 时，保留原已存 Key
+      const second = await server.inject({
+        method: 'POST',
+        url: '/api/v1/setup',
+        payload: { ...validSetup, agentApiKey: '   ' },
+        headers: { 'x-devtask-token': validSetup.password },
+      })
+      expect(second.statusCode).toBe(200)
+      expect(await store.get('agentApiKey')).toBe(initialKey)
+    } finally {
+      await server.close()
+    }
+  })
+
   it('rejects invalid setup payloads with 400', async () => {
     const { store } = await createStore()
     const server = createServer(store)
@@ -286,6 +327,7 @@ describe('setup config API', () => {
         hasAgentApiKey: false,
         agentApiKeySource: 'none',
         agentInternetEnv: 'internal',
+        agentModel: defaultAgentModel,
       })
       expect(initial.json()).not.toHaveProperty('agentApiKey')
 
@@ -364,7 +406,7 @@ describe('setup config API', () => {
     }
   })
 
-  it('falls back to CODEBUDDY_API_KEY and CODEBUDDY_INTERNET_ENVIRONMENT in setup-config without exposing plaintext', async () => {
+  it('reads CODEBUDDY_INTERNET_ENVIRONMENT fallback in setup-config while ignoring CODEBUDDY_API_KEY env var', async () => {
     const { store } = await createStore()
     await store.set('initialized', '1')
     await store.set('password', 'my-secret')
@@ -384,11 +426,11 @@ describe('setup config API', () => {
       const body = response.json() as Record<string, unknown>
       expect(JSON.stringify(body)).not.toContain(envSecret)
       expect(body).toMatchObject({
-        hasAgentApiKey: true,
-        agentApiKeySource: 'env',
-        agentApiKeyMask: 'cb_e****4321',
+        hasAgentApiKey: false,
+        agentApiKeySource: 'none',
         agentInternetEnv: 'ioa',
       })
+      expect(body.agentApiKeyMask).toBeUndefined()
     } finally {
       await server.close()
       if (prevEnvKey !== undefined) process.env.CODEBUDDY_API_KEY = prevEnvKey

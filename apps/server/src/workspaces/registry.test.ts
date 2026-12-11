@@ -24,7 +24,11 @@ afterEach(async () => {
 async function createWorkspaceFixture(root: string): Promise<string> {
   const workspacePath = join(root, 'feature-x')
   await mkdir(join(workspacePath, 'repo-a', '.git'), { recursive: true })
-  await writeFile(join(workspacePath, 'repo-a', '.git', 'HEAD'), 'ref: refs/heads/feat/feature-x\n', 'utf8')
+  await writeFile(
+    join(workspacePath, 'repo-a', '.git', 'HEAD'),
+    'ref: refs/heads/feat/feature-x\n',
+    'utf8',
+  )
 
   const worktreeGitDir = join(root, 'main-repository', '.git', 'worktrees', 'repo-b')
   await mkdir(worktreeGitDir, { recursive: true })
@@ -34,7 +38,10 @@ async function createWorkspaceFixture(root: string): Promise<string> {
 
   await writeFile(
     join(workspacePath, 'feature-x.code-workspace'),
-    JSON.stringify({ folders: [{ path: 'repo-a' }, { path: 'repo-b' }, { path: 'repo-missing' }], settings: {} }),
+    JSON.stringify({
+      folders: [{ path: 'repo-a' }, { path: 'repo-b' }, { path: 'repo-missing' }],
+      settings: {},
+    }),
     'utf8',
   )
   // 工作区根目录下自带 .git 的目录是独立仓库，不应被识别为工作区
@@ -61,8 +68,9 @@ describe('workspace registry listing', () => {
   })
 
   it('reports an unavailable workspaces root instead of returning an empty list', async () => {
-    await expect(listWorkspaces(join(tmpdir(), `missing-devtask-workspaces-${Date.now()}`)))
-      .rejects.toBeInstanceOf(WorkspaceRegistryInputError)
+    await expect(
+      listWorkspaces(join(tmpdir(), `missing-devtask-workspaces-${Date.now()}`)),
+    ).rejects.toBeInstanceOf(WorkspaceRegistryInputError)
   })
 })
 
@@ -82,7 +90,9 @@ describe('workspace deletion', () => {
   it('rejects path traversal and missing workspaces', async () => {
     workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-workspace-delete-'))
 
-    await expect(deleteWorkspace(workspacesRoot, '..')).rejects.toBeInstanceOf(WorkspaceRegistryInputError)
-    await expect(deleteWorkspace(workspacesRoot, 'not-exist')).rejects.toBeInstanceOf(WorkspaceNotFoundError)
+    await expect(deleteWorkspace(workspacesRoot, '..')).rejects.toThrow('工作区名不合法')
+    await expect(deleteWorkspace(workspacesRoot, 'not-exist')).rejects.toBeInstanceOf(
+      WorkspaceNotFoundError,
+    )
   })
 })

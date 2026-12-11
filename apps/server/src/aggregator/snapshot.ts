@@ -1223,7 +1223,7 @@ async function checkCronChannel(fetchedAt: string, workspacesRoot: string): Prom
 }
 
 /**
- * 探测小熊 Agent 通道状态：检查 CODEBUDDY_API_KEY 是否已通过配置表或环境变量配置，
+ * 探测小熊 Agent 通道状态：仅检查配置表中的 CodeBuddykey（agentApiKey）是否已配置，
  * 并附带凭证来源、当前生效模型与网络环境元数据；绝不输出任何 API Key 明文或掩码片段。
  * @param fetchedAt 探测时间
  * @param appSettings 全局配置表 store；缺省时按默认数据目录构造

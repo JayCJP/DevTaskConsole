@@ -52,7 +52,7 @@ describe('resolveAgentConfig', () => {
     expect(resolved.maxTurns).toBe(20)
   })
 
-  it('falls back to CODEBUDDY_API_KEY and CODEBUDDY_INTERNET_ENVIRONMENT when store is unset', async () => {
+  it('reads CODEBUDDY_INTERNET_ENVIRONMENT/MODEL/MAX_TURNS from env when store is unset, but never reads CODEBUDDY_API_KEY from env', async () => {
     const store = await createStore()
     const resolved = await resolveAgentConfig(store, {
       CODEBUDDY_API_KEY: 'cb_env_secret_987654',
@@ -61,16 +61,16 @@ describe('resolveAgentConfig', () => {
       CODEBUDDY_MAX_TURNS: '35',
     })
 
-    expect(resolved.hasApiKey).toBe(true)
-    expect(resolved.apiKey).toBe('cb_env_secret_987654')
-    expect(resolved.apiKeySource).toBe('env')
-    expect(resolved.apiKeyMask).toBe('cb_e****7654')
+    expect(resolved.hasApiKey).toBe(false)
+    expect(resolved.apiKey).toBeUndefined()
+    expect(resolved.apiKeySource).toBe('none')
+    expect(resolved.apiKeyMask).toBeUndefined()
     expect(resolved.internetEnv).toBe('ioa')
     expect(resolved.model).toBe('claude-sonnet-4')
     expect(resolved.maxTurns).toBe(35)
   })
 
-  it('prefers app_settings values over env fallbacks', async () => {
+  it('reads CodeBuddykey from app_settings and ignores env CODEBUDDY_API_KEY', async () => {
     const store = await createStore()
     await store.set('agentApiKey', 'cb_db_secret_abcdef')
     await store.set('agentInternetEnv', 'internal')
@@ -104,7 +104,7 @@ describe('resolveAgentConfig', () => {
     expect(resolved.internetEnv).toBe('')
   })
 
-  it('falls back to env API key when stored agentApiKey was cleared to empty string', async () => {
+  it('does not fall back to env API key when stored agentApiKey was cleared to empty string', async () => {
     const store = await createStore()
     await store.set('agentApiKey', '')
 
@@ -112,8 +112,8 @@ describe('resolveAgentConfig', () => {
       CODEBUDDY_API_KEY: 'cb_env_fallback_1234',
     })
 
-    expect(resolved.hasApiKey).toBe(true)
-    expect(resolved.apiKey).toBe('cb_env_fallback_1234')
-    expect(resolved.apiKeySource).toBe('env')
+    expect(resolved.hasApiKey).toBe(false)
+    expect(resolved.apiKey).toBeUndefined()
+    expect(resolved.apiKeySource).toBe('none')
   })
 })

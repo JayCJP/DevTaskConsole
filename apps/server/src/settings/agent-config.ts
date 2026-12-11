@@ -15,13 +15,13 @@ export const AGENT_SETTING_KEYS = {
 
 /** 解析后的小熊 Agent 运行时配置（包含内部使用的 apiKey，切勿直接序列化返给前端） */
 export interface ResolvedAgentConfig {
-  /** 生效的 CODEBUDDY_API_KEY（仅服务端内部使用） */
+  /** 生效的 CodeBuddykey / CODEBUDDY_API_KEY（仅从配置表读取，仅服务端内部使用） */
   apiKey?: string
-  /** 是否存在可用 API Key（配置表或环境变量任一命中） */
+  /** 是否存在可用 API Key（仅判断配置表是否已配置非空值） */
   hasApiKey: boolean
   /** 脱敏后的 Key 摘要，绝不包含完整明文 */
   apiKeyMask?: string
-  /** 当前生效 Key 的来源：settings / env / none */
+  /** 当前生效 Key 的来源：settings / none（不再从环境变量读取） */
   apiKeySource: AgentApiKeySource
   /** 生效的网络环境标识；默认 'internal'，显式清空后为空串（海外版） */
   internetEnv: string
@@ -57,7 +57,9 @@ function parseMaxTurns(raw: string | undefined): number | undefined {
 }
 
 /**
- * 解析小熊 Agent 的最终生效配置：配置表优先，未配置时回退服务端环境变量与默认值。
+ * 解析小熊 Agent 的最终生效配置：
+ * - `agentApiKey`（CodeBuddykey）只读取配置表 `app_settings`，不读取服务端环境变量 `CODEBUDDY_API_KEY`；
+ * - `agentInternetEnv` / `agentModel` / `agentMaxTurns` 保持配置表优先，未配置时回退环境变量与默认值。
  *
  * 注意 `agentInternetEnv` 的语义差异：
  * - 配置表从未写入（`undefined`）时回退 `CODEBUDDY_INTERNET_ENVIRONMENT`，再默认 `'internal'`；
@@ -78,17 +80,10 @@ export async function resolveAgentConfig(
     store.get(AGENT_SETTING_KEYS.maxTurns),
   ])
 
+  // CodeBuddykey 只读配置表，不回退进程环境变量，避免误用宿主机凭证
   const storedApiKey = rawApiKey?.trim() ?? ''
-  const envApiKey = env.CODEBUDDY_API_KEY?.trim() ?? ''
-  let apiKey: string | undefined
-  let apiKeySource: AgentApiKeySource = 'none'
-  if (storedApiKey) {
-    apiKey = storedApiKey
-    apiKeySource = 'settings'
-  } else if (envApiKey) {
-    apiKey = envApiKey
-    apiKeySource = 'env'
-  }
+  const apiKey = storedApiKey || undefined
+  const apiKeySource: AgentApiKeySource = storedApiKey ? 'settings' : 'none'
 
   let internetEnv: string
   if (rawInternetEnv !== undefined) {

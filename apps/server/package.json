@@ -4,7 +4,8 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx watch ./src/dev.ts",
+    "dev": "node --watch-path=src --watch-path=../../packages/shared/src --import tsx ./src/dev.ts",
+    "dev:nowatch": "tsx ./src/dev.ts",
     "build": "tsc -p tsconfig.json && node scripts/copy-workspace-script.mjs",
     "start": "node dist/server.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",

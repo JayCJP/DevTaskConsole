@@ -6,7 +6,7 @@
  */
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import type { SetupConfig, StoryLauncher } from '@devtask/shared'
+import type { SetupConfigPublic, StoryLauncher } from '@devtask/shared'
 import { apiRequest, saveConsoleToken } from '../api/client'
 import { useChannelStatus } from '../composables/useChannelStatus'
 import { CHANNEL_CATALOG } from '../utils/channels'
@@ -34,10 +34,14 @@ const draft = reactive<SetupFormDraft>({
   tapdOwner: '',
   cacheDirectory: '',
   storyLauncher: 'app-hc',
+  agentApiKey: '',
 })
 const errors = ref<SetupFormErrors>({})
 const submitting = ref(false)
 const submitError = ref('')
+/** 从设置页进入时记录配置表中是否已保存 CodeBuddykey 及其脱敏摘要 */
+const hasStoredAgentApiKey = ref(false)
+const storedAgentApiKeyMask = ref('')
 /** 是否已执行过连通性测试；未测试前不展示黄条 */
 const connectivityChecked = ref(false)
 
@@ -106,7 +110,10 @@ async function submitSetup(): Promise<void> {
  */
 async function prefillFromSettings(): Promise<void> {
   try {
-    const current = await apiRequest<Partial<SetupConfig>>('/api/v1/setup-config')
+    const current = await apiRequest<SetupConfigPublic>('/api/v1/setup-config')
+    hasStoredAgentApiKey.value = current.agentApiKeySource === 'settings'
+    storedAgentApiKeyMask.value =
+      current.agentApiKeySource === 'settings' ? (current.agentApiKeyMask ?? '') : ''
     if (!current.mcpConfigPath) return
     draft.mcpConfigPath = current.mcpConfigPath
     draft.tapdWorkspaceId = current.tapdWorkspaceId ? String(current.tapdWorkspaceId) : ''
@@ -197,6 +204,25 @@ onMounted(() => {
             />
           </el-select>
           <small>启动期读取，改动需重启服务后生效。</small>
+        </label>
+        <label class="setup-field">
+          <span>CodeBuddykey（选填）</span>
+          <el-input
+            v-model="draft.agentApiKey"
+            type="password"
+            show-password
+            autocomplete="new-password"
+            :placeholder="
+              hasStoredAgentApiKey
+                ? '留空保持现有 Key 不变；输入新 Key 将覆盖保存'
+                : '输入 CodeBuddykey（供小熊 Agent 使用）'
+            "
+          />
+          <small v-if="hasStoredAgentApiKey">
+            当前已保存（{{ storedAgentApiKeyMask || '配置表' }}），留空则保持现有 Key 不变。
+          </small>
+          <small v-else>仅写入配置表供小熊 Agent 使用（不读取服务端环境变量）。</small>
+          <small v-if="errors.agentApiKey" class="field-error">{{ errors.agentApiKey }}</small>
         </label>
       </div>
 

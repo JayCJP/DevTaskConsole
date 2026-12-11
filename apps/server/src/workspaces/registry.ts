@@ -12,7 +12,7 @@ import {
 
 const execFileAsync = promisify(execFile)
 
-/** 与初始化学保持一致的工作区名约束（字母、数字、点、下划线、连字符） */
+/** 与初始化请求保持一致的工作区名约束（支持中文等 Unicode 字符，禁止非法路径字符与相对路径段） */
 const workspaceNameSchema = workspaceInitializationRequestSchema.shape.workspaceName
 
 /** 扫描工作区根目录时需要跳过的目录名 */
@@ -58,7 +58,9 @@ async function statOptional(path: string): Promise<Awaited<ReturnType<typeof sta
 function resolveWorkspacePath(workspacesRoot: string, name: string): string {
   const parsed = workspaceNameSchema.safeParse(name)
   if (!parsed.success) {
-    throw new WorkspaceRegistryInputError('工作区名只能包含字母、数字、点、下划线或连字符。')
+    throw new WorkspaceRegistryInputError(
+      '工作区名不合法（支持中文，不能是 . 或 ..、不能以点结尾或含首尾空格，且不能包含 \\ / : * ? " < > | 等字符）。',
+    )
   }
   const root = resolve(workspacesRoot)
   const target = resolve(root, name)
@@ -131,7 +133,10 @@ interface WorkspaceFileDeclaration {
  * @returns 是否以 `.code-workspace` 结尾且名称为空以外的内容
  */
 function isWorkspaceFile(fileName: string): boolean {
-  return fileName.toLowerCase().endsWith(workspaceFileSuffix) && fileName.length > workspaceFileSuffix.length
+  return (
+    fileName.toLowerCase().endsWith(workspaceFileSuffix) &&
+    fileName.length > workspaceFileSuffix.length
+  )
 }
 
 /**
@@ -142,7 +147,11 @@ function isWorkspaceFile(fileName: string): boolean {
  * @param found 收集到的配置文件绝对路径
  * @returns Promise<void>
  */
-async function collectWorkspaceFiles(directory: string, depth: number, found: string[]): Promise<void> {
+async function collectWorkspaceFiles(
+  directory: string,
+  depth: number,
+  found: string[],
+): Promise<void> {
   let entries
   try {
     entries = await readdir(directory, { withFileTypes: true })
@@ -166,7 +175,9 @@ async function collectWorkspaceFiles(directory: string, depth: number, found: st
  * @param workspaceFile 配置文件绝对路径
  * @returns 声明信息；文件缺失、JSON 非法或缺少工作区名时返回 undefined
  */
-async function readWorkspaceDeclaration(workspaceFile: string): Promise<WorkspaceFileDeclaration | undefined> {
+async function readWorkspaceDeclaration(
+  workspaceFile: string,
+): Promise<WorkspaceFileDeclaration | undefined> {
   let contents: string
   try {
     contents = await readFile(workspaceFile, 'utf8')
@@ -185,9 +196,11 @@ async function readWorkspaceDeclaration(workspaceFile: string): Promise<Workspac
   if (!name) return undefined
   // VS Code 允许 folders[].path 写成相对或绝对路径，这里只做去空白与去重
   const folders = Array.isArray(parsed.folders)
-    ? parsed.folders.flatMap((folder) => (
-        isRecord(folder) && typeof folder.path === 'string' && folder.path.trim() ? [folder.path.trim()] : []
-      ))
+    ? parsed.folders.flatMap((folder) =>
+        isRecord(folder) && typeof folder.path === 'string' && folder.path.trim()
+          ? [folder.path.trim()]
+          : [],
+      )
     : []
   return { name, folders: [...new Set(folders)] }
 }
@@ -235,14 +248,22 @@ async function describeWorkspaceFile(
   let name = declaration.name
   if (usedNames.has(name)) {
     // 不同目录下的同名配置文件：用相对目录前缀保证名称唯一
-    const relativeDirectory = relative(workspacesRoot, workspacePath).replaceAll('\\', '/').replaceAll('/', '-')
-    name = relativeDirectory && relativeDirectory !== '.' ? `${relativeDirectory}-${declaration.name}` : name
+    const relativeDirectory = relative(workspacesRoot, workspacePath)
+      .replaceAll('\\', '/')
+      .replaceAll('/', '-')
+    name =
+      relativeDirectory && relativeDirectory !== '.'
+        ? `${relativeDirectory}-${declaration.name}`
+        : name
   }
   usedNames.add(name)
 
   const declaredPaths = declaration.folders.map((folder) =>
-    isAbsolute(folder) ? resolve(folder) : resolve(workspacePath, folder))
-  const projectPaths = declaredPaths.length ? declaredPaths : await scanProjectDirectories(workspacePath)
+    isAbsolute(folder) ? resolve(folder) : resolve(workspacePath, folder),
+  )
+  const projectPaths = declaredPaths.length
+    ? declaredPaths
+    : await scanProjectDirectories(workspacePath)
 
   const projects: WorkspaceProject[] = []
   const missingProjects: string[] = []
@@ -328,7 +349,10 @@ async function runGit(args: string[], cwd: string): Promise<string> {
  * @throws WorkspaceNotFoundError 工作区不存在
  * @throws WorkspaceRegistryInputError 名称或路径非法
  */
-export async function deleteWorkspace(workspacesRoot: string, name: string): Promise<WorkspaceDeleteResult> {
+export async function deleteWorkspace(
+  workspacesRoot: string,
+  name: string,
+): Promise<WorkspaceDeleteResult> {
   const root = resolve(workspacesRoot)
   // 工作区名来自 *.code-workspace 文件名，目录名不一定相同，优先使用扫描结果定位
   const target = (await listWorkspaces(root)).find((summary) => summary.name === name)
@@ -368,7 +392,10 @@ export async function deleteWorkspace(workspacesRoot: string, name: string): Pro
     // gitDir 形如 <主仓库>/.git/worktrees/<id>，向上三级即主仓库目录
     const mainRepository = resolve(git.gitDir, '..', '..', '..')
     try {
-      await runGit(['-C', mainRepository, 'worktree', 'remove', '--force', projectPath], mainRepository)
+      await runGit(
+        ['-C', mainRepository, 'worktree', 'remove', '--force', projectPath],
+        mainRepository,
+      )
       removedWorktrees.push(projectPath)
       logs.push(`已移除 worktree：${projectPath}`)
     } catch (error) {

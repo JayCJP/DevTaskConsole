@@ -33,9 +33,13 @@ describe('setupConfigSchema', () => {
     expect(() => setupConfigSchema.parse({ ...validConfig(), tapdWorkspaceId: 0 })).toThrow()
   })
 
-  it('accepts optional cacheDirectory and every storyLauncher enum value', () => {
+  it('accepts optional cacheDirectory, agentApiKey, and every storyLauncher enum value', () => {
     expect(() =>
-      setupConfigSchema.parse({ ...validConfig(), cacheDirectory: '/tmp/cache' }),
+      setupConfigSchema.parse({
+        ...validConfig(),
+        cacheDirectory: '/tmp/cache',
+        agentApiKey: 'cb_live_1234',
+      }),
     ).not.toThrow()
     for (const value of ['app-hc', 'herdr', 'spawn']) {
       expect(storyLauncherSchema.parse(value)).toBe(value)

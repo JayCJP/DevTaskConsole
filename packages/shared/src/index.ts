@@ -72,7 +72,7 @@ function hasControlCharacter(value: string): boolean {
  * 工作区名校验：允许中文及其它 Unicode 字符，但排除 Windows 目录名非法字符、
  * 控制字符、相对路径段与首尾空格（工作区名同时是目录名与 .code-workspace 文件名）。
  */
-function isValidWorkspaceName(name: string): boolean {
+export function isValidWorkspaceName(name: string): boolean {
   return (
     name !== '.' &&
     name !== '..' &&
@@ -397,6 +397,7 @@ export const storyLauncherSchema = z.enum(['app-hc', 'herdr', 'spawn'])
  * - tapdOwner：TAPD 处理人，非空
  * - cacheDirectory：缓存目录，选填
  * - storyLauncher：进程托管方式，缺省 app-hc
+ * - agentApiKey：CodeBuddykey（小熊 Agent API Key），选填
  */
 export const setupConfigSchema = z.object({
   password: z.string().min(1).max(500),
@@ -407,6 +408,7 @@ export const setupConfigSchema = z.object({
   tapdOwner: z.string().trim().min(1).max(100),
   cacheDirectory: z.string().trim().max(1000).optional(),
   storyLauncher: storyLauncherSchema.default('app-hc'),
+  agentApiKey: z.string().trim().max(500).optional(),
 })
 
 /**
@@ -414,7 +416,7 @@ export const setupConfigSchema = z.object({
  * 密码与小熊 Agent API Key 永不回传明文，仅暴露 hasAgentApiKey、脱敏摘要与来源标记。
  */
 export const setupConfigPublicSchema = setupConfigSchema
-  .omit({ password: true })
+  .omit({ password: true, agentApiKey: true })
   .partial()
   .extend({
     hasAgentApiKey: z.boolean().optional(),
@@ -428,7 +430,7 @@ export const setupConfigPublicSchema = setupConfigSchema
 /**
  * `PUT /api/v1/setup-config` 请求体 schema：支持增量合并更新。
  * - `agentApiKey`：仅非空字符串覆盖已存 Key，空串/缺省保持原值不变；
- * - `clearAgentApiKey: true`：显式清除配置表中已存的 Key（随后自动回退环境变量）；
+ * - `clearAgentApiKey: true`：显式清除配置表中已存的 Key（不回退环境变量）；
  * - `agentInternetEnv`：传空串 `''` 表示显式切换海外版；
  * - `agentMaxTurns`：传正整数覆盖，传 `null` 清除配置表值并回退默认。
  */

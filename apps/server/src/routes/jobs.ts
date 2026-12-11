@@ -30,7 +30,10 @@ export interface JobRouteDeps {
   /** 服务登记表；列表接口用它查询服务状态而不触发启动 */
   supervisor: StoryServiceSupervisor
   /** 确保某 Story 的 CodeBuddy 服务在运行并返回；工作区未关联时抛 StoryWorkspaceUnavailableError */
-  ensureStoryService: (storyId: string) => Promise<StoryService>
+  ensureStoryService: (
+    storyId: string,
+    options?: { allowStopped?: boolean },
+  ) => Promise<StoryService>
   /** CodeBuddy 原始 API 客户端 */
   api: CodeBuddyApi
 }
@@ -103,7 +106,7 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobRouteDeps): voi
     const params = jobParamsSchema.safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
     try {
-      const service = await deps.ensureStoryService(params.data.storyId)
+      const service = await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
       const result = await deps.api.request(
         service.port,
         `/api/v1/jobs/${encodeURIComponent(params.data.jobId)}`,
@@ -129,7 +132,7 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobRouteDeps): voi
     const params = storyParamsSchema.safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
     try {
-      const service = await deps.ensureStoryService(params.data.storyId)
+      const service = await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
       const result = await deps.api.request(service.port, '/api/v1/jobs/prefs', 'GET')
       return jobPrefsSchema.parse(extractJobPrefs(result))
     } catch (error) {
@@ -172,7 +175,7 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobRouteDeps): voi
     const controller = new AbortController()
     reply.raw.once('close', () => controller.abort())
     try {
-      const service = await deps.ensureStoryService(params.data.storyId)
+      const service = await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
       const upstream = await deps.api.openStream(
         service.port,
         `/api/v1/jobs/${encodeURIComponent(params.data.jobId)}/stream`,
@@ -235,7 +238,7 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobRouteDeps): voi
     const params = storyParamsSchema.safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
     try {
-      const service = await deps.ensureStoryService(params.data.storyId)
+      const service = await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
       const query = new URLSearchParams({ cwd: service.cwd })
       const result = await deps.api.request(service.port, `/api/v1/jobs/resumable?${query}`, 'GET')
       // 上游返回 `{ data: { candidates: [...] } }`，需先解包再按数组校验
@@ -317,7 +320,11 @@ async function relayJob(
     body = parsed.data
   }
   try {
-    const service = await deps.ensureStoryService(params.data.storyId)
+    // 只读 GET 转发（如 transcript）不得唤醒已主动停止的服务
+    const service =
+      spec.method === 'GET'
+        ? await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
+        : await deps.ensureStoryService(params.data.storyId)
     return await deps.api.request(service.port, spec.buildPath(params.data), spec.method, body)
   } catch (error) {
     // 显式 await：若未来在转发外层再包一层异步，漏 await 会让 reject 逃逸出本函数的错误处理

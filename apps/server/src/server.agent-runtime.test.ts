@@ -254,7 +254,8 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
       expect(createdRes.status).toBe(201)
       const session = agentSessionSchema.parse(await createdRes.json())
 
-      // 未配置 API Key 时返回明确错误
+      // 即使存在环境变量 CODEBUDDY_API_KEY，未写入配置表时也必须报错拒绝执行
+      process.env.CODEBUDDY_API_KEY = 'cb-env-should-be-ignored'
       const missingKeyRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}/messages`, {
         method: 'POST',
         headers: authHeaders({ 'content-type': 'application/json' }),
@@ -266,6 +267,7 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
       }
       expect(missingKeyBody.error.code).toBe('AGENT_API_KEY_MISSING')
       expect(capturedRequests).toHaveLength(0)
+      delete process.env.CODEBUDDY_API_KEY
 
       // 配置 API Key 后正常流式对话
       const appSettings = new AppSettingsStore(dataDirectory)
