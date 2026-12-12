@@ -1,0 +1,218 @@
+import { describe, expect, it } from 'vitest'
+import type {
+  AgentMessage,
+  AgentToolCall,
+  AgentToolCatalogItem,
+  StoryContextCard,
+} from '@devtask/shared'
+import {
+  mapMessagesToBubbleItems,
+  mapStagedCardsToAttachmentItems,
+  mapToolCallsToThoughtItems,
+  partitionMessageToolCalls,
+} from './agent-elx'
+
+function buildToolCall(overrides: Partial<AgentToolCall> = {}): AgentToolCall {
+  return {
+    id: 'tc-1',
+    toolName: 'mcp__devtask__get_story_context_card',
+    source: 'devtask_mcp',
+    risk: 'read_auto',
+    status: 'done',
+    targetLabel: 'story:1001',
+    paramsPreview: '{"cardId":"tapd:1001"}',
+    resultPreview: '{"cards":[]}',
+    summary: '拉取需求卡详情',
+    ...overrides,
+  }
+}
+
+function buildMessage(overrides: Partial<AgentMessage> = {}): AgentMessage {
+  return {
+    id: 'msg-1',
+    sessionId: 'sess-1',
+    role: 'assistant',
+    content: '',
+    citedCards: [],
+    toolCalls: [],
+    status: 'done',
+    createdAt: '2026-12-13T01:00:00.000Z',
+    ...overrides,
+  }
+}
+
+describe('agent-elx mappers', () => {
+  it('maps user and assistant messages to BubbleList items with accurate loading states', () => {
+    const items = mapMessagesToBubbleItems([
+      buildMessage({ id: 'u1', role: 'user', content: '查一下进度' }),
+      buildMessage({
+        id: 'a-thinking',
+        role: 'assistant',
+        status: 'streaming',
+        content: '',
+        toolCalls: [],
+      }),
+      buildMessage({
+        id: 'a-tooling',
+        role: 'assistant',
+        status: 'streaming',
+        content: '',
+        toolCalls: [buildToolCall({ status: 'running' })],
+      }),
+    ])
+
+    expect(items[0]).toMatchObject({
+      id: 'u1',
+      placement: 'end',
+      variant: 'filled',
+      shape: 'corner',
+      loading: false,
+    })
+    expect(items[1]).toMatchObject({
+      id: 'a-thinking',
+      placement: 'start',
+      variant: 'borderless',
+      loading: true,
+    })
+    expect(items[2]).toMatchObject({
+      id: 'a-tooling',
+      placement: 'start',
+      loading: false,
+    })
+  })
+
+  it('partitions interactive approval and AskUserQuestion calls away from ThoughtChain timeline steps', () => {
+    const { timelineTools, interactiveTools } = partitionMessageToolCalls([
+      buildToolCall({ id: 'read-1', status: 'done' }),
+      buildToolCall({
+        id: 'write-pending',
+        toolName: 'Bash',
+        source: 'native',
+        risk: 'confirm_required',
+        status: 'awaiting_approval',
+      }),
+      buildToolCall({
+        id: 'ask-done',
+        toolName: 'AskUserQuestion',
+        source: 'native',
+        risk: 'confirm_required',
+        status: 'approved',
+      }),
+      buildToolCall({
+        id: 'write-rejected',
+        toolName: 'Bash',
+        source: 'native',
+        risk: 'confirm_required',
+        status: 'rejected',
+      }),
+    ])
+
+    expect(timelineTools.map((tc) => tc.id)).toEqual(['read-1', 'write-rejected'])
+    expect(interactiveTools.map((tc) => tc.id)).toEqual(['write-pending', 'ask-done'])
+  })
+
+  it('maps timeline tool calls to collapsible ThoughtChain nodes with status and formatted details', () => {
+    const catalog: AgentToolCatalogItem[] = [
+      {
+        name: 'get_story_context_card',
+        fullName: 'mcp__devtask__get_story_context_card',
+        labelZh: '查询需求详情',
+        category: 'context',
+        categoryLabel: '上下文与刷新',
+        risk: 'read_auto',
+        requiresApproval: false,
+        description: '读取卡片快照',
+      },
+    ]
+
+    const items = mapToolCallsToThoughtItems(
+      [
+        buildToolCall({ id: 't-run', status: 'running', resultPreview: undefined }),
+        buildToolCall({ id: 't-ok', status: 'done' }),
+        buildToolCall({
+          id: 't-err',
+          toolName: 'Bash',
+          source: 'native',
+          status: 'rejected',
+          paramsPreview: '{"command":"rm -rf"}',
+          resultPreview: undefined,
+          approval: {
+            approvalId: 'app-1',
+            toolCallId: 't-err',
+            toolName: 'Bash',
+            risk: 'native_confirm',
+            status: 'rejected',
+            paramsPreview: '{"command":"rm -rf"}',
+            requestedAt: '2026-12-13T01:00:00.000Z',
+            expiresAt: '2026-12-13T01:05:00.000Z',
+            reason: '危险命令',
+          },
+        }),
+        buildToolCall({
+          id: 't-empty',
+          paramsPreview: '{}',
+          resultPreview: undefined,
+          summary: undefined,
+        }),
+      ],
+      catalog,
+      (tc) => tc.status,
+    )
+
+    expect(items[0]).toMatchObject({ id: 't-run', status: 'loading', isDefaultExpand: false })
+    expect(items[1]).toMatchObject({
+      id: 't-ok',
+      status: 'success',
+      isCanExpand: true,
+      thinkTitle: '返回 0 张需求上下文卡',
+    })
+    expect(items[1]!.thinkContent).toContain('调用参数：')
+    expect(items[1]!.thinkContent).toContain('返回结果 · 返回 0 张需求上下文卡')
+    expect(items[2]).toMatchObject({ id: 't-err', status: 'error' })
+    expect(items[2]!.thinkContent).toContain('审批备注：危险命令')
+    expect(items[3]!.isCanExpand).toBe(false)
+  })
+
+  it('maps staged StoryContextCards into Attachments / FilesCard items', () => {
+    const card: StoryContextCard = {
+      cardId: 'tapd:1138260062001031810',
+      kind: 'full_story',
+      snapshotAt: '2026-12-13T01:00:00.000Z',
+      tapd: {
+        tapdStoryId: '1138260062001031810',
+        title: '客服需求统计修复',
+        status: '开发中',
+        iterationName: 'Sprint 12',
+        owner: 'caijiepeng',
+        priority: 'High',
+        hierarchy: 'standalone',
+        bugNew: 0,
+        bugReopened: 0,
+      },
+      workspace: {
+        name: 'kf-stat',
+        localPath: 'D:\\ws\\kf-stat',
+        repos: [],
+        missingProjects: [],
+      },
+      story: {
+        storyId: 's-1',
+        mode: 'run',
+        phase: 2,
+        harnessActive: false,
+      },
+      crons: [],
+    }
+
+    const items = mapStagedCardsToAttachmentItems([card])
+    expect(items).toHaveLength(1)
+    expect(items[0]).toMatchObject({
+      uid: 'tapd:1138260062001031810',
+      fileType: 'link',
+      showDelIcon: true,
+    })
+    expect(items[0]!.name).toContain('客服需求统计修复')
+    expect(items[0]!.description).toContain('kf-stat')
+    expect(items[0]!.description).toContain('Phase 2')
+  })
+})

@@ -37,6 +37,7 @@ import type {
   AgentToolCatalogItem,
 } from '@devtask/shared'
 import { defaultAgentModel } from '@devtask/shared'
+import { Attachments, BubbleList, FilesCard, ThoughtChain } from 'vue-element-plus-x'
 import AgentAskQuestionPanel from '../components/AgentAskQuestionPanel.vue'
 import AgentMcpPickerPopover from '../components/AgentMcpPickerPopover.vue'
 import AgentModelPickerPopover from '../components/AgentModelPickerPopover.vue'
@@ -73,6 +74,12 @@ import {
   type AgentPreattachQuery,
   type DisplayableContextCard,
 } from '../utils/agent-cards'
+import {
+  mapMessagesToBubbleItems,
+  mapStagedCardsToAttachmentItems,
+  mapToolCallsToThoughtItems,
+  partitionMessageToolCalls,
+} from '../utils/agent-elx'
 
 const route = useRoute()
 const router = useRouter()
@@ -334,6 +341,14 @@ const isNearBottom = ref(true)
 const copiedKey = ref('')
 const liveAnnouncement = ref('')
 
+type BubbleListExposed = {
+  $el?: HTMLElement
+  scrollToBottom: (smooth?: boolean) => void
+  scrollToTop: (smooth?: boolean) => void
+  currentScrollState?: 'AT_BOTTOM' | 'SCROLLED_UP' | 'HAS_NEW_MESSAGES'
+}
+
+const bubbleListRef = ref<BubbleListExposed | null>(null)
 const streamRef = ref<HTMLElement | null>(null)
 const pickerPopRef = ref<HTMLElement | null>(null)
 const pickerListRef = ref<HTMLElement | null>(null)
@@ -685,11 +700,43 @@ async function submitApprovalDecision(
   }
 }
 
+const thoughtDotColors = {
+  loading: '#409eff',
+  success: '#67c23a',
+  error: '#f56c6c',
+} as const
+
+const bubbleListItems = computed(() => mapMessagesToBubbleItems(agent.activeMessages.value))
+const stagedAttachmentItems = computed(() =>
+  mapStagedCardsToAttachmentItems(agent.stagedCards.value),
+)
+
+function getMessageToolView(toolCalls: readonly AgentToolCall[]) {
+  const { timelineTools, interactiveTools } = partitionMessageToolCalls(toolCalls)
+  return {
+    thoughtItems: mapToolCallsToThoughtItems(
+      timelineTools,
+      agent.catalogTools.value,
+      toolStatusLabel,
+    ),
+    interactiveTools,
+  }
+}
+
+function getBubbleMaxWidth(role: 'user' | 'assistant'): string {
+  if (isCompactViewport.value) return role === 'user' ? '88%' : '94%'
+  return role === 'user' ? '78%' : '90%'
+}
+
+function resolveStreamContainerElement(): HTMLElement | null {
+  return bubbleListRef.value?.$el ?? streamRef.value
+}
+
 function scrollToPendingApproval(): void {
   const first = firstPendingApproval.value
   if (!first) return
   const key = getApprovalId(first.toolCall) || first.toolCall.id
-  const target = streamRef.value?.querySelector<HTMLElement>(
+  const target = resolveStreamContainerElement()?.querySelector<HTMLElement>(
     `[data-approval-card="${CSS.escape(key)}"]`,
   )
   target?.scrollIntoView({ behavior: 'smooth', block: 'center' })
@@ -1130,7 +1177,15 @@ function sessionStatusLabel(status: AgentSession['status']): string {
   return ''
 }
 
+function onBubbleScrollStateChange(state: 'AT_BOTTOM' | 'SCROLLED_UP' | 'HAS_NEW_MESSAGES'): void {
+  isNearBottom.value = state === 'AT_BOTTOM'
+}
+
 function onStreamScroll(): void {
+  if (bubbleListRef.value?.currentScrollState) {
+    isNearBottom.value = bubbleListRef.value.currentScrollState === 'AT_BOTTOM'
+    return
+  }
   const el = streamRef.value
   if (!el) return
   isNearBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 64
@@ -1139,6 +1194,11 @@ function onStreamScroll(): void {
 function scrollStreamToBottom(force = false): void {
   if (!force && !isNearBottom.value) return
   void nextTick(() => {
+    if (bubbleListRef.value) {
+      bubbleListRef.value.scrollToBottom(false)
+      isNearBottom.value = true
+      return
+    }
     const el = streamRef.value
     if (!el) return
     el.scrollTop = el.scrollHeight
@@ -1666,17 +1726,21 @@ onBeforeUnmount(() => {
 
       <!-- 消息流外层容器：承载贴底悬浮按钮，避免被底部多行输入区遮挡 -->
       <div class="va-stream-wrap">
-        <div ref="streamRef" class="va-stream" @scroll="onStreamScroll">
+        <!-- 切换会话骨架屏或空会话引导 -->
+        <div
+          v-if="isStreamLoading || agent.activeMessages.value.length === 0"
+          ref="streamRef"
+          class="va-stream"
+          @scroll="onStreamScroll"
+        >
           <div class="va-stream-inner">
-            <!-- 切换会话或首屏加载骨架屏（静态占位，不闪烁空态） -->
             <div v-if="isStreamLoading" class="va-stream-skeleton" aria-busy="true">
               <div class="va-skel-msg is-short" />
               <div class="va-skel-msg" />
               <div class="va-skel-msg is-medium" />
             </div>
 
-            <!-- 空会话引导与 4 项推荐开场模板 -->
-            <div v-else-if="agent.activeMessages.value.length === 0" class="va-empty">
+            <div v-else class="va-empty">
               <p class="va-empty-title">开始与小熊 Agent 对话</p>
               <p class="va-empty-sub">
                 输入 <code class="va-inline-code">@</code> 附着需求上下文卡，
@@ -1705,161 +1769,233 @@ onBeforeUnmount(() => {
                 </button>
               </div>
             </div>
+          </div>
+        </div>
 
-            <article
-              v-for="msg in agent.activeMessages.value"
-              :key="msg.id"
-              class="va-msg"
+        <!-- 对话流：使用 Element-Plus-X BubbleList + Bubble + ThoughtChain + FilesCard -->
+        <BubbleList
+          v-else
+          ref="bubbleListRef"
+          class="va-bubble-list"
+          :list="
+            bubbleListItems.map((entry) => ({
+              ...entry,
+              maxWidth: getBubbleMaxWidth(entry.message.role),
+            }))
+          "
+          :auto-scroll="true"
+          :show-back-button="true"
+          :back-button-threshold="64"
+          :back-button-position="{ right: '18px', bottom: '14px' }"
+          max-height="100%"
+          @scroll-state-change="onBubbleScrollStateChange"
+        >
+          <template #avatar="{ item }">
+            <span class="va-role-avatar" :class="`is-${item.message.role}`" aria-hidden="true">
+              {{ item.message.role === 'user' ? '我' : '熊' }}
+            </span>
+          </template>
+
+          <template #header="{ item }">
+            <div class="va-msg-head" :class="`is-${item.message.role}`">
+              <div class="va-msg-author">
+                <span class="va-role-badge" :class="`is-${item.message.role}`">
+                  {{ item.message.role === 'user' ? '我' : '小熊 Agent' }}
+                </span>
+                <span v-if="item.message.status === 'streaming'" class="va-pill va-pill-brand">
+                  流式输出中
+                </span>
+                <span
+                  v-else-if="item.message.status === 'awaiting_approval'"
+                  class="va-pill va-pill-warn"
+                >
+                  等待审批
+                </span>
+                <span v-else-if="item.message.status === 'aborted'" class="va-pill va-pill-err">
+                  已中断
+                </span>
+              </div>
+              <div class="va-msg-meta-actions">
+                <button
+                  v-if="item.message.role === 'user' && item.message.content"
+                  type="button"
+                  class="va-msg-action-btn"
+                  title="将此条指令重新填入输入框"
+                  @click="refillMessageToComposer(item.message.content)"
+                >
+                  <el-icon><RefreshLeft /></el-icon>
+                  <span>重填</span>
+                </button>
+                <button
+                  v-if="item.message.role === 'assistant' && item.message.content"
+                  type="button"
+                  class="va-msg-action-btn"
+                  :title="
+                    copiedKey === `msg-${item.message.id}` ? '已复制回复内容' : '复制整条回复'
+                  "
+                  @click="copyText(`msg-${item.message.id}`, item.message.content)"
+                >
+                  <el-icon>
+                    <Check v-if="copiedKey === `msg-${item.message.id}`" />
+                    <CopyDocument v-else />
+                  </el-icon>
+                  <span>{{ copiedKey === `msg-${item.message.id}` ? '已复制' : '复制' }}</span>
+                </button>
+                <span class="mono tabular va-time">{{
+                  formatAgentTimestamp(item.message.createdAt)
+                }}</span>
+              </div>
+            </div>
+          </template>
+
+          <template #loading>
+            <div class="va-thinking-row">
+              <span class="va-thinking-dot" aria-hidden="true" />
+              <span class="va-muted">小熊正在结合实时需求快照思考…</span>
+            </div>
+          </template>
+
+          <template #content="{ item }">
+            <div
+              class="va-bubble-body"
               :class="[
-                `is-${msg.role}`,
+                `is-${item.message.role}`,
                 {
-                  'has-tools': msg.toolCalls.length > 0,
-                  'has-cards': msg.citedCards.length > 0,
+                  'has-tools': item.message.toolCalls.length > 0,
+                  'has-cards': item.message.citedCards.length > 0,
                 },
               ]"
             >
-              <div class="va-msg-head">
-                <div class="va-msg-author">
-                  <span class="va-role-avatar" :class="`is-${msg.role}`" aria-hidden="true">
-                    {{ msg.role === 'user' ? '我' : '熊' }}
-                  </span>
-                  <span class="va-role-badge" :class="`is-${msg.role}`">
-                    {{ msg.role === 'user' ? '我' : '小熊 Agent' }}
-                  </span>
-                  <span v-if="msg.status === 'streaming'" class="va-pill va-pill-brand">
-                    流式输出中
-                  </span>
-                  <span v-else-if="msg.status === 'awaiting_approval'" class="va-pill va-pill-warn">
-                    等待审批
-                  </span>
-                  <span v-else-if="msg.status === 'aborted'" class="va-pill va-pill-err">
-                    已中断
-                  </span>
-                </div>
-                <div class="va-msg-meta-actions">
-                  <button
-                    v-if="msg.role === 'user' && msg.content"
-                    type="button"
-                    class="va-msg-action-btn"
-                    title="将此条指令重新填入输入框"
-                    @click="refillMessageToComposer(msg.content)"
-                  >
-                    <el-icon><RefreshLeft /></el-icon>
-                    <span>重填</span>
-                  </button>
-                  <button
-                    v-if="msg.role === 'assistant' && msg.content"
-                    type="button"
-                    class="va-msg-action-btn"
-                    :title="copiedKey === `msg-${msg.id}` ? '已复制回复内容' : '复制整条回复'"
-                    @click="copyText(`msg-${msg.id}`, msg.content)"
-                  >
-                    <el-icon>
-                      <Check v-if="copiedKey === `msg-${msg.id}`" />
-                      <CopyDocument v-else />
-                    </el-icon>
-                    <span>{{ copiedKey === `msg-${msg.id}` ? '已复制' : '复制' }}</span>
-                  </button>
-                  <span class="mono tabular va-time">{{
-                    formatAgentTimestamp(msg.createdAt)
-                  }}</span>
-                </div>
-              </div>
-
-              <!-- 发送时固化的需求上下文卡摘要 -->
-              <div v-if="msg.citedCards.length > 0" class="va-cited-stack">
-                <div
-                  v-for="card in msg.citedCards"
-                  :key="`${msg.id}-${card.cardId}`"
-                  class="va-inline-card"
+              <!-- 发送时固化的需求上下文卡摘要（Element-Plus-X FilesCard） -->
+              <div v-if="item.message.citedCards.length > 0" class="va-cited-stack">
+                <FilesCard
+                  v-for="card in item.message.citedCards"
+                  :key="`${item.message.id}-${card.cardId}`"
+                  :uid="`${item.message.id}-${card.cardId}`"
+                  :name="cardTitle(card)"
+                  file-type="link"
+                  max-width="100%"
+                  class="va-cited-files-card"
                 >
-                  <button
-                    type="button"
-                    class="va-inline-card-head"
-                    :aria-expanded="Boolean(expandedMessageCards[`${msg.id}-${card.cardId}`])"
-                    @click="toggleMessageCard(`${msg.id}-${card.cardId}`)"
-                  >
-                    <el-icon class="va-chevron" aria-hidden="true">
-                      <ArrowDown v-if="expandedMessageCards[`${msg.id}-${card.cardId}`]" />
-                      <ArrowRight v-else />
-                    </el-icon>
-                    <span class="mono va-card-id">{{ cardShortId(card) }}</span>
-                    <span class="va-card-title">{{ cardTitle(card) }}</span>
-                    <span class="va-meta-chip">{{ cardKindLabel(card.kind) }}</span>
-                    <span
-                      v-if="card.instance"
-                      class="va-pill tabular"
-                      :class="card.instance.status === 'running' ? 'va-pill-live' : 'va-pill-muted'"
+                  <template #icon>
+                    <button
+                      type="button"
+                      class="va-cited-icon-btn"
+                      :aria-label="`展开或折叠 ${cardTitle(card)}`"
+                      :aria-expanded="
+                        Boolean(expandedMessageCards[`${item.message.id}-${card.cardId}`])
+                      "
+                      @click="toggleMessageCard(`${item.message.id}-${card.cardId}`)"
                     >
-                      实例
-                      {{
-                        card.instance.status === 'running'
-                          ? card.instance.port
-                            ? `:${card.instance.port}`
-                            : '运行中'
-                          : formatInstanceStatus(card.instance.status)
-                      }}
-                    </span>
-                    <span class="va-snap-time tabular">
-                      快照 {{ formatAgentTimestamp(card.snapshotAt) }}
-                    </span>
-                  </button>
-
-                  <div
-                    v-if="expandedMessageCards[`${msg.id}-${card.cardId}`]"
-                    class="va-inline-card-body"
-                  >
-                    <div class="va-kv">
-                      <span>工作区</span>
-                      <code v-if="card.workspace" class="mono">{{ card.workspace.localPath }}</code>
-                      <em v-else>未创建 / 未绑定</em>
-                    </div>
-                    <div class="va-kv">
-                      <span>需求阶段</span>
-                      <span class="tabular">
-                        {{
-                          card.story
-                            ? `${card.story.mode} · Phase ${card.story.phase}${card.story.harnessActive ? '（Harness 活跃）' : ''}`
-                            : '无 story-info.json'
-                        }}
-                      </span>
-                    </div>
-                    <div class="va-kv">
-                      <span>定时巡检</span>
-                      <span class="tabular">
-                        {{ card.crons.length }} 条（启用
-                        {{ card.crons.filter((c) => c.enabled).length }}）
-                      </span>
-                    </div>
-                    <div class="va-inline-actions">
-                      <button type="button" class="va-link-btn" @click="openCardDetailDrawer(card)">
-                        打开实时详情抽屉 →
+                      <el-icon class="va-chevron" aria-hidden="true">
+                        <ArrowDown
+                          v-if="expandedMessageCards[`${item.message.id}-${card.cardId}`]"
+                        />
+                        <ArrowRight v-else />
+                      </el-icon>
+                    </button>
+                  </template>
+                  <template #content>
+                    <div class="va-inline-card">
+                      <button
+                        type="button"
+                        class="va-inline-card-head"
+                        :aria-expanded="
+                          Boolean(expandedMessageCards[`${item.message.id}-${card.cardId}`])
+                        "
+                        @click="toggleMessageCard(`${item.message.id}-${card.cardId}`)"
+                      >
+                        <span class="mono va-card-id">{{ cardShortId(card) }}</span>
+                        <span class="va-card-title">{{ cardTitle(card) }}</span>
+                        <span class="va-meta-chip">{{ cardKindLabel(card.kind) }}</span>
+                        <span
+                          v-if="card.instance"
+                          class="va-pill tabular"
+                          :class="
+                            card.instance.status === 'running' ? 'va-pill-live' : 'va-pill-muted'
+                          "
+                        >
+                          实例
+                          {{
+                            card.instance.status === 'running'
+                              ? card.instance.port
+                                ? `:${card.instance.port}`
+                                : '运行中'
+                              : formatInstanceStatus(card.instance.status)
+                          }}
+                        </span>
+                        <span class="va-snap-time tabular">
+                          快照 {{ formatAgentTimestamp(card.snapshotAt) }}
+                        </span>
                       </button>
+
+                      <div
+                        v-if="expandedMessageCards[`${item.message.id}-${card.cardId}`]"
+                        class="va-inline-card-body"
+                      >
+                        <div class="va-kv">
+                          <span>工作区</span>
+                          <code v-if="card.workspace" class="mono">{{
+                            card.workspace.localPath
+                          }}</code>
+                          <em v-else>未创建 / 未绑定</em>
+                        </div>
+                        <div class="va-kv">
+                          <span>需求阶段</span>
+                          <span class="tabular">
+                            {{
+                              card.story
+                                ? `${card.story.mode} · Phase ${card.story.phase}${card.story.harnessActive ? '（Harness 活跃）' : ''}`
+                                : '无 story-info.json'
+                            }}
+                          </span>
+                        </div>
+                        <div class="va-kv">
+                          <span>定时巡检</span>
+                          <span class="tabular">
+                            {{ card.crons.length }} 条（启用
+                            {{ card.crons.filter((c) => c.enabled).length }}）
+                          </span>
+                        </div>
+                        <div class="va-inline-actions">
+                          <button
+                            type="button"
+                            class="va-link-btn"
+                            @click="openCardDetailDrawer(card)"
+                          >
+                            打开实时详情抽屉 →
+                          </button>
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                </div>
+                  </template>
+                </FilesCard>
               </div>
 
-              <div v-if="msg.role === 'user'" class="va-msg-text">{{ msg.content }}</div>
+              <div v-if="item.message.role === 'user'" class="va-msg-text">
+                {{ item.message.content }}
+              </div>
               <!-- eslint-disable vue/no-v-html -->
               <div
-                v-else-if="msg.content"
+                v-else-if="item.message.content"
                 class="va-msg-markdown"
-                v-html="renderMarkdown(msg.content)"
+                v-html="renderMarkdown(item.message.content)"
               />
               <!-- eslint-enable vue/no-v-html -->
-              <div
-                v-else-if="msg.status === 'streaming' && msg.toolCalls.length === 0"
-                class="va-thinking-row"
-              >
-                <span class="va-thinking-dot" aria-hidden="true" />
-                <span class="va-muted">小熊正在结合实时需求快照思考…</span>
-              </div>
 
-              <!-- 工具调用与高风险审批时间线：普通工具默认单行折叠，待审批保持展开 -->
-              <div v-if="msg.toolCalls.length > 0" class="va-tools">
+              <!-- 工具调用时间线（Element-Plus-X ThoughtChain）与高风险交互审批卡片 -->
+              <div v-if="item.message.toolCalls.length > 0" class="va-tools">
+                <ThoughtChain
+                  v-if="getMessageToolView(item.message.toolCalls).thoughtItems.length > 0"
+                  class="va-thought-chain"
+                  :thinking-items="getMessageToolView(item.message.toolCalls).thoughtItems"
+                  :dot-background-color="thoughtDotColors"
+                  dot-size="small"
+                  max-width="100%"
+                />
+
                 <div
-                  v-for="tc in msg.toolCalls"
+                  v-for="tc in getMessageToolView(item.message.toolCalls).interactiveTools"
                   :key="tc.id"
                   class="va-tool-card"
                   :class="[
@@ -2057,21 +2193,21 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
               </div>
-            </article>
-          </div>
-        </div>
+            </div>
+          </template>
 
-        <!-- 锚定在消息流容器右下角，永不被底部多行输入区遮挡；若有待审批落在下方时优先警示 -->
-        <button
-          v-if="!isNearBottom && agent.activeMessages.value.length > 0"
-          type="button"
-          class="va-scroll-bottom-btn"
-          :class="{ 'is-approval': Boolean(firstPendingApproval) }"
-          @click="firstPendingApproval ? scrollToPendingApproval() : scrollStreamToBottom(true)"
-        >
-          <el-icon><ArrowDown /></el-icon>
-          <span>{{ firstPendingApproval ? '定位到待审批' : '回到底部' }}</span>
-        </button>
+          <template #backToBottom="{ scrollToBottom }">
+            <button
+              type="button"
+              class="va-scroll-bottom-btn"
+              :class="{ 'is-approval': Boolean(firstPendingApproval) }"
+              @click="firstPendingApproval ? scrollToPendingApproval() : scrollToBottom(true)"
+            >
+              <el-icon><ArrowDown /></el-icon>
+              <span>{{ firstPendingApproval ? '定位到待审批' : '回到底部' }}</span>
+            </button>
+          </template>
+        </BubbleList>
       </div>
 
       <!-- 底部输入区 -->
@@ -2219,28 +2355,54 @@ onBeforeUnmount(() => {
           @close="closePopoversAndRestoreFocus"
         />
 
-        <!-- 已附着的需求上下文卡 Chips -->
-        <div v-if="agent.stagedCards.value.length > 0" class="va-chip-tray">
-          <span v-for="card in agent.stagedCards.value" :key="card.cardId" class="va-staged-chip">
-            <button
-              type="button"
-              class="va-chip-main"
-              :title="`在右侧检视 ${cardTitle(card)}`"
-              @click="focusInspectorCard(card.cardId)"
-            >
-              <span class="mono va-chip-id">{{ cardShortId(card) }}</span>
-              <span class="va-chip-text">{{ cardTitle(card) }}</span>
-            </button>
-            <button
-              type="button"
-              class="va-chip-x"
-              :aria-label="`移除引用 ${cardTitle(card)}`"
-              @click="agent.unstageCard(card.cardId)"
-            >
-              <el-icon><Close /></el-icon>
-            </button>
-          </span>
-        </div>
+        <!-- 已附着的需求上下文卡（Element-Plus-X Attachments + FilesCard） -->
+        <Attachments
+          v-if="agent.stagedCards.value.length > 0"
+          :items="stagedAttachmentItems"
+          :hide-upload="true"
+          overflow="wrap"
+          class="va-attachments-tray"
+        >
+          <template #file-list>
+            <div class="va-chip-tray">
+              <FilesCard
+                v-for="entry in stagedAttachmentItems"
+                :key="entry.uid"
+                :uid="entry.uid"
+                :name="entry.name"
+                :file-type="entry.fileType"
+                :description="entry.description"
+                :max-width="entry.maxWidth"
+                class="va-staged-files-card"
+              >
+                <template #icon>
+                  <el-icon class="va-staged-card-icon" aria-hidden="true"><FolderOpened /></el-icon>
+                </template>
+                <template #content>
+                  <div class="va-staged-card-inner">
+                    <button
+                      type="button"
+                      class="va-chip-main"
+                      :title="`在右侧检视 ${cardTitle(entry.card)}`"
+                      @click="focusInspectorCard(entry.uid)"
+                    >
+                      <span class="mono va-chip-id">{{ cardShortId(entry.card) }}</span>
+                      <span class="va-chip-text">{{ cardTitle(entry.card) }}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="va-chip-x"
+                      :aria-label="`移除引用 ${cardTitle(entry.card)}`"
+                      @click="agent.unstageCard(entry.uid)"
+                    >
+                      <el-icon><Close /></el-icon>
+                    </button>
+                  </div>
+                </template>
+              </FilesCard>
+            </div>
+          </template>
+        </Attachments>
 
         <div class="va-input-row">
           <textarea
@@ -3481,15 +3643,13 @@ onBeforeUnmount(() => {
 }
 
 .va-scroll-bottom-btn {
-  position: absolute;
-  right: 18px;
-  bottom: 14px;
-  z-index: 15;
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 5px;
   height: 30px;
   padding: 0 11px;
+  white-space: nowrap;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-sm);
   background: var(--bg-surface);
@@ -3510,47 +3670,61 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
-.va-msg {
+/* 对话双侧排布（Element-Plus-X BubbleList + Bubble）：小熊 Agent 固定靠左，我的消息固定靠右 */
+.va-bubble-list {
+  height: 100%;
+  width: 100%;
+}
+
+.va-bubble-list :deep(.elx-bubble-list__list) {
+  height: 100%;
+  padding: 18px 20px 44px;
+  gap: 16px;
+}
+
+.va-bubble-list :deep(.elx-bubble) {
+  gap: 8px;
+  max-width: 100%;
+  align-items: flex-start;
+}
+
+.va-bubble-list :deep(.elx-bubble__avatar) {
+  padding-top: 2px;
+}
+
+.va-bubble-list :deep(.elx-bubble__header) {
+  margin-bottom: 5px;
+  max-width: var(--elx-bubble-content-max-width, 90%);
+}
+
+.va-bubble-list :deep(.elx-bubble--start .elx-bubble__content) {
+  --elx-bubble-bg: var(--bg-raised);
+  --elx-bubble-border-color: var(--line-subtle);
+  --elx-bubble-text-color: var(--text);
+  --elx-bubble-radius: var(--radius-md);
+  padding: 14px 16px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-md) var(--radius-md) var(--radius-md) var(--radius-xs);
+  min-width: min(320px, 100%);
+  text-align: left;
+}
+
+.va-bubble-list :deep(.elx-bubble--end .elx-bubble__content) {
+  --elx-bubble-bg: var(--brand-soft);
+  --elx-bubble-border-color: color-mix(in oklch, var(--brand) 34%, transparent);
+  --elx-bubble-text-color: var(--text-strong);
+  --elx-bubble-radius: var(--radius-md);
+  padding: 12px 14px;
+  border: 1px solid color-mix(in oklch, var(--brand) 34%, transparent);
+  border-radius: var(--radius-md) var(--radius-md) var(--radius-xs) var(--radius-md);
+  min-width: min(180px, 100%);
+}
+
+.va-bubble-body {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 14px 16px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--line-subtle);
-  background: var(--bg-raised);
-  max-width: 100%;
-  box-sizing: border-box;
-}
-
-/* 对话双侧排布：小熊 Agent 固定靠左左对齐，我的消息固定靠右右对齐，0.5 秒内即可区分回合归属 */
-.va-msg.is-assistant {
-  align-self: flex-start;
-  margin-right: auto;
-  width: fit-content;
-  min-width: min(320px, 100%);
-  max-width: 90%;
-  background: var(--bg-raised);
-  border-color: var(--line-subtle);
-  border-radius: var(--radius-md) var(--radius-md) var(--radius-md) var(--radius-xs);
-  text-align: left;
-}
-.va-msg.is-assistant.has-tools {
-  width: 90%;
-}
-
-.va-msg.is-user {
-  align-self: flex-end;
-  margin-left: auto;
-  width: fit-content;
-  min-width: min(180px, 100%);
-  max-width: 78%;
-  padding: 12px 14px;
-  background: var(--brand-soft);
-  border-color: color-mix(in oklch, var(--brand) 34%, transparent);
-  border-radius: var(--radius-md) var(--radius-md) var(--radius-xs) var(--radius-md);
-}
-.va-msg.is-user.has-cards {
-  width: 78%;
+  min-width: 0;
 }
 
 .va-msg-head {
@@ -3561,7 +3735,7 @@ onBeforeUnmount(() => {
   font-size: var(--text-sm);
 }
 
-.va-msg.is-user .va-msg-head {
+.va-msg-head.is-user {
   flex-direction: row-reverse;
 }
 
@@ -3572,7 +3746,7 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-.va-msg.is-user .va-msg-author {
+.va-msg-head.is-user .va-msg-author {
   flex-direction: row-reverse;
 }
 
@@ -3638,7 +3812,7 @@ onBeforeUnmount(() => {
   border-color: var(--line);
   color: var(--text-strong);
 }
-.va-msg.is-user .va-msg-action-btn:hover {
+.va-msg-head.is-user .va-msg-action-btn:hover {
   background: var(--bg-surface);
   border-color: color-mix(in oklch, var(--brand) 34%, transparent);
 }
@@ -3656,15 +3830,16 @@ onBeforeUnmount(() => {
   color: var(--text-strong);
 }
 
-.va-msg.is-user .va-msg-text {
+.va-bubble-body.is-user .va-msg-text {
   text-align: right;
 }
 
-.va-msg.is-user .va-cited-stack {
+.va-bubble-body.is-user .va-cited-stack {
   align-items: flex-end;
 }
 
-.va-msg.is-user .va-inline-card {
+.va-bubble-body.is-user .va-cited-files-card,
+.va-bubble-body.is-user .va-inline-card {
   width: 100%;
   text-align: left;
 }
@@ -3789,10 +3964,39 @@ onBeforeUnmount(() => {
   gap: 6px;
 }
 
-.va-inline-card {
+.va-cited-files-card {
+  width: 100%;
+  max-width: 100%;
+  padding: 0;
+  gap: 0;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   background: var(--bg-surface);
+  overflow: hidden;
+  align-items: stretch;
+}
+
+.va-cited-icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--text-faint);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.va-cited-icon-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-strong);
+}
+
+.va-inline-card {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
   overflow: hidden;
 }
 
@@ -3803,7 +4007,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 10px;
+  padding: 7px 10px 7px 2px;
   cursor: pointer;
   font-size: var(--text-sm);
   text-align: left;
@@ -3856,6 +4060,47 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.va-thought-chain :deep(.el-timeline) {
+  padding: 4px 0 0 6px;
+}
+.va-thought-chain :deep(.el-timeline-item) {
+  padding-bottom: 10px;
+}
+.va-thought-chain :deep(.el-timeline-item:last-child) {
+  padding-bottom: 0;
+}
+.va-thought-chain :deep(.el-timeline-item__tail) {
+  border-left-color: var(--line);
+}
+.va-thought-chain :deep(.el-timeline-item__timestamp) {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-strong);
+  margin-bottom: 3px;
+}
+.va-thought-chain :deep(.el-collapse-item__header) {
+  height: auto;
+  min-height: 24px;
+  line-height: 1.45;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  text-align: left;
+  white-space: normal;
+}
+.va-thought-chain :deep(.elx-thought-chain__content) {
+  margin-top: 4px;
+  padding: 8px 10px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-inset);
+  border: 1px solid var(--line-subtle);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--text);
+  max-height: 220px;
+  overflow: auto;
 }
 
 .va-tool-card {
@@ -4206,6 +4451,10 @@ onBeforeUnmount(() => {
   color: var(--text-muted);
 }
 
+.va-attachments-tray :deep(.elx-attachments) {
+  width: 100%;
+}
+
 .va-chip-tray {
   display: flex;
   flex-wrap: wrap;
@@ -4213,16 +4462,28 @@ onBeforeUnmount(() => {
   gap: 6px;
 }
 
-.va-staged-chip {
-  display: inline-flex;
-  align-items: center;
-  max-width: 240px;
+.va-staged-files-card {
+  padding: 2px 4px 2px 8px;
+  gap: 5px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--brand);
   background: var(--brand-soft);
   color: var(--text-strong);
   font-size: var(--text-xs);
-  overflow: hidden;
+  max-width: 280px;
+}
+
+.va-staged-card-icon {
+  font-size: 13px;
+  color: var(--brand);
+  flex-shrink: 0;
+}
+
+.va-staged-card-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
 }
 
 .va-chip-main {
@@ -4230,7 +4491,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 5px;
   min-width: 0;
-  padding: 3px 6px 3px 8px;
+  padding: 2px 4px;
   border: 0;
   background: transparent;
   color: inherit;
@@ -5076,18 +5337,8 @@ onBeforeUnmount(() => {
   .va-starter-grid {
     grid-template-columns: minmax(0, 1fr);
   }
-  .va-msg.is-user {
-    max-width: 88%;
-  }
-  .va-msg.is-user.has-cards {
-    width: 88%;
-  }
-  .va-msg.is-assistant {
+  .va-bubble-list :deep(.elx-bubble--start .elx-bubble__content) {
     min-width: 0;
-    max-width: 94%;
-  }
-  .va-msg.is-assistant.has-tools {
-    width: 94%;
   }
 }
 

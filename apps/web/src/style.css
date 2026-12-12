@@ -91,6 +91,38 @@
   --green: var(--success);
   --amber: var(--warning);
   --red: var(--danger);
+
+  /* ---- Element-Plus-X（--elx-*）语义桥接（暗色默认） ---- */
+  --elx-color-primary: var(--brand);
+  --elx-color-success: var(--success);
+  --elx-color-warning: var(--warning);
+  --elx-color-danger: var(--danger);
+  --elx-color-info: var(--info);
+  --elx-text-color-primary: var(--text-strong);
+  --elx-text-color-regular: var(--text);
+  --elx-text-color-secondary: var(--text-muted);
+  --elx-text-color-placeholder: var(--text-faint);
+  --elx-bg-page: var(--bg-page);
+  --elx-bg-surface: var(--bg-surface);
+  --elx-border-color: var(--line);
+  --elx-border-radius-base: var(--radius-sm);
+  --elx-border-radius-small: var(--radius-xs);
+  --elx-fill-color: var(--bg-raised);
+  --elx-fill-color-light: var(--bg-surface);
+  --elx-box-shadow: var(--shadow-md);
+  --elx-box-shadow-light: var(--shadow-sm);
+  --elx-files-card-bg: var(--bg-surface);
+  --elx-files-card-border-color: var(--line);
+  --elx-files-card-progress-bg: var(--brand-soft);
+  --elx-files-card-delete-bg: var(--bg-raised);
+  --elx-files-card-delete-border-color: var(--line);
+  --elx-files-card-delete-color: var(--text-muted);
+  --elx-files-card-delete-shadow: var(--shadow-sm);
+  --elx-attachments-fade-rgb: 22, 24, 30;
+  --elx-attachments-nav-bg: oklch(26% 0.016 252 / 85%);
+  --elx-attachments-nav-bg-hover: oklch(34% 0.018 252 / 95%);
+  --elx-attachments-nav-bg-active: oklch(40% 0.02 252);
+  --elx-attachments-nav-color: var(--text-strong);
 }
 
 /* ---------- 2. 语义令牌：亮色 ---------- */
@@ -141,6 +173,38 @@
   --shadow-sm: 0 1px 2px oklch(30% 0.03 255 / 8%);
   --shadow-md: 0 8px 24px oklch(30% 0.03 255 / 10%);
   --shadow: 0 24px 80px oklch(30% 0.03 255 / 18%);
+
+  /* ---- Element-Plus-X（--elx-*）语义桥接（亮色） ---- */
+  --elx-color-primary: var(--brand);
+  --elx-color-success: var(--success);
+  --elx-color-warning: var(--warning);
+  --elx-color-danger: var(--danger);
+  --elx-color-info: var(--info);
+  --elx-text-color-primary: var(--text-strong);
+  --elx-text-color-regular: var(--text);
+  --elx-text-color-secondary: var(--text-muted);
+  --elx-text-color-placeholder: var(--text-faint);
+  --elx-bg-page: var(--bg-page);
+  --elx-bg-surface: var(--bg-surface);
+  --elx-border-color: var(--line);
+  --elx-border-radius-base: var(--radius-sm);
+  --elx-border-radius-small: var(--radius-xs);
+  --elx-fill-color: var(--bg-raised);
+  --elx-fill-color-light: var(--bg-surface);
+  --elx-box-shadow: var(--shadow-md);
+  --elx-box-shadow-light: var(--shadow-sm);
+  --elx-files-card-bg: var(--bg-surface);
+  --elx-files-card-border-color: var(--line);
+  --elx-files-card-progress-bg: var(--brand-soft);
+  --elx-files-card-delete-bg: var(--bg-surface);
+  --elx-files-card-delete-border-color: var(--line);
+  --elx-files-card-delete-color: var(--text-muted);
+  --elx-files-card-delete-shadow: var(--shadow-sm);
+  --elx-attachments-fade-rgb: 248, 250, 252;
+  --elx-attachments-nav-bg: oklch(92% 0.008 255 / 85%);
+  --elx-attachments-nav-bg-hover: oklch(86% 0.01 255 / 95%);
+  --elx-attachments-nav-bg-active: oklch(80% 0.012 255);
+  --elx-attachments-nav-color: var(--text-strong);
 }
 
 /* ---------- 3. Tailwind 主题：把语义令牌暴露为工具类 ---------- */
