@@ -11,14 +11,15 @@ Status: implemented
 
 ## 2. 接入范围边界
 
-| 模块 / 区块                                                 | 决策                     | 说明                                                                                                                                                     |
-| ----------------------------------------------------------- | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 对话消息流（`.va-stream` / `.va-msg`）                      | **直接替换**             | 引入 `BubbleList` + `Bubble`（通过 `#avatar` / `#header` / `#content` / `#loading` / `#backToBottom` 插槽保留状态徽标、重填、复制、Markdown 与引用卡）。 |
-| 折叠工具时间线（`.va-tools` / `.va-tool-card`）             | **直接替换（常规步骤）** | 引入 `ThoughtChain` 展示常规只读/已完成/执行中工具的折叠参数、摘要与返回结果。                                                                           |
-| 会话内引用卡与暂存区（`.va-chip-tray` / `.va-cited-stack`） | **直接替换**             | 底部输入台引用区改用 `Attachments` + `FilesCard`；消息内引用卡改用 `FilesCard` 包裹并保留快照展开与详情抽屉联动。                                        |
-| 输入台（`.va-composer`）                                    | **保持自研**             | 保留 `@` / `#` / `/` 弹层、`AgentModelPickerPopover` 与忙态预约草稿逻辑。                                                                                |
-| 流式传输（`useBearAgent.ts`）                               | **保持自研**             | 现有基于 `fetch` SSE + 轮询兜底的 `runSseTurn` 已覆盖 `approval_required` 与 `/compact` 边界，不强行替换为 `useXStream`。                                |
-| 左侧会话轨 / 空态引导 / 审批卡 / 模型选择器                 | **保持自研**             | `Conversations` / `Prompts` / `Welcome` 已有更贴合需求卡/审批告警的实现，不替换。                                                                        |
+| 模块 / 区块                                                  | 决策                     | 说明                                                                                                                                                             |
+| ------------------------------------------------------------ | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 对话消息流（`.va-stream` / `.va-msg`）                       | **直接替换**             | 引入 `BubbleList` + `Bubble`（通过 `#avatar` / `#header` / `#content` / `#loading` / `#backToBottom` 插槽保留状态徽标、重填、复制、Markdown 与引用卡）。         |
+| 折叠工具时间线（`.va-tools` / `.va-tool-card`）              | **直接替换（常规步骤）** | 引入 `ThoughtChain` 展示常规只读/已完成/执行中工具的折叠参数、摘要与返回结果，并由 `Thinking` 承载实时思考态与执行过程折叠容器。                                 |
+| 流式思考态 & 过程摘要（`.va-thinking-row` / 工具总览）       | **增量引入 `Thinking`**  | 替代手写 `.va-thinking-row` 呼吸点，用于流式首帧思考占位（`status="thinking"`）及多步工具执行过程总览（运行中展开，结束后自动收起、可点击回看 `ThoughtChain`）。 |
+| 会话内引用卡与暂存区（`.va-chip-tray` / `.va-cited-stack`）  | **直接替换**             | 底部输入台引用区改用 `Attachments` + `FilesCard`；消息内引用卡改用 `FilesCard` 包裹并保留快照展开与详情抽屉联动。                                                |
+| 输入台（`.va-composer`）                                     | **保持自研**             | 保留 `@` / `#` / `/` 弹层、`AgentModelPickerPopover` 与忙态预约草稿逻辑。                                                                                        |
+| 流式传输（`useBearAgent.ts`）                                | **保持自研**             | 现有基于 `fetch` SSE + 轮询兜底的 `runSseTurn` 已覆盖 `approval_required` 与 `/compact` 边界，不强行替换为 `useXStream`。                                        |
+| 左侧会话轨 / 空态引导 / 审批卡 / 模型选择器 / ConfigProvider | **保持自研 / 不引入**    | `Conversations`（状态/重命名/防误删）、`Prompts`（风险标签+`/` 指令检索）、`Welcome`（仅浅蓝硬编码）、`ConfigProvider`（与 `App.vue` 主题写入重叠）均不引入。    |
 
 ## 3. 组件与 `.va-*` 区块逐项映射
 

@@ -123,6 +123,11 @@
   --elx-attachments-nav-bg-hover: oklch(34% 0.018 252 / 95%);
   --elx-attachments-nav-bg-active: oklch(40% 0.02 252);
   --elx-attachments-nav-color: var(--text-strong);
+  --elx-thinking-trigger-bg: var(--bg-surface);
+  --elx-thinking-trigger-bg-hover: var(--bg-hover);
+  --elx-thinking-trigger-border-color: var(--line);
+  --elx-thinking-content-bg: var(--bg-inset);
+  --elx-thinking-content-color: var(--text);
 }
 
 /* ---------- 2. 语义令牌：亮色 ---------- */
@@ -205,6 +210,11 @@
   --elx-attachments-nav-bg-hover: oklch(86% 0.01 255 / 95%);
   --elx-attachments-nav-bg-active: oklch(80% 0.012 255);
   --elx-attachments-nav-color: var(--text-strong);
+  --elx-thinking-trigger-bg: var(--bg-surface);
+  --elx-thinking-trigger-bg-hover: var(--bg-hover);
+  --elx-thinking-trigger-border-color: var(--line);
+  --elx-thinking-content-bg: var(--bg-inset);
+  --elx-thinking-content-color: var(--text);
 }
 
 /* ---------- 3. Tailwind 主题：把语义令牌暴露为工具类 ---------- */

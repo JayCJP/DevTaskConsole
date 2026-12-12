@@ -43,6 +43,15 @@ export interface PartitionedToolCalls {
   interactiveTools: AgentToolCall[]
 }
 
+/** 传给 Element-Plus-X `Thinking` 的工具执行过程总览配置 */
+export interface AgentThinkingSummary {
+  status: 'thinking' | 'end' | 'error' | 'cancel'
+  label: string
+  content: string
+  defaultExpanded: boolean
+  autoCollapse: boolean
+}
+
 /** 传给 Element-Plus-X `Attachments` / `FilesCard` 的暂存需求卡项 */
 export interface AgentStagedAttachmentItem {
   uid: string
@@ -151,6 +160,75 @@ export function mapToolCallsToThoughtItems(
       toolCall: tc,
     }
   })
+}
+
+/**
+ * 为常规工具时间线构建 `Thinking` 过程总览摘要：
+ * - 运行中保持展开（`status='thinking'`）实时展示进度，结束后自动收起（`autoCollapse=true`）减少对话流占位；
+ * - 错误或中断态仍支持点击展开查看详细 `ThoughtChain` 步骤。
+ */
+export function buildThinkingSummary(
+  timelineTools: readonly AgentToolCall[],
+  messageStatus: AgentMessage['status'],
+  catalogTools: readonly AgentToolCatalogItem[],
+): AgentThinkingSummary | null {
+  if (timelineTools.length === 0) return null
+
+  const runningTools = timelineTools.filter((tc) => tc.status === 'running')
+  const errorTools = timelineTools.filter(
+    (tc) => tc.status === 'rejected' || tc.status === 'aborted' || Boolean(tc.error),
+  )
+  const firstLabel = resolveToolDisplayName(
+    (runningTools[0] ?? timelineTools[0])!.toolName,
+    catalogTools,
+  ).labelZh
+  const content = timelineTools
+    .map((tc) => resolveToolDisplayName(tc.toolName, catalogTools).labelZh)
+    .join(' · ')
+
+  if (runningTools.length > 0) {
+    return {
+      status: 'thinking',
+      label:
+        runningTools.length === 1
+          ? `正在执行：${firstLabel}`
+          : `正在执行 ${runningTools.length} 项工具调用…`,
+      content,
+      defaultExpanded: true,
+      autoCollapse: true,
+    }
+  }
+
+  if (messageStatus === 'aborted') {
+    return {
+      status: 'cancel',
+      label: `已中断执行（${timelineTools.length} 步工具调用）`,
+      content,
+      defaultExpanded: false,
+      autoCollapse: true,
+    }
+  }
+
+  if (errorTools.length > 0) {
+    return {
+      status: 'error',
+      label: `执行过程（${timelineTools.length} 步 · 含 ${errorTools.length} 项异常）`,
+      content,
+      defaultExpanded: false,
+      autoCollapse: true,
+    }
+  }
+
+  return {
+    status: 'end',
+    label:
+      timelineTools.length === 1
+        ? `已完成：${firstLabel}`
+        : `已完成 ${timelineTools.length} 步工具调用（${firstLabel} 等）`,
+    content,
+    defaultExpanded: false,
+    autoCollapse: true,
+  }
 }
 
 /**

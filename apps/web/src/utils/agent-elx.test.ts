@@ -6,6 +6,7 @@ import type {
   StoryContextCard,
 } from '@devtask/shared'
 import {
+  buildThinkingSummary,
   mapMessagesToBubbleItems,
   mapStagedCardsToAttachmentItems,
   mapToolCallsToThoughtItems,
@@ -214,5 +215,59 @@ describe('agent-elx mappers', () => {
     expect(items[0]!.name).toContain('客服需求统计修复')
     expect(items[0]!.description).toContain('kf-stat')
     expect(items[0]!.description).toContain('Phase 2')
+  })
+
+  it('builds Thinking summary across running, done, error, and aborted tool timelines', () => {
+    const catalog: AgentToolCatalogItem[] = [
+      {
+        name: 'get_story_context_card',
+        fullName: 'mcp__devtask__get_story_context_card',
+        labelZh: '查询需求详情',
+        category: 'context',
+        categoryLabel: '上下文与刷新',
+        risk: 'read_auto',
+        requiresApproval: false,
+        description: '读取卡片快照',
+      },
+    ]
+
+    expect(buildThinkingSummary([], 'done', catalog)).toBeNull()
+
+    const running = buildThinkingSummary(
+      [buildToolCall({ status: 'running' })],
+      'streaming',
+      catalog,
+    )
+    expect(running).toMatchObject({
+      status: 'thinking',
+      defaultExpanded: true,
+      autoCollapse: true,
+      label: '正在执行：查询需求详情',
+    })
+
+    const finished = buildThinkingSummary(
+      [buildToolCall({ id: '1' }), buildToolCall({ id: '2' })],
+      'done',
+      catalog,
+    )
+    expect(finished).toMatchObject({
+      status: 'end',
+      defaultExpanded: false,
+      label: '已完成 2 步工具调用（查询需求详情 等）',
+    })
+
+    const failed = buildThinkingSummary([buildToolCall({ status: 'rejected' })], 'done', catalog)
+    expect(failed).toMatchObject({
+      status: 'error',
+      defaultExpanded: false,
+      label: '执行过程（1 步 · 含 1 项异常）',
+    })
+
+    const aborted = buildThinkingSummary([buildToolCall({ status: 'aborted' })], 'aborted', catalog)
+    expect(aborted).toMatchObject({
+      status: 'cancel',
+      defaultExpanded: false,
+      label: '已中断执行（1 步工具调用）',
+    })
   })
 })

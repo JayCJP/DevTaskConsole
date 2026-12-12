@@ -31,13 +31,14 @@ import {
 import type {
   AgentAskAnswers,
   AgentAskQuestion,
+  AgentMessage,
   AgentPromptTemplate,
   AgentSession,
   AgentToolCall,
   AgentToolCatalogItem,
 } from '@devtask/shared'
 import { defaultAgentModel } from '@devtask/shared'
-import { Attachments, BubbleList, FilesCard, ThoughtChain } from 'vue-element-plus-x'
+import { Attachments, BubbleList, FilesCard, Thinking, ThoughtChain } from 'vue-element-plus-x'
 import AgentAskQuestionPanel from '../components/AgentAskQuestionPanel.vue'
 import AgentMcpPickerPopover from '../components/AgentMcpPickerPopover.vue'
 import AgentModelPickerPopover from '../components/AgentModelPickerPopover.vue'
@@ -75,6 +76,7 @@ import {
   type DisplayableContextCard,
 } from '../utils/agent-cards'
 import {
+  buildThinkingSummary,
   mapMessagesToBubbleItems,
   mapStagedCardsToAttachmentItems,
   mapToolCallsToThoughtItems,
@@ -711,9 +713,10 @@ const stagedAttachmentItems = computed(() =>
   mapStagedCardsToAttachmentItems(agent.stagedCards.value),
 )
 
-function getMessageToolView(toolCalls: readonly AgentToolCall[]) {
-  const { timelineTools, interactiveTools } = partitionMessageToolCalls(toolCalls)
+function getMessageToolView(msg: AgentMessage) {
+  const { timelineTools, interactiveTools } = partitionMessageToolCalls(msg.toolCalls)
   return {
+    thinkingSummary: buildThinkingSummary(timelineTools, msg.status, agent.catalogTools.value),
     thoughtItems: mapToolCallsToThoughtItems(
       timelineTools,
       agent.catalogTools.value,
@@ -1849,10 +1852,18 @@ onBeforeUnmount(() => {
           </template>
 
           <template #loading>
-            <div class="va-thinking-row">
-              <span class="va-thinking-dot" aria-hidden="true" />
-              <span class="va-muted">小熊正在结合实时需求快照思考…</span>
-            </div>
+            <Thinking
+              status="thinking"
+              :disabled="true"
+              :model-value="false"
+              button-width="fit-content"
+              max-width="100%"
+              class="va-thinking-loading"
+            >
+              <template #label>
+                <span>小熊正在结合实时需求快照思考…</span>
+              </template>
+            </Thinking>
           </template>
 
           <template #content="{ item }">
@@ -1983,19 +1994,43 @@ onBeforeUnmount(() => {
               />
               <!-- eslint-enable vue/no-v-html -->
 
-              <!-- 工具调用时间线（Element-Plus-X ThoughtChain）与高风险交互审批卡片 -->
+              <!-- 工具调用时间线（Element-Plus-X Thinking + ThoughtChain）与高风险交互审批卡片 -->
               <div v-if="item.message.toolCalls.length > 0" class="va-tools">
-                <ThoughtChain
-                  v-if="getMessageToolView(item.message.toolCalls).thoughtItems.length > 0"
-                  class="va-thought-chain"
-                  :thinking-items="getMessageToolView(item.message.toolCalls).thoughtItems"
-                  :dot-background-color="thoughtDotColors"
-                  dot-size="small"
+                <Thinking
+                  v-if="getMessageToolView(item.message).thinkingSummary"
+                  :model-value="getMessageToolView(item.message).thinkingSummary!.defaultExpanded"
+                  :status="getMessageToolView(item.message).thinkingSummary!.status"
+                  :content="getMessageToolView(item.message).thinkingSummary!.content"
+                  :auto-collapse="getMessageToolView(item.message).thinkingSummary!.autoCollapse"
+                  button-width="fit-content"
                   max-width="100%"
-                />
+                  class="va-thinking-summary"
+                >
+                  <template #label>
+                    <span>{{ getMessageToolView(item.message).thinkingSummary!.label }}</span>
+                  </template>
+                  <template #content>
+                    <ThoughtChain
+                      class="va-thought-chain"
+                      :thinking-items="getMessageToolView(item.message).thoughtItems"
+                      :dot-background-color="thoughtDotColors"
+                      dot-size="small"
+                      max-width="100%"
+                    />
+                  </template>
+                  <template #error>
+                    <ThoughtChain
+                      class="va-thought-chain"
+                      :thinking-items="getMessageToolView(item.message).thoughtItems"
+                      :dot-background-color="thoughtDotColors"
+                      dot-size="small"
+                      max-width="100%"
+                    />
+                  </template>
+                </Thinking>
 
                 <div
-                  v-for="tc in getMessageToolView(item.message.toolCalls).interactiveTools"
+                  v-for="tc in getMessageToolView(item.message).interactiveTools"
                   :key="tc.id"
                   class="va-tool-card"
                   :class="[
@@ -3934,28 +3969,40 @@ onBeforeUnmount(() => {
   background: transparent;
 }
 
-.va-thinking-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
+.va-thinking-loading,
+.va-thinking-summary {
+  margin: 0;
+  font-family: var(--font-sans);
 }
 
-.va-thinking-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--brand);
-  animation: va-pulse 1.4s ease-in-out infinite;
+.va-thinking-loading :deep(.elx-thinking__trigger),
+.va-thinking-summary :deep(.elx-thinking__trigger) {
+  padding: 5px 10px;
+  font-size: var(--text-xs);
+  border-radius: var(--radius-sm);
+  max-width: 100%;
 }
 
-@keyframes va-pulse {
-  0%,
-  100% {
-    opacity: 0.35;
-  }
-  50% {
-    opacity: 1;
-  }
+.va-thinking-loading :deep(.elx-thinking__trigger) {
+  margin-bottom: 0;
+  opacity: 1;
+}
+
+.va-thinking-summary :deep(.elx-thinking__trigger) {
+  margin-bottom: 6px;
+}
+
+.va-thinking-summary :deep(.elx-thinking__label) {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.va-thinking-summary :deep(.elx-thinking__content) {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-inset);
 }
 
 .va-cited-stack {
@@ -5343,8 +5390,7 @@ onBeforeUnmount(() => {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .is-spinning,
-  .va-thinking-dot {
+  .is-spinning {
     animation: none;
   }
 }
