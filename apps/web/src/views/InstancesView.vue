@@ -120,10 +120,10 @@ onMounted(() => {
 const parsedOutput = computed(() => parseJobOutput(jobOutput.value))
 
 /** 当前选中实例是否处于活跃执行/排队状态 */
-const jobOutputActive = computed(() => isJobOutputActive(selectedJob.value))
+const jobOutputActive = computed(() => isJobOutputActive(selectedJob.value, jobDetail.value))
 
 /** 当前选中实例是否已处于终结态 */
-const jobOutputTerminal = computed(() => isJobOutputTerminal(selectedJob.value))
+const jobOutputTerminal = computed(() => isJobOutputTerminal(selectedJob.value, jobDetail.value))
 
 /** Element-Plus-X `Thinking` 指示器展示文案 */
 const jobThinkingLabel = computed(() =>

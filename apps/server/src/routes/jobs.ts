@@ -73,7 +73,7 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobRouteDeps): voi
         const record = item as Record<string, unknown>
         return {
           ...record,
-          status: record.status ?? (record.state === 'working' ? 'busy' : 'idle'),
+          status: deriveJobStatus(record),
         }
       })
       const parsed = jobSchema.array().safeParse(normalized)
@@ -115,8 +115,8 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobRouteDeps): voi
       const job = extractJob(result)
       const parsed = jobDetailSchema.safeParse({
         ...job,
-        // 详情响应不带列表里的 status 字段，用 state 推导，保持与列表一致的 busy/idle 语义
-        status: job?.status ?? (job?.state === 'working' ? 'busy' : 'idle'),
+        // 详情响应通常不带列表里的 status 字段，结合 state/tempo/detail 推导 busy/idle 语义
+        status: deriveJobStatus(job),
         storyId: params.data.storyId,
       })
       if (!parsed.success)
@@ -330,6 +330,21 @@ async function relayJob(
     // 显式 await：若未来在转发外层再包一层异步，漏 await 会让 reject 逃逸出本函数的错误处理
     return await codeBuddyError(request, reply, error)
   }
+}
+
+/**
+ * 当上游响应未显式携带 status 时，结合 state / tempo / detail 推导与列表一致的 busy/idle 语义。
+ * CodeBuddy 重新激活或空闲中的常驻 worker，state 仍为 working，但 tempo 或 detail 会标为 idle。
+ */
+function deriveJobStatus(record: Record<string, unknown> | undefined): unknown {
+  if (!record) return 'idle'
+  if (record.status !== undefined) return record.status
+  if (record.state !== 'working') return 'idle'
+  if (record.tempo === 'idle') return 'idle'
+  if (typeof record.detail === 'string' && record.detail.trim().toLowerCase() === 'idle') {
+    return 'idle'
+  }
+  return 'busy'
 }
 
 /**

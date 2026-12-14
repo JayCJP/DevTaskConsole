@@ -28,22 +28,33 @@ export function useJobExtras() {
    * 读取实例详情。
    * @param storyId Story 标识（决定调用哪台服务）
    * @param jobId 实例 ID
+   * @param options silent 为 true 且当前已有同实例详情时，静默刷新避免列表/面板加载态闪烁
    * @returns Promise<void>
    */
-  async function loadDetail(storyId: string, jobId: string): Promise<void> {
+  async function loadDetail(
+    storyId: string,
+    jobId: string,
+    options: { silent?: boolean } = {},
+  ): Promise<void> {
     const sequence = ++detailSequence
-    detailLoading.value = true
-    detailError.value = ''
+    const silent = options.silent === true && detail.value?.id === jobId
+    if (!silent) {
+      detailLoading.value = true
+      detailError.value = ''
+    }
     try {
       const result = await apiRequest<unknown>(
         `/api/v1/stories/${encodeURIComponent(storyId)}/jobs/${encodeURIComponent(jobId)}`,
       )
       if (sequence !== detailSequence) return
       detail.value = jobDetailSchema.parse(result)
+      if (silent) detailError.value = ''
     } catch (cause) {
       if (sequence !== detailSequence) return
-      detail.value = null
-      detailError.value = cause instanceof Error ? cause.message : '读取实例详情失败。'
+      if (!silent) {
+        detail.value = null
+        detailError.value = cause instanceof Error ? cause.message : '读取实例详情失败。'
+      }
     } finally {
       if (sequence === detailSequence) detailLoading.value = false
     }
@@ -56,7 +67,9 @@ export function useJobExtras() {
    */
   async function loadPrefs(storyId: string): Promise<void> {
     try {
-      const result = await apiRequest<unknown>(`/api/v1/stories/${encodeURIComponent(storyId)}/jobs/prefs`)
+      const result = await apiRequest<unknown>(
+        `/api/v1/stories/${encodeURIComponent(storyId)}/jobs/prefs`,
+      )
       prefs.value = jobPrefsSchema.parse(result)
     } catch (cause) {
       // 偏好属于增强能力，失败时保持默认（不置顶），并记录原因供界面提示
@@ -80,10 +93,13 @@ export function useJobExtras() {
     pinSaving.value = true
     prefsError.value = ''
     try {
-      const result = await apiRequest<unknown>(`/api/v1/stories/${encodeURIComponent(storyId)}/jobs/prefs`, {
-        method: 'PUT',
-        body: JSON.stringify({ id: jobId, pinned }),
-      })
+      const result = await apiRequest<unknown>(
+        `/api/v1/stories/${encodeURIComponent(storyId)}/jobs/prefs`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ id: jobId, pinned }),
+        },
+      )
       prefs.value = jobPrefsSchema.parse(result)
     } catch (cause) {
       prefs.value = previous

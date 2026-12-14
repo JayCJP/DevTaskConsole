@@ -555,8 +555,10 @@ export const jobSchema = z.object({
   name: z.string(),
   cwd: z.string(),
   state: z.string(),
-  /** busy/idle/waiting/stopped；上游可能不输出，服务端会按 state 补齐 */
+  /** busy/idle/waiting/stopped；上游可能不输出，服务端会按 state/tempo/detail 补齐 */
   status: z.string().optional(),
+  /** active/idle/blocked；上游 AgentJob 运行节拍 */
+  tempo: z.string().optional(),
   storyId: z.string().optional(),
   sessionId: z.string().optional(),
 })

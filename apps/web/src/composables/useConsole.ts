@@ -33,6 +33,7 @@ import {
   type CronMode,
   type InboxItem,
   type Job,
+  type JobDetail,
   type RepositoryCandidate,
   type WorkspaceDeleteResult,
   type WorkspaceInitializationJob,
@@ -64,6 +65,7 @@ import { useConsoleStore } from '../stores/console'
 import { buildMappingRows } from '../utils/application-mapping'
 import { copyToClipboard } from '../utils/clipboard'
 import { formatRelativeTime, formatTime } from '../utils/format-time'
+import { isJobOutputActive } from '../utils/job-output-elx'
 import { isJobReadyForReply, needsRespawnBeforeReply } from '../utils/job-respawn'
 import { mrStatusClass, mrStatusLabel } from '../utils/mr-status'
 
@@ -512,6 +514,9 @@ export function useConsole() {
   let jobStreamController: AbortController | undefined
   /** 实例页列表轮询定时器 */
   let jobsPollTimer: ReturnType<typeof setInterval> | undefined
+  /** 活跃实例状态高频轮询定时器（仅选中执行中实例且页面可见时启用） */
+  let activeJobPollTimer: ReturnType<typeof setInterval> | undefined
+  let activeJobPollInFlight = false
   let workspacePollTimer: ReturnType<typeof setTimeout> | undefined
   /** 工作区初始化轮询代际令牌：每次开启新一轮或取消时自增，用于作废旧 job 的在途回调 */
   let workspacePollGeneration = 0
@@ -1575,6 +1580,7 @@ export function useConsole() {
   // 选中历史实例（进程已退出）时自动重启，让后续回复即时投递而不是落盘为「下次启动再发」。
   // 用 watch 详情而非在 openJob 里 await，避免阻塞实时输出流的首屏连接。
   watch(jobDetail, (detail) => {
+    syncSelectedJobFromDetail(detail)
     const job = selectedJob.value
     if (!job?.storyId || !detail) return
     if (!needsRespawnBeforeReply(detail, job)) return
@@ -1582,9 +1588,38 @@ export function useConsole() {
     void triggerAutoRespawn(job)
   })
 
+  // 选中实例处于活跃/排队状态时，每 2.5 秒静默刷新详情与列表，确保轮次完成转 idle 后及时结束 loading
+  const activeSelectedJobKey = computed(() => {
+    if (page.value !== 'instances') return ''
+    const job = selectedJob.value
+    if (!job?.storyId) return ''
+    return isJobOutputActive(job, jobDetail.value) ? `${job.storyId}:${job.id}` : ''
+  })
+
+  watch(activeSelectedJobKey, (key) => {
+    if (activeJobPollTimer) {
+      clearInterval(activeJobPollTimer)
+      activeJobPollTimer = undefined
+    }
+    if (!key) return
+    activeJobPollTimer = setInterval(() => {
+      if (document.visibilityState !== 'visible' || activeJobPollInFlight) return
+      const current = selectedJob.value
+      if (!current?.storyId) return
+      activeJobPollInFlight = true
+      void Promise.all([
+        jobExtras.loadDetail(current.storyId, current.id, { silent: true }),
+        loadStoryJobs(),
+      ]).finally(() => {
+        activeJobPollInFlight = false
+      })
+    }, 2_500)
+  })
+
   onUnmounted(() => {
     cancelWorkspacePolling()
     if (jobsPollTimer) clearInterval(jobsPollTimer)
+    if (activeJobPollTimer) clearInterval(activeJobPollTimer)
     jobStreamController?.abort()
     resumableController?.abort()
     jobExtras.clearDetail()
@@ -1863,6 +1898,31 @@ export function useConsole() {
       }),
     )
     storyJobs.value = jobLists.flat()
+    if (selectedJob.value) {
+      const current = selectedJob.value
+      const latest = storyJobs.value.find(
+        (item) => item.id === current.id && (!current.storyId || item.storyId === current.storyId),
+      )
+      if (latest) selectedJob.value = latest
+    }
+  }
+
+  /**
+   * 用最新实例详情同步当前选中的列表项状态（如 status/tempo/state），
+   * 避免重启或刚完成轮次时 `selectedJob` 仍滞留在旧的 busy 快照。
+   */
+  function syncSelectedJobFromDetail(detail: JobDetail | null): void {
+    const current = selectedJob.value
+    if (!current || !detail || detail.id !== current.id) return
+    if (current.storyId && detail.storyId && detail.storyId !== current.storyId) return
+    selectedJob.value = {
+      ...current,
+      name: detail.name,
+      state: detail.state,
+      status: detail.status ?? current.status,
+      ...(detail.tempo !== undefined ? { tempo: detail.tempo } : {}),
+      ...(detail.sessionId !== undefined ? { sessionId: detail.sessionId } : {}),
+    }
   }
 
   /**
@@ -1983,6 +2043,21 @@ export function useConsole() {
     }
   }
 
+  /**
+   * 为指定实例建立一条新的实时输出 SSE 流（用于 respawn 后恢复连接，避免重复累加旧输出）。
+   */
+  function reopenJobStream(targetJob: Job): void {
+    jobStreamController?.abort()
+    const controller = new AbortController()
+    jobStreamController = controller
+    jobOutput.value = ''
+    void streamJobOutput(targetJob, controller).catch((cause) => {
+      if (!controller.signal.aborted) {
+        jobError.value = cause instanceof Error ? cause.message : 'Unable to open Job stream.'
+      }
+    })
+  }
+
   async function openJob(job: Job): Promise<void> {
     jobStreamController?.abort()
     selectedJob.value = job
@@ -2052,7 +2127,8 @@ export function useConsole() {
         } finally {
           reader.releaseLock()
         }
-        if (isTerminalJob(job)) return
+        const liveJob = selectedJob.value?.id === job.id ? selectedJob.value : job
+        if (isTerminalJob(liveJob)) return
       } catch (cause) {
         if (controller.signal.aborted) return
         if (cause instanceof ApiError && cause.status < 500) throw cause
@@ -2142,6 +2218,10 @@ export function useConsole() {
       )
       jobReply.value = ''
       actionToasts.notify(replyNoticeOf(result) ?? '回复已提交。', 'success')
+      void Promise.all([
+        jobExtras.loadDetail(storyId, target.id, { silent: true }),
+        loadStoryJobs(),
+      ])
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : '发送回复失败。'
       jobError.value = message
@@ -2242,6 +2322,14 @@ export function useConsole() {
         if (refreshed) {
           selectedJob.value = refreshed
           await jobExtras.loadDetail(job.storyId, job.id)
+          // respawn 会中止旧 SSE 流；实例已恢复为非终态时立即重连，保证后续对话继续实时输出
+          if (
+            action === 'respawn' &&
+            selectedJob.value?.id === job.id &&
+            !isTerminalJob(selectedJob.value)
+          ) {
+            reopenJobStream(selectedJob.value)
+          }
         } else if (action === 'respawn') {
           // 重启可能生成新的实例 ID，旧实例不在列表时退出详情回到列表
           selectedJob.value = null
@@ -2274,7 +2362,7 @@ export function useConsole() {
 
   async function waitForJobReady(storyId: string, jobId: string): Promise<boolean> {
     for (let attempt = 0; attempt < JOB_READY_POLL_ATTEMPTS; attempt += 1) {
-      await jobExtras.loadDetail(storyId, jobId)
+      await jobExtras.loadDetail(storyId, jobId, { silent: true })
       // 只依据目标 id 的详情判定，不依赖实时选中项，避免轮询期间切换实例造成误判
       if (isJobReadyForReply(jobExtras.detail.value, storyId, jobId)) return true
       await new Promise((resolve) => setTimeout(resolve, JOB_READY_POLL_INTERVAL_MS))
@@ -2293,8 +2381,20 @@ export function useConsole() {
     const succeeded = await controlJob('respawn', '检测到历史实例，已自动重启，可直接发消息')
     if (!succeeded) return false
     autoRespawnedJobs.value = new Set(autoRespawnedJobs.value).add(`${job.storyId}:${job.id}`)
+    const streamDeferredUntilReady =
+      selectedJob.value?.id === job.id && isTerminalJob(selectedJob.value)
     // respawn 是异步接受，轮询等待进程就绪；超时则返回 false 让调用方中止发送
-    return await waitForJobReady(job.storyId, job.id)
+    const ready = await waitForJobReady(job.storyId, job.id)
+    if (!ready) return false
+    await loadStoryJobs()
+    if (
+      streamDeferredUntilReady &&
+      selectedJob.value?.id === job.id &&
+      !isTerminalJob(selectedJob.value)
+    ) {
+      reopenJobStream(selectedJob.value)
+    }
+    return true
   }
 
   /**

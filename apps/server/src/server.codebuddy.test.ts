@@ -295,6 +295,126 @@ describe('CodeBuddy job proxy', () => {
     expect(response.statusCode).toBe(401)
     expect(requests).toEqual([])
   })
+
+  it('derives idle status when upstream working job reports idle tempo or detail', async () => {
+    upstream = createServer((request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' })
+      if (request.url?.startsWith('/api/v1/jobs/job-1')) {
+        response.end(
+          JSON.stringify({
+            data: {
+              job: {
+                id: 'job-1',
+                name: 'Respawned job',
+                cwd: workspace,
+                state: 'working',
+                detail: 'idle',
+                alive: true,
+                settled: false,
+              },
+            },
+          }),
+        )
+        return
+      }
+      response.end(
+        JSON.stringify({
+          data: {
+            jobs: [
+              {
+                id: 'job-1',
+                name: 'Respawned job',
+                cwd: workspace,
+                state: 'working',
+                tempo: 'idle',
+              },
+              {
+                id: 'job-2',
+                name: 'Active job',
+                cwd: workspace,
+                state: 'working',
+              },
+            ],
+          },
+        }),
+      )
+    })
+    await listen(upstream)
+    const port = (upstream.address() as AddressInfo).port
+    const supervisor = new StoryServiceSupervisor({ dataDirectory: 'C:\\devtask-test-data' })
+    const runningService = async (storyId: string) => ({
+      storyId,
+      port,
+      cwd: workspace,
+      status: 'running' as const,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    supervisor.inspect = runningService
+    supervisor.ensureRunning = runningService
+    app = buildServer({
+      token: accessToken,
+      logger: false,
+      workspacesRoot: 'C:\\workspaces',
+      storyServiceSupervisor: supervisor,
+      snapshotProvider: async () => ({
+        snapshotAt: '2026-01-01T00:00:00.000Z',
+        channels: {},
+        requirements: [
+          { storyId: 'STORY-1', title: 'Requirement', workspacePath: 'story-one\\repo' },
+        ],
+        bugs: [],
+        harnessBugs: [],
+        openQuestions: [],
+        harnessActive: [],
+        inbox: [],
+        jobs: [],
+        crons: [],
+      }),
+    })
+
+    const headers = { 'x-devtask-token': accessToken }
+    const listRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/jobs',
+      headers,
+    })
+    const detailRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/jobs/job-1',
+      headers,
+    })
+
+    expect(listRes.statusCode).toBe(200)
+    expect(listRes.json()).toEqual([
+      {
+        id: 'job-1',
+        name: 'Respawned job',
+        cwd: workspace,
+        state: 'working',
+        status: 'idle',
+        tempo: 'idle',
+        storyId: 'STORY-1',
+      },
+      {
+        id: 'job-2',
+        name: 'Active job',
+        cwd: workspace,
+        state: 'working',
+        status: 'busy',
+        storyId: 'STORY-1',
+      },
+    ])
+    expect(detailRes.statusCode).toBe(200)
+    expect(detailRes.json()).toMatchObject({
+      id: 'job-1',
+      state: 'working',
+      status: 'idle',
+      detail: 'idle',
+      alive: true,
+      settled: false,
+      storyId: 'STORY-1',
+    })
+  })
 })
 
 async function listen(target: Server): Promise<void> {

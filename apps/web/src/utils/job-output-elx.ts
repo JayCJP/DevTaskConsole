@@ -18,21 +18,68 @@ export interface JobOutputBubbleItem {
 
 const TERMINAL_JOB_STATES = new Set(['done', 'failed', 'stopped'])
 
+function matchingDetail(
+  job: Job | null | undefined,
+  detail: JobDetail | null | undefined,
+): JobDetail | null {
+  if (!job || !detail) return null
+  if (detail.id !== job.id) return null
+  if (job.storyId && detail.storyId && detail.storyId !== job.storyId) return null
+  return detail
+}
+
+function isIdleDetail(detail: JobDetail | null): boolean {
+  if (!detail) return false
+  if (detail.status === 'idle' || detail.tempo === 'idle') return true
+  return detail.detail?.trim().toLowerCase() === 'idle'
+}
+
 /**
  * 判断实例当前是否处于活跃执行/排队状态（用于决定是否展示 `Thinking` 实时指示器）。
+ * CodeBuddy 重新激活或单轮执行结束的常驻 worker，`state` 仍保持 `'working'`，
+ * 但 `status` / `tempo` / `detail` 会转为 `'idle'`，此时不再展示加载态。
  */
-export function isJobOutputActive(job: Job | null | undefined): boolean {
+export function isJobOutputActive(job: Job | null | undefined, detail?: JobDetail | null): boolean {
   if (!job) return false
   if (TERMINAL_JOB_STATES.has(job.state) || job.status === 'stopped') return false
-  return job.status === 'busy' || job.state === 'working' || job.state === 'queued'
+
+  const matched = matchingDetail(job, detail)
+  if (matched) {
+    if (
+      TERMINAL_JOB_STATES.has(matched.state) ||
+      matched.status === 'stopped' ||
+      matched.settled === true ||
+      matched.alive === false
+    ) {
+      return false
+    }
+    if (matched.state === 'queued') return true
+    if (isIdleDetail(matched)) return false
+    if (matched.status === 'busy') return true
+  }
+
+  if (job.state === 'queued') return true
+  if (job.status === 'idle' || job.tempo === 'idle') return false
+  return job.status === 'busy' || job.state === 'working'
 }
 
 /**
  * 判断实例是否已进入终结态（已完成、异常或已停止）。
  */
-export function isJobOutputTerminal(job: Job | null | undefined): boolean {
+export function isJobOutputTerminal(
+  job: Job | null | undefined,
+  detail?: JobDetail | null,
+): boolean {
   if (!job) return false
-  return TERMINAL_JOB_STATES.has(job.state) || job.status === 'stopped'
+  if (TERMINAL_JOB_STATES.has(job.state) || job.status === 'stopped') return true
+  const matched = matchingDetail(job, detail)
+  if (!matched) return false
+  return (
+    TERMINAL_JOB_STATES.has(matched.state) ||
+    matched.status === 'stopped' ||
+    matched.settled === true ||
+    matched.alive === false
+  )
 }
 
 /**
