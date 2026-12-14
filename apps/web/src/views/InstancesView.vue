@@ -3,10 +3,18 @@
  * instances 页面视图。
  * 从 ConsolePage.vue 拆分而来，共享状态由 ConsoleShell 通过 provide 下发。
  */
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { InputInstance } from 'element-plus'
+import { ArrowDown, Check, CopyDocument } from '@element-plus/icons-vue'
+import { BubbleList, Thinking } from 'vue-element-plus-x'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { parseJobOutput } from '../utils/job-output'
+import {
+  buildJobThinkingLabel,
+  isJobOutputActive,
+  isJobOutputTerminal,
+  mapJobOutputToBubbleItems,
+} from '../utils/job-output-elx'
 import { renderMarkdown } from '../utils/markdown'
 import InstanceStoryCard from '../components/InstanceStoryCard.vue'
 import JobDetailPanel from '../components/JobDetailPanel.vue'
@@ -88,8 +96,20 @@ const {
   submitStoryCreate,
 } = useConsoleContext()
 
-/** 实时输出区域的 DOM 引用，用于内容更新后滚动到底部 */
-const outputRef = ref<HTMLDivElement | null>(null)
+type BubbleListExposed = {
+  scrollToBottom: (smooth?: boolean) => void
+}
+
+/** 实时输出气泡列表组件实例，用于切换实例或首屏流加载后滚到底部 */
+const outputBubbleListRef = ref<BubbleListExposed | null>(null)
+
+/** 已复制的消息键，用于展示短暂的复制成功反馈 */
+const copiedMsgKey = ref('')
+let copyResetTimer: ReturnType<typeof setTimeout> | undefined
+
+onBeforeUnmount(() => {
+  if (copyResetTimer !== undefined) clearTimeout(copyResetTimer)
+})
 
 /** 打开实例页即加载本页数据 */
 onMounted(() => {
@@ -98,6 +118,39 @@ onMounted(() => {
 
 /** 从原始 SSE 输出中解析出用户/助手消息列表 */
 const parsedOutput = computed(() => parseJobOutput(jobOutput.value))
+
+/** 当前选中实例是否处于活跃执行/排队状态 */
+const jobOutputActive = computed(() => isJobOutputActive(selectedJob.value))
+
+/** 当前选中实例是否已处于终结态 */
+const jobOutputTerminal = computed(() => isJobOutputTerminal(selectedJob.value))
+
+/** Element-Plus-X `Thinking` 指示器展示文案 */
+const jobThinkingLabel = computed(() =>
+  buildJobThinkingLabel(selectedJob.value, jobDetail.value, parsedOutput.value.length > 0),
+)
+
+/** 映射到 Element-Plus-X `BubbleList` 的双侧气泡消息列表 */
+const jobBubbleItems = computed(() =>
+  mapJobOutputToBubbleItems(parsedOutput.value, { isActive: jobOutputActive.value }),
+)
+
+/**
+ * 复制单条对话正文到剪贴板，并在按钮上显示短暂成功状态。
+ */
+async function copyJobMessageText(key: string, text: string): Promise<void> {
+  if (!text) return
+  try {
+    await navigator.clipboard?.writeText(text)
+    copiedMsgKey.value = key
+    if (copyResetTimer !== undefined) clearTimeout(copyResetTimer)
+    copyResetTimer = setTimeout(() => {
+      if (copiedMsgKey.value === key) copiedMsgKey.value = ''
+    }, 1800)
+  } catch {
+    // 剪贴板不可用时静默忽略
+  }
+}
 
 /**
  * 根据消息角色返回对应的样式类名。
@@ -128,12 +181,10 @@ function formatMessageTime(timestamp: number | null): string {
 }
 
 /**
- * 把实时输出滚动到底部。
+ * 把实时输出气泡列表滚动到底部。
  */
 function scrollOutputToBottom(): void {
-  const el = outputRef.value
-  if (!el) return
-  el.scrollTop = el.scrollHeight
+  outputBubbleListRef.value?.scrollToBottom(false)
 }
 
 /**
@@ -206,28 +257,27 @@ async function handleJobCommand(command: string): Promise<void> {
 }
 
 /**
- * 切换左侧实例时，右侧 job-output 是全新会话内容，滚到底部。
+ * 切换左侧实例时，右侧 job-output 是全新会话内容，复位编辑与复制态并滚到底部。
  */
-watch(selectedJob, async () => {
-  renaming.value = false
-  await nextTick()
-  scrollOutputToBottom()
-})
+watch(
+  () => selectedJob.value?.id,
+  async () => {
+    renaming.value = false
+    copiedMsgKey.value = ''
+    await nextTick()
+    scrollOutputToBottom()
+  },
+)
 
 /**
- * 实时输出有新增消息时滚动到底部。
- * 不能监听原始 jobOutput：keepalive 等被过滤的事件仍会追加字节，导致无内容时也强制滚动，
- * 用户无法上翻查看历史。改为监听解析后的消息列表，只在消息条数增加时滚动。
+ * 实时输出首次从空变成有消息时，BubbleList 刚挂载，主动滚到底部对齐最新输出；
+ * 后续流式增量与用户上翻阅读由 BubbleList 内置 autoScroll 接管，避免打断向上翻看历史。
  */
 watch(parsedOutput, async (messages, previous) => {
-  const last = messages[messages.length - 1]
-  const previousLast = previous[previous.length - 1]
-  // 仅当消息条数增加、或最后一条消息内容有更新时才滚动；keepalive 等被过滤事件不改变解析结果
-  const hasNewContent =
-    messages.length > previous.length || (last !== undefined && last.text !== previousLast?.text)
-  if (!hasNewContent) return
-  await nextTick()
-  scrollOutputToBottom()
+  if (previous.length === 0 && messages.length > 0) {
+    await nextTick()
+    scrollOutputToBottom()
+  }
 })
 
 /**
@@ -588,21 +638,122 @@ watch(
           />
         </div>
         <p v-if="jobPrefsError" class="mapping-error" role="alert">{{ jobPrefsError }}</p>
-        <div ref="outputRef" class="job-output">
-          <p v-if="!parsedOutput.length" class="job-output-empty">等待实时输出…</p>
-          <div
-            v-for="(msg, index) in parsedOutput"
-            :key="index"
-            class="job-output-msg"
-            :class="jobOutputRoleClass(msg.role)"
-          >
-            <div class="job-output-msg-head">
-              <span class="job-output-role">{{ jobOutputRoleLabel(msg.role) }}</span>
-              <span v-if="msg.summary" class="job-output-summary">{{ msg.summary }}</span>
-              <span class="job-output-time">{{ formatMessageTime(msg.timestamp) }}</span>
-            </div>
-            <div class="job-output-text" v-html="renderMarkdown(msg.text)"></div>
+        <div class="job-output" aria-label="实例实时输出">
+          <div v-if="!parsedOutput.length" class="job-output-empty">
+            <Thinking
+              v-if="jobOutputActive"
+              status="thinking"
+              :disabled="true"
+              :model-value="false"
+              button-width="fit-content"
+              max-width="100%"
+              class="job-output-thinking"
+            >
+              <template #label>
+                <span>{{ jobThinkingLabel }}</span>
+              </template>
+            </Thinking>
+            <Thinking
+              v-else-if="selectedJob?.state === 'failed'"
+              status="error"
+              :disabled="true"
+              :model-value="false"
+              button-width="fit-content"
+              max-width="100%"
+              class="job-output-thinking"
+            >
+              <template #label>
+                <span>实例执行异常，暂无输出</span>
+              </template>
+            </Thinking>
+            <p v-else class="job-output-empty-text">
+              {{ jobOutputTerminal ? '实例已结束，暂无对话输出' : '等待实时输出…' }}
+            </p>
           </div>
+          <BubbleList
+            v-else
+            ref="outputBubbleListRef"
+            class="job-output-bubble-list"
+            :list="jobBubbleItems"
+            :auto-scroll="true"
+            :show-back-button="true"
+            :back-button-threshold="64"
+            :back-button-position="{ right: '14px', bottom: '12px' }"
+            max-height="100%"
+          >
+            <template #avatar="{ item }">
+              <span
+                class="job-output-avatar"
+                :class="item.message ? jobOutputRoleClass(item.message.role) : 'is-assistant'"
+                aria-hidden="true"
+              >
+                {{ item.message?.role === 'user' ? '你' : '助' }}
+              </span>
+            </template>
+
+            <template #header="{ item }">
+              <div
+                v-if="item.message"
+                class="job-output-msg-head"
+                :class="jobOutputRoleClass(item.message.role)"
+              >
+                <span class="job-output-role">{{ jobOutputRoleLabel(item.message.role) }}</span>
+                <span v-if="item.message.summary" class="job-output-summary">{{
+                  item.message.summary
+                }}</span>
+                <button
+                  v-if="item.message.text"
+                  type="button"
+                  class="job-output-copy-btn"
+                  :title="copiedMsgKey === item.key ? '已复制消息内容' : '复制消息内容'"
+                  @click="copyJobMessageText(item.key, item.message.text)"
+                >
+                  <el-icon>
+                    <Check v-if="copiedMsgKey === item.key" />
+                    <CopyDocument v-else />
+                  </el-icon>
+                  <span>{{ copiedMsgKey === item.key ? '已复制' : '复制' }}</span>
+                </button>
+                <span class="job-output-time">{{ formatMessageTime(item.message.timestamp) }}</span>
+              </div>
+            </template>
+
+            <template #loading>
+              <Thinking
+                status="thinking"
+                :disabled="true"
+                :model-value="false"
+                button-width="fit-content"
+                max-width="100%"
+                class="job-output-thinking"
+              >
+                <template #label>
+                  <span>{{ jobThinkingLabel }}</span>
+                </template>
+              </Thinking>
+            </template>
+
+            <template #content="{ item }">
+              <!-- eslint-disable vue/no-v-html -->
+              <div
+                v-if="item.message"
+                class="job-output-text"
+                v-html="renderMarkdown(item.message.text)"
+              />
+              <!-- eslint-enable vue/no-v-html -->
+            </template>
+
+            <template #backToBottom="{ scrollToBottom }">
+              <button
+                type="button"
+                class="job-output-scroll-bottom-btn"
+                @click="scrollToBottom(true)"
+              >
+                <el-icon><ArrowDown /></el-icon>
+                <span>回到底部</span>
+              </button>
+            </template>
+          </BubbleList>
         </div>
         <div class="instance-reply">
           <el-input
