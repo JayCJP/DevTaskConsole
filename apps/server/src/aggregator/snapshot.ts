@@ -106,12 +106,21 @@ const RUNTIME_TIMEOUT_MS = 3_000
 const runtimeCronClient = new ScheduledTaskClient(new CodeBuddyApi(RUNTIME_TIMEOUT_MS))
 
 /**
+ * 聚合层调用定时任务客户端的最小只读接口。
+ * - list：按会话（可选）拉取实时任务
+ * - listSessionIds：只读列会话，用于判定映射的 owner 是否仍存在，替代兜底式 resolveSessionId
+ */
+type CronTaskReadClient = Pick<ScheduledTaskClient, 'list'> & {
+  listSessionIds?: ScheduledTaskClient['listSessionIds']
+}
+
+/**
  * 定时任务聚合依赖：客户端、归属映射存储与 Story 服务监督器均由服务构造处注入。
  * 测试可注入替身，聚合层不再直接构造或持有模块级客户端。
  */
 export interface SnapshotCronDeps {
   /** 定时任务客户端（构造处注入的同一实例） */
-  scheduledTaskClient?: Pick<ScheduledTaskClient, 'list' | 'resolveSessionId'>
+  scheduledTaskClient?: CronTaskReadClient
   /** 定时任务归属映射存储（构造处注入的同一实例） */
   cronMappingStore?: Pick<CronMappingStore, 'list'>
   /** Story 服务监督器（构造处注入的同一实例） */
@@ -124,7 +133,7 @@ export interface SnapshotCronDeps {
  * @returns 可用的完整依赖集合
  */
 function resolveSnapshotCronDeps(overrides: SnapshotCronDeps = {}): {
-  scheduledTaskClient: Pick<ScheduledTaskClient, 'list' | 'resolveSessionId'>
+  scheduledTaskClient: CronTaskReadClient
   cronMappingStore: Pick<CronMappingStore, 'list'>
   storyServiceSupervisor: Pick<StoryServiceSupervisor, 'list' | 'inspect'>
 } {
@@ -958,7 +967,7 @@ async function loadRealtimeCrons(
   workspacesRoot: string,
   localCrons: Snapshot['crons'],
   deps: {
-    scheduledTaskClient: Pick<ScheduledTaskClient, 'list' | 'resolveSessionId'>
+    scheduledTaskClient: CronTaskReadClient
     storyServiceSupervisor: Pick<StoryServiceSupervisor, 'list' | 'inspect'>
   },
 ): Promise<{ sources: CronRealtimeSource[]; errors: string[] }> {
@@ -993,15 +1002,47 @@ async function loadRealtimeCrons(
         return
       }
       try {
-        const bound = localCrons.find(
-          (cron) => cron.storyId === service.storyId && (cron.ownerSessionId || cron.sessionId),
-        )
-        const sessionId = await deps.scheduledTaskClient.resolveSessionId(
-          inspected.port,
-          inspected.cwd,
-          bound?.ownerSessionId ?? bound?.sessionId,
-        )
-        const tasks = await deps.scheduledTaskClient.list(inspected.port, { sessionId })
+        // 只读：按该 Story 每个任务各自的归属会话分别查询后合并；不取「第一个任务」、不调用兜底解析
+        const storyCrons = localCrons.filter((cron) => cron.storyId === service.storyId)
+        const mappedOwners = [
+          ...new Set(
+            storyCrons
+              .map((cron) => cron.ownerSessionId ?? cron.sessionId)
+              .filter((owner): owner is string => Boolean(owner)),
+          ),
+        ]
+        // 所有任务都无归属时不做会话过滤查询（不落到主会话）；有映射时先校验 owner 是否仍存在
+        let ownersToQuery: string[]
+        let includeUnfiltered = false
+        if (mappedOwners.length === 0) {
+          ownersToQuery = []
+          includeUnfiltered = true
+        } else {
+          const knownSessionIds = deps.scheduledTaskClient.listSessionIds
+            ? await deps.scheduledTaskClient.listSessionIds(inspected.port, inspected.cwd)
+            : undefined
+          const known: Set<string> | undefined = knownSessionIds
+            ? new Set(knownSessionIds)
+            : undefined
+          ownersToQuery = known ? mappedOwners.filter((owner) => known.has(owner)) : mappedOwners
+          // 没有映射的任务（不属于任何 owner）不带会话过滤查询
+          includeUnfiltered = storyCrons.some((cron) => !cron.ownerSessionId && !cron.sessionId)
+        }
+        const batches = await Promise.all([
+          ...ownersToQuery.map((owner) =>
+            deps.scheduledTaskClient.list(inspected.port, { sessionId: owner }),
+          ),
+          ...(includeUnfiltered ? [deps.scheduledTaskClient.list(inspected.port, {})] : []),
+        ])
+        const seen = new Set<string>()
+        const tasks: Awaited<ReturnType<ScheduledTaskClient['list']>> = []
+        for (const batch of batches) {
+          for (const task of batch) {
+            if (seen.has(task.id)) continue
+            seen.add(task.id)
+            tasks.push(task)
+          }
+        }
         sources.push({
           storyId: service.storyId,
           ...(workspacePath ? { workspacePath } : {}),

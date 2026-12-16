@@ -11,7 +11,7 @@ import type { CronMappingStore, CronTaskMapping } from '../../aggregator/cron-da
 import type { CronFacts } from '../../aggregator/snapshot.js'
 import { extractJob, type CodeBuddyApi } from '../codebuddy-api.js'
 import type { CronExecutionReader, ExecutionReadOptions } from '../cron-executions.js'
-import type { ScheduledTaskClient } from '../scheduled-tasks.js'
+import type { RemoteScheduledTask, ScheduledTaskClient } from '../scheduled-tasks.js'
 import type { StoryService, StoryServiceSupervisor } from '../story-service-supervisor.js'
 import {
   deleteCronOwnerSession,
@@ -72,7 +72,11 @@ export interface CronDispatchResult {
   sessionId?: string
 }
 
-/** 执行记录查询条件（HTTP/MCP 传入，去掉 taskId 后的部分） */
+/**
+ * 执行记录查询条件（HTTP/MCP 传入，去掉 taskId 后的部分）。
+ * 执行记录按任务 ID 查询；sessionId 仅为兼容旧调用方保留，服务层会忽略它，
+ * 只使用映射里的 owner（只读、不兜底解析、不重建）。
+ */
 export interface CronExecutionsQuery {
   limit?: number
   status?: 'queued' | 'running' | 'succeeded' | 'failed'
@@ -134,20 +138,17 @@ export class CronService {
       }
     }
     try {
-      const bound = localCrons.find((cron) => cron.ownerSessionId || cron.sessionId)
-      const sessionId = await this.deps.client.resolveSessionId(
-        service.port,
-        service.cwd,
-        bound?.ownerSessionId ?? bound?.sessionId,
-      )
-      const tasks = await this.deps.client.list(service.port, { sessionId })
+      const mappings = await this.deps.mappings.list()
+      const { tasks, missingTaskIds } = await this.queryTasksByOwner(service, localCrons, mappings)
       const workspacePath = facts.requirements.find(
         (item) => item.storyId === storyId,
       )?.workspacePath
       const merged = mergeCronFacts(
         localCrons,
         [{ storyId, ...(workspacePath ? { workspacePath } : {}), tasks }],
-        await this.deps.mappings.list(),
+        mappings,
+      ).map((cron) =>
+        missingTaskIds.has(cron.id) ? { ...cron, ownerState: 'owner_missing' as const } : cron,
       )
       return { source: 'api', tasks: merged }
     } catch (error) {
@@ -157,6 +158,67 @@ export class CronService {
         warning: `任务列表接口不可用，已回退本地文件：${messageOf(error)}`,
       }
     }
+  }
+
+  /**
+   * 只读查询：按每个任务映射的归属会话分别向上游取任务后合并，不调用兜底式 resolveSessionId。
+   *
+   * 规则：
+   * - 没有映射的任务不带 session 过滤查询（只读、不兜底）；
+   * - 映射的 owner 已不在该 Story 会话列表时，该任务标 missing 且不查、不重建；
+   * - 多个任务共用同一 owner 时只查一次。
+   * @param service 运行中的 Story 服务
+   * @param localCrons 本地事实中的任务（提供缺失 owner 时的合并基线）
+   * @param mappings 全部本地归属映射
+   * @returns 合并后的实时任务与 owner 缺失的任务 ID 集合
+   */
+  private async queryTasksByOwner(
+    service: StoryService,
+    localCrons: Cron[],
+    mappings: CronTaskMapping[],
+  ): Promise<{ tasks: RemoteScheduledTask[]; missingTaskIds: Set<string> }> {
+    const mappingByTask = new Map(mappings.map((mapping) => [mapping.taskId, mapping]))
+    const mappedTasks = localCrons.filter((cron) => mappingByTask.has(cron.id))
+    const missingTaskIds = new Set<string>()
+    // 只读路径仅在有映射归属时列会话做存在性判断；无映射任务不带会话过滤查询（不兜底主会话）
+    let known = new Set<string>()
+    if (mappedTasks.length > 0) {
+      const knownSessionIds = await this.deps.client.listSessionIds(service.port, service.cwd)
+      known = new Set(knownSessionIds)
+    }
+    const requests = new Map<string, Promise<RemoteScheduledTask[]>>()
+    /** 按 owner 去重发起一次列表查询；owner 为空时不做会话过滤 */
+    const listByOwner = (sessionId?: string): Promise<RemoteScheduledTask[]> => {
+      const key = sessionId ?? ''
+      const existing = requests.get(key)
+      if (existing) return existing
+      const request = sessionId
+        ? this.deps.client.list(service.port, { sessionId })
+        : this.deps.client.list(service.port, {})
+      requests.set(key, request)
+      return request
+    }
+    const results = await Promise.all(
+      localCrons.map(async (cron) => {
+        const mapping = mappingByTask.get(cron.id)
+        if (!mapping) return listByOwner()
+        if (!known.has(mapping.ownerSessionId)) {
+          missingTaskIds.add(cron.id)
+          return []
+        }
+        return listByOwner(mapping.ownerSessionId)
+      }),
+    )
+    const seen = new Set<string>()
+    const tasks: RemoteScheduledTask[] = []
+    for (const batch of results) {
+      for (const task of batch) {
+        if (seen.has(task.id)) continue
+        seen.add(task.id)
+        tasks.push(task)
+      }
+    }
+    return { tasks, missingTaskIds }
   }
 
   /**
@@ -358,19 +420,15 @@ export class CronService {
       ? await this.deps.supervisor.inspect(located.storyId)
       : undefined
     const port = service?.status === 'running' ? service.port : undefined
-    const sessionId =
-      service?.status === 'running'
-        ? await this.deps.client.resolveSessionId(
-            service.port,
-            service.cwd,
-            query.sessionId ?? located.cron.ownerSessionId ?? located.cron.sessionId,
-          )
-        : undefined
+    // 执行记录按任务 ID 查询；仅当上游需要会话过滤时才带映射里的 owner（只读、不兜底解析、不重建）
+    const mapping = await this.deps.mappings.find(taskId)
+    const sessionId = mapping?.ownerSessionId
+    const { sessionId: _ignoredCallerSessionId, ...restQuery } = query
     const options: ExecutionReadOptions = {
       taskId,
       ...(port !== undefined ? { port } : {}),
       ...(located.directory ? { taskDirectory: located.directory } : {}),
-      query: { ...query, ...(sessionId ? { sessionId } : {}) },
+      query: { ...restQuery, ...(sessionId ? { sessionId } : {}) },
     }
     return this.deps.executions.read(options)
   }
@@ -385,21 +443,19 @@ export class CronService {
   async deleteExecutions(
     taskId: string,
     executionIds: string[],
-    sessionId?: string,
+    _sessionId?: string,
   ): Promise<unknown> {
     const located = await this.locate(taskId)
     const storyId = this.requireStory(located)
     const service = await this.requireService(storyId)
-    const resolvedSessionId = await this.deps.client.resolveSessionId(
-      service.port,
-      service.cwd,
-      sessionId ?? located.cron.ownerSessionId ?? located.cron.sessionId,
-    )
+    // 执行记录按任务 ID 删除；只带映射里的 owner 作为上游限定，不启用兜底解析、不重建、不采用调用方传入的会话
+    const mapping = await this.deps.mappings.find(taskId)
+    const ownerSessionId = mapping?.ownerSessionId
     const result = await this.deps.client.deleteExecutions(
       service.port,
       taskId,
       executionIds,
-      resolvedSessionId,
+      ownerSessionId,
     )
     return result ?? { deleted: executionIds }
   }

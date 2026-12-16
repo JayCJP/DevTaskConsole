@@ -855,14 +855,16 @@ describe('story context cards cron dependency injection', () => {
         cronMappingStore,
         storyServiceSupervisor: supervisor,
         codeBuddyApi: codeBuddyApi as unknown as Pick<CodeBuddyApi, 'request'>,
-        scheduledTaskClient: { list, resolveSessionId } as unknown as Pick<
-          ScheduledTaskClient,
-          'list' | 'resolveSessionId'
-        >,
+        scheduledTaskClient: {
+          list,
+          listSessionIds: vi.fn(async () => ['injected-session']),
+          resolveSessionId,
+        } as unknown as Pick<ScheduledTaskClient, 'list' | 'listSessionIds'>,
       })
 
       expect(list).toHaveBeenCalledWith(60288, expect.anything())
-      expect(resolveSessionId).toHaveBeenCalled()
+      // 只读聚合按映射 owner 查询，不调用兜底解析 resolveSessionId
+      expect(resolveSessionId).not.toHaveBeenCalled()
       expect(cronMappingStore.list).toHaveBeenCalled()
       const card = cards.cards.find((item) => item.tapd?.tapdStoryId === '9001')
       expect(list).toHaveBeenCalledWith(60288, { sessionId: 'injected-session' })

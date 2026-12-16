@@ -697,6 +697,11 @@ export const cronSchema = z.object({
   ownerSessionId: z.string().optional(),
   /** CodeBuddy 任务原生绑定的 session；与本地人工 owner 映射分开保存 */
   sessionId: z.string().optional(),
+  /**
+   * 只读路径对专属会话的判定：'owner_missing' 表示映射的归属会话已不在该 Story 会话列表中，
+   * 下次写操作会自动重建；正常/未判定时缺省。只读路径绝不重建会话。
+   */
+  ownerState: z.enum(['owner_missing']).optional(),
   promptFirstLine: z.string().optional(),
   expiresAt: z.string().datetime().optional(),
   /** 是否跨 session 持久化 */

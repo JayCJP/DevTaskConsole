@@ -96,8 +96,24 @@ function buildService(
     ...overrides.facts,
   }
   const mappings = {
-    list: vi.fn().mockResolvedValue([]),
-    find: vi.fn().mockResolvedValue(undefined),
+    list: vi.fn().mockResolvedValue([
+      {
+        taskId: 'task-1',
+        storyId: 'STORY-1',
+        ownerSessionId: 'session-a',
+        mode: 'query_only',
+      },
+    ]),
+    find: vi.fn().mockImplementation(async (taskId: string) =>
+      taskId === 'task-1'
+        ? {
+            taskId: 'task-1',
+            storyId: 'STORY-1',
+            ownerSessionId: 'session-a',
+            mode: 'query_only',
+          }
+        : undefined,
+    ),
     save: vi.fn().mockResolvedValue(undefined),
     update: vi.fn().mockResolvedValue(undefined),
     remove: vi.fn().mockResolvedValue(undefined),
@@ -106,7 +122,7 @@ function buildService(
   const executions = {
     read: vi.fn().mockResolvedValue({ executions: [], hasMore: false, source: 'api' }),
     ...overrides.executions,
-  } as unknown as CronExecutionReader
+  } as unknown as CronExecutionReader & { read: ReturnType<typeof vi.fn> }
   const api = {
     request: vi.fn(async (_port: number, path: string, method: string, body?: unknown) => {
       if (path === '/api/v1/acp/connect' && method === 'POST') {
@@ -185,6 +201,156 @@ describe('CronService.listTasks', () => {
     const result = await service.listTasks('STORY-1')
     expect(result.source).toBe('file')
     expect(result.warning).toContain('upstream down')
+  })
+})
+
+describe('CronService per-task owner listing', () => {
+  /** 多任务 Story 的本地事实：两个任务各自绑定不同归属会话 */
+  const multiTaskCrons: CronFacts['crons'] = [
+    {
+      id: 'task-1',
+      storyId: 'STORY-1',
+      cron: '15 * * * *',
+      enabled: true,
+      workspacePath: 'work-one/repo-a',
+      ownerSessionId: 'owner-a',
+    },
+    {
+      id: 'task-2',
+      storyId: 'STORY-1',
+      cron: '45 * * * *',
+      enabled: true,
+      workspacePath: 'work-one/repo-a',
+      ownerSessionId: 'owner-b',
+    },
+  ]
+
+  /** 仅包含各任务闭包所需字段的映射存储替身，find 按 id 返回 */
+  const mappingStore = () => {
+    const byId: Record<string, CronTaskMapping> = {
+      'task-1': {
+        taskId: 'task-1',
+        storyId: 'STORY-1',
+        ownerSessionId: 'owner-a',
+        mode: 'query_only',
+      },
+      'task-2': {
+        taskId: 'task-2',
+        storyId: 'STORY-1',
+        ownerSessionId: 'owner-b',
+        mode: 'query_only',
+      },
+    }
+    return {
+      list: vi.fn().mockResolvedValue(Object.values(byId)),
+      find: vi.fn(async (taskId: string) => byId[taskId]),
+      save: vi.fn().mockResolvedValue(undefined),
+      update: vi.fn().mockResolvedValue(undefined),
+      remove: vi.fn().mockResolvedValue(undefined),
+    }
+  }
+
+  it('按每个任务各自的 owner 查询后合并，不取第一个任务且不调用兜底解析', async () => {
+    const list = vi
+      .fn()
+      .mockImplementation(async (_port: number, query: { sessionId?: string }) =>
+        query.sessionId === 'owner-a'
+          ? [{ id: 'task-1', cron: '15 * * * *', enabled: true }]
+          : query.sessionId === 'owner-b'
+            ? [{ id: 'task-2', cron: '45 * * * *', enabled: false }]
+            : [{ id: 'task-stray', cron: '5 * * * *', enabled: true }],
+      )
+    const client = stubClient({
+      list,
+      listSessionIds: vi.fn().mockResolvedValue(['owner-a', 'owner-b']),
+    })
+    const { service } = buildService({
+      client,
+      facts: { crons: multiTaskCrons },
+      mappings: mappingStore(),
+    })
+    const result = await service.listTasks('STORY-1')
+    expect(result.source).toBe('api')
+    expect(list).toHaveBeenCalledWith(runningService.port, { sessionId: 'owner-a' })
+    expect(list).toHaveBeenCalledWith(runningService.port, { sessionId: 'owner-b' })
+    expect(list).not.toHaveBeenCalledWith(
+      runningService.port,
+      expect.objectContaining({ sessionId: undefined }),
+    )
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+    expect(result.tasks.map((cron) => cron.id)).toEqual(['task-1', 'task-2'])
+  })
+
+  it('无映射的任务不过滤查询且不触发 resolveSessionId', async () => {
+    const localFacts: CronFacts['crons'] = [
+      {
+        id: 'task-unmapped',
+        storyId: 'STORY-1',
+        cron: '15 * * * *',
+        enabled: true,
+        workspacePath: 'work-one/repo-a',
+      },
+    ]
+    const list = vi
+      .fn()
+      .mockResolvedValue([{ id: 'task-unmapped', cron: '15 * * * *', enabled: true }])
+    const client = stubClient({ list, listSessionIds: vi.fn().mockResolvedValue(['owner-a']) })
+    const { service } = buildService({
+      client,
+      facts: { crons: localFacts },
+      mappings: mappingStore(),
+    })
+    const result = await service.listTasks('STORY-1')
+    expect(result.source).toBe('api')
+    expect(list).toHaveBeenCalledWith(runningService.port, {})
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+  })
+
+  it('映射的 owner 不在会话列表时该任务查询失败且结果不兜底主会话', async () => {
+    const list = vi
+      .fn()
+      .mockImplementation(async (_port: number, query: { sessionId?: string }) =>
+        query.sessionId === 'owner-b'
+          ? [{ id: 'task-2', cron: '45 * * * *', enabled: false }]
+          : [{ id: 'task-1', cron: '15 * * * *', enabled: true }],
+      )
+    const client = stubClient({
+      list,
+      listSessionIds: vi.fn().mockResolvedValue(['owner-a']),
+    })
+    const { service } = buildService({
+      client,
+      facts: { crons: multiTaskCrons },
+      mappings: mappingStore(),
+    })
+    const result = await service.listTasks('STORY-1')
+    expect(result.source).toBe('api')
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+    expect(list).not.toHaveBeenCalledWith(runningService.port, { sessionId: 'owner-b' })
+    const missing = result.tasks.find((cron) => cron.id === 'task-2')
+    expect(missing).toMatchObject({ ownerState: 'owner_missing' })
+    const present = result.tasks.find((cron) => cron.id === 'task-1')
+    expect(present?.ownerState).toBeUndefined()
+  })
+
+  it('映射缺失的任务不带会话过滤查询且不重建任何会话', async () => {
+    const list = vi.fn().mockResolvedValue([{ id: 'task-1', cron: '15 * * * *', enabled: true }])
+    const client = stubClient({ list })
+    const { service } = buildService({
+      client,
+      facts: { crons: multiTaskCrons },
+      mappings: {
+        ...mappingStore(),
+        list: vi.fn().mockResolvedValue([]),
+        find: vi.fn().mockResolvedValue(undefined),
+      },
+    })
+    const result = await service.listTasks('STORY-1')
+    expect(result.source).toBe('api')
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+    expect(client.listSessionIds).not.toHaveBeenCalled()
+    expect(list).toHaveBeenCalledTimes(1)
+    expect(list).toHaveBeenCalledWith(runningService.port, {})
   })
 })
 
@@ -338,7 +504,9 @@ describe('CronService.updateTask', () => {
   })
 
   it('更新缺失完整映射时抛 CRON_MAPPING_INCOMPLETE', async () => {
-    const { service, mappings } = buildService()
+    const { service, mappings } = buildService({
+      mappings: { find: vi.fn().mockResolvedValue(undefined) },
+    })
     await expect(
       service.updateTask('task-1', { ownerSessionId: 'session-a' }),
     ).rejects.toMatchObject({ code: 'CRON_MAPPING_INCOMPLETE' })
@@ -378,9 +546,13 @@ describe('CronService.deleteTask / renewTask', () => {
 })
 
 describe('CronService.listExecutions / deleteExecutions', () => {
-  it('查询执行记录时解析 session 并透传查询参数', async () => {
-    const { service, executions } = buildService()
-    await service.listExecutions('task-1', { status: 'failed', limit: 10 })
+  it('查询执行记录按任务 ID 透传过滤参数，只带映射 owner 且不调用兜底解析', async () => {
+    const { service, executions, client } = buildService()
+    await service.listExecutions('task-1', {
+      status: 'failed',
+      limit: 10,
+      sessionId: 'caller-forged',
+    })
     expect(executions.read).toHaveBeenCalledWith(
       expect.objectContaining({
         taskId: 'task-1',
@@ -388,12 +560,83 @@ describe('CronService.listExecutions / deleteExecutions', () => {
         query: expect.objectContaining({ status: 'failed', limit: 10, sessionId: 'session-a' }),
       }),
     )
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
   })
 
-  it('批量删除执行记录缺省回显 executionIds', async () => {
+  it('执行记录查询不带调用方传入的 sessionId，串号查询不会跨到其它任务', async () => {
+    const { service, executions } = buildService({
+      mappings: {
+        find: vi.fn(async (taskId: string) =>
+          taskId === 'task-1'
+            ? {
+                taskId: 'task-1',
+                storyId: 'STORY-1',
+                ownerSessionId: 'owner-a',
+                mode: 'query_only',
+              }
+            : {
+                taskId: 'task-2',
+                storyId: 'STORY-1',
+                ownerSessionId: 'owner-b',
+                mode: 'query_only',
+              },
+        ),
+      },
+      facts: {
+        crons: [
+          {
+            id: 'task-1',
+            storyId: 'STORY-1',
+            cron: '15 * * * *',
+            enabled: true,
+            workspacePath: 'work-one/repo-a',
+            ownerSessionId: 'owner-a',
+          },
+          {
+            id: 'task-2',
+            storyId: 'STORY-1',
+            cron: '45 * * * *',
+            enabled: true,
+            workspacePath: 'work-one/repo-a',
+            ownerSessionId: 'owner-b',
+          },
+        ],
+      },
+    })
+    await service.listExecutions('task-1', { sessionId: 'owner-b' })
+    const first = executions.read.mock.calls.at(-1)?.[0] as {
+      taskId: string
+      query: { sessionId?: string }
+    }
+    expect(first.taskId).toBe('task-1')
+    expect(first.query.sessionId).toBe('owner-a')
+    await service.listExecutions('task-2', {})
+    const second = executions.read.mock.calls.at(-1)?.[0] as {
+      taskId: string
+      query: { sessionId?: string }
+    }
+    expect(second.taskId).toBe('task-2')
+    expect(second.query.sessionId).toBe('owner-b')
+  })
+
+  it('执行记录查询任务没有映射时只按任务 ID 查询，不带会话过滤', async () => {
+    const { service, executions, client } = buildService({
+      mappings: { find: vi.fn().mockResolvedValue(undefined) },
+    })
+    await service.listExecutions('task-1', { status: 'failed' })
+    const call = executions.read.mock.calls.at(-1)?.[0] as {
+      taskId: string
+      query: Record<string, unknown>
+    }
+    expect(call.taskId).toBe('task-1')
+    expect(call.query.sessionId).toBeUndefined()
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+  })
+
+  it('批量删除执行记录只带映射 owner，忽略调用方传入的 sessionId 且不启用兜底解析', async () => {
     const client = stubClient({ deleteExecutions: vi.fn().mockResolvedValue(undefined) })
     const { service } = buildService({ client })
-    await expect(service.deleteExecutions('task-1', ['exec-1'])).resolves.toEqual({
+    await expect(service.deleteExecutions('task-1', ['exec-1'], 'caller-forged')).resolves.toEqual({
       deleted: ['exec-1'],
     })
     expect(client.deleteExecutions).toHaveBeenCalledWith(
@@ -402,6 +645,23 @@ describe('CronService.listExecutions / deleteExecutions', () => {
       ['exec-1'],
       'session-a',
     )
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+  })
+
+  it('批量删除执行记录在任务无映射时不带会话限定，也不触发兜底解析', async () => {
+    const client = stubClient({ deleteExecutions: vi.fn().mockResolvedValue({ deleted: [] }) })
+    const { service } = buildService({
+      client,
+      mappings: { find: vi.fn().mockResolvedValue(undefined) },
+    })
+    await service.deleteExecutions('task-1', ['exec-1'])
+    expect(client.deleteExecutions).toHaveBeenCalledWith(
+      runningService.port,
+      'task-1',
+      ['exec-1'],
+      undefined,
+    )
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
   })
 })
 

@@ -21,7 +21,7 @@ import {
   type WorkspaceRecord,
 } from '../workspaces/bindings.js'
 import { readLocalHarness } from './local-harness.js'
-import { readLocalCrons, type CronMappingStore } from './cron-data.js'
+import { readLocalCrons, type CronMappingStore, type CronTaskMapping } from './cron-data.js'
 import { mergeCronFacts, type CronRealtimeSource } from './cron-merge.js'
 import type { StoryService, StoryServiceSupervisor } from '../services/story-service-supervisor.js'
 import { extractJobList, type CodeBuddyApi } from '../services/codebuddy-api.js'
@@ -37,7 +37,7 @@ export interface StoryContextCardDeps {
   cronMappingStore: Pick<CronMappingStore, 'list'>
   storyServiceSupervisor: Pick<StoryServiceSupervisor, 'list' | 'inspect'>
   codeBuddyApi: Pick<CodeBuddyApi, 'request'>
-  scheduledTaskClient: Pick<ScheduledTaskClient, 'resolveSessionId' | 'list'>
+  scheduledTaskClient: Pick<ScheduledTaskClient, 'list' | 'listSessionIds'>
 }
 
 /** 工作区内部聚合节点：原始记录 + 解析后的摘要 */
@@ -377,13 +377,15 @@ function selectCardCrons(
  * 单实例异常仅降级该实例的运行期计数，不阻断整体卡片聚合。
  * @param deps 聚合依赖
  * @param localCrons 本地定时巡检（用于复用已绑定的 sessionId）
- * @param storyById Story 事实索引（用于补齐实时巡检的 workspacePath）
+ *   @param storyById Story 事实索引（用于补齐实时巡检的 workspacePath）
+ * @param cronMappings 本地归属映射（用于按每个任务各自的 owner 只读查询）
  * @returns storyId → 实例维度映射与实时巡检来源列表
  */
 async function probeRuntimeFacts(
   deps: StoryContextCardDeps,
   localCrons: Cron[],
   storyById: Map<string, StoryFact>,
+  cronMappings: CronTaskMapping[] = [],
 ): Promise<{
   instanceByStoryId: Map<string, StoryContextCardInstance>
   realtimeCrons: CronRealtimeSource[]
@@ -414,9 +416,19 @@ async function probeRuntimeFacts(
       }
 
       const query = new URLSearchParams({ all: '1', cwd: inspected.cwd })
-      const boundCron = localCrons.find(
-        (cron) => cron.storyId === inspected.storyId && (cron.ownerSessionId || cron.sessionId),
-      )
+      // 只读：按该 Story 每个任务各自的映射 owner 分别查询后合并；不取「第一个任务」、不调用兜底解析
+      const storyOwners = [
+        ...new Set(
+          [
+            ...cronMappings
+              .filter((mapping) => mapping.storyId === inspected.storyId)
+              .map((mapping) => mapping.ownerSessionId),
+            ...localCrons
+              .filter((cron) => cron.storyId === inspected.storyId)
+              .map((cron) => cron.ownerSessionId ?? cron.sessionId),
+          ].filter((owner): owner is string => Boolean(owner)),
+        ),
+      ]
 
       const [activeJobs, tasks] = await Promise.all([
         deps.codeBuddyApi
@@ -425,12 +437,32 @@ async function probeRuntimeFacts(
           .catch(() => 0),
         (async () => {
           try {
-            const sessionId = await deps.scheduledTaskClient.resolveSessionId(
-              inspected.port,
-              inspected.cwd,
-              boundCron?.ownerSessionId ?? boundCron?.sessionId,
+            if (storyOwners.length === 0) {
+              // 该 Story 任务都没有归属映射：不带会话过滤查询（不兜底主会话）
+              return await deps.scheduledTaskClient.list(inspected.port, {})
+            }
+            const knownSessionIds = deps.scheduledTaskClient.listSessionIds
+              ? await deps.scheduledTaskClient.listSessionIds(inspected.port, inspected.cwd)
+              : undefined
+            const known = knownSessionIds ? new Set(knownSessionIds) : undefined
+            const ownersToQuery = known
+              ? storyOwners.filter((owner) => known.has(owner))
+              : storyOwners
+            const batches = await Promise.all(
+              ownersToQuery.map((owner) =>
+                deps.scheduledTaskClient.list(inspected.port, { sessionId: owner }),
+              ),
             )
-            return await deps.scheduledTaskClient.list(inspected.port, { sessionId })
+            const seen = new Set<string>()
+            const merged: Awaited<ReturnType<ScheduledTaskClient['list']>> = []
+            for (const batch of batches) {
+              for (const task of batch) {
+                if (seen.has(task.id)) continue
+                seen.add(task.id)
+                merged.push(task)
+              }
+            }
+            return merged
           } catch {
             return undefined
           }
@@ -497,6 +529,7 @@ export async function buildStoryContextCards(
     deps,
     localCronsResult.crons,
     storyById,
+    cronMappings,
   )
   const mergedCrons = mergeCronFacts(localCronsResult.crons, realtimeCrons, cronMappings)
 
