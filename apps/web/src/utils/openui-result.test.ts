@@ -31,4 +31,20 @@ describe('looksLikeOpenUiLangProgram', () => {
     expect(looksLikeOpenUiLangProgram('')).toBe(false)
     expect(looksLikeOpenUiLangProgram('   ')).toBe(false)
   })
+
+  it('多组件程序（Stack 含位置参数子组件）返回 true', () => {
+    // Stack 不接受位置参数，parser 会产出 type-mismatch；但 root 存在且未截断，
+    // 仍应判定为 OpenUI 程序，避免整段原文泄漏到 Markdown 气泡。
+    expect(looksLikeOpenUiLangProgram('root = Stack(Text("A"), Text("B"))')).toBe(true)
+  })
+
+  it('合法单组件程序（Metric）返回 true', () => {
+    expect(looksLikeOpenUiLangProgram('root = Metric("标题", 42)')).toBe(true)
+  })
+
+  it('root 解析为 null 的无效程序返回 false（不无限放宽）', () => {
+    // StoryCard 以位置参数写法传入 props 会使 parser 判定 root 为 null（excess-args / null-required），
+    // 这类文本并非可渲染的 OpenUI 程序，仍应回退 Markdown，避免误判。
+    expect(looksLikeOpenUiLangProgram('root = StoryCard(cardId: "x", title: "需求")')).toBe(false)
+  })
 })
