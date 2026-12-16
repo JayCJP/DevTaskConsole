@@ -2521,3 +2521,157 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
     }
   })
 })
+
+describe('Bear Agent SSE content blocks (mixed stream)', () => {
+  it('校验 content_block 事件 schema：保留 blockId/kind/text，并拒绝未知 kind', () => {
+    const valid = agentSseEventSchema.safeParse({
+      type: 'content_block',
+      sessionId: 'sess-cb',
+      messageId: 'msg-cb',
+      blockId: 'block-1',
+      kind: 'openui-lang',
+      text: 'root = Metric("实例数", 3, "个")',
+    })
+    expect(valid.success).toBe(true)
+    if (valid.success) {
+      expect(valid.data).toMatchObject({
+        type: 'content_block',
+        blockId: 'block-1',
+        kind: 'openui-lang',
+        text: 'root = Metric("实例数", 3, "个")',
+      })
+    }
+
+    const markdownBlock = agentSseEventSchema.safeParse({
+      type: 'content_block',
+      sessionId: 'sess-cb',
+      blockId: 'block-2',
+      kind: 'markdown',
+      text: '叙述段落',
+    })
+    expect(markdownBlock.success).toBe(true)
+
+    const invalid = agentSseEventSchema.safeParse({
+      type: 'content_block',
+      sessionId: 'sess-cb',
+      blockId: 'block-3',
+      kind: 'unknown-kind',
+      text: 'x',
+    })
+    expect(invalid.success).toBe(false)
+  })
+
+  it('展示类工具产出额外发射 kind=openui-lang 的 content_block，叙述仍走 text_delta', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const workspacesRoot = join(dataDirectory, 'workspaces')
+    const fakeRuntime: AgentSdkRuntime = {
+      startQuery(request): AgentSdkQueryHandle {
+        return {
+          async interrupt() {},
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: 'system',
+              subtype: 'init',
+              uuid: 'sys-cb',
+              session_id: 'sdk-cb',
+              tools: ['mcp__devtask__list_workspaces'],
+              model: request.model ?? 'claude-sonnet-4',
+              permissionMode: 'default',
+            }
+            const toolUseID = 'tc-list-ws'
+            await request.canUseTool(
+              'mcp__devtask__list_workspaces',
+              {},
+              { signal: request.abortController.signal, toolUseID },
+            )
+            yield {
+              type: 'user',
+              uuid: 'user-cb',
+              session_id: 'sdk-cb',
+              parent_tool_use_id: null,
+              message: {
+                role: 'user',
+                content: [
+                  {
+                    type: 'tool_result',
+                    tool_use_id: toolUseID,
+                    content: '{"count":2}',
+                  },
+                ],
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-cb',
+              session_id: 'sdk-cb',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_delta',
+                index: 0,
+                delta: { type: 'text_delta', text: '共 2 个工作区。' },
+              },
+            }
+            yield {
+              type: 'result',
+              subtype: 'success',
+              uuid: 'res-cb',
+              session_id: 'sdk-cb',
+              duration_ms: 10,
+              duration_api_ms: 10,
+              is_error: false,
+              num_turns: 1,
+              result: '共 2 个工作区。',
+              total_cost_usd: 0,
+              usage: { input_tokens: 5, output_tokens: 5 },
+              permission_denials: [],
+            }
+          },
+        }
+      },
+    }
+    const app = buildServer({
+      token: TOKEN,
+      logger: false,
+      dataDirectory,
+      workspacesRoot,
+      agentRuntime: fakeRuntime,
+    })
+
+    try {
+      const baseUrl = await startLoopback(app)
+      const appSettings = new AppSettingsStore(dataDirectory)
+      await appSettings.set('agentApiKey', 'cb-cb-key')
+      const createdRes = await fetch(`${baseUrl}/api/v1/agent/sessions`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ title: '内容块测试' }),
+      })
+      const session = agentSessionSchema.parse(await createdRes.json())
+      const streamRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}/messages`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ content: '列出工作区' }),
+      })
+      expect(streamRes.status).toBe(200)
+      const events = await readSseEvents(streamRes)
+
+      const contentBlocks = events.filter(
+        (item): item is Extract<AgentSseEvent, { type: 'content_block' }> =>
+          item.type === 'content_block',
+      )
+      expect(contentBlocks.length).toBeGreaterThan(0)
+      const openUiBlock = contentBlocks.find((block) => block.kind === 'openui-lang')
+      expect(openUiBlock).toBeDefined()
+      expect(openUiBlock?.text).toContain('root =')
+      expect(openUiBlock?.blockId).toBeTruthy()
+
+      const textDeltas = events
+        .filter((item) => item.type === 'text_delta')
+        .map((item) => item.delta)
+      expect(textDeltas).toContain('共 2 个工作区。')
+    } finally {
+      await app.close()
+    }
+  })
+})

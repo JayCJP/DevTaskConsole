@@ -1843,6 +1843,19 @@ export const agentCitedCardSchema = z
   })
   .passthrough()
 
+/** 小熊 Agent 内容块种类：markdown 叙述段 / openui-lang 结构化段 */
+export const agentContentBlockKindSchema = z.enum(['markdown', 'openui-lang'])
+
+/** 小熊 Agent 单条消息内的内容块（按 blockId 流式累积，可选以便兼容历史消息） */
+export const agentContentBlockSchema = z.object({
+  /** 同一消息内内容块的稳定标识，同块的分片按此合并 */
+  blockId: z.string().min(1),
+  /** 内容块种类：markdown 叙述段或 openui-lang 结构化段 */
+  kind: agentContentBlockKindSchema,
+  /** 内容块累积文本（流式分片按 blockId 追加） */
+  text: z.string(),
+})
+
 /** 小熊 Agent 单条持久化消息 */
 export const agentMessageSchema = z.object({
   id: z.string().min(1),
@@ -1853,6 +1866,11 @@ export const agentMessageSchema = z.object({
   toolCalls: z.array(agentToolCallSchema),
   status: agentMessageStatusSchema,
   createdAt: z.string().datetime(),
+  /**
+   * 混合流内容块：可选字段，缺省视为空数组，历史消息无此字段仍可解析。
+   * 当前为会话内流式 UI 增强，叙述正文仍由 `content` 持久化承载。
+   */
+  contentBlocks: z.array(agentContentBlockSchema).optional(),
 })
 
 /** 小熊 Agent 上下文 5 类目细拆（守恒：五项之和等于 contextUsed） */
@@ -1998,6 +2016,7 @@ export const agentSessionCompactRequestSchema = z.object({
 /** 小熊 Agent SSE 事件名枚举 */
 export const agentSseEventTypeSchema = z.enum([
   'text_delta',
+  'content_block',
   'tool_start',
   'tool_result',
   'approval_required',
@@ -2014,6 +2033,20 @@ export const agentSseTextDeltaEventSchema = z.object({
   sessionId: z.string().min(1),
   messageId: z.string().min(1),
   delta: z.string(),
+})
+
+/**
+ * SSE 事件：叙述段或展示/交互类工具产出的内容块。
+ * `blockId` 相同代表同一块，`text` 可按分片追加；
+ * `kind=markdown` 为叙述段，`kind=openui-lang` 为受白名单约束的结构化段。
+ */
+export const agentSseContentBlockEventSchema = z.object({
+  type: z.literal('content_block'),
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1).optional(),
+  blockId: z.string().min(1),
+  kind: agentContentBlockKindSchema,
+  text: z.string(),
 })
 
 /** SSE 事件：工具调用开始 */
@@ -2091,6 +2124,7 @@ export const agentSseTurnAbortedEventSchema = z.object({
 /** 小熊 Agent SSE 事件联合契约 */
 export const agentSseEventSchema = z.discriminatedUnion('type', [
   agentSseTextDeltaEventSchema,
+  agentSseContentBlockEventSchema,
   agentSseToolStartEventSchema,
   agentSseToolResultEventSchema,
   agentSseApprovalRequiredEventSchema,
@@ -2133,7 +2167,10 @@ export type AgentSessionAbortResponse = z.infer<typeof agentSessionAbortResponse
 export type AgentSessionClearResponse = z.infer<typeof agentSessionClearResponseSchema>
 export type AgentSessionCompactRequest = z.infer<typeof agentSessionCompactRequestSchema>
 export type AgentSseEventType = z.infer<typeof agentSseEventTypeSchema>
+export type AgentContentBlockKind = z.infer<typeof agentContentBlockKindSchema>
+export type AgentContentBlock = z.infer<typeof agentContentBlockSchema>
 export type AgentSseTextDeltaEvent = z.infer<typeof agentSseTextDeltaEventSchema>
+export type AgentSseContentBlockEvent = z.infer<typeof agentSseContentBlockEventSchema>
 export type AgentSseToolStartEvent = z.infer<typeof agentSseToolStartEventSchema>
 export type AgentSseToolResultEvent = z.infer<typeof agentSseToolResultEventSchema>
 export type AgentSseApprovalRequiredEvent = z.infer<typeof agentSseApprovalRequiredEventSchema>

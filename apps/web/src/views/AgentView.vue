@@ -28,9 +28,11 @@ import {
   Timer,
   WarningFilled,
 } from '@element-plus/icons-vue'
+import type { ActionEvent } from '@openuidev/vue-lang'
 import type {
   AgentAskAnswers,
   AgentAskQuestion,
+  AgentContentBlock,
   AgentMessage,
   AgentPromptTemplate,
   AgentSession,
@@ -39,6 +41,7 @@ import type {
 } from '@devtask/shared'
 import { defaultAgentModel } from '@devtask/shared'
 import AgentApprovalCard from '../components/agent/AgentApprovalCard.vue'
+import AgentOpenUiBlock from '../components/agent/AgentOpenUiBlock.vue'
 import AgentResultBlock from '../components/agent/AgentResultBlock.vue'
 import AgentStoryCard from '../components/agent/AgentStoryCard.vue'
 import AgentThoughtChain from '../components/agent/AgentThoughtChain.vue'
@@ -696,6 +699,43 @@ async function submitApprovalDecision(
     delete nextDec[approvalId]
     approvalSubmittingDecision.value = nextDec
   }
+}
+
+/**
+ * 取消息的结构化内容块；无内容块时返回空数组。
+ * 供模板按块分流渲染 Markdown 叙述段与 OpenUI Lang 结构化段。
+ *
+ * @param message 助手消息
+ * @returns 内容块数组（可能为空）
+ */
+function resultBlocksOf(message: AgentMessage): AgentContentBlock[] {
+  return message.contentBlocks ?? []
+}
+
+/**
+ * 处理 OpenUI Renderer 抛出的组件动作。
+ * 审批类动作按 approvalId 找到对应工具调用后，复用既有 `submitApprovalDecision` 链路，
+ * 后端审批逻辑零改动。
+ *
+ * @param event Renderer 动作事件
+ * @param message 触发动作的消息（用于定位其工具调用审批）
+ * @returns 无返回值
+ */
+function handleOpenUiAction(event: ActionEvent, message: AgentMessage): void {
+  const params = event.params ?? {}
+  const approvalId = typeof params.approvalId === 'string' ? params.approvalId : undefined
+  const decision: 'approve' | 'reject' | undefined = /reject|deny|拒绝/i.test(event.type)
+    ? 'reject'
+    : /approve|confirm|批准|确认/i.test(event.type)
+      ? 'approve'
+      : undefined
+  if (!decision) return
+
+  const target =
+    (approvalId && message.toolCalls.find((tc) => getApprovalId(tc) === approvalId)) ||
+    message.toolCalls.find((tc) => tc.status === 'awaiting_approval')
+  if (!target) return
+  void submitApprovalDecision(target, decision)
 }
 
 const thoughtDotColors = {
@@ -1962,6 +2002,20 @@ onBeforeUnmount(() => {
                     <div v-if="entry.message.role === 'user'" class="va-msg-text">
                       {{ entry.message.content }}
                     </div>
+                    <template v-if="resultBlocksOf(entry.message).length > 0">
+                      <template
+                        v-for="block in resultBlocksOf(entry.message)"
+                        :key="`${entry.message.id}-${block.blockId}`"
+                      >
+                        <AgentResultBlock v-if="block.kind === 'markdown'" :content="block.text" />
+                        <AgentOpenUiBlock
+                          v-else
+                          :text="block.text"
+                          :is-streaming="entry.message.status === 'streaming'"
+                          @action="handleOpenUiAction($event, entry.message)"
+                        />
+                      </template>
+                    </template>
                     <AgentResultBlock
                       v-else-if="entry.message.content"
                       :content="entry.message.content"
