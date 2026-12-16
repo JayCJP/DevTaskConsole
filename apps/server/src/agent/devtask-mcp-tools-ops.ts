@@ -29,13 +29,12 @@ import {
   mcpOk,
   McpToolDomainError,
   messageOf,
-  pauseOwnedCronTasks,
   publicStoryService,
   requireCronStory,
   requireRunningService,
-  resumePausedCronTasks,
   type DevtaskMcpDeps,
 } from './devtask-mcp-helpers.js'
+import { pauseOwnedCronTasks, resumePausedCronTasks } from '../services/cron/cron-lifecycle.js'
 import type { DevtaskToolList } from './devtask-mcp-tools-core.js'
 
 /**
@@ -158,17 +157,19 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
         if (!service) {
           return mcpError('STORY_SERVICE_NOT_FOUND', `需求 ${args.storyId} 尚未登记实例。`)
         }
+        const lifecycle = { mappings: deps.cronMappings, client: deps.scheduledTasks }
         const pause = await pauseOwnedCronTasks(
-          deps,
+          lifecycle,
           args.storyId,
           service.port,
           service.status === 'running',
+          '实例不在运行态，无法暂停其定时巡检；这些定时巡检可能仍会按原计划触发。',
         )
         let stopped
         try {
           stopped = await deps.storyServiceSupervisor.stop(args.storyId)
         } catch (error) {
-          const restored = await resumePausedCronTasks(deps, service.port, pause.paused)
+          const restored = await resumePausedCronTasks(lifecycle, service.port, pause.paused)
           return mcpError(
             'STORY_SERVICE_STOP_FAILED',
             `${messageOf(error)}（已尝试恢复 ${restored}/${pause.paused.length} 个被暂停的定时巡检，请确认后再重试。）`,
