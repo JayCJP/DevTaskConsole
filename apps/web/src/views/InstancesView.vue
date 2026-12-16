@@ -19,7 +19,6 @@ import {
   Star,
   StarFilled,
 } from '@element-plus/icons-vue'
-import { BubbleList, Thinking, ThoughtChain } from 'vue-element-plus-x'
 import type { CodeBuddySession, Requirement } from '@devtask/shared'
 import { apiRequest } from '../api/client'
 import { useConsoleContext } from '../composables/useConsoleContext'
@@ -28,6 +27,13 @@ import { mapAcpToolCallsToThoughtItems, type AcpChatMessage } from '../utils/acp
 import { formatSessionTime, summarizeSessionCost } from '../utils/session-display'
 import { isCronOwnerSessionId } from '../utils/cron-owner'
 import { renderMarkdown } from '../utils/markdown'
+import {
+  buildChatBubbleItems,
+  type ChatBubbleItem,
+  type ThoughtSummary,
+} from '../utils/chat-view-model'
+import ChatBubbleList from '../components/chat/ChatBubbleList.vue'
+import ThoughtChain, { type ThoughtDotColors } from '../components/chat/ThoughtChain.vue'
 import InstanceStoryCard from '../components/InstanceStoryCard.vue'
 
 const ctx = useConsoleContext()
@@ -191,42 +197,67 @@ const chatTitle = computed(() => {
 const messages = computed(() => agent.conversation.value.messages)
 
 /**
- * BubbleList 的每一项：与组件 Bubble 的基础属性结构兼容，
- * 并附加原始 ACP 对话消息供 avatar/header/content 插槽读取思考过程、工具调用、审批等字段。
+ * 自有气泡列表的每一项：在通用气泡项基础上附加原始 ACP 对话消息，
+ * 供 avatar/header/content 插槽读取思考过程、工具调用、审批等字段。
  */
-interface AcpBubbleItem {
-  key: string
-  id: string
-  placement: 'start' | 'end'
-  shape: 'round' | 'corner'
-  variant: 'filled' | 'borderless' | 'outlined' | 'shadow'
-  content: string
-  loading: boolean
-  noStyle: boolean
-  maxWidth?: string
+interface AcpBubbleItem extends ChatBubbleItem {
   /** 当前泡泡对应的 ACP 对话消息 */
   message: AcpChatMessage
 }
 
+/** 把 ACP 消息映射为自有气泡列表条目，复用通用视图模型保持两页一致的角色/loading 口径 */
 const bubbleItems = computed<AcpBubbleItem[]>(() =>
-  messages.value.map((msg): AcpBubbleItem => ({
-    key: msg.id,
-    id: msg.id,
-    placement: msg.role === 'user' ? 'end' : 'start',
-    shape: 'corner',
-    variant: msg.role === 'user' ? 'filled' : 'borderless',
-    content: msg.content,
-    loading:
-      msg.role === 'assistant' &&
-      msg.status === 'streaming' &&
-      !msg.content &&
-      !msg.thought &&
-      msg.toolCalls.length === 0,
-    noStyle: false,
-    maxWidth: msg.role === 'user' ? '82%' : '96%',
-    message: msg,
-  })),
+  buildChatBubbleItems(
+    messages.value.map((msg) => ({
+      id: msg.id,
+      role: msg.role,
+      content: msg.content,
+      status: msg.status,
+      hasThought: Boolean(msg.thought),
+      toolCallCount: msg.toolCalls.length,
+    })),
+  ).map((item, idx) => ({ ...item, message: messages.value[idx]! })),
 )
+
+/** 思考链节点圆点颜色（与小熊 Agent 共用同一套色彩语义） */
+const thoughtDotColors: ThoughtDotColors = {
+  loading: '#409eff',
+  success: '#67c23a',
+  error: '#f56c6c',
+}
+
+/** 会话历史加载中的思考链占位摘要 */
+const loadingThinkingSummary: ThoughtSummary = {
+  status: 'thinking',
+  label: '正在加载会话历史…',
+  content: '',
+  defaultExpanded: false,
+  autoCollapse: false,
+}
+
+/** 流式等待首个 token 时的思考链占位摘要 */
+const thinkingPlaceholderSummary: ThoughtSummary = {
+  status: 'thinking',
+  label: 'CodeBuddy 正在思考…',
+  content: '',
+  defaultExpanded: false,
+  autoCollapse: false,
+}
+
+/**
+ * 把一条 ACP 消息的思考文本映射为通用思考链摘要。
+ * @param msg ACP 对话消息
+ * @returns 通用思考链摘要（status 依流式状态切换，正文为思考文本）
+ */
+function thoughtSummaryOf(msg: AcpChatMessage): ThoughtSummary {
+  return {
+    status: msg.status === 'streaming' && !msg.content ? 'thinking' : 'end',
+    label: '思考过程',
+    content: msg.thought,
+    defaultExpanded: false,
+    autoCollapse: false,
+  }
+}
 
 const costSummary = computed(() => summarizeSessionCost(agent.sessionCost.value))
 
@@ -763,14 +794,15 @@ watch(
           <!-- 对话流 -->
           <div class="ac-stream" aria-label="对话">
             <div v-if="agent.historyLoading.value" class="ac-empty">
-              <Thinking
-                status="thinking"
-                :disabled="true"
-                :model-value="false"
-                button-width="fit-content"
+              <ThoughtChain
+                :summary="loadingThinkingSummary"
+                :items="[]"
+                :dot-colors="thoughtDotColors"
+                :loading="true"
+                variant-class="ac-thinking-summary"
               >
                 <template #label><span>正在加载会话历史…</span></template>
-              </Thinking>
+              </ThoughtChain>
             </div>
             <div v-else-if="!messages.length" class="ac-empty">
               <p class="ac-empty-title">
@@ -797,11 +829,11 @@ watch(
                 </button>
               </div>
             </div>
-            <BubbleList
+            <ChatBubbleList
               v-else
               ref="bubbleListRef"
               class="ac-bubble-list job-output-bubble-list"
-              :list="bubbleItems"
+              :items="bubbleItems"
               :auto-scroll="true"
               :show-back-button="true"
               :back-button-threshold="64"
@@ -847,26 +879,22 @@ watch(
               </template>
               <template #content="{ item }">
                 <div class="ac-msg">
-                  <Thinking
+                  <ThoughtChain
                     v-if="item.message.thought"
-                    :status="
-                      item.message.status === 'streaming' && !item.message.content
-                        ? 'thinking'
-                        : 'end'
-                    "
-                    :content="item.message.thought"
-                    button-width="fit-content"
-                    max-width="100%"
+                    :summary="thoughtSummaryOf(item.message)"
+                    :items="[]"
+                    :dot-colors="thoughtDotColors"
                     class="ac-thought"
                   >
                     <template #label><span>思考过程</span></template>
-                  </Thinking>
+                  </ThoughtChain>
                   <ThoughtChain
                     v-if="item.message.toolCalls.length"
+                    :summary="null"
+                    :items="mapAcpToolCallsToThoughtItems(item.message.toolCalls)"
+                    :dot-colors="thoughtDotColors"
+                    :bare="true"
                     class="ac-tools"
-                    :thinking-items="mapAcpToolCallsToThoughtItems(item.message.toolCalls)"
-                    dot-size="small"
-                    max-width="100%"
                   />
                   <div v-if="item.message.plan.length" class="ac-plan" aria-label="执行计划">
                     <div
@@ -917,16 +945,17 @@ watch(
                 </div>
               </template>
               <template #loading>
-                <Thinking
-                  status="thinking"
-                  :disabled="true"
-                  :model-value="false"
-                  button-width="fit-content"
+                <ThoughtChain
+                  :summary="thinkingPlaceholderSummary"
+                  :items="[]"
+                  :dot-colors="thoughtDotColors"
+                  :loading="true"
+                  variant-class="ac-thinking-summary"
                 >
                   <template #label><span>CodeBuddy 正在思考…</span></template>
-                </Thinking>
+                </ThoughtChain>
               </template>
-            </BubbleList>
+            </ChatBubbleList>
           </div>
 
           <!-- 输入台 -->
