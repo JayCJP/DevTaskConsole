@@ -1,0 +1,455 @@
+import { describe, expect, it, vi } from 'vitest'
+import type { Snapshot } from '@devtask/shared'
+import type { CronFacts } from '../../aggregator/snapshot.js'
+import type { CronMappingStore, CronTaskMapping } from '../../aggregator/cron-data.js'
+import { CronError, CronService, type CronServiceDeps } from './cron-service.js'
+import type { ScheduledTaskClient } from '../scheduled-tasks.js'
+import type { StoryServiceSupervisor } from '../story-service-supervisor.js'
+import type { CronExecutionReader } from '../cron-executions.js'
+import type { CodeBuddyApi } from '../codebuddy-api.js'
+
+/** 运行中服务记录 */
+const runningService = {
+  storyId: 'STORY-1',
+  port: 60299,
+  cwd: 'C:/workspaces/work-one/repo-a',
+  status: 'running' as const,
+  updatedAt: '2026-01-01T00:00:00.000Z',
+}
+
+/**
+ * 构造 Story 服务监督器替身。
+ * @param running 是否返回运行中服务
+ * @returns 监督器桩
+ */
+function stubSupervisor(running = true) {
+  return {
+    inspect: vi.fn().mockResolvedValue(running ? runningService : undefined),
+    list: vi.fn().mockResolvedValue([]),
+    stop: vi.fn(),
+    remove: vi.fn(),
+  } as unknown as StoryServiceSupervisor
+}
+
+/**
+ * 构造定时任务客户端替身。
+ * @param overrides 覆盖默认方法
+ * @returns 客户端桩
+ */
+function stubClient(overrides: Record<string, unknown> = {}) {
+  const client = {
+    list: vi.fn().mockResolvedValue([{ id: 'task-1', cron: '15 * * * *', enabled: true }]),
+    create: vi.fn().mockResolvedValue({ id: 'task-new' }),
+    update: vi.fn().mockResolvedValue({ ok: true }),
+    remove: vi.fn().mockResolvedValue(undefined),
+    renew: vi.fn().mockResolvedValue({ id: 'task-1', expiresAt: '2026-02-01T00:00:00.000Z' }),
+    resolveSessionId: vi.fn(
+      async (_port: number, _cwd: string, preferred?: string) => preferred ?? 'session-a',
+    ),
+    listSessionIds: vi.fn().mockResolvedValue(['session-a']),
+    listExecutions: vi.fn().mockResolvedValue({ executions: [], hasMore: false }),
+    deleteExecutions: vi.fn().mockResolvedValue({ deleted: ['exec-1'], missing: [] }),
+    ...overrides,
+  }
+  return client as unknown as ScheduledTaskClient & Record<string, ReturnType<typeof vi.fn>>
+}
+
+/**
+ * 构造用例服务依赖替身。
+ * @param overrides 覆盖项
+ * @returns 用例服务与各依赖桩
+ */
+function buildService(
+  overrides: {
+    supervisor?: StoryServiceSupervisor
+    client?: ReturnType<typeof stubClient>
+    facts?: Partial<CronFacts>
+    mappings?: Partial<
+      Record<'list' | 'find' | 'save' | 'update' | 'remove', ReturnType<typeof vi.fn>>
+    >
+    snapshotProvider?: CronServiceDeps['snapshotProvider']
+    logSnapshotError?: CronServiceDeps['logSnapshotError']
+    executions?: Partial<CronExecutionReader>
+    api?: Partial<CodeBuddyApi>
+  } = {},
+) {
+  const supervisor = overrides.supervisor ?? stubSupervisor()
+  const client = overrides.client ?? stubClient()
+  const facts: CronFacts = {
+    fetchedAt: '2026-01-01T00:00:00.000Z',
+    channel: { fetchedAt: '2026-01-01T00:00:00.000Z', ok: true, stale: false },
+    crons: [
+      {
+        id: 'task-1',
+        storyId: 'STORY-1',
+        storyTitle: 'Requirement',
+        cron: '15 * * * *',
+        enabled: true,
+        workspacePath: 'work-one/repo-a',
+        ownerSessionId: 'session-a',
+      },
+    ],
+    requirements: [{ storyId: 'STORY-1', title: 'Requirement', workspacePath: 'work-one/repo-a' }],
+    workspaces: [],
+    ...overrides.facts,
+  }
+  const mappings = {
+    list: vi.fn().mockResolvedValue([]),
+    find: vi.fn().mockResolvedValue(undefined),
+    save: vi.fn().mockResolvedValue(undefined),
+    update: vi.fn().mockResolvedValue(undefined),
+    remove: vi.fn().mockResolvedValue(undefined),
+    ...overrides.mappings,
+  } as unknown as CronMappingStore
+  const executions = {
+    read: vi.fn().mockResolvedValue({ executions: [], hasMore: false, source: 'api' }),
+    ...overrides.executions,
+  } as unknown as CronExecutionReader
+  const api = {
+    request: vi.fn().mockResolvedValue({ data: { id: 'job-1', sessionId: 'job-session' } }),
+    ...overrides.api,
+  } as unknown as CodeBuddyApi
+  const service = new CronService({
+    cronFacts: vi.fn().mockResolvedValue(facts),
+    workspacesRoot: 'C:/workspaces',
+    supervisor,
+    client,
+    api,
+    executions,
+    mappings,
+    ...(overrides.snapshotProvider ? { snapshotProvider: overrides.snapshotProvider } : {}),
+    ...(overrides.logSnapshotError ? { logSnapshotError: overrides.logSnapshotError } : {}),
+  })
+  return { service, supervisor, client, mappings, facts, executions, api }
+}
+
+describe('CronService.listTasks', () => {
+  it('未指定 storyId 时只返回本地文件任务', async () => {
+    const { service, client } = buildService()
+    const result = await service.listTasks()
+    expect(result).toMatchObject({ source: 'file' })
+    expect(result.tasks).toHaveLength(1)
+    expect(client.list).not.toHaveBeenCalled()
+  })
+
+  it('服务未运行时回退本地文件并给出告警', async () => {
+    const { service, client } = buildService({ supervisor: stubSupervisor(false) })
+    const result = await service.listTasks('STORY-1')
+    expect(result.source).toBe('file')
+    expect(result.warning).toContain('未运行')
+    expect(client.list).not.toHaveBeenCalled()
+  })
+
+  it('服务运行中时合并实时运行态字段并保留本地归属', async () => {
+    const client = stubClient({
+      list: vi
+        .fn()
+        .mockResolvedValue([
+          { id: 'task-1', cron: '15 * * * *', enabled: false, nextRun: '2026-02-01T00:00:00.000Z' },
+        ]),
+    })
+    const { service } = buildService({ client })
+    const result = await service.listTasks('STORY-1')
+    expect(result.source).toBe('api')
+    expect(result.tasks[0]).toMatchObject({
+      storyId: 'STORY-1',
+      ownerSessionId: 'session-a',
+      enabled: false,
+    })
+  })
+
+  it('实时接口失败时回退本地文件', async () => {
+    const client = stubClient({
+      list: vi.fn().mockRejectedValue(new Error('upstream down')),
+    })
+    const { service } = buildService({ client })
+    const result = await service.listTasks('STORY-1')
+    expect(result.source).toBe('file')
+    expect(result.warning).toContain('upstream down')
+  })
+})
+
+describe('CronService.createTask', () => {
+  it('通过 Story 服务解析 owner 并保存映射', async () => {
+    const { service, client, mappings } = buildService()
+    const result = await service.createTask({
+      storyId: 'STORY-1',
+      cron: '15,45 * * * *',
+      prompt: '检查缺陷',
+      mode: 'query_only',
+      ownerSessionId: 'session-a',
+    })
+    expect(result).toMatchObject({ taskId: 'task-new', ownerSessionId: 'session-a' })
+    expect(client.resolveSessionId).toHaveBeenCalledWith(
+      runningService.port,
+      runningService.cwd,
+      'session-a',
+    )
+    expect(client.create).toHaveBeenCalledWith(
+      runningService.port,
+      expect.objectContaining({ cron: '15,45 * * * *', ownerSessionId: 'session-a' }),
+    )
+    expect(mappings.save).toHaveBeenCalledWith({
+      taskId: 'task-new',
+      storyId: 'STORY-1',
+      ownerSessionId: 'session-a',
+      mode: 'query_only',
+    })
+  })
+
+  it('未指定 mode 时只给出告警不落映射', async () => {
+    const { service, mappings } = buildService()
+    const result = await service.createTask({
+      storyId: 'STORY-1',
+      cron: '15,45 * * * *',
+      prompt: '检查缺陷',
+    })
+    expect(result.warnings[0]).toContain('任务模式尚未设置')
+    expect(mappings.save).not.toHaveBeenCalled()
+  })
+
+  it('上游未返回任务 ID 时给出告警', async () => {
+    const client = stubClient({ create: vi.fn().mockResolvedValue({}) })
+    const { service } = buildService({ client })
+    const result = await service.createTask({
+      storyId: 'STORY-1',
+      cron: '15,45 * * * *',
+      prompt: '检查缺陷',
+      mode: 'query_only',
+    })
+    expect(result.taskId).toBeNull()
+    expect(result.warnings[0]).toContain('上游未返回任务 ID')
+  })
+
+  it('Story 未登记服务时抛出 STORY_SERVICE_NOT_STARTED', async () => {
+    const { service, client } = buildService({ supervisor: stubSupervisor(false) })
+    await expect(
+      service.createTask({ storyId: 'STORY-1', cron: '15,45 * * * *', prompt: 'p' }),
+    ).rejects.toMatchObject({ code: 'STORY_SERVICE_NOT_STARTED' })
+    expect(client.create).not.toHaveBeenCalled()
+  })
+})
+
+describe('CronService.updateTask', () => {
+  it('启停透传 enabled 与现有 owner', async () => {
+    const { service, client } = buildService()
+    await service.updateTask('task-1', { enabled: false })
+    expect(client.update).toHaveBeenCalledWith(runningService.port, 'task-1', {
+      enabled: false,
+      ownerSessionId: 'session-a',
+    })
+  })
+
+  it('快照可见而事实层缺失时仍能定位（不 404）', async () => {
+    const emptyFacts: Partial<CronFacts> = { crons: [] }
+    const snapshot: Snapshot = {
+      snapshotAt: '2026-01-01T00:00:00.000Z',
+      channels: {},
+      requirements: [],
+      bugs: [],
+      harnessBugs: [],
+      openQuestions: [],
+      harnessActive: [],
+      inbox: [],
+      jobs: [],
+      crons: [
+        {
+          id: 'task-1',
+          storyId: 'STORY-1',
+          storyTitle: 'Requirement',
+          cron: '15 * * * *',
+          enabled: true,
+          workspacePath: 'work-one/repo-a',
+          ownerSessionId: 'session-a',
+        },
+      ],
+    }
+    const { service, client } = buildService({
+      facts: emptyFacts,
+      snapshotProvider: vi.fn().mockResolvedValue(snapshot),
+    })
+    await service.updateTask('task-1', { enabled: false })
+    expect(client.update).toHaveBeenCalledWith(runningService.port, 'task-1', {
+      enabled: false,
+      ownerSessionId: 'session-a',
+    })
+  })
+
+  it('快照兜底任务缺省 storyId 时读取映射补齐', async () => {
+    const emptyFacts: Partial<CronFacts> = { crons: [] }
+    const snapshot: Snapshot = {
+      snapshotAt: '2026-01-01T00:00:00.000Z',
+      channels: {},
+      requirements: [],
+      bugs: [],
+      harnessBugs: [],
+      openQuestions: [],
+      harnessActive: [],
+      inbox: [],
+      jobs: [],
+      crons: [{ id: 'task-1', cron: '15 * * * *', enabled: true, ownerSessionId: 'session-a' }],
+    }
+    const mapping: CronTaskMapping = {
+      taskId: 'task-1',
+      storyId: 'STORY-1',
+      ownerSessionId: 'session-a',
+      mode: 'query_only',
+    }
+    const { service, client } = buildService({
+      facts: emptyFacts,
+      snapshotProvider: vi.fn().mockResolvedValue(snapshot),
+      mappings: { find: vi.fn().mockResolvedValue(mapping) },
+    })
+    await service.updateTask('task-1', { enabled: true })
+    expect(client.update).toHaveBeenCalledWith(runningService.port, 'task-1', {
+      enabled: true,
+      ownerSessionId: 'session-a',
+    })
+  })
+
+  it('事实层与快照均无任务时抛 404', async () => {
+    const { service } = buildService({
+      facts: { crons: [] },
+      snapshotProvider: vi.fn().mockRejectedValue(new Error('snapshot down')),
+      logSnapshotError: vi.fn(),
+    })
+    await expect(service.updateTask('missing', { enabled: true })).rejects.toMatchObject({
+      code: 'CRON_TASK_NOT_FOUND',
+      status: 404,
+    })
+  })
+
+  it('更新缺失完整映射时抛 CRON_MAPPING_INCOMPLETE', async () => {
+    const { service, mappings } = buildService()
+    await expect(
+      service.updateTask('task-1', { ownerSessionId: 'session-a' }),
+    ).rejects.toMatchObject({ code: 'CRON_MAPPING_INCOMPLETE' })
+    expect(mappings.save).not.toHaveBeenCalled()
+  })
+
+  it('更新同时提供 owner 与 mode 时补建映射', async () => {
+    const { service, mappings } = buildService()
+    await service.updateTask('task-1', { ownerSessionId: 'session-a', mode: 'query_only' })
+    expect(mappings.save).toHaveBeenCalledWith({
+      taskId: 'task-1',
+      storyId: 'STORY-1',
+      ownerSessionId: 'session-a',
+      mode: 'query_only',
+      pausedByServiceStop: false,
+    })
+  })
+})
+
+describe('CronService.deleteTask / renewTask', () => {
+  it('删除任务调用上游并移除映射', async () => {
+    const { service, client, mappings } = buildService()
+    await service.deleteTask('task-1')
+    expect(client.remove).toHaveBeenCalledWith(runningService.port, 'task-1', 'session-a')
+    expect(mappings.remove).toHaveBeenCalledWith('task-1')
+  })
+
+  it('续期返回上游结果，缺省时返回 renewed', async () => {
+    const { service, client } = buildService()
+    await expect(service.renewTask('task-1')).resolves.toEqual({
+      id: 'task-1',
+      expiresAt: '2026-02-01T00:00:00.000Z',
+    })
+    ;(client.renew as ReturnType<typeof vi.fn>).mockResolvedValue(undefined)
+    await expect(service.renewTask('task-1')).resolves.toEqual({ renewed: true })
+  })
+})
+
+describe('CronService.listExecutions / deleteExecutions', () => {
+  it('查询执行记录时解析 session 并透传查询参数', async () => {
+    const { service, executions } = buildService()
+    await service.listExecutions('task-1', { status: 'failed', limit: 10 })
+    expect(executions.read).toHaveBeenCalledWith(
+      expect.objectContaining({
+        taskId: 'task-1',
+        port: runningService.port,
+        query: expect.objectContaining({ status: 'failed', limit: 10, sessionId: 'session-a' }),
+      }),
+    )
+  })
+
+  it('批量删除执行记录缺省回显 executionIds', async () => {
+    const client = stubClient({ deleteExecutions: vi.fn().mockResolvedValue(undefined) })
+    const { service } = buildService({ client })
+    await expect(service.deleteExecutions('task-1', ['exec-1'])).resolves.toEqual({
+      deleted: ['exec-1'],
+    })
+    expect(client.deleteExecutions).toHaveBeenCalledWith(
+      runningService.port,
+      'task-1',
+      ['exec-1'],
+      'session-a',
+    )
+  })
+})
+
+describe('CronService.dispatchTask / saveMapping', () => {
+  it('派发通过 jobs 接口创建实时 Job 并返回 jobId/sessionId', async () => {
+    const request = vi.fn().mockResolvedValue({ data: { id: 'job-1', sessionId: 'job-session' } })
+    const { service } = buildService({ api: { request } as unknown as CodeBuddyApi })
+    await expect(service.dispatchTask('task-1')).resolves.toEqual({
+      taskId: 'task-1',
+      storyId: 'STORY-1',
+      jobId: 'job-1',
+      sessionId: 'job-session',
+    })
+    expect(request).toHaveBeenCalledWith(
+      runningService.port,
+      '/api/v1/jobs',
+      'POST',
+      expect.objectContaining({ prompt: '/start fixbugs STORY-1' }),
+    )
+  })
+
+  it('保存映射前校验 owner 属于该工作区', async () => {
+    const client = stubClient({ listSessionIds: vi.fn().mockResolvedValue(['session-b']) })
+    const { service } = buildService({ client })
+    await expect(
+      service.saveMapping('task-1', {
+        storyId: 'STORY-1',
+        ownerSessionId: 'session-x',
+        mode: 'query_fix',
+      }),
+    ).rejects.toMatchObject({ code: 'CRON_OWNER_INVALID' })
+    expect(client.listSessionIds).toHaveBeenCalled()
+  })
+
+  it('verify=false 时跳过校验并保存映射', async () => {
+    const { service, client, mappings } = buildService({
+      mappings: { find: vi.fn().mockResolvedValue({ pausedByServiceStop: true }) },
+    })
+    const saved = await service.saveMapping('task-1', {
+      storyId: 'STORY-1',
+      ownerSessionId: 'session-b',
+      mode: 'query_only',
+      verify: false,
+    })
+    expect(client.listSessionIds).not.toHaveBeenCalled()
+    expect(saved).toMatchObject({ pausedByServiceStop: true, ownerSessionId: 'session-b' })
+    expect(mappings.save).toHaveBeenCalled()
+  })
+
+  it('任务归属的 Story 与请求不一致时抛 404', async () => {
+    const { service } = buildService()
+    await expect(
+      service.saveMapping('task-1', {
+        storyId: 'STORY-2',
+        ownerSessionId: 'session-a',
+        mode: 'query_only',
+      }),
+    ).rejects.toMatchObject({ code: 'CRON_TASK_NOT_FOUND', status: 404 })
+  })
+})
+
+describe('CronError', () => {
+  it('默认状态码为 409', () => {
+    const error = new CronError('CODE', 'msg')
+    expect(error.status).toBe(409)
+    expect(error.name).toBe('CronError')
+    expect(error).toBeInstanceOf(Error)
+  })
+})

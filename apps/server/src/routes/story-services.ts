@@ -4,8 +4,8 @@ import type { ServiceEvent, Snapshot } from '@devtask/shared'
 import { resolve } from 'node:path'
 import type { CronMappingStore } from '../aggregator/cron-data.js'
 import type { ScheduledTaskClient } from '../services/scheduled-tasks.js'
-import type { StoryService, StoryServiceSupervisor } from '../services/story-service-supervisor.js'
 import { pauseOwnedCronTasks, resumePausedCronTasks } from '../services/cron/cron-lifecycle.js'
+import type { StoryService, StoryServiceSupervisor } from '../services/story-service-supervisor.js'
 import { storyIdSchema } from './schemas.js'
 import { RouteError, controlError, invalidParameters } from './support.js'
 
@@ -27,7 +27,7 @@ export interface StoryServiceRouteDeps {
 
 /**
  * 注册 Story 服务全生命周期路由：查询、启动、停止、删除与监督事件。
- * 原先查询/启动在 server.ts、停止/删除在 services.ts，现统一归入本文件。
+ * 停服暂停/恢复启用委托给 cron-lifecycle（与 MCP 工具共用同一实现）。
  * @param app Fastify 实例
  * @param deps 路由依赖
  * @returns 无返回值
