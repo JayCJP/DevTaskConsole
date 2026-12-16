@@ -21,7 +21,8 @@ import {
   type WorkspaceRecord,
 } from '../workspaces/bindings.js'
 import { readLocalHarness } from './local-harness.js'
-import { readLocalCrons, type CronMappingStore } from './cron-data.js'
+import { readLocalCrons, type CronMappingStore, type CronTaskMapping } from './cron-data.js'
+import { ownerSessionIdOf } from '../services/cron/cron-owner.js'
 import { mergeCronFacts, type CronRealtimeSource } from './cron-merge.js'
 import type { StoryService, StoryServiceSupervisor } from '../services/story-service-supervisor.js'
 import { extractJobList, type CodeBuddyApi } from '../services/codebuddy-api.js'
@@ -37,7 +38,7 @@ export interface StoryContextCardDeps {
   cronMappingStore: Pick<CronMappingStore, 'list'>
   storyServiceSupervisor: Pick<StoryServiceSupervisor, 'list' | 'inspect'>
   codeBuddyApi: Pick<CodeBuddyApi, 'request'>
-  scheduledTaskClient: Pick<ScheduledTaskClient, 'resolveSessionId' | 'list'>
+  scheduledTaskClient: Pick<ScheduledTaskClient, 'resolveSessionId' | 'list' | 'listSessionIds'>
 }
 
 /** 工作区内部聚合节点：原始记录 + 解析后的摘要 */
@@ -239,6 +240,7 @@ function toCardCron(cron: Cron): StoryContextCardCron {
     schedule: cron.cron,
     enabled: cron.enabled ?? true,
     mode: cron.mode ?? 'query_only',
+    ...(cron.ownerState ? { ownerState: cron.ownerState } : {}),
   }
 }
 
@@ -384,18 +386,21 @@ async function probeRuntimeFacts(
   deps: StoryContextCardDeps,
   localCrons: Cron[],
   storyById: Map<string, StoryFact>,
+  mappings: readonly CronTaskMapping[],
 ): Promise<{
   instanceByStoryId: Map<string, StoryContextCardInstance>
   realtimeCrons: CronRealtimeSource[]
+  ownerMissingTaskIds: Set<string>
 }> {
   const instanceByStoryId = new Map<string, StoryContextCardInstance>()
   const realtimeCrons: CronRealtimeSource[] = []
+  const ownerMissingTaskIds = new Set<string>()
 
   let registered: StoryService[] = []
   try {
     registered = await deps.storyServiceSupervisor.list()
   } catch {
-    return { instanceByStoryId, realtimeCrons }
+    return { instanceByStoryId, realtimeCrons, ownerMissingTaskIds }
   }
 
   await Promise.all(
@@ -414,23 +419,63 @@ async function probeRuntimeFacts(
       }
 
       const query = new URLSearchParams({ all: '1', cwd: inspected.cwd })
-      const boundCron = localCrons.find(
-        (cron) => cron.storyId === inspected.storyId && (cron.ownerSessionId || cron.sessionId),
+      // 只读路径：按该 Story 每个任务各自的映射 owner 查询实时运行态，不取「第一个任务的 owner」串号，
+      // 也不调用 resolveSessionId 兜底主会话；归属会话缺失的任务只标 owner_missing（不重建）。
+      const mappingByTask = new Map(
+        mappings
+          .filter((mapping) => mapping.storyId === inspected.storyId)
+          .map((mapping) => [mapping.taskId, mapping]),
       )
+      // 任务集合以本地事实 + 该 Story 的映射并集为准：本地文件缺少 storyId 或任务尚未写入本地文件时也能覆盖
+      const localCronById = new Map(localCrons.map((cron) => [cron.id, cron]))
+      const storyCronIds = new Set<string>([
+        ...localCrons.filter((cron) => cron.storyId === inspected.storyId).map((cron) => cron.id),
+        ...mappingByTask.keys(),
+      ])
+      const storyCrons: Cron[] = [...storyCronIds].map(
+        (taskId) =>
+          localCronById.get(taskId) ?? {
+            id: taskId,
+            storyId: inspected.storyId,
+            cron: '',
+          },
+      )
+      let sessionIds: string[] | undefined
+      try {
+        sessionIds = await deps.scheduledTaskClient.listSessionIds(inspected.port, inspected.cwd)
+      } catch {
+        sessionIds = undefined
+      }
 
       const [activeJobs, tasks] = await Promise.all([
         deps.codeBuddyApi
           .request(inspected.port, `/api/v1/jobs?${query}`, 'GET', undefined, RUNTIME_TIMEOUT_MS)
           .then(countActiveJobs)
           .catch(() => 0),
-        (async () => {
+        (async (): Promise<Cron[] | undefined> => {
+          if (storyCrons.length > 0) {
+            if (!sessionIds) return undefined
+            const listed: Cron[] = []
+            for (const cron of storyCrons) {
+              const ownerSessionId = ownerSessionIdOf(cron, mappingByTask.get(cron.id))
+              if (!ownerSessionId || !sessionIds.includes(ownerSessionId)) {
+                ownerMissingTaskIds.add(cron.id)
+                continue
+              }
+              try {
+                const items = await deps.scheduledTaskClient.list(inspected.port, {
+                  sessionId: ownerSessionId,
+                })
+                listed.push(...items)
+              } catch {
+                // 单任务查询失败不阻断其它任务的实时状态
+              }
+            }
+            return listed
+          }
+          // 本地事实没有该 Story 的任务：沿用按工作区查询一次的只读行为
           try {
-            const sessionId = await deps.scheduledTaskClient.resolveSessionId(
-              inspected.port,
-              inspected.cwd,
-              boundCron?.ownerSessionId ?? boundCron?.sessionId,
-            )
-            return await deps.scheduledTaskClient.list(inspected.port, { sessionId })
+            return await deps.scheduledTaskClient.list(inspected.port, {})
           } catch {
             return undefined
           }
@@ -448,13 +493,13 @@ async function probeRuntimeFacts(
         realtimeCrons.push({
           storyId: inspected.storyId,
           ...(workspacePath ? { workspacePath } : {}),
-          tasks,
+          tasks: tasks as unknown as CronRealtimeSource['tasks'],
         })
       }
     }),
   )
 
-  return { instanceByStoryId, realtimeCrons }
+  return { instanceByStoryId, realtimeCrons, ownerMissingTaskIds }
 }
 
 /**
@@ -493,12 +538,30 @@ export async function buildStoryContextCards(
     cronMappings,
     workspaceSummaries,
   )
-  const { instanceByStoryId, realtimeCrons } = await probeRuntimeFacts(
+  const { instanceByStoryId, realtimeCrons, ownerMissingTaskIds } = await probeRuntimeFacts(
     deps,
     localCronsResult.crons,
     storyById,
+    cronMappings,
   )
-  const mergedCrons = mergeCronFacts(localCronsResult.crons, realtimeCrons, cronMappings)
+  // 本地事实未收录但映射指向该 Story 的任务也纳入合并（读路径以映射补归属，owner 缺失只标状态不重建）
+  const localCronById = new Map(localCronsResult.crons.map((cron) => [cron.id, cron]))
+  const extraMappedCrons: Cron[] = cronMappings
+    .filter((mapping) => !localCronById.has(mapping.taskId))
+    .map((mapping) => ({
+      id: mapping.taskId,
+      storyId: mapping.storyId,
+      cron: '',
+      mode: mapping.mode,
+      ownerSessionId: mapping.ownerSessionId,
+    }))
+  const mergedCrons = mergeCronFacts(
+    [...localCronsResult.crons, ...extraMappedCrons],
+    realtimeCrons,
+    cronMappings,
+  ).map((cron) =>
+    ownerMissingTaskIds.has(cron.id) ? { ...cron, ownerState: 'owner_missing' as const } : cron,
+  )
 
   const tapdById = new Map(tapdRows.map((row) => [row.tapdStoryId, row]))
   const childrenByParent = new Map<string, TapdSourceRow[]>()

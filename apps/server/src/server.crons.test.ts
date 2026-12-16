@@ -40,6 +40,7 @@ function snapshot(): Snapshot {
   return {
     snapshotAt: '2026-01-01T00:00:00.000Z',
     channels: {},
+    // 快照必须携带工作区相对路径，/crons?storyId= 合并实时任务态时才不会把全部本地任务滤掉
     requirements: [{ storyId: 'STORY-1', title: 'Requirement', workspacePath: 'work-one/repo-a' }],
     bugs: [],
     harnessBugs: [],
@@ -586,7 +587,7 @@ describe('cron control API', () => {
     expect(response.json<{ warnings: string[] }>().warnings.join('')).toContain('cron-task-new')
   })
 
-  it('未绑定任务启用和编辑时自动绑定 Story 实例 session', async () => {
+  it('既无映射也无绑定的任务启用和编辑时不再兜底主会话，而是明确报错', async () => {
     const unbound = snapshot()
     delete unbound.crons[0]?.ownerSessionId
     const { app, client } = await buildApp({ snapshotProvider: async () => unbound })
@@ -597,16 +598,11 @@ describe('cron control API', () => {
       headers,
       payload: { enabled: true },
     })
-    expect(enabled.statusCode).toBe(200)
-    expect(client.resolveSessionId).toHaveBeenCalledWith(
-      servicePort,
-      'C:/workspaces/work-one/repo-a',
-      undefined,
-    )
-    expect(client.update).toHaveBeenCalledWith(servicePort, 'task-1', {
-      enabled: true,
-      ownerSessionId: 'session-a',
-    })
+    expect(enabled.statusCode).toBe(409)
+    expect(enabled.json()).toMatchObject({ error: { code: 'CRON_OWNER_INVALID' } })
+    // 不读当前活会话/最近活跃会话（不兜底主会话）
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+    expect(client.update).not.toHaveBeenCalled()
 
     const edited = await app.inject({
       method: 'PATCH',
@@ -614,11 +610,8 @@ describe('cron control API', () => {
       headers,
       payload: { cron: '7 */4 * * *' },
     })
-    expect(edited.statusCode).toBe(200)
-    expect(client.update).toHaveBeenLastCalledWith(servicePort, 'task-1', {
-      cron: '7 */4 * * *',
-      ownerSessionId: 'session-a',
-    })
+    expect(edited.statusCode).toBe(409)
+    expect(client.update).not.toHaveBeenCalled()
   })
 
   it('Story 未登记服务时返回 409 且不调用上游', async () => {
@@ -1092,5 +1085,422 @@ describe('cron control API', () => {
     })
     const created = body.tasks.find((task) => task.id === 'task-new')
     expect(created).toMatchObject({ storyId: 'STORY-1', promptFirstLine: '检查缺陷' })
+  })
+})
+
+describe('cron owner 缺失状态机（写路径重建 / 读路径只标缺失）', () => {
+  it('启停发现专属会话已丢失时自动重建并改绑任务与映射，响应带 rebuilt 与新会话', async () => {
+    const api = stubCodeBuddyApi({ acpSessionId: 'owner-session-rebuilt' })
+    const client = stubClient({
+      // 工作区里只有主会话 session-a，专属会话 session-owner 已被删
+      listSessionIds: vi.fn().mockResolvedValue(['session-a']),
+      update: vi.fn().mockResolvedValue({ ok: true }),
+      renameSession: vi.fn().mockResolvedValue(undefined),
+      deleteSession: vi.fn().mockResolvedValue(undefined),
+    })
+    const { app, mappings } = await buildApp({ client, api: api.api })
+    await mappings.save({
+      taskId: 'task-1',
+      storyId: 'STORY-1',
+      ownerSessionId: 'session-owner',
+      mode: 'query_only',
+      ownerOrigin: 'console',
+    })
+
+    const response = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/crons/task-1',
+      headers,
+      payload: { enabled: false },
+    })
+    expect(response.statusCode).toBe(200)
+    expect(response.json()).toMatchObject({
+      updated: true,
+      rebuilt: true,
+      ownerSessionId: 'owner-session-rebuilt',
+    })
+    // 不兜底主会话：不读活会话/最近会话
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+    // 上游任务改绑到新专属会话
+    expect(client.update).toHaveBeenCalledWith(servicePort, 'task-1', {
+      enabled: false,
+      ownerSessionId: 'owner-session-rebuilt',
+    })
+    // 映射同步改绑，来源为 console
+    expect(await mappings.find('task-1')).toMatchObject({
+      ownerSessionId: 'owner-session-rebuilt',
+      ownerOrigin: 'console',
+    })
+  })
+
+  it('续期发现专属会话已丢失时自动重建并返回新会话', async () => {
+    const api = stubCodeBuddyApi({ acpSessionId: 'owner-session-rebuilt' })
+    const client = stubClient({
+      listSessionIds: vi.fn().mockResolvedValue(['session-a']),
+      renameSession: vi.fn().mockResolvedValue(undefined),
+      deleteSession: vi.fn().mockResolvedValue(undefined),
+    })
+    const { app, mappings } = await buildApp({ client, api: api.api })
+    await mappings.save({
+      taskId: 'task-1',
+      storyId: 'STORY-1',
+      ownerSessionId: 'session-owner',
+      mode: 'query_only',
+    })
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crons/task-1/renew',
+      headers,
+    })
+    expect(response.statusCode).toBe(200)
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+    expect(client.renew).toHaveBeenCalledWith(servicePort, 'task-1', 'owner-session-rebuilt')
+    expect(response.json()).toMatchObject({
+      rebuilt: true,
+      ownerSessionId: 'owner-session-rebuilt',
+    })
+    expect(await mappings.find('task-1')).toMatchObject({
+      ownerSessionId: 'owner-session-rebuilt',
+      ownerOrigin: 'console',
+    })
+  })
+
+  it('写路径发现 owner 缺失且重建失败时返回 CRON_OWNER_SESSION_MISSING，不兜底主会话', async () => {
+    const api = stubCodeBuddyApi()
+    api.request.mockImplementation(async (_port: number, path: string, method: string) => {
+      if (path === '/api/v1/acp/connect' && method === 'POST') {
+        return { connectionId: 'conn-1', sessionToken: 'token-1' }
+      }
+      if (path === '/api/v1/acp' && method === 'POST') {
+        return JSON.stringify({ jsonrpc: '2.0', id: 'x', error: { code: -1, message: 'acp down' } })
+      }
+      return undefined
+    })
+    const client = stubClient({
+      listSessionIds: vi.fn().mockResolvedValue(['session-a']),
+      renameSession: vi.fn().mockResolvedValue(undefined),
+      deleteSession: vi.fn().mockResolvedValue(undefined),
+    })
+    const { app, mappings } = await buildApp({ client, api: api.api })
+    await mappings.save({
+      taskId: 'task-1',
+      storyId: 'STORY-1',
+      ownerSessionId: 'session-owner',
+      mode: 'query_only',
+    })
+
+    const response = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/crons/task-1',
+      headers,
+      payload: { enabled: false },
+    })
+    expect(response.statusCode).toBe(409)
+    expect(response.json()).toMatchObject({ error: { code: 'CRON_OWNER_SESSION_MISSING' } })
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+    expect(client.update).not.toHaveBeenCalled()
+    // 映射保持原值
+    expect(await mappings.find('task-1')).toMatchObject({ ownerSessionId: 'session-owner' })
+  })
+})
+
+describe('cron owner 读路径 ownerState 与删除会话守卫', () => {
+  it('GET /crons 读路径发现归属会话缺失时只标 ownerState=owner_missing 且不重建、不兜底主会话', async () => {
+    const api = stubCodeBuddyApi()
+    const client = stubClient({
+      listSessionIds: vi.fn().mockResolvedValue(['session-main']),
+      list: vi.fn().mockResolvedValue([]),
+      renameSession: vi.fn().mockResolvedValue(undefined),
+      deleteSession: vi.fn().mockResolvedValue(undefined),
+    })
+    const factsSnapshot = snapshot()
+    factsSnapshot.crons[0]!.ownerSessionId = 'session-main'
+    const { app, mappings } = await buildApp({
+      client,
+      api: api.api,
+      snapshotProvider: async () => factsSnapshot,
+    })
+    await mappings.save({
+      taskId: 'task-1',
+      storyId: 'STORY-1',
+      ownerSessionId: 'session-owner-deleted',
+      mode: 'query_only',
+      ownerOrigin: 'console',
+    })
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/v1/crons?storyId=STORY-1',
+      headers,
+    })
+    expect(response.statusCode).toBe(200)
+    const body = response.json<{ source: string; tasks: Array<Record<string, unknown>> }>()
+    expect(body.source).toBe('api')
+    expect(body.tasks[0]).toMatchObject({ id: 'task-1', ownerState: 'owner_missing' })
+    // 不兜底主会话：不读系统会话解析、不按主会话查询、不调 ACP 重建
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+    expect(client.list).not.toHaveBeenCalled()
+    expect(api.request).not.toHaveBeenCalled()
+    // 不重建：映射保持原样
+    expect(await mappings.find('task-1')).toMatchObject({
+      ownerSessionId: 'session-owner-deleted',
+    })
+  })
+
+  it('GET /crons 归属会话存在时正常返回（不带 owner_missing）', async () => {
+    const client = stubClient({
+      listSessionIds: vi.fn().mockResolvedValue(['session-owner']),
+      list: vi.fn().mockResolvedValue([{ id: 'task-1', cron: '15 * * * *', enabled: true }]),
+    })
+    const factsSnapshot = snapshot()
+    const { app, mappings } = await buildApp({
+      client,
+      snapshotProvider: async () => factsSnapshot,
+    })
+    await mappings.save({
+      taskId: 'task-1',
+      storyId: 'STORY-1',
+      ownerSessionId: 'session-owner',
+      mode: 'query_only',
+    })
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/v1/crons?storyId=STORY-1',
+      headers,
+    })
+    expect(response.statusCode).toBe(200)
+    const body = response.json<{ tasks: Array<Record<string, unknown>> }>()
+    expect(body.tasks[0]).toMatchObject({ id: 'task-1' })
+    expect(body.tasks[0]).not.toHaveProperty('ownerState', 'owner_missing')
+    expect(client.list).toHaveBeenCalledWith(servicePort, { sessionId: 'session-owner' })
+  })
+
+  it('删除专属会话未确认时返回受影响任务列表，确认后删除且不改绑其它会话', async () => {
+    const client = stubClient({
+      deleteSession: vi.fn().mockResolvedValue(undefined),
+    })
+    const { app, mappings } = await buildApp({ client })
+    await mappings.save({
+      taskId: 'task-1',
+      storyId: 'STORY-1',
+      ownerSessionId: 'session-owner',
+      mode: 'query_only',
+      ownerOrigin: 'console',
+    })
+    await mappings.save({
+      taskId: 'task-2',
+      storyId: 'STORY-1',
+      ownerSessionId: 'session-other',
+      mode: 'query_only',
+    })
+
+    const guarded = await app.inject({
+      method: 'DELETE',
+      url: '/api/v1/stories/STORY-1/sessions/session-owner',
+      headers,
+    })
+    expect(guarded.statusCode).toBe(409)
+    const guardedBody = guarded.json<{
+      error: { code: string }
+      affectedTasks: string[]
+      requiresConfirm: boolean
+    }>()
+    expect(guardedBody.error.code).toBe('CRON_OWNER_SESSION_DELETE_CONFIRM_REQUIRED')
+    expect(guardedBody.requiresConfirm).toBe(true)
+    expect(guardedBody.affectedTasks).toEqual(['task-1'])
+    // 未确认不删除会话
+    expect(client.deleteSession).not.toHaveBeenCalled()
+
+    const confirmed = await app.inject({
+      method: 'DELETE',
+      url: '/api/v1/stories/STORY-1/sessions/session-owner?confirm=true',
+      headers,
+    })
+    expect(confirmed.statusCode).toBe(200)
+    expect(confirmed.json()).toMatchObject({
+      deleted: true,
+      sessionId: 'session-owner',
+      affectedTasks: ['task-1'],
+    })
+    expect(client.deleteSession).toHaveBeenCalledWith(
+      servicePort,
+      'session-owner',
+      'C:/workspaces/work-one/repo-a',
+    )
+    // 确认后仍不自动改绑到任何其它会话（主会话或别的会话）
+    expect(await mappings.find('task-1')).toMatchObject({
+      ownerSessionId: 'session-owner',
+    })
+    expect(await mappings.find('task-2')).toMatchObject({
+      ownerSessionId: 'session-other',
+    })
+  })
+
+  it('删除非专属会话直接透传删除，不受守卫影响', async () => {
+    const client = stubClient({ deleteSession: vi.fn().mockResolvedValue(undefined) })
+    const { app } = await buildApp({ client })
+    const response = await app.inject({
+      method: 'DELETE',
+      url: '/api/v1/stories/STORY-1/sessions/session-plain',
+      headers,
+    })
+    expect(response.statusCode).toBe(200)
+    expect(client.deleteSession).toHaveBeenCalledWith(
+      servicePort,
+      'session-plain',
+      'C:/workspaces/work-one/repo-a',
+    )
+  })
+})
+
+describe('cron owner 写路径其余入口（删除任务 / 派发 / 执行记录）', () => {
+  it('删除任务发现专属会话缺失时先重建再停用，仍返回 204 并保留清理语义', async () => {
+    const api = stubCodeBuddyApi({ acpSessionId: 'owner-session-rebuilt' })
+    const client = stubClient({
+      listSessionIds: vi.fn().mockResolvedValue(['session-main']),
+      renameSession: vi.fn().mockResolvedValue(undefined),
+      deleteSession: vi.fn().mockResolvedValue(undefined),
+    })
+    const { app, mappings } = await buildApp({ client, api: api.api })
+    await mappings.save({
+      taskId: 'task-1',
+      storyId: 'STORY-1',
+      ownerSessionId: 'session-owner',
+      mode: 'query_only',
+    })
+    const response = await app.inject({
+      method: 'DELETE',
+      url: '/api/v1/crons/task-1',
+      headers,
+    })
+    expect(response.statusCode).toBe(204)
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+    expect(client.remove).toHaveBeenCalledWith(servicePort, 'task-1', 'owner-session-rebuilt')
+    expect(await mappings.find('task-1')).toBeUndefined()
+  })
+
+  it('派发发现专属会话缺失时重建后继续派发，响应带 rebuilt 与新会话', async () => {
+    const api = stubCodeBuddyApi({ acpSessionId: 'owner-session-rebuilt' })
+    const request = vi.fn(async (port: number, path: string, method: string, body?: unknown) => {
+      if (path === '/api/v1/acp/connect' && method === 'POST') {
+        return { connectionId: 'conn-1', sessionToken: 'token-1' }
+      }
+      if (path === '/api/v1/acp' && method === 'POST') {
+        const record = body as Record<string, unknown>
+        return acpStreamBody(String(record.method), String(record.id), 'owner-session-rebuilt')
+      }
+      if (path === '/api/v1/jobs' && method === 'POST') {
+        return { data: { id: 'job-1', sessionId: 'job-session' } }
+      }
+      if (method === 'DELETE') return undefined
+      return {}
+    })
+    const client = stubClient({
+      listSessionIds: vi.fn().mockResolvedValue(['session-main']),
+      renameSession: vi.fn().mockResolvedValue(undefined),
+      deleteSession: vi.fn().mockResolvedValue(undefined),
+    })
+    const { app, mappings } = await buildApp({
+      client,
+      api: { request } as unknown as CodeBuddyApi,
+    })
+    await mappings.save({
+      taskId: 'task-1',
+      storyId: 'STORY-1',
+      ownerSessionId: 'session-owner',
+      mode: 'query_only',
+    })
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crons/task-1/dispatch',
+      headers,
+      payload: {},
+    })
+    expect(response.statusCode).toBe(201)
+    expect(response.json()).toMatchObject({
+      taskId: 'task-1',
+      rebuilt: true,
+      ownerSessionId: 'owner-session-rebuilt',
+    })
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+    expect(await mappings.find('task-1')).toMatchObject({
+      ownerSessionId: 'owner-session-rebuilt',
+      ownerOrigin: 'console',
+    })
+    void api
+  })
+
+  it('查询执行记录发现专属会话缺失时按票 04 写路径重建并用新 owner 查询', async () => {
+    const api = stubCodeBuddyApi({ acpSessionId: 'owner-session-rebuilt' })
+    const page: CronExecutionPage = { executions: [], hasMore: false, source: 'api' }
+    const read = vi.fn().mockResolvedValue(page)
+    const client = stubClient({
+      listSessionIds: vi.fn().mockResolvedValue(['session-main']),
+      renameSession: vi.fn().mockResolvedValue(undefined),
+      deleteSession: vi.fn().mockResolvedValue(undefined),
+    })
+    const { app, mappings } = await buildApp({
+      client,
+      api: api.api,
+      executions: { read } as unknown as CronExecutionReader,
+    })
+    await mappings.save({
+      taskId: 'task-1',
+      storyId: 'STORY-1',
+      ownerSessionId: 'session-owner',
+      mode: 'query_only',
+    })
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/v1/crons/task-1/executions',
+      headers,
+    })
+    expect(response.statusCode).toBe(200)
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+    expect(read).toHaveBeenCalledWith(
+      expect.objectContaining({
+        taskId: 'task-1',
+        query: expect.objectContaining({ sessionId: 'owner-session-rebuilt' }),
+      }),
+    )
+    expect(await mappings.find('task-1')).toMatchObject({
+      ownerSessionId: 'owner-session-rebuilt',
+      ownerOrigin: 'console',
+    })
+  })
+
+  it('批量删除执行记录发现专属会话缺失时重建并以新 owner 调用上游', async () => {
+    const api = stubCodeBuddyApi({ acpSessionId: 'owner-session-rebuilt' })
+    const client = stubClient({
+      listSessionIds: vi.fn().mockResolvedValue(['session-main']),
+      renameSession: vi.fn().mockResolvedValue(undefined),
+      deleteSession: vi.fn().mockResolvedValue(undefined),
+    })
+    const { app, mappings } = await buildApp({ client, api: api.api })
+    await mappings.save({
+      taskId: 'task-1',
+      storyId: 'STORY-1',
+      ownerSessionId: 'session-owner',
+      mode: 'query_only',
+    })
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crons/task-1/executions/delete',
+      headers,
+      payload: { executionIds: ['exec-1'] },
+    })
+    expect(response.statusCode).toBe(200)
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+    expect(client.deleteExecutions).toHaveBeenCalledWith(
+      servicePort,
+      'task-1',
+      ['exec-1'],
+      'owner-session-rebuilt',
+    )
+    expect(response.json()).toMatchObject({
+      rebuilt: true,
+      ownerSessionId: 'owner-session-rebuilt',
+    })
   })
 })

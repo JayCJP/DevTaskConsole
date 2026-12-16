@@ -548,6 +548,7 @@ describe('GET /api/v1/agent/cards', () => {
 
     const scheduledTaskClient = {
       resolveSessionId: vi.fn(async () => 'sess-5001'),
+      listSessionIds: vi.fn(async () => ['sess-5001']),
       list: vi.fn(async (port: number) => {
         if (port === 60214) {
           return [
@@ -738,6 +739,7 @@ describe('GET /api/v1/agent/cards', () => {
     const codeBuddyApi = { request: vi.fn(async () => []) } as unknown as CodeBuddyApi
     const scheduledTaskClient = {
       resolveSessionId: vi.fn(async () => undefined),
+      listSessionIds: vi.fn(async () => []),
       list: vi.fn(async () => []),
     } as unknown as ScheduledTaskClient
 
@@ -835,6 +837,8 @@ describe('story context cards cron dependency injection', () => {
       { id: 'cron-injected', cron: '13 * * * *', prompt: '注入的巡检', enabled: true },
     ])
     const resolveSessionId = vi.fn(async () => 'injected-session')
+    // 工作区会话列表只读校验：注入的归属会话仍在列表中，走只读路径不重建
+    const listSessionIds = vi.fn(async () => ['injected-session'])
     const cronMappingStore = {
       list: vi.fn(async () => [
         {
@@ -855,14 +859,16 @@ describe('story context cards cron dependency injection', () => {
         cronMappingStore,
         storyServiceSupervisor: supervisor,
         codeBuddyApi: codeBuddyApi as unknown as Pick<CodeBuddyApi, 'request'>,
-        scheduledTaskClient: { list, resolveSessionId } as unknown as Pick<
+        scheduledTaskClient: { list, resolveSessionId, listSessionIds } as unknown as Pick<
           ScheduledTaskClient,
-          'list' | 'resolveSessionId'
+          'list' | 'resolveSessionId' | 'listSessionIds'
         >,
       })
 
       expect(list).toHaveBeenCalledWith(60288, expect.anything())
-      expect(resolveSessionId).toHaveBeenCalled()
+      // 只读路径按映射 owner 查询，不再调用兜底式 resolveSessionId（不落主会话）
+      expect(resolveSessionId).not.toHaveBeenCalled()
+      expect(listSessionIds).toHaveBeenCalledWith(60288, projectDir)
       expect(cronMappingStore.list).toHaveBeenCalled()
       const card = cards.cards.find((item) => item.tapd?.tapdStoryId === '9001')
       expect(list).toHaveBeenCalledWith(60288, { sessionId: 'injected-session' })
@@ -873,6 +879,102 @@ describe('story context cards cron dependency injection', () => {
       // 先关闭 SQLite 单例再删除临时目录，避免 Windows 上 WAL 文件仍被占用导致 EBUSY
       resetDatabaseForTests()
       await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('读路径上下文卡发现专属会话缺失时只标 ownerState=owner_missing 不重建', async () => {
+    const dataDirectory = await mkdtemp(join(tmpdir(), 'devtask-agent-cards-missing-owner-'))
+    const workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-agent-cards-missing-owner-ws-'))
+    try {
+      const workspaceDir = join(workspacesRoot, 'feature-missing')
+      const projectDir = join(workspaceDir, 'repo-a')
+      await mkdir(join(projectDir, '.codebuddy', 'plans', 'STORY-MISSING'), { recursive: true })
+      await writeFile(
+        join(projectDir, '.codebuddy', 'plans', 'STORY-MISSING', 'e2e-state.json'),
+        JSON.stringify({
+          storyId: 'STORY-MISSING',
+          title: '缺失 owner 需求',
+          phase: 1,
+          status: 'running',
+        }),
+      )
+      const tapdSource = new TapdSourceStore(dataDirectory)
+      await tapdSource.upsert({
+        tapdStoryId: '9100',
+        title: '缺失 owner 需求',
+        status: '开发中',
+        bugNew: 0,
+        bugReopened: 0,
+        fetchedAt: '2026-12-16T00:00:00.000Z',
+      })
+      const bindings = new WorkspaceBindingStore(dataDirectory)
+      await bindings.upsertScan({
+        name: 'feature-missing',
+        path: workspaceDir,
+        projectsJson: JSON.stringify([
+          { name: 'repo-a', path: projectDir, branch: 'feat/missing' },
+        ]),
+        missingProjectsJson: JSON.stringify([]),
+      })
+      await bindings.upsert({ tapdStoryId: '9100', workspaceName: 'feature-missing' })
+      const storyStore = new StoryStore(dataDirectory)
+      const service = {
+        storyId: 'STORY-MISSING',
+        port: 60289,
+        cwd: projectDir,
+        status: 'running',
+        updatedAt: '2026-12-16T00:00:00.000Z',
+      }
+      const supervisor = {
+        list: vi.fn(async () => [service]),
+        inspect: vi.fn(async () => service),
+      } as unknown as Pick<StoryServiceSupervisor, 'list' | 'inspect'>
+      // 工作区只有主会话 main-session；映射绑定的专属会话已删除
+      const list = vi.fn(async () => [
+        { id: 'cron-missing', cron: '13 * * * *', prompt: '缺失 owner 的巡检', enabled: true },
+      ])
+      const resolveSessionId = vi.fn(async () => 'main-session')
+      const listSessionIds = vi.fn(async () => ['main-session'])
+      const request = vi.fn(async () => ({ data: { jobs: [] } }))
+      const cards = await buildStoryContextCards({
+        workspacesRoot,
+        tapdSourceStore: tapdSource,
+        workspaceBindingStore: bindings,
+        storyStore,
+        cronMappingStore: {
+          list: vi.fn(async () => [
+            {
+              taskId: 'cron-missing',
+              storyId: 'STORY-MISSING',
+              ownerSessionId: 'deleted-owner',
+              mode: 'query_only' as const,
+            },
+          ]),
+        },
+        storyServiceSupervisor: supervisor,
+        codeBuddyApi: { request } as unknown as Pick<CodeBuddyApi, 'request'>,
+        scheduledTaskClient: { list, resolveSessionId, listSessionIds } as unknown as Pick<
+          ScheduledTaskClient,
+          'list' | 'resolveSessionId' | 'listSessionIds'
+        >,
+      })
+      // 不兜底主会话：不按主会话查、不调用 resolveSessionId；也不触发 ACP 重建
+      expect(resolveSessionId).not.toHaveBeenCalled()
+      expect(list).not.toHaveBeenCalled()
+      expect(request).not.toHaveBeenCalledWith(
+        60289,
+        '/api/v1/acp/connect',
+        'POST',
+        expect.anything(),
+      )
+      const card = cards.cards.find((item) => item.tapd?.tapdStoryId === '9100')
+      expect(card?.crons).toEqual([
+        expect.objectContaining({ taskId: 'cron-missing', ownerState: 'owner_missing' }),
+      ])
+    } finally {
+      resetDatabaseForTests()
+      await rm(workspacesRoot, { recursive: true, force: true })
+      await rm(dataDirectory, { recursive: true, force: true })
     }
   })
 })

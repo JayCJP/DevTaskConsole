@@ -35,9 +35,10 @@ import { mcpClientRegistry } from '../integrations/mcp-client.js'
 import { WorkspaceBindingStore } from '../workspaces/bindings.js'
 import { readLocalHarness, type StoryIndexWriter } from './local-harness.js'
 import { CodeBuddyApi } from '../services/codebuddy-api.js'
-import { ScheduledTaskClient } from '../services/scheduled-tasks.js'
+import { ScheduledTaskClient, type RemoteScheduledTask } from '../services/scheduled-tasks.js'
+import { ownerSessionIdOf } from '../services/cron/cron-owner.js'
 import { StoryServiceSupervisor } from '../services/story-service-supervisor.js'
-import { CronMappingStore, readLocalCrons } from './cron-data.js'
+import { CronMappingStore, readLocalCrons, type CronTaskMapping } from './cron-data.js'
 import { mergeCronFacts, type CronRealtimeSource } from './cron-merge.js'
 import { buildWorkspacePipelines } from './workspace-pipelines.js'
 import type { ChannelStatusDeps } from './channel-status.js'
@@ -111,7 +112,7 @@ const runtimeCronClient = new ScheduledTaskClient(new CodeBuddyApi(RUNTIME_TIMEO
  */
 export interface SnapshotCronDeps {
   /** 定时任务客户端（构造处注入的同一实例） */
-  scheduledTaskClient?: Pick<ScheduledTaskClient, 'list' | 'resolveSessionId'>
+  scheduledTaskClient?: Pick<ScheduledTaskClient, 'list' | 'resolveSessionId' | 'listSessionIds'>
   /** 定时任务归属映射存储（构造处注入的同一实例） */
   cronMappingStore?: Pick<CronMappingStore, 'list'>
   /** Story 服务监督器（构造处注入的同一实例） */
@@ -124,7 +125,7 @@ export interface SnapshotCronDeps {
  * @returns 可用的完整依赖集合
  */
 function resolveSnapshotCronDeps(overrides: SnapshotCronDeps = {}): {
-  scheduledTaskClient: Pick<ScheduledTaskClient, 'list' | 'resolveSessionId'>
+  scheduledTaskClient: Pick<ScheduledTaskClient, 'list' | 'resolveSessionId' | 'listSessionIds'>
   cronMappingStore: Pick<CronMappingStore, 'list'>
   storyServiceSupervisor: Pick<StoryServiceSupervisor, 'list' | 'inspect'>
 } {
@@ -921,8 +922,20 @@ export async function loadCronSnapshot(
     // 定时任务以工作区为根：先扫工作区项目目录，再补上 Story 目录，避免数据源与页面结构不一致
     const result = await readLocalCrons(workspacesRoot, requirements, mappings, workspaces)
     // 本地文件可能落后于实例（例如刚创建/刚启停），用实时数据覆盖运行期字段
-    const realtime = await loadRealtimeCrons(requirements, workspacesRoot, result.crons, resolved)
+    const realtime = await loadRealtimeCrons(
+      requirements,
+      workspacesRoot,
+      result.crons,
+      resolved,
+      mappings,
+    )
     const errors = [...result.errors, ...realtime.errors]
+    // 读路径只标缺失不重建：归属会话已不在会话列表的任务标 ownerState=owner_missing
+    const crons = mergeCronFacts(result.crons, realtime.sources, mappings).map((cron) =>
+      realtime.ownerMissingTaskIds.has(cron.id)
+        ? { ...cron, ownerState: 'owner_missing' as const }
+        : cron,
+    )
     return {
       channel: {
         fetchedAt,
@@ -930,7 +943,7 @@ export async function loadCronSnapshot(
         stale: false,
         ...(errors.length ? { error: errors.join(' ') } : {}),
       },
-      crons: mergeCronFacts(result.crons, realtime.sources, mappings),
+      crons,
     }
   } catch (error) {
     return {
@@ -958,12 +971,14 @@ async function loadRealtimeCrons(
   workspacesRoot: string,
   localCrons: Snapshot['crons'],
   deps: {
-    scheduledTaskClient: Pick<ScheduledTaskClient, 'list' | 'resolveSessionId'>
+    scheduledTaskClient: Pick<ScheduledTaskClient, 'list' | 'resolveSessionId' | 'listSessionIds'>
     storyServiceSupervisor: Pick<StoryServiceSupervisor, 'list' | 'inspect'>
   },
-): Promise<{ sources: CronRealtimeSource[]; errors: string[] }> {
+  mappings: readonly CronTaskMapping[] = [],
+): Promise<{ sources: CronRealtimeSource[]; errors: string[]; ownerMissingTaskIds: Set<string> }> {
   const sources: CronRealtimeSource[] = []
   const errors: string[] = []
+  const ownerMissingTaskIds = new Set<string>()
   let services
   try {
     services = await deps.storyServiceSupervisor.list()
@@ -973,6 +988,7 @@ async function loadRealtimeCrons(
       errors: [
         error instanceof Error ? error.message : 'Story service registry could not be read.',
       ],
+      ownerMissingTaskIds,
     }
   }
   await Promise.all(
@@ -992,31 +1008,93 @@ async function loadRealtimeCrons(
         )
         return
       }
+      // 只读路径：按该 Story 每个任务各自的归属会话查实时运行态，不取「第一个任务的 owner」串号，
+      // 也不调用 resolveSessionId 兜底主会话；归属会话缺失的任务标 owner_missing 并返回空列表。
+      const storyCrons = localCrons.filter((cron) => cron.storyId === service.storyId)
+      const mappingByTask = new Map(
+        mappings
+          .filter((mapping) => mapping.storyId === service.storyId)
+          .map((mapping) => [mapping.taskId, mapping]),
+      )
+      let sessionIds: string[]
       try {
-        const bound = localCrons.find(
-          (cron) => cron.storyId === service.storyId && (cron.ownerSessionId || cron.sessionId),
-        )
-        const sessionId = await deps.scheduledTaskClient.resolveSessionId(
-          inspected.port,
-          inspected.cwd,
-          bound?.ownerSessionId ?? bound?.sessionId,
-        )
-        const tasks = await deps.scheduledTaskClient.list(inspected.port, { sessionId })
-        sources.push({
-          storyId: service.storyId,
-          ...(workspacePath ? { workspacePath } : {}),
-          tasks,
-        })
+        sessionIds = await deps.scheduledTaskClient.listSessionIds(inspected.port, inspected.cwd)
       } catch (error) {
         errors.push(
           error instanceof Error
             ? `${service.storyId}: ${error.message}`
-            : `${service.storyId}: task listing failed.`,
+            : `${service.storyId}: session listing failed.`,
         )
+        return
+      }
+      const realtimeTasks: RemoteScheduledTask[] = []
+      if (storyCrons.length === 0) {
+        // 本地事实里没有该 Story 的任务：读路径按映射取 owner（只读不重建），
+        // 工作区里存在的映射 owner 逐一查询，缺失的映射不查询（不调用兜底式 resolveSessionId）、
+        // 没有任何映射时按工作区查一次（上游返回的任务再由映射补归属）
+        const storyMappings = mappings.filter((mapping) => mapping.storyId === service.storyId)
+        if (storyMappings.length === 0) {
+          try {
+            const tasks = await deps.scheduledTaskClient.list(inspected.port, {})
+            realtimeTasks.push(...tasks)
+          } catch (error) {
+            errors.push(
+              error instanceof Error
+                ? `${service.storyId}: ${error.message}`
+                : `${service.storyId}: task listing failed.`,
+            )
+          }
+        } else {
+          for (const mapping of storyMappings) {
+            if (!sessionIds.includes(mapping.ownerSessionId)) {
+              ownerMissingTaskIds.add(mapping.taskId)
+              continue
+            }
+            try {
+              const tasks = await deps.scheduledTaskClient.list(inspected.port, {
+                sessionId: mapping.ownerSessionId,
+              })
+              realtimeTasks.push(...tasks)
+            } catch (error) {
+              errors.push(
+                error instanceof Error
+                  ? `${service.storyId}: ${error.message}`
+                  : `${service.storyId}: task listing failed.`,
+              )
+            }
+          }
+        }
+      } else {
+        for (const cron of storyCrons) {
+          const ownerSessionId = ownerSessionIdOf(cron, mappingByTask.get(cron.id))
+          if (!ownerSessionId || !sessionIds.includes(ownerSessionId)) {
+            ownerMissingTaskIds.add(cron.id)
+            continue
+          }
+          try {
+            const tasks = await deps.scheduledTaskClient.list(inspected.port, {
+              sessionId: ownerSessionId,
+            })
+            realtimeTasks.push(...tasks)
+          } catch (error) {
+            errors.push(
+              error instanceof Error
+                ? `${service.storyId}: ${error.message}`
+                : `${service.storyId}: task listing failed.`,
+            )
+          }
+        }
+      }
+      if (realtimeTasks.length > 0) {
+        sources.push({
+          storyId: service.storyId,
+          ...(workspacePath ? { workspacePath } : {}),
+          tasks: realtimeTasks,
+        })
       }
     }),
   )
-  return { sources, errors }
+  return { sources, errors, ownerMissingTaskIds }
 }
 
 /**
