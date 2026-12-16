@@ -321,8 +321,8 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
         }
       }
       try {
-        await deps.cronService.updateTask(taskId, patch)
-        return mcpOk({ taskId, updated: true })
+        const result = await deps.cronService.updateTask(taskId, patch)
+        return mcpOk(result)
       } catch (error) {
         return handleToolError(error, 'CRON_UPDATE_FAILED', '修改定时巡检失败。')
       }

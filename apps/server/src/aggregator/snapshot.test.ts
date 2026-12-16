@@ -399,12 +399,21 @@ describe('snapshot cron dependency injection', () => {
   function createInjectedCronDeps() {
     const list = vi.fn(async () => [{ id: 'cron-remote', cron: '13 * * * *', enabled: true }])
     const resolveSessionId = vi.fn(async () => 'injected-session')
-    const client = { list, resolveSessionId } as unknown as Pick<
+    const listSessionIds = vi.fn(async () => ['injected-session'])
+    const client = { list, resolveSessionId, listSessionIds } as unknown as Pick<
       ScheduledTaskClient,
-      'list' | 'resolveSessionId'
+      'list' | 'resolveSessionId' | 'listSessionIds'
     >
     const mappings = {
-      list: vi.fn(async () => []),
+      // 该 Story 已有一个映射任务，归属会话 injected-session 仍在会话列表里（只读路径不重建）
+      list: vi.fn(async () => [
+        {
+          taskId: 'cron-remote',
+          storyId: 'STORY-INJECTED',
+          ownerSessionId: 'injected-session',
+          mode: 'query_only' as const,
+        },
+      ]),
     }
     const service = {
       storyId: 'STORY-INJECTED',
@@ -439,10 +448,13 @@ describe('snapshot cron dependency injection', () => {
       workspaceSummaries: async () => [],
     })
 
-    expect(list).toHaveBeenCalledWith(60299, expect.anything())
-    expect(resolveSessionId).toHaveBeenCalled()
+    expect(list).toHaveBeenCalledWith(60299, { sessionId: 'injected-session' })
+    // 只读路径不再调用兜底式 resolveSessionId（不落主会话）
+    expect(resolveSessionId).not.toHaveBeenCalled()
     expect(mappingsList).toHaveBeenCalled()
-    expect(snapshot.crons.map((cron) => cron.id)).toContain('cron-remote')
+    const injectedCron = snapshot.crons.find((item) => item.id === 'cron-remote')
+    expect(injectedCron).toBeDefined()
+    expect(injectedCron).not.toHaveProperty('ownerState')
   })
 
   it('loads cron facts through the injected client and mapping store', async () => {
@@ -456,14 +468,14 @@ describe('snapshot cron dependency injection', () => {
       storyServiceSupervisor: deps.storyServiceSupervisor,
     })
 
-    expect(list).toHaveBeenCalledWith(60299, expect.anything())
-    expect(resolveSessionId).toHaveBeenCalled()
+    expect(list).toHaveBeenCalledWith(60299, { sessionId: 'injected-session' })
+    expect(resolveSessionId).not.toHaveBeenCalled()
     expect(mappingsList).toHaveBeenCalled()
     expect(facts.crons.map((cron) => cron.id)).toContain('cron-remote')
   })
 
   it('builds the crons page through the injected cron dependencies', async () => {
-    const { deps, list, mappingsList } = createInjectedCronDeps()
+    const { deps, list, resolveSessionId, mappingsList } = createInjectedCronDeps()
     workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-snapshot-inject-page-'))
     process.env.DEVTASK_MCP_CONFIG = join(workspacesRoot, 'missing-mcp.json')
 
@@ -475,8 +487,44 @@ describe('snapshot cron dependency injection', () => {
       channels: {},
     })
 
-    expect(list).toHaveBeenCalledWith(60299, expect.anything())
+    expect(list).toHaveBeenCalledWith(60299, { sessionId: 'injected-session' })
+    expect(resolveSessionId).not.toHaveBeenCalled()
     expect(mappingsList).toHaveBeenCalled()
     expect(page.crons.map((cron) => cron.id)).toContain('cron-remote')
+  })
+
+  it('读路径发现归属会话缺失时只标 ownerState=owner_missing 且不重建、不兜底主会话', async () => {
+    const { deps, list, resolveSessionId } = createInjectedCronDeps()
+    const listSessionIds = (
+      deps.scheduledTaskClient as unknown as { listSessionIds: ReturnType<typeof vi.fn> }
+    ).listSessionIds
+    // 工作区只存在主会话 main-session，映射绑定的专属会话已删除
+    listSessionIds.mockResolvedValue(['main-session'])
+    ;(deps.cronMappingStore.list as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        taskId: 'cron-remote',
+        storyId: 'STORY-INJECTED',
+        ownerSessionId: 'deleted-owner',
+        mode: 'query_only' as const,
+        ownerOrigin: 'console' as const,
+      },
+    ])
+    workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-snapshot-inject-missing-'))
+    process.env.DEVTASK_MCP_CONFIG = join(workspacesRoot, 'missing-mcp.json')
+    await buildCronFacts(workspacesRoot, undefined, undefined, undefined, {
+      scheduledTaskClient: deps.scheduledTaskClient,
+      cronMappingStore: deps.cronMappingStore,
+      storyServiceSupervisor: deps.storyServiceSupervisor,
+    })
+    // 只标缺失：不按缺失的 owner 查询任务列表、不调用 resolveSessionId 兜底、不触发重建
+    expect(list).not.toHaveBeenCalled()
+    expect(resolveSessionId).not.toHaveBeenCalled()
+    // 读路径不重建：映射保持原状（不产生新会话，也不改写 owner）
+    const keptMappings = await (deps.cronMappingStore.list as unknown as () => Promise<unknown[]>)()
+    expect(keptMappings).toHaveLength(1)
+    expect(keptMappings[0]).toMatchObject({ ownerSessionId: 'deleted-owner' })
+    expect(
+      (deps.storyServiceSupervisor as unknown as { inspect: ReturnType<typeof vi.fn> }).inspect,
+    ).toHaveBeenCalled()
   })
 })

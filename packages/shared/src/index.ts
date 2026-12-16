@@ -682,6 +682,12 @@ export const cronExecutionPageSchema = z.object({
 /** 定时任务的归属模式：只查询，或查询并修复 */
 export const cronModeSchema = z.enum(['query_only', 'query_fix'])
 
+/** 定时巡检专属会话状态：ok=归属会话存在；owner_missing=归属会话已丢失（读路径只标记不重建） */
+export const cronOwnerStateSchema = z.enum(['ok', 'owner_missing'])
+
+/** 定时巡检专属会话来源：console=控制台通过 ACP 创建/重建；legacy=存量映射 */
+export const cronOwnerOriginSchema = z.enum(['console', 'legacy'])
+
 export const cronSchema = z.object({
   id: z.string(),
   storyId: z.string().optional(),
@@ -707,6 +713,11 @@ export const cronSchema = z.object({
   expiryDays: z.number().int().nullable().optional(),
   /** 最近一次执行记录；仅在读取执行记录后填充 */
   lastExecution: cronExecutionSchema.optional(),
+  /**
+   * 专属会话状态：读路径发现归属会话已不在该 Story 的会话列表时为 owner_missing（只标缺失、不重建），
+   * 正常绑定或缺省（存量/未探测）时为 ok/缺省。写路径发现缺失会自动重建并返回 rebuilt。
+   */
+  ownerState: cronOwnerStateSchema.optional(),
 })
 
 /**
@@ -1237,6 +1248,8 @@ export const storyContextCardCronSchema = z.object({
   schedule: z.string(),
   enabled: z.boolean(),
   mode: cronModeSchema,
+  /** 专属会话状态；owner_missing 表示归属会话已丢失（读路径只标记不重建） */
+  ownerState: cronOwnerStateSchema.optional(),
 })
 
 /**
@@ -1310,6 +1323,8 @@ export type JobDetail = z.infer<typeof jobDetailSchema>
 export type JobPrefs = z.infer<typeof jobPrefsSchema>
 export type Cron = z.infer<typeof cronSchema>
 export type CronMode = z.infer<typeof cronModeSchema>
+export type CronOwnerState = z.infer<typeof cronOwnerStateSchema>
+export type CronOwnerOrigin = z.infer<typeof cronOwnerOriginSchema>
 export type CronExecution = z.infer<typeof cronExecutionSchema>
 export type CronExecutionStatus = z.infer<typeof cronExecutionStatusSchema>
 export type CronExecutionPage = z.infer<typeof cronExecutionPageSchema>

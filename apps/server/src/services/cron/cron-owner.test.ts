@@ -7,6 +7,8 @@ import {
   cronOwnerSessionName,
   deleteCronOwnerSession,
   ensureCronOwnerSession,
+  findCronOwnerTasksForSession,
+  ownerSessionIdOf,
   renameCronOwnerSession,
 } from './cron-owner.js'
 
@@ -207,5 +209,49 @@ describe('renameCronOwnerSession / deleteCronOwnerSession', () => {
       false,
     )
     expect(log).toHaveBeenCalledWith(expect.stringContaining('delete failed'))
+  })
+})
+
+describe('cron-owner 删除守卫与 owner 取值', () => {
+  it('findCronOwnerTasksForSession 只返回该会话在指定 Story 下的专属任务', () => {
+    const mappings = [
+      {
+        taskId: 'task-1',
+        storyId: 'STORY-1',
+        ownerSessionId: 'session-owner',
+        mode: 'query_only' as const,
+      },
+      {
+        taskId: 'task-2',
+        storyId: 'STORY-1',
+        ownerSessionId: 'session-other',
+        mode: 'query_only' as const,
+      },
+      {
+        taskId: 'task-3',
+        storyId: 'STORY-2',
+        ownerSessionId: 'session-owner',
+        mode: 'query_only' as const,
+      },
+    ]
+    expect(findCronOwnerTasksForSession(mappings, 'session-owner').map((m) => m.taskId)).toEqual([
+      'task-1',
+      'task-3',
+    ])
+    expect(
+      findCronOwnerTasksForSession(mappings, 'session-owner', 'STORY-1').map((m) => m.taskId),
+    ).toEqual(['task-1'])
+    expect(findCronOwnerTasksForSession(mappings, 'session-none')).toEqual([])
+  })
+
+  it('ownerSessionIdOf 优先映射里的 owner，其次任务自身绑定，不取上游回显 sessionId', () => {
+    expect(
+      ownerSessionIdOf(
+        { ownerSessionId: 'cron-owner', sessionId: 'echo' },
+        { ownerSessionId: 'map-owner' },
+      ),
+    ).toBe('map-owner')
+    expect(ownerSessionIdOf({ ownerSessionId: 'cron-owner', sessionId: 'echo' })).toBe('cron-owner')
+    expect(ownerSessionIdOf({ sessionId: 'echo' })).toBeUndefined()
   })
 })

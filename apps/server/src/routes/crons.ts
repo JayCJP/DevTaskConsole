@@ -101,8 +101,7 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
       }
     }
     try {
-      await service.updateTask(params.data.taskId, body.data)
-      return { updated: true }
+      return await service.updateTask(params.data.taskId, body.data)
     } catch (error) {
       return controlError(request, reply, mapCronError(error))
     }

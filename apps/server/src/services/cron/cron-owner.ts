@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import type { Cron } from '@devtask/shared'
+import type { CronTaskMapping } from '../../aggregator/cron-data.js'
 import type { CodeBuddyApi } from '../codebuddy-api.js'
 import type { ScheduledTaskClient } from '../scheduled-tasks.js'
 import type { StoryService } from '../story-service-supervisor.js'
@@ -150,6 +152,41 @@ export async function deleteCronOwnerSession(
     )
     return false
   }
+}
+
+/**
+ * 判断给定会话在映射中是否仍是至少一个任务（可选按 Story 过滤）的专属会话。
+ * 删除会话接口在执行删除前用它反查归属，决定是否需要显式确认。
+ * @param mappings 全量归属映射
+ * @param sessionId 待删除的会话 ID
+ * @param storyId 可选的 Story 过滤（只认该 Story 的任务）
+ * @returns 受影响的映射记录；未命中时返回空数组
+ */
+export function findCronOwnerTasksForSession(
+  mappings: readonly CronTaskMapping[],
+  sessionId: string,
+  storyId?: string,
+): CronTaskMapping[] {
+  return mappings.filter(
+    (mapping) =>
+      mapping.ownerSessionId === sessionId &&
+      (storyId === undefined || mapping.storyId === storyId),
+  )
+}
+
+/**
+ * 从一个任务的合并结果（本地任务事实 + 实时任务）里取唯一的归属会话 ID。
+ * 只认真实 owner：优先本地映射的 ownerSessionId，缺省时退回任务自身已保存的绑定；
+ * 上游回显的 sessionId 不是 owner 的真源，不参与推导。
+ * @param cron 合并后的任务
+ * @param mapping 该任务的本地映射（若有）
+ * @returns 归属会话 ID；无绑定时返回 undefined
+ */
+export function ownerSessionIdOf(
+  cron: Pick<Cron, 'ownerSessionId' | 'sessionId'>,
+  mapping?: Pick<CronTaskMapping, 'ownerSessionId'>,
+): string | undefined {
+  return mapping?.ownerSessionId ?? cron.ownerSessionId ?? undefined
 }
 
 /**

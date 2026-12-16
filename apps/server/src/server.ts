@@ -59,6 +59,7 @@ import { CronExecutionReader } from './services/cron-executions.js'
 import { CronService } from './services/cron/cron-service.js'
 import { ServiceMonitor } from './services/service-monitor.js'
 import { registerCronRoutes } from './routes/crons.js'
+import { registerSessionDeleteGuardRoutes } from './routes/session-delete-guard.js'
 import { registerStoryServiceRoutes } from './routes/story-services.js'
 import { registerJobRoutes } from './routes/jobs.js'
 import { registerUploadRoutes } from './routes/uploads.js'
@@ -589,6 +590,12 @@ export function buildServer(options: ServerOptions): FastifyInstance {
 
   // 定时巡检路由与 MCP 工具共用同一用例服务
   registerCronRoutes(app, { cronService })
+  // 删除 CodeBuddy 会话前反查定时巡检专属会话归属（命中需显式确认）
+  registerSessionDeleteGuardRoutes(app, {
+    supervisor: storyServiceSupervisor,
+    client: scheduledTasks,
+    mappings: cronMappings,
+  })
   registerStoryServiceRoutes(app, {
     supervisor: storyServiceSupervisor,
     ...(options.serviceMonitor ? { monitor: options.serviceMonitor } : {}),
@@ -764,7 +771,8 @@ export async function startServer(): Promise<void> {
   // 启动扫描与业务路由共用同一 store 实例，确保启动时写入的派生数据立即可见
   const workspaceBindings = new WorkspaceBindingStore(getDataDirectory())
   const cronMappings = new CronMappingStore(getDataDirectory())
-  const scheduledTasks = new ScheduledTaskClient()
+  const codeBuddyApi = new CodeBuddyApi()
+  const scheduledTasks = new ScheduledTaskClient(codeBuddyApi)
   const serviceMonitor = new ServiceMonitor({ supervisor: storyServiceSupervisor, workspacesRoot })
   const app = buildServer({
     storyServiceSupervisor,
@@ -772,6 +780,7 @@ export async function startServer(): Promise<void> {
     cronMappingStore: cronMappings,
     workspaceBindingStore: workspaceBindings,
     scheduledTaskClient: scheduledTasks,
+    codeBuddyApi,
     serviceMonitor,
   })
   const port = Number(process.env.PORT ?? 7788)
@@ -805,6 +814,8 @@ export async function startServer(): Promise<void> {
         mappings: cronMappings,
         supervisor: storyServiceSupervisor,
         client: scheduledTasks,
+        // 恢复流程发现 owner 缺失时经 ACP 重建专属会话，不兜底主会话
+        api: codeBuddyApi,
         log: (message) => app.log.info({ code: 'CRON_OWNER_RECOVERY' }, message),
       })
       if (result.restored.length || result.failed.length) {

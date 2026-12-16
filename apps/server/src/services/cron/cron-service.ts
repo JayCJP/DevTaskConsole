@@ -14,8 +14,10 @@ import type { CronExecutionReader, ExecutionReadOptions } from '../cron-executio
 import type { ScheduledTaskClient } from '../scheduled-tasks.js'
 import type { StoryService, StoryServiceSupervisor } from '../story-service-supervisor.js'
 import {
+  cronOwnerSessionName,
   deleteCronOwnerSession,
   ensureCronOwnerSession,
+  ownerSessionIdOf,
   renameCronOwnerSession,
 } from './cron-owner.js'
 
@@ -62,6 +64,20 @@ export interface CronCreateResult {
   ownerSessionId: string
   result: unknown
   warnings: string[]
+}
+
+/** 写操作结果：写路径发现专属会话缺失并重建时带 rebuilt 与新 ownerSessionId */
+export interface CronWriteResult {
+  taskId: string
+  updated: boolean
+  rebuilt?: true
+  ownerSessionId?: string
+}
+
+/** 写路径 owner 解析结果：ownerSessionId 为最终用于绑定的归属会话，rebuilt 表示本次重建过 */
+export interface ResolvedCronOwner {
+  ownerSessionId: string
+  rebuilt: boolean
 }
 
 /** 派发结果 */
@@ -134,20 +150,35 @@ export class CronService {
       }
     }
     try {
-      const bound = localCrons.find((cron) => cron.ownerSessionId || cron.sessionId)
-      const sessionId = await this.deps.client.resolveSessionId(
-        service.port,
-        service.cwd,
-        bound?.ownerSessionId ?? bound?.sessionId,
+      // 只读路径：不调用 resolveSessionId 兜底主会话；按该 Story 每个任务各自的映射 owner 分别查询并合并，
+      // 归属会话缺失的任务不查询、只标 ownerState=owner_missing（不重建）
+      const mappings = await this.deps.mappings.list()
+      const mappingByTask = new Map(
+        mappings
+          .filter((mapping) => mapping.storyId === storyId)
+          .map((mapping) => [mapping.taskId, mapping]),
       )
-      const tasks = await this.deps.client.list(service.port, { sessionId })
+      const sessionIds = await this.deps.client.listSessionIds(service.port, service.cwd)
+      const ownerMissingTaskIds = new Set<string>()
+      const tasks: Array<Record<string, unknown>> = []
+      for (const cron of localCrons) {
+        const ownerSessionId = ownerSessionIdOf(cron, mappingByTask.get(cron.id))
+        if (!ownerSessionId || !sessionIds.includes(ownerSessionId)) {
+          ownerMissingTaskIds.add(cron.id)
+          continue
+        }
+        const listed = await this.deps.client.list(service.port, { sessionId: ownerSessionId })
+        tasks.push(...(listed as unknown as Array<Record<string, unknown>>))
+      }
       const workspacePath = facts.requirements.find(
         (item) => item.storyId === storyId,
       )?.workspacePath
       const merged = mergeCronFacts(
         localCrons,
-        [{ storyId, ...(workspacePath ? { workspacePath } : {}), tasks }],
-        await this.deps.mappings.list(),
+        [{ storyId, ...(workspacePath ? { workspacePath } : {}), tasks: tasks as never }],
+        mappings,
+      ).map((cron) =>
+        ownerMissingTaskIds.has(cron.id) ? { ...cron, ownerState: 'owner_missing' as const } : cron,
       )
       return { source: 'api', tasks: merged }
     } catch (error) {
@@ -273,24 +304,28 @@ export class CronService {
 
   /**
    * 更新定时巡检任务（含启停、调度、提示词、归属/模式变更）。
+   * 写路径发现专属会话缺失时会先重建并改绑，返回 rebuilt: true 与新 ownerSessionId。
    * @param taskId 任务 ID
    * @param body 更新字段
-   * @returns 无返回值
+   * @returns 更新结果（含是否重建）
    */
-  async updateTask(taskId: string, body: CronUpdateRequest): Promise<void> {
+  async updateTask(taskId: string, body: CronUpdateRequest): Promise<CronWriteResult> {
     const located = await this.locate(taskId)
     const storyId = this.requireStory(located)
     const service = await this.requireService(storyId)
-    const ownerSessionId = await this.deps.client.resolveSessionId(
-      service.port,
-      service.cwd,
-      body.ownerSessionId ?? located.cron.ownerSessionId ?? located.cron.sessionId,
-    )
+    const current = await this.deps.mappings.find(taskId)
+    // 写路径严格解析 owner：只认映射/传入值，映射绑定的专属会话缺失时惰性重建全新专属会话，不兜底主会话。
+    // 显式传入的 ownerSessionId 不触发重建（仍走既有校验/不完整提示语义）。
+    const { ownerSessionId, rebuilt } = await this.resolveOwnerForWrite({
+      service,
+      taskId,
+      cron: located.cron,
+      mapping: current,
+    })
     await this.deps.client.update(service.port, taskId, { ...body, ownerSessionId })
-    if (body.ownerSessionId || body.mode) {
+    if (body.ownerSessionId || body.mode || rebuilt) {
       // 映射不存在时必须新建：CronMappingStore.update 找不到记录会直接返回 undefined，
       // 只调 update 会造成「接口成功但归属没保存」的静默失败。
-      const current = await this.deps.mappings.find(taskId)
       const nextOwnerSessionId = body.ownerSessionId ?? current?.ownerSessionId
       const nextMode = body.mode ?? current?.mode
       if (!nextOwnerSessionId || !nextMode) {
@@ -302,11 +337,23 @@ export class CronService {
       await this.deps.mappings.save({
         taskId,
         storyId,
-        ownerSessionId: nextOwnerSessionId,
+        // 重建已把映射改绑到新专属会话，这里保持同一新值（不能再用重建前的旧映射）
+        ownerSessionId: rebuilt ? ownerSessionId : nextOwnerSessionId,
         mode: nextMode,
         // 非 nullable 列：缺省显式写 false，避免覆盖已有的停服暂停标记
         pausedByServiceStop: current?.pausedByServiceStop ?? false,
+        // 重建后的专属会话来源为控制台；普通保存沿用已有来源
+        ...(rebuilt
+          ? { ownerOrigin: 'console' as const, ownerSessionName: cronOwnerSessionName(taskId) }
+          : current?.ownerOrigin
+            ? { ownerOrigin: current.ownerOrigin }
+            : {}),
       })
+    }
+    return {
+      taskId,
+      updated: true,
+      ...(rebuilt ? { rebuilt: true as const, ownerSessionId } : {}),
     }
   }
 
@@ -319,12 +366,14 @@ export class CronService {
     const located = await this.locate(taskId)
     const storyId = this.requireStory(located)
     const service = await this.requireService(storyId)
-    const sessionId = await this.deps.client.resolveSessionId(
-      service.port,
-      service.cwd,
-      located.cron.ownerSessionId ?? located.cron.sessionId,
-    )
-    await this.deps.client.remove(service.port, taskId, sessionId)
+    const mapping = await this.deps.mappings.find(taskId)
+    const { ownerSessionId } = await this.resolveOwnerForWrite({
+      service,
+      taskId,
+      cron: located.cron,
+      mapping,
+    })
+    await this.deps.client.remove(service.port, taskId, ownerSessionId)
     await this.deps.mappings.remove(taskId)
   }
 
@@ -337,13 +386,22 @@ export class CronService {
     const located = await this.locate(taskId)
     const storyId = this.requireStory(located)
     const service = await this.requireService(storyId)
-    const sessionId = await this.deps.client.resolveSessionId(
-      service.port,
-      service.cwd,
-      located.cron.ownerSessionId ?? located.cron.sessionId,
-    )
-    const result = await this.deps.client.renew(service.port, taskId, sessionId)
-    return result ?? { renewed: true }
+    const mapping = await this.deps.mappings.find(taskId)
+    const { ownerSessionId, rebuilt } = await this.resolveOwnerForWrite({
+      service,
+      taskId,
+      cron: located.cron,
+      mapping,
+    })
+    const result = await this.deps.client.renew(service.port, taskId, ownerSessionId)
+    const base =
+      typeof result === 'object' && result !== null && !Array.isArray(result)
+        ? (result as Record<string, unknown>)
+        : { renewed: true }
+    return {
+      ...base,
+      ...(rebuilt ? { rebuilt: true, ownerSessionId } : {}),
+    }
   }
 
   /**
@@ -358,14 +416,19 @@ export class CronService {
       ? await this.deps.supervisor.inspect(located.storyId)
       : undefined
     const port = service?.status === 'running' ? service.port : undefined
-    const sessionId =
-      service?.status === 'running'
-        ? await this.deps.client.resolveSessionId(
-            service.port,
-            service.cwd,
-            query.sessionId ?? located.cron.ownerSessionId ?? located.cron.sessionId,
-          )
-        : undefined
+    // 票 04：执行记录查询（含按任务查）属写路径——服务运行中发现归属会话缺失时先重建再查询，不兜底主会话
+    let sessionId: string | undefined
+    if (service?.status === 'running' && located.storyId) {
+      const mapping = await this.deps.mappings.find(taskId)
+      sessionId = (
+        await this.resolveOwnerForWrite({
+          service,
+          taskId,
+          cron: located.cron,
+          mapping,
+        })
+      ).ownerSessionId
+    }
     const options: ExecutionReadOptions = {
       taskId,
       ...(port !== undefined ? { port } : {}),
@@ -390,18 +453,28 @@ export class CronService {
     const located = await this.locate(taskId)
     const storyId = this.requireStory(located)
     const service = await this.requireService(storyId)
-    const resolvedSessionId = await this.deps.client.resolveSessionId(
-      service.port,
-      service.cwd,
-      sessionId ?? located.cron.ownerSessionId ?? located.cron.sessionId,
-    )
+    const mapping = await this.deps.mappings.find(taskId)
+    const { ownerSessionId, rebuilt } = await this.resolveOwnerForWrite({
+      service,
+      taskId,
+      cron: located.cron,
+      mapping,
+      preferredOwnerSessionId: sessionId,
+    })
     const result = await this.deps.client.deleteExecutions(
       service.port,
       taskId,
       executionIds,
-      resolvedSessionId,
+      ownerSessionId,
     )
-    return result ?? { deleted: executionIds }
+    const base =
+      typeof result === 'object' && result !== null && !Array.isArray(result)
+        ? (result as Record<string, unknown>)
+        : { deleted: executionIds }
+    return {
+      ...base,
+      ...(rebuilt ? { rebuilt: true, ownerSessionId } : {}),
+    }
   }
 
   /**
@@ -414,6 +487,14 @@ export class CronService {
     const located = await this.locate(taskId)
     const storyId = this.requireStory(located)
     const service = await this.requireService(storyId)
+    const mapping = await this.deps.mappings.find(taskId)
+    // 派发属写路径：归属会话缺失时先重建（不兜底主会话）；随后按现有路径创建实时 Job
+    const { ownerSessionId, rebuilt } = await this.resolveOwnerForWrite({
+      service,
+      taskId,
+      cron: located.cron,
+      mapping,
+    })
     const job = await this.createJob(service, {
       prompt: prompt ?? `/start fixbugs ${storyId}`,
       name: `定时任务派发 · ${located.cron.storyTitle ?? storyId}`,
@@ -423,7 +504,115 @@ export class CronService {
       storyId,
       ...(job.id ? { jobId: job.id } : {}),
       ...(job.sessionId ? { sessionId: job.sessionId } : {}),
+      ...(rebuilt ? { rebuilt: true, ownerSessionId } : {}),
     }
+  }
+
+  /**
+   * 写路径严格解析任务的专属归属会话，并在映射绑定的会话已不在工作区会话列表时惰性重建。
+   *
+   * 解析优先级只认真实映射：已保存映射的 ownerSessionId → 调用方传入的 ownerSessionId（仅用于尚无映射的旧调用）→
+   * 现有绑定值（存量映射/上游任务回显）。绝不读取当前活会话或最近会话，不兜底主会话。
+   *
+   * 当解析出的归属会话属于已保存映射（或任务已保存绑定的专属会话）但不在该工作区会话列表时：
+   * 通过 ACP 新建专属会话（临时名由 creatingOwnerSessionName 生成）→ 校验新会话属于工作区 → 改绑上游任务
+   * （client.update 的 ownerSessionId=新会话）→ 更新映射（owner_origin=console）。
+   * 重建失败时保持上游任务与映射原样，抛出 CRON_OWNER_SESSION_MISSING。
+   *
+   * @param input 解析上下文
+   * @param input.service 运行中的 Story 服务
+   * @param input.taskId 定时任务 ID
+   * @param input.cron 定位到的任务事实（提供存量绑定）
+   * @param input.mapping 当前映射（若有）
+   * @param input.preferredOwnerSessionId 调用方显式传入的 owner（仅无映射时参与）
+   * @returns 最终归属会话与是否重建
+   */
+  private async resolveOwnerForWrite(input: {
+    service: StoryService
+    taskId: string
+    cron: LocatedCron['cron']
+    mapping?: CronTaskMapping
+    preferredOwnerSessionId?: string
+  }): Promise<ResolvedCronOwner> {
+    const { service, taskId, cron, mapping, preferredOwnerSessionId } = input
+    const savedOwner = ownerSessionIdOf(cron, mapping)
+    const candidate = mapping?.ownerSessionId ?? preferredOwnerSessionId ?? savedOwner
+    if (!candidate) {
+      throw new CronError(
+        'CRON_OWNER_INVALID',
+        `定时任务 ${taskId} 尚未绑定专属会话，无法继续执行该操作。`,
+      )
+    }
+    const sessionIds = await this.deps.client.listSessionIds(service.port, service.cwd)
+    if (sessionIds.includes(candidate)) {
+      return { ownerSessionId: candidate, rebuilt: false }
+    }
+    // 只有「已保存的归属会话」缺失才自动重建；尚未落映射的偶发候选值仍按原语义拒绝
+    if (!mapping && savedOwner !== candidate) {
+      throw new CronError(
+        'CRON_OWNER_INVALID',
+        `会话 ${candidate} 不属于该 Story 工作区（共检测到 ${sessionIds.length} 个会话）。`,
+      )
+    }
+    return this.rebuildOwnerSession({ service, taskId, mapping, previousOwner: candidate })
+  }
+
+  /**
+   * 写路径专属会话缺失时重建全新专属会话并改绑任务与映射（不兜底主会话）。
+   *
+   * 新会话先以临时名创建，改绑上游任务与保存映射后重命名为 cron-{taskId}；
+   * 重命名失败不视为重建失败。任一步失败时清理已建会话并抛出 CRON_OWNER_SESSION_MISSING。
+   * @param input 重建上下文
+   * @param input.service 运行中的 Story 服务
+   * @param input.taskId 定时任务 ID
+   * @param input.storyId 任务归属 Story
+   * @param input.mapping 当前映射（若有，重建后 owner_origin 写 console）
+   * @param input.previousOwner 已缺失的旧归属会话 ID
+   * @returns 新专属会话 ID
+   */
+  private async rebuildOwnerSession(input: {
+    service: StoryService
+    taskId: string
+    mapping?: CronTaskMapping
+    previousOwner: string
+  }): Promise<ResolvedCronOwner> {
+    const { service, taskId, mapping, previousOwner } = input
+    let newOwner: string
+    try {
+      newOwner = (await ensureCronOwnerSession(this.deps.api, service, this.deps.client))
+        .ownerSessionId
+    } catch (error) {
+      this.deps.log?.(`CRON_OWNER_SESSION_MISSING 重建专属会话 ${taskId} 失败：${messageOf(error)}`)
+      throw new CronError(
+        'CRON_OWNER_SESSION_MISSING',
+        `定时任务 ${taskId} 的专属会话已丢失，自动重建失败：${messageOf(error)}。请稍后重试。`,
+      )
+    }
+    try {
+      // 改绑上游任务到新专属会话（下一次调度即落在新会话，不落到主会话）；
+      // 上游 PATCH 自身会校验 sessionId 归属工作区，不在此重复列会话（会与新会话可见性时序冲突）
+      await this.deps.client.update(service.port, taskId, { ownerSessionId: newOwner })
+      if (mapping) {
+        await this.deps.mappings.save({
+          ...mapping,
+          ownerSessionId: newOwner,
+          ownerOrigin: 'console',
+          ownerSessionName: cronOwnerSessionName(taskId),
+        })
+      }
+    } catch (error) {
+      await deleteCronOwnerSession(this.deps.client, service, newOwner, this.deps.log)
+      this.deps.log?.(
+        `CRON_OWNER_SESSION_MISSING 改绑专属会话 ${taskId} 失败（${previousOwner} → ${newOwner}）：${messageOf(error)}`,
+      )
+      throw new CronError(
+        'CRON_OWNER_SESSION_MISSING',
+        `定时任务 ${taskId} 的专属会话已丢失，自动重建失败：${messageOf(error)}。请稍后重试。`,
+      )
+    }
+    // 任务与映射写入成功后重命名为 cron-{taskId}；失败不视为重建失败
+    await renameCronOwnerSession(this.deps.client, service, newOwner, taskId)
+    return { ownerSessionId: newOwner, rebuilt: true }
   }
 
   /**
