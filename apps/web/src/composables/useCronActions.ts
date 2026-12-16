@@ -201,7 +201,8 @@ export function useCronActions(options: CronActionsOptions) {
   }
 
   /**
-   * 派发到独立的 StoryRound Job。
+   * 派发到专属会话（ACP 直发，不创建 Job）。后端立即返回 202 + dispatchId，后台异步执行；
+   * 专属会话正忙时返回 409 CRON_OWNER_BUSY，由错误出口展示「专属会话正忙，稍后重试」。
    * @param cron 任务
    * @param prompt 可选的自定义提示词
    * @returns 是否派发成功
@@ -215,7 +216,7 @@ export function useCronActions(options: CronActionsOptions) {
           body: JSON.stringify(prompt ? { prompt } : {}),
         })
       },
-      { successMessage: `已派发任务 ${cron.id} 到独立轮次`, errorMessage: '派发轮次失败。' },
+      { successMessage: `已派发任务 ${cron.id} 到专属会话`, errorMessage: '派发失败。' },
     )
   }
 

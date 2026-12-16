@@ -4,10 +4,13 @@ import type { ScheduledTaskClient } from '../scheduled-tasks.js'
 import {
   createSessionViaAcp,
   creatingOwnerSessionName,
+  CRON_OWNER_BUSY_CODE,
   cronOwnerSessionName,
   deleteCronOwnerSession,
+  dispatchPromptViaAcp,
   ensureCronOwnerSession,
   findCronOwnerTasksForSession,
+  isCronOwnerSessionBusy,
   ownerSessionIdOf,
   renameCronOwnerSession,
 } from './cron-owner.js'
@@ -253,5 +256,108 @@ describe('cron-owner 删除守卫与 owner 取值', () => {
     ).toBe('map-owner')
     expect(ownerSessionIdOf({ ownerSessionId: 'cron-owner', sessionId: 'echo' })).toBe('cron-owner')
     expect(ownerSessionIdOf({ sessionId: 'echo' })).toBeUndefined()
+  })
+})
+
+describe('dispatchPromptViaAcp / isCronOwnerSessionBusy', () => {
+  it('按 connect → initialize → session/resume → session/prompt → DELETE 顺序直发专属会话', async () => {
+    const { api, request, calls } = stubApi({
+      acpRespond: (record) => {
+        const noise = JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: {} })
+        const response = JSON.stringify({
+          jsonrpc: '2.0',
+          id: record.id,
+          result:
+            record.method === 'session/prompt'
+              ? { stopReason: 'end_turn' }
+              : record.method === 'session/resume'
+                ? { models: { availableModels: [] } }
+                : { protocolVersion: 1 },
+        })
+        return `${noise}\n${response}\n`
+      },
+    })
+    const result = await dispatchPromptViaAcp(api, runningService, 'owner-1', '检查缺陷')
+    void request
+    expect(result).toEqual({ stopReason: 'end_turn' })
+    expect(calls[0]).toEqual([runningService.port, '/api/v1/acp/connect', 'POST', {}])
+    // initialize / session/resume / session/prompt 均为 POST /api/v1/acp
+    const acpPosts = calls.filter((call) => call[1] === '/api/v1/acp' && call[2] === 'POST')
+    expect(acpPosts.map((call) => (call[3] as Record<string, unknown>).method)).toEqual([
+      'initialize',
+      'session/resume',
+      'session/prompt',
+    ])
+    expect(acpPosts[1]?.[3]).toMatchObject({
+      method: 'session/resume',
+      params: { sessionId: 'owner-1', cwd: runningService.cwd },
+    })
+    expect(acpPosts[2]?.[3]).toMatchObject({
+      method: 'session/prompt',
+      params: { sessionId: 'owner-1', prompt: [{ type: 'text', text: '检查缺陷' }] },
+    })
+    // 最后断开临时连接释放 writer
+    const last = calls[calls.length - 1]
+    expect(last?.slice(0, 3)).toEqual([runningService.port, '/api/v1/acp', 'DELETE'])
+  })
+
+  it('resume 返回 JSON-RPC 占用错误时抛出错误且仍断开连接、不发送 prompt', async () => {
+    const { api, calls } = stubApi({
+      acpRespond: (record) => {
+        if (record.method === 'session/resume') {
+          return {
+            jsonrpc: '2.0',
+            id: record.id,
+            error: { code: -32000, message: 'session busy 409' },
+          }
+        }
+        return { jsonrpc: '2.0', id: record.id, result: {} }
+      },
+    })
+    await expect(dispatchPromptViaAcp(api, runningService, 'owner-1', '检查缺陷')).rejects.toThrow(
+      'session busy 409',
+    )
+    const methods = calls
+      .filter((call) => call[1] === '/api/v1/acp' && call[2] === 'POST')
+      .map((call) => (call[3] as Record<string, unknown>).method)
+    expect(methods).not.toContain('session/prompt')
+    // 仍断开连接
+    expect(calls[calls.length - 1]?.slice(1, 3)).toEqual(['/api/v1/acp', 'DELETE'])
+  })
+
+  it('isCronOwnerSessionBusy 仅当目标会话为当前活会话且 writerOccupied=true 时返回 true', async () => {
+    const makeApi = (payload: unknown) =>
+      ({
+        request: vi.fn().mockResolvedValue(payload),
+      }) as unknown as CodeBuddyApi
+    await expect(
+      isCronOwnerSessionBusy(
+        makeApi({ data: { sessionId: 'owner-1', writerOccupied: true } }),
+        runningService,
+        'owner-1',
+      ),
+    ).resolves.toBe(true)
+    // 当前活会话是别人且被占用：不影响本专属会话
+    await expect(
+      isCronOwnerSessionBusy(
+        makeApi({ data: { sessionId: 'session-main', writerOccupied: true } }),
+        runningService,
+        'owner-1',
+      ),
+    ).resolves.toBe(false)
+    // 目标会话是活会话但未被占用
+    await expect(
+      isCronOwnerSessionBusy(
+        makeApi({ data: { sessionId: 'owner-1', writerOccupied: false } }),
+        runningService,
+        'owner-1',
+      ),
+    ).resolves.toBe(false)
+    // 接口不可用时不阻断
+    const failing = {
+      request: vi.fn().mockRejectedValue(new Error('down')),
+    } as unknown as CodeBuddyApi
+    await expect(isCronOwnerSessionBusy(failing, runningService, 'owner-1')).resolves.toBe(false)
+    expect(CRON_OWNER_BUSY_CODE).toBe('CRON_OWNER_BUSY')
   })
 })

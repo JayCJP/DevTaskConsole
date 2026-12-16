@@ -683,21 +683,71 @@ describe('CronService.listExecutions / deleteExecutions', () => {
 })
 
 describe('CronService.dispatchTask / saveMapping', () => {
-  it('派发通过 jobs 接口创建实时 Job 并返回 jobId/sessionId', async () => {
-    const request = vi.fn().mockResolvedValue({ data: { id: 'job-1', sessionId: 'job-session' } })
+  it('派发通过 ACP 直发专属会话（不创建 Job），返回 202 回执字段与 dispatchId', async () => {
+    const request = vi.fn(
+      async (_port: number, path: string, method: string, body?: unknown): Promise<unknown> => {
+        if (path === '/api/v1/acp/connect' && method === 'POST') {
+          return { connectionId: 'conn-1', sessionToken: 'token-1' }
+        }
+        if (path === '/api/v1/acp' && method === 'POST') {
+          const record = body as Record<string, unknown>
+          return {
+            jsonrpc: '2.0',
+            id: record.id,
+            result: record.method === 'session/new' ? { sessionId: 'unused' } : {},
+          }
+        }
+        if (path === '/api/v1/sessions/live' && method === 'GET') {
+          return { data: { sessionId: 'session-a', writerOccupied: false } }
+        }
+        if (method === 'DELETE') return undefined
+        return {}
+      },
+    )
     const { service } = buildService({ api: { request } as unknown as CodeBuddyApi })
-    await expect(service.dispatchTask('task-1')).resolves.toEqual({
+    const result = await service.dispatchTask('task-1')
+    expect(result).toMatchObject({
       taskId: 'task-1',
       storyId: 'STORY-1',
-      jobId: 'job-1',
-      sessionId: 'job-session',
+      ownerSessionId: 'session-a',
+      dispatchId: expect.any(String),
     })
-    expect(request).toHaveBeenCalledWith(
-      runningService.port,
-      '/api/v1/jobs',
-      'POST',
-      expect.objectContaining({ prompt: '/start fixbugs STORY-1' }),
+    expect(result).not.toHaveProperty('jobId')
+    expect(result).not.toHaveProperty('sessionId')
+    // 不调用任何 Job 创建接口；后台 ACP 直发 resume + prompt
+    expect(request.mock.calls.some((call) => call[1] === '/api/v1/jobs')).toBe(false)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const acpCalls = request.mock.calls
+      .filter((call) => call[1] === '/api/v1/acp' && call[2] === 'POST')
+      .map((call) => (call[3] as Record<string, unknown>).method)
+    expect(acpCalls).toEqual(
+      expect.arrayContaining(['initialize', 'session/resume', 'session/prompt']),
     )
+    const promptCall = request.mock.calls.find(
+      (call) =>
+        call[1] === '/api/v1/acp' &&
+        call[2] === 'POST' &&
+        (call[3] as Record<string, unknown>).method === 'session/prompt',
+    )
+    expect((promptCall?.[3] as Record<string, unknown>)?.params).toMatchObject({
+      sessionId: 'session-a',
+      prompt: [{ type: 'text', text: '/start fixbugs STORY-1' }],
+    })
+  })
+
+  it('派发时专属会话 writer 被占用返回 CRON_OWNER_BUSY，不取消/不提交 prompt', async () => {
+    const request = vi.fn(async (_port: number, path: string, method: string) => {
+      if (path === '/api/v1/sessions/live' && method === 'GET') {
+        return { data: { sessionId: 'session-a', writerOccupied: true } }
+      }
+      return {}
+    })
+    const { service } = buildService({ api: { request } as unknown as CodeBuddyApi })
+    await expect(service.dispatchTask('task-1')).rejects.toMatchObject({
+      code: 'CRON_OWNER_BUSY',
+      status: 409,
+    })
+    expect(request.mock.calls.some((call) => call[1] === '/api/v1/acp')).toBe(false)
   })
 
   it('保存映射前校验 owner 属于该工作区', async () => {

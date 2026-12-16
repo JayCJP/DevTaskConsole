@@ -205,6 +205,7 @@ async function acpJsonRpc(
   method: string,
   params: unknown,
   requestId: string = randomUUID(),
+  timeoutMs: number = ACP_REQUEST_TIMEOUT_MS,
 ): Promise<Record<string, unknown>> {
   void connectionId
   // 所有 ACP JSON-RPC 请求走 CodeBuddyApi.request，由统一客户端负责 HTTP 细节与错误映射
@@ -213,7 +214,7 @@ async function acpJsonRpc(
     '/api/v1/acp',
     'POST',
     { jsonrpc: '2.0', id: requestId, method, params },
-    ACP_REQUEST_TIMEOUT_MS,
+    timeoutMs,
   )
   const result = extractAcpResult(response, method, requestId)
   return result
@@ -318,6 +319,109 @@ function matchResponse(
   return typeof result === 'object' && result !== null && !Array.isArray(result)
     ? (result as Record<string, unknown>)
     : {}
+}
+
+/** 异步直发派发占用的 writer 被占用时抛出的冲突错误码 */
+export const CRON_OWNER_BUSY_CODE = 'CRON_OWNER_BUSY'
+
+/** 异步后台直发任务的超时时间（毫秒）；覆盖 session/resume + session/prompt 全程 */
+const ACP_DISPATCH_TIMEOUT_MS = 30_000
+
+/**
+ * 通过 ACP 异步直发一条提示词到专属会话（session/resume + session/prompt）。
+ *
+ * 协议顺序：`POST /api/v1/acp/connect` 取连接凭证 → `initialize` → `session/resume`（带 sessionId 与 cwd）
+ * → `session/prompt`（带 sessionId 与 text prompt）。无论成功失败都在 finally 中 `DELETE /api/v1/acp` 释放 writer。
+ * 不取消其它会话的生成、不创建 Job、不兜底主会话。
+ * @param api CodeBuddy 原始 API 客户端
+ * @param service 运行中的 Story 服务（端口与 cwd）
+ * @param ownerSessionId 专属归属会话 ID
+ * @param prompt 提示词文本
+ * @returns 直发完成后的 session/prompt result
+ * @throws Error ACP 连接/初始化/恢复/发送失败时抛出
+ */
+export async function dispatchPromptViaAcp(
+  api: Pick<CodeBuddyApi, 'request'>,
+  service: Pick<StoryService, 'port' | 'cwd'>,
+  ownerSessionId: string,
+  prompt: string,
+): Promise<Record<string, unknown>> {
+  const connectPayload = await api.request(service.port, '/api/v1/acp/connect', 'POST', {})
+  const connectionId = extractAcpConnectionId(connectPayload)
+  if (!connectionId) {
+    throw new Error('ACP connect 未返回 connectionId，无法直发专属会话。')
+  }
+  let promptResult: Record<string, unknown> = {}
+  try {
+    // 1) initialize：交换协议版本与客户端能力
+    await acpJsonRpc(
+      api,
+      service.port,
+      connectionId,
+      'initialize',
+      {
+        protocolVersion: 1,
+        clientInfo: { name: 'DevTaskConsole', version: '1.0.0' },
+        clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
+      },
+      undefined,
+      ACP_DISPATCH_TIMEOUT_MS,
+    )
+    // 2) session/resume：恢复专属会话运行态（必须带 cwd）
+    await acpJsonRpc(
+      api,
+      service.port,
+      connectionId,
+      'session/resume',
+      { sessionId: ownerSessionId, cwd: service.cwd },
+      undefined,
+      ACP_DISPATCH_TIMEOUT_MS,
+    )
+    // 3) session/prompt：发送提示词，等待本次生成结束
+    promptResult = await acpJsonRpc(
+      api,
+      service.port,
+      connectionId,
+      'session/prompt',
+      { sessionId: ownerSessionId, prompt: [{ type: 'text', text: prompt }] },
+      undefined,
+      ACP_DISPATCH_TIMEOUT_MS,
+    )
+  } finally {
+    // 4) 断开连接释放 writer；断开失败不覆盖主流程结果
+    try {
+      await api.request(service.port, '/api/v1/acp', 'DELETE', undefined, ACP_REQUEST_TIMEOUT_MS)
+    } catch {
+      // 仅记日志语义：临时连接断开失败不影响直发结果
+    }
+  }
+  return promptResult
+}
+
+/**
+ * 探测 Story 实例上指定会话的 ACP writer 是否被占用。
+ *
+ * 只读 `GET /api/v1/sessions/live`：当该实例当前活会话就是目标专属会话且 `writerOccupied=true` 时视为占用；
+ * 其它会话被占用或接口不可用时返回 false（不阻断直发，由 resume/prompt 的 409 兜底）。
+ * @param api CodeBuddy 原始 API 客户端
+ * @param service 运行中的 Story 服务（端口）
+ * @param ownerSessionId 专属归属会话 ID
+ * @returns 目标专属会话是否正被占用
+ */
+export async function isCronOwnerSessionBusy(
+  api: Pick<CodeBuddyApi, 'request'>,
+  service: Pick<StoryService, 'port'>,
+  ownerSessionId: string,
+): Promise<boolean> {
+  try {
+    const payload = await api.request(service.port, '/api/v1/sessions/live', 'GET')
+    const record = isRecord(payload) ? payload : {}
+    const data = isRecord(record.data) ? record.data : record
+    const liveSessionId = typeof data.sessionId === 'string' ? data.sessionId : undefined
+    return liveSessionId === ownerSessionId && data.writerOccupied === true
+  } catch {
+    return false
+  }
 }
 
 /**

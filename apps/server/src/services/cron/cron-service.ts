@@ -9,14 +9,18 @@ import type {
 import { mergeCronFacts } from '../../aggregator/cron-merge.js'
 import type { CronMappingStore, CronTaskMapping } from '../../aggregator/cron-data.js'
 import type { CronFacts } from '../../aggregator/snapshot.js'
-import { extractJob, type CodeBuddyApi } from '../codebuddy-api.js'
+import type { CodeBuddyApi } from '../codebuddy-api.js'
 import type { CronExecutionReader, ExecutionReadOptions } from '../cron-executions.js'
 import type { RemoteScheduledTask, ScheduledTaskClient } from '../scheduled-tasks.js'
 import type { StoryService, StoryServiceSupervisor } from '../story-service-supervisor.js'
+import { randomUUID } from 'node:crypto'
 import {
+  CRON_OWNER_BUSY_CODE,
   cronOwnerSessionName,
   deleteCronOwnerSession,
+  dispatchPromptViaAcp,
   ensureCronOwnerSession,
+  isCronOwnerSessionBusy,
   ownerSessionIdOf,
   renameCronOwnerSession,
 } from './cron-owner.js'
@@ -80,12 +84,18 @@ export interface ResolvedCronOwner {
   rebuilt: boolean
 }
 
-/** 派发结果 */
+/** 派发结果（202 已接受：后台 ACP 直发专属会话，不创建 Job、不落派发记录） */
 export interface CronDispatchResult {
+  /** 任务 ID */
   taskId: string
+  /** 任务归属 Story */
   storyId: string
-  jobId?: string
-  sessionId?: string
+  /** 本次派发的唯一标识（仅用于即时回执/排障，不持久化） */
+  dispatchId: string
+  /** 专属归属会话 ID（ACP session/resume + session/prompt 的目标） */
+  ownerSessionId: string
+  /** 写路径发现专属会话缺失并重建时为 true */
+  rebuilt?: true
 }
 
 /**
@@ -117,7 +127,7 @@ export interface CronServiceDeps {
   supervisor: StoryServiceSupervisor
   /** CodeBuddy 定时任务客户端 */
   client: ScheduledTaskClient
-  /** CodeBuddy 原始 API，用于派发时创建 Job */
+  /** CodeBuddy 原始 API（用于 ACP 直发、专属会话重建与恢复等直连调用） */
   api: CodeBuddyApi
   /** 执行记录读取器 */
   executions: CronExecutionReader
@@ -132,6 +142,12 @@ export interface CronServiceDeps {
  * HTTP 路由与 MCP 工具只做参数校验与错误映射，不再各自实现业务逻辑。
  */
 export class CronService {
+  /**
+   * 派发回执 `dispatchId → 后台 resume 占用冲突` 的短暂标记（不持久化、不落派发记录）。
+   * 仅在「同步探测时 writer 尚未置位、后台 resume 却返回 409」的并发窗口写回 409 给调用方。
+   */
+  private readonly pendingDispatchConflicts = new Map<string, { at: number; message: string }>()
+
   constructor(private readonly deps: CronServiceDeps) {}
 
   /**
@@ -529,33 +545,96 @@ export class CronService {
   }
 
   /**
-   * 手动单次派发定时巡检任务（通过 CodeBuddy jobs 接口创建实时 Job）。
+   * 手动单次派发定时巡检任务：对专属归属会话做 ACP 直发（session/resume + session/prompt）。
+   *
+   * 规则（Q3/Q15/Q10）：
+   * - 不再创建 Job、不调用 `POST /api/v1/jobs`，不落派发记录；
+   * - 派发属写路径：映射绑定的专属会话缺失时先经 ACP 重建并改绑任务与映射（不兜底主会话）；
+   * - 专属会话正被占用（writerOccupied 或 resume 返回 409）时抛 `CRON_OWNER_BUSY`（409），
+   *   不取消其它会话的生成、不建 Job、不兜底主会话；
+   * - 后台异步执行 resume + prompt（不阻塞调用方），立即返回 202 + dispatchId；
+   *   异步直发失败只记日志，进展可通过会话回看接口查看。
    * @param taskId 任务 ID
    * @param prompt 可选派发提示词；缺省为 `/start fixbugs <storyId>`
-   * @returns 派发结果，含任务、Story 与可选 Job/session
+   * @returns 派发已受理回执（taskId/storyId/dispatchId/ownerSessionId 与可选 rebuilt）
    */
   async dispatchTask(taskId: string, prompt?: string): Promise<CronDispatchResult> {
     const located = await this.locate(taskId)
     const storyId = this.requireStory(located)
     const service = await this.requireService(storyId)
     const mapping = await this.deps.mappings.find(taskId)
-    // 派发属写路径：归属会话缺失时先重建（不兜底主会话）；随后按现有路径创建实时 Job
+    // 派发属写路径：映射绑定的专属会话缺失时先重建并改绑（不兜底主会话）
     const { ownerSessionId, rebuilt } = await this.resolveOwnerForWrite({
       service,
       taskId,
       cron: located.cron,
       mapping,
     })
-    const job = await this.createJob(service, {
-      prompt: prompt ?? `/start fixbugs ${storyId}`,
-      name: `定时任务派发 · ${located.cron.storyTitle ?? storyId}`,
-    })
+    const dispatchId = randomUUID()
+    const promptText = prompt ?? `/start fixbugs ${storyId}`
+    // 派发前同步探测：专属会话正被占用（writerOccupied）直接 409，不发起任何 ACP 调用、不取消别人
+    // 该探测只读 sessions/live；接口不可用或其它会话被占用时不阻断
+    if (await isCronOwnerSessionBusy(this.deps.api, service, ownerSessionId)) {
+      throw new CronError(CRON_OWNER_BUSY_CODE, '专属会话正忙（writer 被占用），请稍后重试。', 409)
+    }
+    // 后台异步直发：不阻塞 HTTP；resume 返回占用冲突时写回 dispatchConflict 供重试者读取
+    this.pendingDispatchConflicts.delete(dispatchId)
+    void this.runDispatch(service, taskId, ownerSessionId, promptText, dispatchId)
     return {
       taskId,
       storyId,
-      ...(job.id ? { jobId: job.id } : {}),
-      ...(job.sessionId ? { sessionId: job.sessionId } : {}),
-      ...(rebuilt ? { rebuilt: true, ownerSessionId } : {}),
+      dispatchId,
+      ownerSessionId,
+      ...(rebuilt ? { rebuilt: true } : {}),
+    }
+  }
+
+  /**
+   * 读取并清理某次派发在后台被判定为占用冲突（`CRON_OWNER_BUSY`）的临时标记。
+   * 仅用于并发占用的短暂窗口（连接建立前 writerOccupied 尚未置位、resume 返回 409）回写 409；
+   * 标记不持久化，读取即删除，最多保留 `DISPATCH_CONFLICT_TTL_MS`。
+   * @param dispatchId 派发回执中的 dispatchId
+   * @returns 命中占用冲突返回 CRON_OWNER_BUSY 的 CronError；否则 undefined
+   */
+  consumeDispatchConflict(dispatchId: string): CronError | undefined {
+    const conflict = this.pendingDispatchConflicts.get(dispatchId)
+    if (!conflict) return undefined
+    this.pendingDispatchConflicts.delete(dispatchId)
+    if (Date.now() - conflict.at > DISPATCH_CONFLICT_TTL_MS) return undefined
+    return new CronError(CRON_OWNER_BUSY_CODE, conflict.message, 409)
+  }
+
+  /**
+   * 后台执行一次 ACP 直发：connect → initialize → session/resume → session/prompt → 断开。
+   * 捕获全部异常仅记日志，不向调用方抛出；resume 报占用冲突时写回临时 409 标记供路由层覆盖回执。
+   * @param service 运行中的 Story 服务（端口与 cwd 快照）
+   * @param taskId 任务 ID
+   * @param ownerSessionId 专属归属会话 ID
+   * @param prompt 提示词文本
+   * @param dispatchId 本次派发标识（仅日志与回执用）
+   * @returns 无返回值（完成后 resolve）
+   */
+  private async runDispatch(
+    service: StoryService,
+    taskId: string,
+    ownerSessionId: string,
+    prompt: string,
+    dispatchId: string,
+  ): Promise<void> {
+    try {
+      await dispatchPromptViaAcp(this.deps.api, service, ownerSessionId, prompt)
+    } catch (error) {
+      if (isAcpBusyConflict(error)) {
+        this.pendingDispatchConflicts.set(dispatchId, {
+          at: Date.now(),
+          message: '专属会话正忙（writer 被占用），请稍后重试。',
+        })
+      }
+      this.deps.log?.(
+        isAcpBusyConflict(error)
+          ? `CRON_OWNER_BUSY 派发 ${dispatchId} 目标专属会话 ${ownerSessionId} 正忙：${messageOf(error)}`
+          : `CRON_DISPATCH_FAILED 派发 ${dispatchId}（任务 ${taskId}，会话 ${ownerSessionId}）失败：${messageOf(error)}`,
+      )
     }
   }
 
@@ -793,29 +872,6 @@ export class CronService {
     }
     return located.storyId
   }
-
-  /**
-   * 通过 CodeBuddy jobs 接口创建独立的 StoryRound Job。
-   * @param service 运行中的服务
-   * @param body Job 名称与提示词
-   * @returns Job 标识与 session 标识；上游未返回时字段缺省
-   */
-  private async createJob(
-    service: StoryService,
-    body: { prompt: string; name: string },
-  ): Promise<{ id?: string; sessionId?: string }> {
-    const result = await this.deps.api.request(service.port, '/api/v1/jobs', 'POST', {
-      prompt: body.prompt,
-      name: body.name,
-      cwd: service.cwd,
-    })
-    // 上游返回 `{ data: AgentJob }`，需先解包，否则 id/sessionId 永远取不到
-    const record = extractJob(result)
-    if (!record) return {}
-    const id = typeof record.id === 'string' ? record.id : undefined
-    const sessionId = typeof record.sessionId === 'string' ? record.sessionId : undefined
-    return { ...(id ? { id } : {}), ...(sessionId ? { sessionId } : {}) }
-  }
 }
 
 /**
@@ -859,6 +915,25 @@ function extractTaskId(payload: unknown): string | undefined {
   const data = record.data
   if (typeof data === 'object' && data !== null) return extractTaskId(data)
   return undefined
+}
+
+/** 派发占用冲突临时标记的有效期（毫秒）：只覆盖后台 resume 返回 409 的短暂窗口 */
+const DISPATCH_CONFLICT_TTL_MS = 10_000
+
+/**
+ * 判断一次 ACP 直发错误是否属于专属会话 writer 被占用（resume/prompt 报 409 或 busy/occupied）。
+ * @param error 原始异常（可能是 Error、CodeBuddyApiError 或 JSON-RPC 错误文本）
+ * @returns 命中占用冲突返回 true
+ */
+function isAcpBusyConflict(error: unknown): boolean {
+  if (error instanceof CronError && error.code === CRON_OWNER_BUSY_CODE) return true
+  const status =
+    typeof error === 'object' && error !== null && 'status' in error
+      ? (error as { status?: unknown }).status
+      : undefined
+  const text = error instanceof Error ? error.message : String(error ?? '')
+  if (status === 409) return true
+  return /409|busy|writer|occupied|in use/i.test(text)
 }
 
 /**

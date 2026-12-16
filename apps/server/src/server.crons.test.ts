@@ -269,6 +269,100 @@ function stubCodeBuddyApi(
 }
 
 /**
+ * 构造用于派发直发（ACP session/resume + session/prompt）的假 CodeBuddy API。
+ * 记录每次 api.request 调用与 JSON-RPC 方法名；sessions/live 默认返回未被占用。
+ * @param overrides 覆盖项：writerOccupied（sessions/live 返回的占用状态）；liveSessionId（当前活会话，默认 session-a）；
+ *   resumeConflict（session/resume 返回 JSON-RPC error 模拟 409 占用）；promptError（session/prompt 返回 error）
+ * @returns 假 API、调用记录与辅助断言方法
+ */
+function stubDispatchApi(
+  overrides: {
+    writerOccupied?: boolean
+    liveSessionId?: string
+    resumeConflict?: string
+    promptError?: string
+    /** session/new 时返回的新会话 ID（默认 owner-session-rebuilt，用于重建场景） */
+    acpNewSessionId?: string
+  } = {},
+): {
+  api: CodeBuddyApi
+  request: ReturnType<typeof vi.fn>
+  calls: Array<{
+    port: number
+    path: string
+    httpMethod: string
+    body?: unknown
+    methodName?: string
+    params?: Record<string, unknown>
+  }>
+  acpMethods: () => Array<string | undefined>
+} {
+  const calls: Array<{
+    port: number
+    path: string
+    httpMethod: string
+    body?: unknown
+    methodName?: string
+    params?: Record<string, unknown>
+  }> = []
+  const request = vi.fn(
+    async (port: number, path: string, httpMethod: string, body?: unknown): Promise<unknown> => {
+      const record = body as Record<string, unknown> | undefined
+      const methodName =
+        path === '/api/v1/acp' &&
+        httpMethod === 'POST' &&
+        record &&
+        typeof record.method === 'string'
+          ? record.method
+          : undefined
+      const params = (record?.params ?? undefined) as Record<string, unknown> | undefined
+      calls.push({ port, path, httpMethod, body, methodName, params })
+      if (path === '/api/v1/acp/connect' && httpMethod === 'POST') {
+        return { connectionId: 'conn-1', sessionToken: 'token-1' }
+      }
+      if (path === '/api/v1/acp' && httpMethod === 'POST' && record) {
+        if (methodName === 'session/resume' && overrides.resumeConflict) {
+          return JSON.stringify({
+            jsonrpc: '2.0',
+            id: record.id,
+            error: { code: -32000, message: overrides.resumeConflict },
+          })
+        }
+        if (methodName === 'session/prompt' && overrides.promptError) {
+          return JSON.stringify({
+            jsonrpc: '2.0',
+            id: record.id,
+            error: { code: -32000, message: overrides.promptError },
+          })
+        }
+        return acpStreamBody(
+          String(record.method),
+          String(record.id),
+          overrides.acpNewSessionId ?? 'owner-session-rebuilt',
+        )
+      }
+      if (path === '/api/v1/sessions/live' && httpMethod === 'GET') {
+        return {
+          data: {
+            sessionId: overrides.liveSessionId ?? 'session-a',
+            writerOccupied: overrides.writerOccupied ?? false,
+          },
+        }
+      }
+      if (httpMethod === 'DELETE') return undefined
+      return {}
+    },
+  )
+  const api = { request } as unknown as CodeBuddyApi
+  return {
+    api,
+    request,
+    calls,
+    acpMethods: () => calls.map((call) => call.methodName),
+  }
+}
+
+/**
  * 构造可用的 app，注入桩依赖。
  * @param options 覆盖项
  * @returns app 与桩引用
@@ -863,36 +957,51 @@ describe('cron control API', () => {
     )
   })
 
-  it('派发直接创建实时 Job，不再依赖未归档轮次阻断重复派发', async () => {
-    const request = vi.fn().mockResolvedValue({ id: 'job-1', sessionId: 'session-a' })
-    const { app } = await buildApp({ api: { request } as unknown as CodeBuddyApi })
+  it('派发通过 ACP 直发专属会话（不创建 Job），立即返回 202 + dispatchId', async () => {
+    const api = stubDispatchApi()
+    const { app } = await buildApp({ api: api.api })
     const first = await app.inject({
       method: 'POST',
       url: '/api/v1/crons/task-1/dispatch',
       headers,
       payload: {},
     })
-    expect(first.statusCode).toBe(201)
-    expect(request).toHaveBeenCalledWith(
-      servicePort,
-      '/api/v1/jobs',
-      'POST',
-      expect.objectContaining({
-        prompt: '/start fixbugs STORY-1',
-      }),
-    )
-    expect(first.json()).toMatchObject({ taskId: 'task-1', storyId: 'STORY-1', jobId: 'job-1' })
-    expect(first.json()).not.toHaveProperty('roundId')
-
-    // 派发轮次不入库：重复派发不再被站点状态阻断，由实时 Job 列表呈现
-    const second = await app.inject({
-      method: 'POST',
-      url: '/api/v1/crons/task-1/dispatch',
-      headers,
-      payload: {},
+    expect(first.statusCode).toBe(202)
+    const body = first.json<{
+      taskId: string
+      storyId: string
+      ownerSessionId: string
+      dispatchId: string
+    }>()
+    expect(body).toMatchObject({
+      taskId: 'task-1',
+      storyId: 'STORY-1',
+      ownerSessionId: 'session-a',
+      dispatchId: expect.any(String),
     })
-    expect(second.statusCode).toBe(201)
-    expect(request).toHaveBeenCalledTimes(2)
+    expect(body.dispatchId.length).toBeGreaterThan(0)
+    expect(body).not.toHaveProperty('jobId')
+    expect(body).not.toHaveProperty('roundId')
+    // 不调用上游 Job 创建接口
+    expect(api.calls.some((call) => call.path.startsWith('/api/v1/jobs'))).toBe(false)
+    // 后台异步执行 resume + prompt
+    await vi.waitFor(() => {
+      expect(api.calls.some((call) => call.methodName === 'session/prompt')).toBe(true)
+    })
+    const methods = api.acpMethods()
+    expect(methods).toEqual(
+      expect.arrayContaining(['initialize', 'session/resume', 'session/prompt']),
+    )
+    const resumeCall = api.calls.find((call) => call.methodName === 'session/resume')
+    expect(resumeCall?.params).toMatchObject({
+      sessionId: 'session-a',
+      cwd: 'C:/workspaces/work-one/repo-a',
+    })
+    const promptCall = api.calls.find((call) => call.methodName === 'session/prompt')
+    expect(promptCall?.params).toMatchObject({
+      sessionId: 'session-a',
+      prompt: [{ type: 'text', text: '/start fixbugs STORY-1' }],
+    })
   })
 
   it('停服前暂停关联任务，删映射要求已停止', async () => {
@@ -1567,31 +1676,14 @@ describe('cron owner 写路径其余入口（删除任务 / 派发 / 执行记�
     expect(await mappings.find('task-1')).toBeUndefined()
   })
 
-  it('派发发现专属会话缺失时重建后继续派发，响应带 rebuilt 与新会话', async () => {
-    const api = stubCodeBuddyApi({ acpSessionId: 'owner-session-rebuilt' })
-    const request = vi.fn(async (port: number, path: string, method: string, body?: unknown) => {
-      if (path === '/api/v1/acp/connect' && method === 'POST') {
-        return { connectionId: 'conn-1', sessionToken: 'token-1' }
-      }
-      if (path === '/api/v1/acp' && method === 'POST') {
-        const record = body as Record<string, unknown>
-        return acpStreamBody(String(record.method), String(record.id), 'owner-session-rebuilt')
-      }
-      if (path === '/api/v1/jobs' && method === 'POST') {
-        return { data: { id: 'job-1', sessionId: 'job-session' } }
-      }
-      if (method === 'DELETE') return undefined
-      return {}
-    })
+  it('派发发现专属会话缺失时重建后继续指派发，返回 202 带 rebuilt 与新会话', async () => {
+    const dispatched = stubDispatchApi({ acpNewSessionId: 'owner-session-rebuilt' })
     const client = stubClient({
       listSessionIds: vi.fn().mockResolvedValue(['session-main']),
       renameSession: vi.fn().mockResolvedValue(undefined),
       deleteSession: vi.fn().mockResolvedValue(undefined),
     })
-    const { app, mappings } = await buildApp({
-      client,
-      api: { request } as unknown as CodeBuddyApi,
-    })
+    const { app, mappings } = await buildApp({ client, api: dispatched.api })
     await mappings.save({
       taskId: 'task-1',
       storyId: 'STORY-1',
@@ -1604,18 +1696,159 @@ describe('cron owner 写路径其余入口（删除任务 / 派发 / 执行记�
       headers,
       payload: {},
     })
-    expect(response.statusCode).toBe(201)
+    expect(response.statusCode).toBe(202)
     expect(response.json()).toMatchObject({
       taskId: 'task-1',
       rebuilt: true,
       ownerSessionId: 'owner-session-rebuilt',
+      dispatchId: expect.any(String),
     })
+    expect(response.json()).not.toHaveProperty('jobId')
+    // 不调用 Job 创建接口
+    expect(dispatched.request.mock.calls.some((call) => call[1] === '/api/v1/jobs')).toBe(false)
     expect(client.resolveSessionId).not.toHaveBeenCalled()
+    await vi.waitFor(() => {
+      expect(dispatched.acpMethods()).toContain('session/prompt')
+    })
+    const promptCall = dispatched.calls.find((call) => call.methodName === 'session/prompt')
+    // 直发目标为新重建的专属会话，而不是缺失的旧会话或主会话
+    expect(promptCall?.params).toMatchObject({ sessionId: 'owner-session-rebuilt' })
     expect(await mappings.find('task-1')).toMatchObject({
       ownerSessionId: 'owner-session-rebuilt',
       ownerOrigin: 'console',
     })
-    void api
+  })
+
+  it('派发时专属会话正被占用返回 409 CRON_OWNER_BUSY，不取消/不提交 prompt/不建 Job/不兜底主会话', async () => {
+    const dispatched = stubDispatchApi({ writerOccupied: true, liveSessionId: 'session-a' })
+    const client = stubClient({
+      listSessionIds: vi.fn().mockResolvedValue(['session-a']),
+    })
+    const { app } = await buildApp({ client, api: dispatched.api })
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crons/task-1/dispatch',
+      headers,
+      payload: {},
+    })
+    expect(response.statusCode).toBe(409)
+    expect(response.json()).toMatchObject({ error: { code: 'CRON_OWNER_BUSY' } })
+    // 被占用时立即返回：不发起 resume/prompt，不取消任何生成，不建 Job
+    expect(dispatched.acpMethods()).not.toContain('session/resume')
+    expect(dispatched.acpMethods()).not.toContain('session/prompt')
+    expect(dispatched.acpMethods()).not.toContain('session/cancel')
+    expect(dispatched.calls.some((call) => call.path === '/api/v1/jobs')).toBe(false)
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+    expect(client.update).not.toHaveBeenCalled()
+  })
+
+  it('派发时 resume 报占用冲突同样返回 409 CRON_OWNER_BUSY，不派发到主会话、不取消别人', async () => {
+    const dispatched = stubDispatchApi({ resumeConflict: 'session busy 409' })
+    const { app } = await buildApp({ api: dispatched.api })
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crons/task-1/dispatch',
+      headers,
+      payload: {},
+    })
+    expect(response.statusCode).toBe(409)
+    expect(response.json()).toMatchObject({ error: { code: 'CRON_OWNER_BUSY' } })
+    // 异步直发未继续到 session/prompt，也没有取消通知或 Job 回退
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(dispatched.acpMethods()).not.toContain('session/prompt')
+    expect(dispatched.acpMethods()).not.toContain('session/cancel')
+    expect(dispatched.calls.some((call) => call.path === '/api/v1/jobs')).toBe(false)
+  })
+
+  it('多任务各自派发到自己的专属会话，不串号到其它任务或主会话', async () => {
+    const dispatched = stubDispatchApi({ liveSessionId: 'session-main' })
+    const client = stubClient({
+      listSessionIds: vi.fn().mockResolvedValue(['session-main', 'owner-1', 'owner-2']),
+    })
+    const facts = toCronFacts(snapshot())
+    facts.crons.push({
+      id: 'task-2',
+      storyId: 'STORY-1',
+      storyTitle: 'Requirement',
+      cron: '35 * * * *',
+      enabled: true,
+      workspacePath: 'work-one/repo-a',
+      ownerSessionId: 'owner-2',
+    })
+    const { app, mappings } = await buildApp({
+      client,
+      api: dispatched.api,
+      cronFactsProvider: async () => facts,
+    })
+    await mappings.save({
+      taskId: 'task-1',
+      storyId: 'STORY-1',
+      ownerSessionId: 'owner-1',
+      mode: 'query_only',
+    })
+    await mappings.save({
+      taskId: 'task-2',
+      storyId: 'STORY-1',
+      ownerSessionId: 'owner-2',
+      mode: 'query_only',
+    })
+    const first = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crons/task-1/dispatch',
+      headers,
+      payload: { prompt: '检查缺陷 A' },
+    })
+    expect(first.statusCode).toBe(202)
+    expect(first.json()).toMatchObject({ taskId: 'task-1', ownerSessionId: 'owner-1' })
+    const second = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crons/task-2/dispatch',
+      headers,
+      payload: { prompt: '检查缺陷 B' },
+    })
+    expect(second.statusCode).toBe(202)
+    expect(second.json()).toMatchObject({ taskId: 'task-2', ownerSessionId: 'owner-2' })
+    expect(first.json().dispatchId).not.toBe(second.json().dispatchId)
+    await vi.waitFor(() => {
+      expect(dispatched.calls.filter((call) => call.methodName === 'session/prompt')).toHaveLength(
+        2,
+      )
+    })
+    const prompts = dispatched.calls.filter((call) => call.methodName === 'session/prompt')
+    // 每次 prompt 的目标与文本严格对应各自任务，不串号到对方专属会话或主会话
+    expect(prompts[0]?.params).toMatchObject({
+      sessionId: 'owner-1',
+      prompt: [{ type: 'text', text: '检查缺陷 A' }],
+    })
+    expect(prompts[1]?.params).toMatchObject({
+      sessionId: 'owner-2',
+      prompt: [{ type: 'text', text: '检查缺陷 B' }],
+    })
+    expect(
+      prompts.some(
+        (call) => (call.params as { sessionId?: string } | undefined)?.sessionId === 'session-main',
+      ),
+    ).toBe(false)
+  })
+
+  it('派发不落任何本地派发记录：重复派发立即返回各自 202 与不同 dispatchId', async () => {
+    const dispatched = stubDispatchApi()
+    const { app } = await buildApp({ api: dispatched.api })
+    const first = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crons/task-1/dispatch',
+      headers,
+      payload: {},
+    })
+    const second = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crons/task-1/dispatch',
+      headers,
+      payload: {},
+    })
+    expect(first.statusCode).toBe(202)
+    expect(second.statusCode).toBe(202)
+    expect(first.json().dispatchId).not.toBe(second.json().dispatchId)
   })
 
   it('查询执行记录发现专属会话缺失时按票 04 写路径重建并用新 owner 查询', async () => {

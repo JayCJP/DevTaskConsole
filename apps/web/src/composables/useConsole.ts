@@ -1787,13 +1787,13 @@ export function useConsole() {
   }
 
   /**
-   * 派发到独立 StoryRound 轮次。
+   * 派发到任务的专属会话（ACP 直发，不创建 Job）。
    * @param cron 任务
    * @returns Promise<void>
    */
   async function dispatchCron(cron: Cron): Promise<void> {
     const confirmed = window.confirm(
-      `将任务「${cron.id}」派发为一个独立的 StoryRound Job（提示词 \`/start fixbugs ${cron.storyId}\`）？`,
+      `将任务「${cron.id}」派发到专属会话立即执行（提示词 \`/start fixbugs ${cron.storyId}\`）？`,
     )
     if (confirmed) await cronActions.dispatch(cron)
   }

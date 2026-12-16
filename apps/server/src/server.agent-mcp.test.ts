@@ -1515,12 +1515,15 @@ describe('Bear Agent in-process devtask MCP server & safety gates', () => {
       })
       expect(observations.cronUpdated).toEqual({ taskId: 'cron-1', updated: true })
       expect(observations.cronRenewed).toEqual({ renewed: true })
-      expect(observations.cronDispatched).toEqual({
+      // MCP dispatch_cron 与 HTTP 一致：ACP 直发专属会话，返回 dispatchId 而不是 Job
+      expect(observations.cronDispatched).toMatchObject({
         taskId: 'cron-1',
         storyId: 'live-reconnect',
-        jobId: 'job-dispatch-1',
-        sessionId: 'sess-d1',
+        ownerSessionId: 'sess-cron-1',
+        dispatchId: expect.any(String),
       })
+      expect(observations.cronDispatched).not.toHaveProperty('jobId')
+      expect(observations.cronDispatched).not.toHaveProperty('sessionId')
       expect(observations.cronDeleted).toEqual({ taskId: 'cron-1', deleted: true })
       expect(observations.glProjects).toMatchObject({ total: 1 })
       expect(observations.glMrs).toMatchObject({ total: 1 })

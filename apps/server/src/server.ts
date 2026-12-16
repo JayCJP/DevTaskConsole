@@ -146,7 +146,7 @@ export interface ServerOptions {
   serviceMonitor?: ServiceMonitor
   /** 执行记录读取器；测试可注入桩 */
   cronExecutionReader?: CronExecutionReader
-  /** CodeBuddy 原始 API；测试可注入桩，用于派发轮次等直连调用 */
+  /** CodeBuddy 原始 API；测试可注入桩，用于定时任务派发等直连调用 */
   codeBuddyApi?: CodeBuddyApi
   /** 定时巡检错误/补偿日志回调；测试可注入桩 */
   cronLog?: (message: string) => void

@@ -363,7 +363,7 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
 
   const dispatchCronTool = tool(
     'dispatch_cron',
-    '立即单次派发指定定时巡检任务执行（缺省提示词为 `/start fixbugs <storyId>`）。需经人工审批后执行。',
+    '立即单次派发指定定时巡检任务到专属会话（ACP 直发，不创建 Job；缺省提示词为 `/start fixbugs <storyId>`）。需经人工审批后执行。',
     {
       taskId: z.string().trim().min(1).max(200).describe('定时巡检任务 ID'),
       prompt: z.string().trim().min(1).max(40_000).optional().describe('可选派发提示词'),
