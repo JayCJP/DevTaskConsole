@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * 实例管理页（对话式工作台）。
- * 左栏：工作区 → Story 服务 → CodeBuddy 原生会话（Sessions API）+ 后台 Job；
+ * 左栏：工作区 → Story 服务 → CodeBuddy 原生会话（Sessions API）；
  * 右栏：基于 ACP（Agent Client Protocol）的实时流式对话，支持新建/恢复会话、打断、
  * 切换模型/权限模式/Thinking、工具调用时间线、计划与权限审批。
  */
@@ -405,7 +405,7 @@ watch(
       <div class="section-heading">
         <div>
           <h2>CodeBuddy 实例</h2>
-          <p>每个 Story 一台服务；会话实时对话，后台 Job 可回看</p>
+          <p>每个 Story 一台服务；会话实时对话，定时任务专属会话带徽标</p>
         </div>
       </div>
       <div class="instance-filter">
@@ -571,9 +571,7 @@ watch(
                   >
                     <span v-if="isCronOwner(session.id)"
                       >该会话是
-                      {{
-                        cronTasksOfSession(session.id).length || 1
-                      }}
+                      {{ cronTasksOfSession(session.id).length || 1 }}
                       个定时任务的专属会话，删除后任务将在下次操作自动重建专属会话；仍删除？</span
                     >
                     <span v-else>删除该会话及其记录？</span>
