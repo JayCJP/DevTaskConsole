@@ -12,7 +12,10 @@ import {
   resolveToolDisplayName,
 } from './agent-catalog'
 
-/** 传给 Element-Plus-X `BubbleList` 的消息项结构（保留原始 `AgentMessage` 供插槽渲染） */
+/**
+ * 自有气泡列表 `ChatBubbleList` 的渲染项结构（保留原始 `AgentMessage` 供插槽渲染）。
+ * 由 `buildChatBubbleItems` 从会话消息归一化而来，placement/variant/shape 控制气泡外观。
+ */
 export interface AgentBubbleItem {
   id: string
   key: string
@@ -25,7 +28,7 @@ export interface AgentBubbleItem {
   message: AgentMessage
 }
 
-/** 传给 Element-Plus-X `ThoughtChain` 的常规工具调用节点结构 */
+/** 通用思考链 `ThoughtChain` 的时间线节点结构（由工具调用归一化而来） */
 export interface AgentThoughtChainItem {
   id: string
   title: string

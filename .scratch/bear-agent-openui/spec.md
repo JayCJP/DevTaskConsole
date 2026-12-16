@@ -75,7 +75,7 @@ Status: implemented
 
 ## Implementation Notes（2026-12-16 收尾）
 
-- 集成分支 `integ/bear-agent-openui`，基线 `main`=`ffd38a8`；ticket 01/05/02/03/04 + 插槽修复 + 代码审查修复均已合并，最终 tip `a4741f0`。
+- 集成分支 `integ/bear-agent-openui`，基线 `main`=`ffd38a8`；ticket 01/05/02/03/04 + 插槽修复 + 代码审查修复均已合并，最终 tip `e7b6b48`。
 - 验证：`pnpm lint` / `pnpm typecheck` / `pnpm test` 全绿（web 170、server 583）；`graphify update .` 已在 ticket 03 执行。
 - 代码审查双轴（Standards / Spec）已跑：修掉重复死代码（`agent-elx.ts` 的 `resolve*Visual`）与审批 action 正则猜测（改为显式 `params.decision` 优先）。
 - 已接受的偏差（实施中明确权衡，非缺陷）：① 白名单 Renderer 的 StoryCard/ApprovalCard 是简版 `h()`，未复用富组件——为避免破坏 CLI spec 生成契约，真实交互仍由独立的 `AgentStoryCard.vue` / `AgentApprovalCard.vue` 承载；② 展示类 OpenUI Lang 由工具结果完成后一次性发射（工具结果原子性），叙述段仍走 `text_delta`；③ `kind:'markdown'` 内容块在 schema 中支持但后端当前不发射，叙述正文继续走既有 Markdown 渲染，效果等价。
