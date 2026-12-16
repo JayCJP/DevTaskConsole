@@ -11,8 +11,6 @@ import {
   mapStagedCardsToAttachmentItems,
   mapToolCallsToThoughtItems,
   partitionMessageToolCalls,
-  resolveThinkingStatusVisual,
-  resolveThoughtStatusVisual,
 } from './agent-elx'
 
 function buildToolCall(overrides: Partial<AgentToolCall> = {}): AgentToolCall {
@@ -271,42 +269,5 @@ describe('agent-elx mappers', () => {
       defaultExpanded: false,
       label: '已中断执行（1 步工具调用）',
     })
-  })
-
-  it('maps thinking status to the native trigger icon and spinner flag', () => {
-    // 原生思考链触发器需复刻 Thinking 组件的状态图标：thinking 转圈、end 成功、error/cancel 失败
-    expect(resolveThinkingStatusVisual('thinking')).toEqual({
-      icon: 'loading',
-      spinning: true,
-      defaultLabel: '思考中...',
-    })
-    expect(resolveThinkingStatusVisual('end')).toEqual({
-      icon: 'success',
-      spinning: false,
-      defaultLabel: '思考完成',
-    })
-    expect(resolveThinkingStatusVisual('error')).toEqual({
-      icon: 'error',
-      spinning: false,
-      defaultLabel: '思考遇到问题',
-    })
-    expect(resolveThinkingStatusVisual('cancel')).toEqual({
-      icon: 'error',
-      spinning: false,
-      defaultLabel: '中断思考',
-    })
-    expect(resolveThinkingStatusVisual('start')).toEqual({
-      icon: 'start',
-      spinning: false,
-      defaultLabel: '开始思考',
-    })
-  })
-
-  it('normalizes thought chain item status to a dot color key', () => {
-    // 时间线节点的圆点颜色键与 dotBackgroundColor 映射一一对应，未知/缺省按 success 处理
-    expect(resolveThoughtStatusVisual('loading')).toBe('loading')
-    expect(resolveThoughtStatusVisual('error')).toBe('error')
-    expect(resolveThoughtStatusVisual('success')).toBe('success')
-    expect(resolveThoughtStatusVisual(undefined)).toBe('success')
   })
 })
