@@ -2423,4 +2423,101 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
       await app.close()
     }
   })
+
+  it('appends the OpenUI whitelist component descriptions into the injected system prompt', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const appSettings = new AppSettingsStore(dataDirectory)
+    await appSettings.set('agentApiKey', 'cb-openui-key')
+
+    let appendedPrompt = ''
+    const fakeRuntime: AgentSdkRuntime = {
+      startQuery(request): AgentSdkQueryHandle {
+        appendedPrompt =
+          typeof request.systemPrompt === 'string'
+            ? request.systemPrompt
+            : (request.systemPrompt?.append ?? '')
+        return {
+          async interrupt() {},
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: 'system',
+              subtype: 'init',
+              uuid: 'sys-openui',
+              session_id: 'sdk-openui',
+              tools: [],
+              model: 'glm-5.3',
+              permissionMode: 'default',
+            }
+            yield {
+              type: 'assistant',
+              uuid: 'asst-openui',
+              session_id: 'sdk-openui',
+              parent_tool_use_id: null,
+              message: {
+                id: 'msg-openui',
+                type: 'message',
+                role: 'assistant',
+                model: 'glm-5.3',
+                content: [{ type: 'text', text: '好的' }],
+                stop_reason: 'end_turn',
+                stop_sequence: null,
+                usage: { input_tokens: 5, output_tokens: 3 },
+              },
+            }
+            yield {
+              type: 'result',
+              subtype: 'success',
+              uuid: 'res-openui',
+              session_id: 'sdk-openui',
+              duration_ms: 10,
+              duration_api_ms: 8,
+              is_error: false,
+              num_turns: 1,
+              result: '好的',
+              total_cost_usd: 0,
+              usage: { input_tokens: 5, output_tokens: 3 },
+              permission_denials: [],
+            }
+          },
+        }
+      },
+    }
+
+    const app = buildServer({
+      token: TOKEN,
+      logger: false,
+      dataDirectory,
+      workspacesRoot: join(dataDirectory, 'workspaces'),
+      agentRuntime: fakeRuntime,
+    })
+
+    try {
+      const baseUrl = await startLoopback(app)
+      const createdRes = await fetch(`${baseUrl}/api/v1/agent/sessions`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ title: 'OpenUI 白名单注入验证' }),
+      })
+      expect(createdRes.status).toBe(201)
+      const session = agentSessionSchema.parse(await createdRes.json())
+
+      const streamRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}/messages`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ content: '展示一个指标' }),
+      })
+      expect(streamRes.status).toBe(200)
+      await readSseEvents(streamRes)
+
+      // 注入的 system prompt 必须保留内置人格说明，并追加 OpenUI 白名单组件说明
+      expect(appendedPrompt).toContain('小熊 Agent')
+      for (const component of ['Stack', 'StoryCard', 'ApprovalCard', 'Metric', 'Table', 'Text']) {
+        expect(appendedPrompt, `system prompt 应包含白名单组件 ${component}`).toContain(component)
+      }
+      expect(appendedPrompt).toContain('openui-lang')
+    } finally {
+      await app.close()
+    }
+  })
 })

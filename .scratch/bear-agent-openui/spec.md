@@ -46,6 +46,9 @@ Status: ready-for-agent
 - System prompt 注入复用既有 `systemPrompt.append` 扩展点，追加 `generateSystemPrompt(spec)` 产出，使模型受白名单约束。
 - 审批卡 onAction 仍走既有 `submitApprovalDecision` → `resolveApproval` 通道，后端审批链路零改动。
 - `openui.spec.json` 由 CLI 构建期生成并入库；组件 props 变更需同步重新生成，纳入变更 checklist。
+- **变更 checklist（必做）**：凡修改 `apps/web/src/lib/openui/library.ts` 中的组件 props / 描述 / 增删组件，必须重新运行
+  `npx @openuidev/cli generate apps/web/src/lib/openui/library.ts --spec --out apps/web/src/lib/openui.spec.json --no-interactive --no-telemetry`
+  并将新生成的 `openui.spec.json` 一并提交；后端 system prompt 由该 spec 生成，未重生成会导致模型输出与组件契约漂移。`@openuidev/lang-core` 仅含安装期遥测 postinstall，已在 `pnpm-workspace.yaml` 的 `allowBuilds` 中置为 `false` 以跳过。
 
 ## Testing Decisions
 
