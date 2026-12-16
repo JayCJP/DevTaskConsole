@@ -63,6 +63,53 @@ export interface AgentStagedAttachmentItem {
   card: StoryContextCard
 }
 
+/** 思考链触发器状态对应的原生图标标识（复刻 Thinking 组件状态图标语义） */
+export type ThinkingStatusIcon = 'loading' | 'success' | 'error' | 'start'
+
+/** 思考链触发器状态的视觉描述：图标、是否旋转、缺省文案 */
+export interface ThinkingStatusVisual {
+  icon: ThinkingStatusIcon
+  spinning: boolean
+  defaultLabel: string
+}
+
+/**
+ * 将思考过程状态映射为原生触发器所需的图标与文案。
+ * @param status 思考过程状态（thinking/end/error/cancel/start）
+ * @returns 图标标识、是否旋转动画、缺省标签文案
+ */
+export function resolveThinkingStatusVisual(
+  status: AgentThinkingSummary['status'] | 'start',
+): ThinkingStatusVisual {
+  switch (status) {
+    case 'thinking':
+      return { icon: 'loading', spinning: true, defaultLabel: '思考中...' }
+    case 'end':
+      return { icon: 'success', spinning: false, defaultLabel: '思考完成' }
+    case 'error':
+      return { icon: 'error', spinning: false, defaultLabel: '思考遇到问题' }
+    case 'cancel':
+      return { icon: 'error', spinning: false, defaultLabel: '中断思考' }
+    default:
+      return { icon: 'start', spinning: false, defaultLabel: '开始思考' }
+  }
+}
+
+/** 时间线节点状态对应的圆点颜色键（与 dotBackgroundColor 映射一一对应） */
+export type ThoughtDotStatus = 'loading' | 'success' | 'error'
+
+/**
+ * 将思考链节点状态归一化为圆点颜色键；未知或缺失状态按 success 处理。
+ * @param status 节点状态（loading/success/error 或缺失）
+ * @returns 圆点颜色键
+ */
+export function resolveThoughtStatusVisual(
+  status: AgentThoughtChainItem['status'] | undefined,
+): ThoughtDotStatus {
+  if (status === 'loading' || status === 'error' || status === 'success') return status
+  return 'success'
+}
+
 /**
  * 将会话消息列表映射为 `BubbleList` 所需条目。
  * - 用户消息靠右（`end`、`filled`），助手消息靠左（`start`、`borderless`）。
