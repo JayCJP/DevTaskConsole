@@ -51,7 +51,7 @@ const genericItems = computed<ThoughtItem[]>(() =>
     :loading="loading"
     :variant-class="variantClass"
   >
-    <slot name="label" :status="summary?.status" />
-    <slot name="content" />
+    <template #label="slotProps"><slot name="label" v-bind="slotProps" /></template>
+    <template #content="slotProps"><slot name="content" v-bind="slotProps" /></template>
   </ThoughtChain>
 </template>
