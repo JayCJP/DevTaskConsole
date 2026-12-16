@@ -295,19 +295,105 @@ export function formatToolResultDisplay(raw: string | undefined): FormattedToolR
       }
     }
   } catch {
-    // 非 JSON 纯文本（如 Bash Stdout）
-    const firstLine =
-      unwrapped
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .find((line) => line.length > 0) ?? ''
-    summary = firstLine.length > 72 ? `${firstLine.slice(0, 72)}…` : firstLine || '执行完成'
+    // JSON 解析失败：可能是被服务端截断的半截 JSON，也可能是纯文本（如 Bash Stdout）。
+    // 半截 JSON 若直接取第一行当摘要，会变成「一串代码/JSON 字符串」，这里优先按顶层键
+    // 提取语义摘要，并把 formatted 美化成可读的换行缩进，避免整屏转义串。
+    const truncatedSummary = summarizeTruncatedJson(unwrapped)
+    if (truncatedSummary) {
+      summary = truncatedSummary
+      formatted = prettifyTruncatedJson(unwrapped)
+    } else {
+      const firstLine =
+        unwrapped
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .find((line) => line.length > 0) ?? ''
+      summary = firstLine.length > 72 ? `${firstLine.slice(0, 72)}…` : firstLine || '执行完成'
+    }
   }
 
   return {
     summary: summary || '执行完成',
     formatted,
   }
+}
+
+/**
+ * 从被截断的半截 JSON 中提取语义摘要。
+ *
+ * 服务端会把工具结果截断到 1200 字符，导致 `JSON.parse` 失败；此时不能把原文当摘要。
+ * 通过匹配顶层对象键，给出「N 张需求卡 / N 条 MR（已截断）」这类人话摘要。
+ *
+ * @param text 解包后仍无法解析的 JSON 文本
+ * @returns 语义摘要，无法识别时返回 null
+ */
+function summarizeTruncatedJson(text: string): string | null {
+  const trimmed = text.trim()
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return null
+  const keyLabels: Array<[RegExp, string]> = [
+    [/"cards"\s*:\s*\[/, '张需求上下文卡'],
+    [/"bugs"\s*:\s*\[/, '条缺陷'],
+    [/"mergeRequests"\s*:\s*\[/, '个合并请求'],
+    [/"projects"\s*:\s*\[/, '个项目'],
+    [/"crons"\s*:\s*\[/, '条定时巡检'],
+    [/"tasks"\s*:\s*\[/, '条定时巡检'],
+    [/"workspaces"\s*:\s*\[/, '个工作区'],
+    [/"stories"\s*:\s*\[/, '条需求'],
+    [/"builds"\s*:\s*\[/, '条构建记录'],
+    [/"issues"\s*:\s*\[/, '个问题'],
+  ]
+  for (const [pattern, label] of keyLabels) {
+    if (pattern.test(trimmed)) {
+      // 尽量从截断文本里数出已出现的元素个数（按 "cardId"/"id" 等典型键计数）
+      const count = (trimmed.match(/"(?:cardId|id|tapdStoryId)"\s*:/g) ?? []).length
+      const prefix = count > 0 ? `${count}+ ` : ''
+      return `${prefix}${label}（结果过长已截断）`
+    }
+  }
+  // 任意对象/数组形式的截断结果都不再把原始 JSON 当摘要
+  if (trimmed.startsWith('[')) return '列表结果（过长已截断）'
+  return '结构化结果（过长已截断）'
+}
+
+/**
+ * 把被截断的半截 JSON 美化成可读的多行文本，便于在 Data Inset 区查看。
+ * 不做完整解析，只在结构分隔符后插入换行与缩进，保证任意截断片段都能处理。
+ *
+ * @param text 解包后的半截 JSON 文本
+ * @returns 换行缩进后的可读文本
+ */
+function prettifyTruncatedJson(text: string): string {
+  let out = ''
+  let indent = 0
+  let inString = false
+  let escaped = false
+  const pad = () => '  '.repeat(indent)
+  for (const ch of text.trim()) {
+    if (inString) {
+      out += ch
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      out += ch
+    } else if (ch === '{' || ch === '[') {
+      indent += 1
+      out += ch + '\n' + pad()
+    } else if (ch === '}' || ch === ']') {
+      indent = Math.max(0, indent - 1)
+      out += '\n' + pad() + ch
+    } else if (ch === ',') {
+      out += ',\n' + pad()
+    } else if (ch === ':') {
+      out += ': '
+    } else {
+      out += ch
+    }
+  }
+  return out
 }
 
 /**

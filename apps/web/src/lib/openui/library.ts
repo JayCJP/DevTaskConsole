@@ -161,11 +161,34 @@ const Metric = defineComponent({
     ]),
 })
 
+/**
+ * 取表格单元格的值：优先按列名取，列名与对象键不一致时回退到对象值的顺序。
+ *
+ * 模型生成 Table 时可能用「能力领域 / 我能帮你做什么」作 columns，而数据行却用
+ * 「领域 / 说明」等自定义键；若只按列名取会得到空单元格。这里先按列名精确取，
+ * 取不到时退化为按 Object.values 的位置取，保证两种写法都能渲染出内容。
+ *
+ * @param row 单行对象（列名或自定义键到文本的映射）
+ * @param column 当前列名
+ * @param index 当前列在数据行值序列中的位置
+ * @returns 单元格文本（已转为字符串）
+ */
+function resolveTableCell(
+  row: Record<string, string | number>,
+  column: string,
+  index: number,
+): string {
+  const byName = row[column]
+  if (byName !== undefined && byName !== null) return String(byName)
+  return String(Object.values(row)[index] ?? '')
+}
+
 /** 表格：按表头与数据行渲染结构化数据。 */
 const Table = defineComponent({
   name: 'Table',
   props: tablePropsSchema,
-  description: '表格，按列名与数据行展示结构化查询结果。',
+  description:
+    '表格，按列名与数据行展示结构化查询结果。columns 为表头；rows 为行对象，键建议与列名一致，不一致时按值顺序填入。',
   /** 渲染表头与数据行 */
   component: (renderProps: ComponentRenderProps<z.infer<typeof tablePropsSchema>>) =>
     h('table', { class: 'openui-table' }, [
@@ -178,7 +201,9 @@ const Table = defineComponent({
         renderProps.props.rows.map((row) =>
           h(
             'tr',
-            renderProps.props.columns.map((column) => h('td', String(row[column] ?? ''))),
+            renderProps.props.columns.map((column, index) =>
+              h('td', resolveTableCell(row, column, index)),
+            ),
           ),
         ),
       ),

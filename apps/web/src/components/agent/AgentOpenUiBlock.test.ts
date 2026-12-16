@@ -47,6 +47,19 @@ describe('AgentOpenUiBlock 挂载', () => {
     expect(table.text()).toContain('rtc')
   })
 
+  it('Table 行键与列名不一致时按值顺序填入，不产生空单元格', () => {
+    const wrapper = mount(AgentOpenUiBlock, {
+      props: {
+        text: 'root = Table(["能力领域", "我能帮你做什么"], [{ "领域": "TAPD 需求", "说明": "查需求看板" }])',
+        isStreaming: false,
+      },
+    })
+    const cells = wrapper.findAll('.openui-table td')
+    expect(cells).toHaveLength(2)
+    expect(cells[0].text()).toBe('TAPD 需求')
+    expect(cells[1].text()).toBe('查需求看板')
+  })
+
   it('把 ApprovalCard 输出映射为审批卡结构', () => {
     const wrapper = mount(AgentOpenUiBlock, {
       props: {

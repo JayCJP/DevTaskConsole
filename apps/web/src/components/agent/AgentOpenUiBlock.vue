@@ -47,5 +47,46 @@ function handleAction(event: ActionEvent): void {
 .va-openui-block {
   margin: 6px 0;
   text-align: left;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Renderer 生成的节点不在本组件 scope 内，用 deep 选择器约束宽度：
+   表格/长文本在窄屏下必须能被父级压缩并换行，否则会把气泡撑出横向滚动条。 */
+.va-openui-block :deep(.openui-stack) {
+  min-width: 0;
+  max-width: 100%;
+}
+.va-openui-block :deep(.openui-text) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.va-openui-block :deep(.openui-table) {
+  width: 100%;
+  max-width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+}
+.va-openui-block :deep(.openui-table th),
+.va-openui-block :deep(.openui-table td) {
+  padding: 6px 9px;
+  border: 1px solid var(--line-subtle);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.va-openui-block :deep(.openui-table th) {
+  background: var(--bg-inset);
+  color: var(--text-strong);
+  font-weight: 600;
+}
+.va-openui-block :deep(.openui-story-card),
+.va-openui-block :deep(.openui-approval-card),
+.va-openui-block :deep(.openui-metric) {
+  min-width: 0;
+  max-width: 100%;
 }
 </style>

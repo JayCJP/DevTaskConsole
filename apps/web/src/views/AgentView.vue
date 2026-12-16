@@ -8,7 +8,6 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   ArrowDown,
   ArrowRight,
-  ChatDotRound,
   Check,
   Close,
   CopyDocument,
@@ -1700,7 +1699,6 @@ onBeforeUnmount(() => {
           >
             <el-icon><Fold v-if="leftRailOpen" /><Expand v-else /></el-icon>
           </button>
-          <el-icon class="va-brand-icon" aria-hidden="true"><ChatDotRound /></el-icon>
           <h1 class="va-chat-title">
             {{ agent.activeSession.value?.title ?? '小熊 Agent' }}
           </h1>
@@ -1825,9 +1823,19 @@ onBeforeUnmount(() => {
         >
           <div class="va-stream-inner">
             <div v-if="isStreamLoading" class="va-stream-skeleton" aria-busy="true">
-              <div class="va-skel-msg is-short" />
-              <div class="va-skel-msg" />
-              <div class="va-skel-msg is-medium" />
+              <div class="va-skel-msg is-short">
+                <div class="va-skel-line" />
+                <div class="va-skel-line is-tail" />
+              </div>
+              <div class="va-skel-msg">
+                <div class="va-skel-line" />
+                <div class="va-skel-line is-mid" />
+                <div class="va-skel-line is-tail" />
+              </div>
+              <div class="va-skel-msg is-medium">
+                <div class="va-skel-line" />
+                <div class="va-skel-line is-mid" />
+              </div>
             </div>
 
             <div v-else class="va-empty">
@@ -3269,11 +3277,6 @@ onBeforeUnmount(() => {
   color: var(--text-strong);
 }
 
-.va-brand-icon {
-  color: var(--brand);
-  flex-shrink: 0;
-}
-
 .va-chat-controls {
   display: flex;
   align-items: center;
@@ -3394,7 +3397,12 @@ onBeforeUnmount(() => {
 }
 
 .va-skel-msg {
-  height: 76px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 7px;
+  min-height: 76px;
+  padding: 12px 14px;
   border-radius: var(--radius-md);
   border: 1px solid var(--line-subtle);
   background: var(--bg-raised);
@@ -3402,16 +3410,32 @@ onBeforeUnmount(() => {
   width: 82%;
 }
 .va-skel-msg.is-short {
-  height: 48px;
+  min-height: 48px;
   width: 48%;
   align-self: flex-end;
   background: var(--brand-soft);
   border-color: color-mix(in oklch, var(--brand) 28%, transparent);
 }
 .va-skel-msg.is-medium {
-  height: 64px;
+  min-height: 64px;
   width: 80%;
   align-self: flex-start;
+}
+/* 占位条：与正文同构的浅色条，不使用扫光动画；用户气泡内用品牌浅色 */
+.va-skel-line {
+  height: 7px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-hover);
+  width: 92%;
+}
+.va-skel-line.is-mid {
+  width: 74%;
+}
+.va-skel-line.is-tail {
+  width: 46%;
+}
+.is-short .va-skel-line {
+  background: color-mix(in oklch, var(--brand) 26%, var(--bg-raised));
 }
 
 .va-empty {
@@ -3556,6 +3580,10 @@ onBeforeUnmount(() => {
   font-size: var(--el-font-size-base, 14px);
   line-height: var(--el-font-line-height-primary, 1.5);
   word-break: break-word;
+  /* 气泡宽度受父级列宽约束：wrapper align-items:flex-start 时子项按 max-content 撑开，
+     必须用 width:100% + max-width 把表格/长文本压回列宽内，消除窄屏横向滚动条 */
+  width: 100%;
+  max-width: var(--elx-bubble-content-max-width, 90%);
 }
 .va-bubble-list :deep(.elx-bubble__header) {
   font-size: var(--el-font-size-base, 14px);
@@ -3602,6 +3630,9 @@ onBeforeUnmount(() => {
   text-align: left;
 }
 
+.va-bubble-list :deep(.elx-bubble--end .elx-bubble__content-wrapper) {
+  align-items: flex-end;
+}
 .va-bubble-list :deep(.elx-bubble--end .elx-bubble__content) {
   --elx-bubble-bg: var(--brand-soft);
   --elx-bubble-border-color: color-mix(in oklch, var(--brand) 34%, transparent);
@@ -3610,7 +3641,15 @@ onBeforeUnmount(() => {
   padding: 12px 14px;
   border: 1px solid color-mix(in oklch, var(--brand) 34%, transparent);
   border-radius: var(--radius-md) var(--radius-md) var(--radius-xs) var(--radius-md);
+  /* 用户消息由内容决定宽度并靠右；覆盖通识的 width:100%（那条仅用于约束助手的
+     表格/长文本），否则用户气泡会被撑满整行、视觉上贴到左边 */
+  width: fit-content;
   min-width: min(180px, 100%);
+  text-align: right;
+}
+.va-bubble-list :deep(.elx-bubble--end .elx-bubble__header),
+.va-bubble-list :deep(.elx-bubble--end .va-msg-head) {
+  align-self: flex-end;
 }
 
 .va-bubble-body {

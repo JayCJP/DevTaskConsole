@@ -19,7 +19,7 @@
     },
     "Table": {
       "signature": "Table(columns?: string[], rows?: Record<string, string | number>[])",
-      "description": "表格，按列名与数据行展示结构化查询结果。"
+      "description": "表格，按列名与数据行展示结构化查询结果。columns 为表头；rows 为行对象，键建议与列名一致，不一致时按值顺序填入。"
     },
     "Text": {
       "signature": "Text(content: string)",
@@ -167,7 +167,7 @@
         },
         "required": ["columns", "rows"],
         "additionalProperties": false,
-        "description": "表格，按列名与数据行展示结构化查询结果。"
+        "description": "表格，按列名与数据行展示结构化查询结果。columns 为表头；rows 为行对象，键建议与列名一致，不一致时按值顺序填入。"
       },
       "Text": {
         "type": "object",
