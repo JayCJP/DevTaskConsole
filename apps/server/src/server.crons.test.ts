@@ -47,7 +47,6 @@ function snapshot(): Snapshot {
     openQuestions: [],
     harnessActive: [],
     inbox: [],
-    jobs: [],
     crons: [
       {
         id: 'task-1',

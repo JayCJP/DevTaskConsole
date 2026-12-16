@@ -299,9 +299,7 @@ function formatContextCardBlock(card: StoryContextCard): string {
   }
   if (card.instance) {
     const inst = card.instance
-    lines.push(
-      `- 实例: status=${inst.status}${inst.port ? ` | port=${inst.port}` : ''} | activeJobs=${inst.activeJobs}`,
-    )
+    lines.push(`- 实例: status=${inst.status}${inst.port ? ` | port=${inst.port}` : ''}`)
   }
   if (card.crons.length > 0) {
     const cronText = card.crons

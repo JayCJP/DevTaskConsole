@@ -435,7 +435,6 @@ describe('CronService.updateTask', () => {
       openQuestions: [],
       harnessActive: [],
       inbox: [],
-      jobs: [],
       crons: [
         {
           id: 'task-1',
@@ -470,7 +469,6 @@ describe('CronService.updateTask', () => {
       openQuestions: [],
       harnessActive: [],
       inbox: [],
-      jobs: [],
       crons: [{ id: 'task-1', cron: '15 * * * *', enabled: true, ownerSessionId: 'session-a' }],
     }
     const mapping: CronTaskMapping = {

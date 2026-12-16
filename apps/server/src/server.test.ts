@@ -23,7 +23,6 @@ beforeEach(() => {
       openQuestions: [],
       harnessActive: [],
       inbox: [],
-      jobs: [],
       crons: [],
     }),
   })

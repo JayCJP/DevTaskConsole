@@ -65,23 +65,6 @@ export function registerPageDataRoutes(app: FastifyInstance, deps: PageDataRoute
   })
 
   /**
-   * 实例页：仅返回 CodeBuddy 实例列表与快照时间。
-   */
-  app.get('/api/v1/pages/instances', async (request, reply) => {
-    const force = parseRefresh(request.query)
-    if (force === undefined) return invalidParameters(reply)
-    try {
-      const snapshot = await deps.pageDataProvider('instances', force)
-      return { jobs: snapshot.jobs, snapshotAt: snapshot.snapshotAt }
-    } catch (error) {
-      request.log.error({ error }, 'Failed to build instances page data')
-      return reply.code(500).send({
-        error: { code: 'PAGE_DATA_FAILED', message: 'Failed to build instances page data.' },
-      })
-    }
-  })
-
-  /**
    * 定时页：返回定时任务、工作区流水线（归属分组所需）与快照时间。
    */
   app.get('/api/v1/pages/crons', async (request, reply) => {

@@ -38,7 +38,6 @@ function snapshot(): Snapshot {
     openQuestions: [],
     harnessActive: [],
     inbox: [],
-    jobs: [],
     crons: [],
   }
 }

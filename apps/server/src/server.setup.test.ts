@@ -40,7 +40,6 @@ function createServer(store: AppSettingsStore) {
       openQuestions: [],
       harnessActive: [],
       inbox: [],
-      jobs: [],
       crons: [],
     }),
     channelStatusProvider: async () => ({

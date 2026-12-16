@@ -23,7 +23,6 @@ describe('empty JSON body handling', () => {
         openQuestions: [],
         harnessActive: [],
         inbox: [],
-        jobs: [],
         crons: [],
       }),
     })
@@ -57,7 +56,6 @@ describe('empty JSON body handling', () => {
         openQuestions: [],
         harnessActive: [],
         inbox: [],
-        jobs: [],
         crons: [],
       }),
     })

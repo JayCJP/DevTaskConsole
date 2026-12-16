@@ -39,15 +39,7 @@ async function createUpstreamServer(): Promise<number> {
       response.end(JSON.stringify({ ok: true }))
       return
     }
-    if (request.url?.startsWith('/api/v1/jobs/resumable')) {
-      response.end(JSON.stringify({ data: { candidates: [] } }))
-      return
-    }
-    if (request.url?.startsWith('/api/v1/jobs/prefs')) {
-      response.end(JSON.stringify({ data: { prefs: { pinned: [], groups: {} } } }))
-      return
-    }
-    response.end(JSON.stringify({ data: { id: 'job-1', name: 'Job 1', cwd: '', state: 'done' } }))
+    response.end(JSON.stringify({ ok: true }))
   })
   await new Promise<void>((resolve, reject) => {
     upstream!.once('error', reject)
@@ -112,7 +104,6 @@ async function createServerHarness() {
         openQuestions: [],
         harnessActive: [],
         inbox: [],
-        jobs: [],
         crons: [],
       }
     },
@@ -138,68 +129,26 @@ async function createServerHarness() {
 }
 
 describe('Story service stop vs concurrent read/restart race', () => {
-  it('在途 GET /jobs/resumable 不得在停止服务后复活已停止的服务', async () => {
-    const {
-      app: server,
-      launch,
-      headers,
-      pauseSnapshots,
-      waitForSnapshotEntry,
-      releaseSnapshot,
-    } = await createServerHarness()
+  it('已停止的服务在只读 GET 请求下不得自动拉起', async () => {
+    const { app: server, supervisor, launch, headers } = await createServerHarness()
 
-    const started = await server.inject({
-      method: 'POST',
-      url: '/api/v1/stories/666opt/service',
-      headers,
-    })
-    expect(started.statusCode).toBe(200)
-    expect(started.json()).toMatchObject({ storyId: '666opt', status: 'running' })
-    expect(launch).toHaveBeenCalledTimes(1)
+    await server.inject({ method: 'POST', url: '/api/v1/stories/666opt/service', headers })
+    await server.inject({ method: 'POST', url: '/api/v1/stories/666opt/service/stop', headers })
 
-    pauseSnapshots()
-    const resumablePromise = server.inject({
-      method: 'GET',
-      url: '/api/v1/stories/666opt/jobs/resumable',
-      headers,
-    })
-    await waitForSnapshotEntry()
-
-    const stopped = await server.inject({
-      method: 'POST',
-      url: '/api/v1/stories/666opt/service/stop',
-      headers,
-    })
-    expect(stopped.statusCode).toBe(200)
-    expect(stopped.json()).toMatchObject({ storyId: '666opt', status: 'stopped' })
-
-    await releaseSnapshot()
-    const resumableResponse = await resumablePromise
-    expect(resumableResponse.statusCode).toBe(503)
-
-    const servicesAfter = await server.inject({
-      method: 'GET',
-      url: '/api/v1/stories/services',
-      headers,
-    })
-    expect(servicesAfter.statusCode).toBe(200)
-    expect(servicesAfter.json()).toEqual([
-      expect.objectContaining({ storyId: '666opt', status: 'stopped' }),
+    const responses = await Promise.all([
+      server.inject({ method: 'GET', url: '/api/v1/stories/666opt/service', headers }),
+      server.inject({ method: 'GET', url: '/api/v1/stories/services', headers }),
     ])
-    expect(launch).toHaveBeenCalledTimes(1)
 
-    // 显式启动仍可正常恢复运行
-    const restarted = await server.inject({
-      method: 'POST',
-      url: '/api/v1/stories/666opt/service',
-      headers,
-    })
-    expect(restarted.statusCode).toBe(200)
-    expect(restarted.json()).toMatchObject({ storyId: '666opt', status: 'running' })
-    expect(launch).toHaveBeenCalledTimes(2)
+    // 停止后只读接口返回登记态 stopped，不得重新拉起服务（launch 调用次数保持 1）
+    expect(responses[0]?.statusCode).toBe(200)
+    expect(responses[0]?.json()).toMatchObject({ storyId: '666opt', status: 'stopped' })
+    expect(responses[1]?.statusCode).toBe(200)
+    expect(launch).toHaveBeenCalledTimes(1)
+    await expect(supervisor.get('666opt')).resolves.toMatchObject({ status: 'stopped' })
   })
 
-  it('在途写操作（POST /jobs）卡在快照期间遇到停服，也不得在停服后把服务重新拉起', async () => {
+  it('在途上传请求（POST /uploads）卡在快照期间遇停服，不得在停服后把服务重新拉起', async () => {
     const {
       app: server,
       supervisor,
@@ -211,13 +160,16 @@ describe('Story service stop vs concurrent read/restart race', () => {
     } = await createServerHarness()
 
     await server.inject({ method: 'POST', url: '/api/v1/stories/666opt/service', headers })
+    expect(launch).toHaveBeenCalledTimes(1)
 
     pauseSnapshots()
-    const createJobPromise = server.inject({
+    const form = new FormData()
+    form.append('file', new Blob(['hello'], { type: 'text/plain' }), 'notes.txt')
+    const uploadPromise = server.inject({
       method: 'POST',
-      url: '/api/v1/stories/666opt/jobs',
+      url: '/api/v1/stories/666opt/uploads',
       headers,
-      payload: { name: 'Round 2', prompt: 'continue' },
+      payload: form,
     })
     await waitForSnapshotEntry()
 
@@ -229,27 +181,8 @@ describe('Story service stop vs concurrent read/restart race', () => {
     expect(stopped.statusCode).toBe(200)
 
     await releaseSnapshot()
-    const createJobResponse = await createJobPromise
-    expect(createJobResponse.statusCode).toBe(503)
-    expect(launch).toHaveBeenCalledTimes(1)
-    await expect(supervisor.get('666opt')).resolves.toMatchObject({ status: 'stopped' })
-  })
-
-  it('已停止的服务在只读 GET 请求下不得自动拉起', async () => {
-    const { app: server, supervisor, launch, headers } = await createServerHarness()
-
-    await server.inject({ method: 'POST', url: '/api/v1/stories/666opt/service', headers })
-    await server.inject({ method: 'POST', url: '/api/v1/stories/666opt/service/stop', headers })
-
-    const responses = await Promise.all([
-      server.inject({ method: 'GET', url: '/api/v1/stories/666opt/jobs/resumable', headers }),
-      server.inject({ method: 'GET', url: '/api/v1/stories/666opt/jobs/prefs', headers }),
-      server.inject({ method: 'GET', url: '/api/v1/stories/666opt/jobs/job-1', headers }),
-    ])
-
-    for (const response of responses) {
-      expect(response.statusCode).toBe(503)
-    }
+    const uploadResponse = await uploadPromise
+    expect(uploadResponse.statusCode).toBe(503)
     expect(launch).toHaveBeenCalledTimes(1)
     await expect(supervisor.get('666opt')).resolves.toMatchObject({ status: 'stopped' })
   })

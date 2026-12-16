@@ -130,7 +130,6 @@ function sampleCard(overrides: Partial<StoryContextCard> = {}): StoryContextCard
     instance: {
       status: 'running',
       port: 4123,
-      activeJobs: 1,
     },
     crons: [
       {

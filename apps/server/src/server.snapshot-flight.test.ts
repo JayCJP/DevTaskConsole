@@ -21,7 +21,6 @@ const emptySnapshot: Snapshot = {
   openQuestions: [],
   harnessActive: [],
   inbox: [],
-  jobs: [],
   crons: [],
 }
 
