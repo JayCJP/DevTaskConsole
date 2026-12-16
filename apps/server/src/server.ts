@@ -360,6 +360,13 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     options.storyServiceSupervisor ??
     createStoryServiceSupervisor(workspacesRoot, dataDirectory, appSettings)
   const codeBuddyApi = options.codeBuddyApi ?? new CodeBuddyApi()
+  // 定时任务客户端与归属映射存储：路由、MCP 与聚合器共用同一份注入实例
+  const scheduledTasks = options.scheduledTaskClient ?? new ScheduledTaskClient(codeBuddyApi)
+  const defaultCronAggregatorDeps = {
+    scheduledTaskClient: scheduledTasks,
+    cronMappingStore: cronMappings,
+    storyServiceSupervisor,
+  }
   app.addHook('onClose', async () => {
     await workspaceInitializer.flush()
     await mcpClientRegistry.close()
@@ -391,6 +398,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
           channels: channelStatus.channels,
           // 工作区列表走 DB 派生数据，不再每次请求扫盘
           workspaceSummaries: () => workspaceBindings.listWorkspaceSummaries(),
+          // 定时任务聚合与路由共用同一份注入实例，避免模块级隐藏客户端
+          ...defaultCronAggregatorDeps,
         })
       }),
   )
@@ -407,6 +416,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
             readWorkspaceTapdIds(workspaceBindings, (message) => app.log.warn(message)),
           storyIndex,
           workspaceSummaries: () => workspaceBindings.listWorkspaceSummaries(),
+          ...defaultCronAggregatorDeps,
         })
       }),
   )
@@ -419,6 +429,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
           await readWorkspaceTapdIds(workspaceBindings, (message) => app.log.warn(message)),
           storyIndex,
           () => workspaceBindings.listWorkspaceSummaries(),
+          defaultCronAggregatorDeps,
         )),
   )
   // 看板 provider：每次请求实时组装；单飞只做并发去重，不缓存数据。
@@ -481,7 +492,6 @@ export function buildServer(options: ServerOptions): FastifyInstance {
           workspacesRoot,
         )
   }
-  const scheduledTasks = options.scheduledTaskClient ?? new ScheduledTaskClient(codeBuddyApi)
   const cronExecutions =
     options.cronExecutionReader ?? new CronExecutionReader(workspacesRoot, scheduledTasks)
   // 需求上下文卡 provider：每次请求实时组装，不设派生缓存（ADR-0006）；单飞仅做并发去重

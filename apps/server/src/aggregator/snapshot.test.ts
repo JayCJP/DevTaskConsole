@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { snapshotSchema } from '@devtask/shared'
-import { buildSnapshot, buildSnapshotResult } from './snapshot.js'
+import { buildCronFacts, buildPageData, buildSnapshot, buildSnapshotResult } from './snapshot.js'
+import type { ScheduledTaskClient } from '../services/scheduled-tasks.js'
+import type { StoryServiceSupervisor } from '../services/story-service-supervisor.js'
 import { AppSettingsStore } from '../settings/app-settings-store.js'
 import { CronMappingStore } from './cron-data.js'
 import { resetDatabaseForTests } from '../storage/database.js'
@@ -387,5 +389,94 @@ describe('snapshot is assembled live on every request', () => {
     expect(second.segments.tapd.channel.stale).toBe(false)
     // 两段都重新抓取，snapshotAt 反映本次组装时间
     expect(second.snapshot.snapshotAt >= first.snapshot.snapshotAt).toBe(true)
+  })
+})
+describe('snapshot cron dependency injection', () => {
+  /**
+   * 构造一个运行中的假 Story 服务：supervisor 返回一个 running 实例，客户端桩被调用即可被断言。
+   * @returns 注入依赖与桩引用
+   */
+  function createInjectedCronDeps() {
+    const list = vi.fn(async () => [{ id: 'cron-remote', cron: '13 * * * *', enabled: true }])
+    const resolveSessionId = vi.fn(async () => 'injected-session')
+    const client = { list, resolveSessionId } as unknown as Pick<
+      ScheduledTaskClient,
+      'list' | 'resolveSessionId'
+    >
+    const mappings = {
+      list: vi.fn(async () => []),
+    }
+    const service = {
+      storyId: 'STORY-INJECTED',
+      port: 60299,
+      cwd: '/workspaces/feature-injected/repo-a',
+      status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    }
+    const supervisor = {
+      list: vi.fn(async () => [service]),
+      inspect: vi.fn(async () => service),
+    } as unknown as Pick<StoryServiceSupervisor, 'list' | 'inspect'>
+    return {
+      deps: {
+        scheduledTaskClient: client,
+        cronMappingStore: mappings,
+        storyServiceSupervisor: supervisor,
+      },
+      list,
+      resolveSessionId,
+      mappingsList: mappings.list,
+    }
+  }
+
+  it('routes cron snapshot aggregation through the injected client, mapping store and supervisor', async () => {
+    const { deps, list, resolveSessionId, mappingsList } = createInjectedCronDeps()
+    workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-snapshot-inject-'))
+    process.env.DEVTASK_MCP_CONFIG = join(workspacesRoot, 'missing-mcp.json')
+
+    const snapshot = await buildSnapshot(workspacesRoot, {
+      ...deps,
+      workspaceSummaries: async () => [],
+    })
+
+    expect(list).toHaveBeenCalledWith(60299, expect.anything())
+    expect(resolveSessionId).toHaveBeenCalled()
+    expect(mappingsList).toHaveBeenCalled()
+    expect(snapshot.crons.map((cron) => cron.id)).toContain('cron-remote')
+  })
+
+  it('loads cron facts through the injected client and mapping store', async () => {
+    const { deps, list, resolveSessionId, mappingsList } = createInjectedCronDeps()
+    workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-snapshot-inject-facts-'))
+    process.env.DEVTASK_MCP_CONFIG = join(workspacesRoot, 'missing-mcp.json')
+
+    const facts = await buildCronFacts(workspacesRoot, undefined, undefined, undefined, {
+      scheduledTaskClient: deps.scheduledTaskClient,
+      cronMappingStore: deps.cronMappingStore,
+      storyServiceSupervisor: deps.storyServiceSupervisor,
+    })
+
+    expect(list).toHaveBeenCalledWith(60299, expect.anything())
+    expect(resolveSessionId).toHaveBeenCalled()
+    expect(mappingsList).toHaveBeenCalled()
+    expect(facts.crons.map((cron) => cron.id)).toContain('cron-remote')
+  })
+
+  it('builds the crons page through the injected cron dependencies', async () => {
+    const { deps, list, mappingsList } = createInjectedCronDeps()
+    workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-snapshot-inject-page-'))
+    process.env.DEVTASK_MCP_CONFIG = join(workspacesRoot, 'missing-mcp.json')
+
+    const page = await buildPageData(workspacesRoot, 'crons', {
+      scheduledTaskClient: deps.scheduledTaskClient,
+      cronMappingStore: deps.cronMappingStore,
+      storyServiceSupervisor: deps.storyServiceSupervisor,
+      workspaceSummaries: async () => [],
+      channels: {},
+    })
+
+    expect(list).toHaveBeenCalledWith(60299, expect.anything())
+    expect(mappingsList).toHaveBeenCalled()
+    expect(page.crons.map((cron) => cron.id)).toContain('cron-remote')
   })
 })
