@@ -475,7 +475,6 @@ export const requirementSchema = z.object({
   bugNew: z.number().int().nonnegative().optional(),
   bugReopened: z.number().int().nonnegative().optional(),
   workspacePath: z.string().optional(),
-  activeJobs: z.number().int().nonnegative().optional(),
   cronEnabled: z.boolean().optional(),
 })
 
@@ -548,96 +547,6 @@ export const inboxItemSchema = z.object({
   priority: z.enum(['high', 'normal']),
   updatedAt: z.string().datetime().optional(),
   target: z.string().optional(),
-})
-
-export const jobSchema = z.object({
-  id: z.string(),
-  name: z.string(),
-  cwd: z.string(),
-  state: z.string(),
-  /** busy/idle/waiting/stopped；上游可能不输出，服务端会按 state/tempo/detail 补齐 */
-  status: z.string().optional(),
-  /** active/idle/blocked；上游 AgentJob 运行节拍 */
-  tempo: z.string().optional(),
-  storyId: z.string().optional(),
-  sessionId: z.string().optional(),
-})
-
-/**
- * 实例详情：在列表字段之外补充「当前在做什么、是否在等输入、建议怎么回」。
- * 字段与 CodeBuddy 的 AgentJob 对齐，全部可选以兼容旧版本实例。
- */
-export const jobDetailSchema = jobSchema.extend({
-  /** 当前活动描述或结果摘要 */
-  detail: z.string().optional(),
-  /** 等待用户输入时的说明 */
-  needs: z.string().optional(),
-  /** 等待对象（例如 confirmation） */
-  waitingFor: z.string().optional(),
-  /** 上游给出的建议回复文案 */
-  suggestedReply: z.string().optional(),
-  /** 开始时间（Unix 毫秒） */
-  startedAt: z.number().optional(),
-  /** 最近更新时间（Unix 毫秒） */
-  updatedAt: z.number().optional(),
-  /** 进程是否存活 */
-  alive: z.boolean().optional(),
-  /** 是否已进入终结态 */
-  settled: z.boolean().optional(),
-  /** 经安全过滤的本机 worker Web UI 入口 */
-  webUrl: z.string().nullable().optional(),
-})
-
-/** 智能体列表偏好：置顶 ID 与项目分组 */
-export const jobPrefsSchema = z.object({
-  pinned: z.array(z.string()).default([]),
-  groups: z.record(z.string(), z.string()).default({}),
-})
-
-/** 置顶/取消置顶请求体 */
-export const jobPinRequestSchema = z.object({
-  pinned: z.boolean(),
-})
-
-export const jobCreateRequestSchema = z.object({
-  prompt: z.string().min(1).max(40_000),
-  name: z.string().min(1).max(200),
-  agent: z.string().max(200).optional(),
-  model: z.string().max(200).optional(),
-  effort: z.string().max(40).optional(),
-  permissionMode: z.string().max(80).optional(),
-  bash: z.boolean().optional(),
-  bgIsolation: z.boolean().optional(),
-})
-
-export const jobReplyRequestSchema = z.object({
-  text: z.string().min(1).max(40_000),
-  bash: z.literal(false).default(false),
-})
-
-export const jobRenameRequestSchema = z.object({
-  name: z.string().min(1).max(200),
-})
-
-/**
- * 可恢复归档会话的候选条目。
- * 字段与 CodeBuddy `GET /api/v1/jobs/resumable` 的 AgentJobResumeCandidate 对齐；
- * label/updatedAt 为必填，firstUserMessage/lastUserMessage/pinned 为可选增强信息。
- */
-export const resumableSessionSchema = z.object({
-  sessionId: z.string().min(1),
-  /** CodeBuddy 原生标题；旧版本可能只返回 name，二者至少有一个 */
-  label: z.string().optional(),
-  /** 兼容旧上游字段名 */
-  name: z.string().optional(),
-  /** 最后更新时间，Unix 毫秒（上游可能带小数） */
-  updatedAt: z.number().optional(),
-  /** 首条用户提问，最长 200 字符 */
-  firstUserMessage: z.string().optional(),
-  /** 最末一条用户提问，最长 200 字符 */
-  lastUserMessage: z.string().optional(),
-  /** 是否被置顶 */
-  pinned: z.boolean().optional(),
 })
 
 /** 定时任务单次执行的状态，取值与 CodeBuddy scheduled-tasks API 一致 */
@@ -981,8 +890,6 @@ export const workspacePipelineStorySchema = z.object({
   harnessActive: z.boolean(),
   /** 归属该 Story 的定时任务 */
   crons: z.array(cronSchema),
-  /** 归属该 Story 的 CodeBuddy 实例 */
-  jobs: z.array(jobSchema),
 })
 
 /**
@@ -1046,7 +953,6 @@ export const snapshotSchema = z.object({
   openQuestions: z.array(openQuestionSchema),
   harnessActive: z.array(harnessActiveSchema),
   inbox: z.array(inboxItemSchema),
-  jobs: z.array(jobSchema),
   crons: z.array(cronSchema),
   /** 以工作区为根组织的流水线视图；工作区扫描失败时缺省 */
   workspacePipelines: z.array(workspacePipelineSchema).optional(),
@@ -1234,11 +1140,10 @@ export const storyContextCardStorySchema = z.object({
   harnessActive: z.boolean(),
 })
 
-/** 需求上下文卡维度 4：本地实例状态、端口与活跃 Job 数 */
+/** 需求上下文卡维度 4：本地实例状态与端口 */
 export const storyContextCardInstanceSchema = z.object({
   status: z.enum(['running', 'stopped', 'error']),
   port: z.number().int().positive().optional(),
-  activeJobs: z.number().int().nonnegative(),
 })
 
 /** 需求上下文卡维度 5：定时巡检摘要 */
@@ -1318,9 +1223,6 @@ export type HarnessBug = z.infer<typeof harnessBugSchema>
 export type OpenQuestion = z.infer<typeof openQuestionSchema>
 export type HarnessActive = z.infer<typeof harnessActiveSchema>
 export type InboxItem = z.infer<typeof inboxItemSchema>
-export type Job = z.infer<typeof jobSchema>
-export type JobDetail = z.infer<typeof jobDetailSchema>
-export type JobPrefs = z.infer<typeof jobPrefsSchema>
 export type Cron = z.infer<typeof cronSchema>
 export type CronMode = z.infer<typeof cronModeSchema>
 export type CronOwnerState = z.infer<typeof cronOwnerStateSchema>
@@ -1815,7 +1717,6 @@ export const agentCitedCardSchema = z
       .object({
         status: z.enum(['running', 'stopped', 'error']),
         port: z.number().int().positive().optional(),
-        activeJobs: z.number().int().nonnegative(),
       })
       .optional(),
     crons: z

@@ -190,7 +190,6 @@ describe('Bear Agent sessions API', () => {
         instance: {
           status: 'running',
           port: 4100,
-          activeJobs: 1,
         },
         crons: [
           {

@@ -45,30 +45,28 @@ describe('workspace pipelines', () => {
         requirementFixture('STORY-SECOND', 'feature-x/repo-b'),
         requirementFixture('STORY-ROOT', 'feature-x'),
       ],
-      harnessActive: [{ storyId: 'STORY-FIRST', title: 'Story STORY-FIRST', workspacePath: 'feature-x/repo-a' }],
+      harnessActive: [
+        { storyId: 'STORY-FIRST', title: 'Story STORY-FIRST', workspacePath: 'feature-x/repo-a' },
+      ],
       crons: [
         { id: 'cron-story', storyId: 'STORY-FIRST', cron: '0 * * * *' },
         { id: 'cron-loose', cron: '0 9 * * *', workspacePath: 'feature-x/repo-a' },
       ],
-      jobs: [{
-        id: 'job-1',
-        storyId: 'STORY-FIRST',
-        name: 'Job',
-        cwd: join(root, 'feature-x', 'repo-a'),
-        state: 'idle',
-        status: 'idle',
-      }],
     })
 
     const [pipeline] = result.workspacePipelines
     expect(pipeline?.name).toBe('feature-x')
     // 第一个项目固定为 folders[0]，不受字母序影响
-    expect(pipeline?.primaryProject).toMatchObject({ name: 'repo-a', branch: 'feat/x', worktree: true })
+    expect(pipeline?.primaryProject).toMatchObject({
+      name: 'repo-a',
+      branch: 'feat/x',
+      worktree: true,
+    })
     expect(pipeline?.story?.requirement.storyId).toBe('STORY-FIRST')
     expect(pipeline?.story?.harnessActive).toBe(true)
+    expect(pipeline?.story).not.toHaveProperty('jobs')
     expect(pipeline?.storyCandidates).toBe(1)
     expect(pipeline?.crons.map((cron) => cron.id)).toEqual(['cron-story', 'cron-loose'])
-    expect(pipeline?.story?.jobs.map((job) => job.id)).toEqual(['job-1'])
   })
 
   it('keeps a single story when the first project holds several plans', () => {
@@ -81,7 +79,6 @@ describe('workspace pipelines', () => {
       ],
       harnessActive: [],
       crons: [],
-      jobs: [],
     })
 
     const [pipeline] = result.workspacePipelines
@@ -100,7 +97,6 @@ describe('workspace pipelines', () => {
       ],
       harnessActive: [],
       crons: [],
-      jobs: [],
     })
 
     const [pipeline] = result.workspacePipelines
@@ -116,7 +112,6 @@ describe('workspace pipelines', () => {
       requirements: [requirementFixture('STORY-1', 'empty')],
       harnessActive: [],
       crons: [],
-      jobs: [],
     })
 
     const [pipeline] = result.workspacePipelines

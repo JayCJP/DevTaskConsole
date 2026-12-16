@@ -147,7 +147,6 @@ function emptySnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
     openQuestions: [],
     harnessActive: [],
     inbox: [],
-    jobs: [],
     crons: [],
     ...overrides,
   }
@@ -182,7 +181,6 @@ function sampleCard(overrides: Partial<StoryContextCard> = {}): StoryContextCard
     },
     instance: {
       status: 'stopped',
-      activeJobs: 0,
     },
     crons: [],
     snapshotAt: '2026-12-10T09:00:00.000Z',

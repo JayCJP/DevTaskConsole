@@ -10,13 +10,11 @@ import {
   channelStateSchema,
   harnessActiveSchema,
   harnessBugSchema,
-  jobSchema,
   openQuestionSchema,
   requirementSchema,
   workspaceSummarySchema,
   type ChannelState,
   type InboxItem,
-  type Job,
   type OpenQuestion,
   type Requirement,
   type Snapshot,
@@ -95,7 +93,6 @@ const tapd = new TapdAdapter(mcpClientRegistry, {
 const gitLab = new GitLabAdapter()
 const devOps = new DevOpsAdapter()
 const storyServiceSupervisor = new StoryServiceSupervisor()
-const codeBuddyApi = new CodeBuddyApi()
 // 走 shell 执行以正确解析 PATH 中的 CLI（Windows 下 npm 全局命令多为无扩展名入口或 .cmd，
 // execFile 直接 spawn 会 ENOENT）；命令与参数均为硬编码，无命令注入风险。
 const execAsync = promisify(exec)
@@ -174,11 +171,10 @@ interface ConnectivitySegment {
   viewer?: ViewerIdentity
 }
 
-/** 不缓存的 runtime 段：来自运行中 Story 实例的 jobs 与定时任务 */
+/** 不缓存的 runtime 段：CodeBuddy CLI 通道状态与定时任务 */
 interface RuntimeSegment {
   codebuddyChannel: ChannelState
   cronsChannel: ChannelState
-  jobs: Job[]
   crons: Snapshot['crons']
 }
 
@@ -349,11 +345,12 @@ export async function loadTapdSegment(
 }
 
 /**
- * 加载 runtime 段：并发查询 jobs 与定时任务，不缓存、每次请求实时拉。
+ * 加载 runtime 段：并发检测 CodeBuddy CLI 通道与查询定时任务，不缓存、每次请求实时拉。
  * @param fetchedAt 快照时间
  * @param workspacesRoot 工作区根目录
  * @param requirements 本地需求
  * @param workspaces 工作区摘要
+ * @param deps 定时任务聚合依赖
  * @returns runtime 段
  */
 export async function loadRuntimeSegment(
@@ -363,14 +360,13 @@ export async function loadRuntimeSegment(
   workspaces: WorkspaceSummary[],
   deps: SnapshotCronDeps = {},
 ): Promise<RuntimeSegment> {
-  const [codeBuddyResult, cronResult] = await Promise.all([
-    loadCodeBuddySnapshot(fetchedAt, workspacesRoot, requirements),
+  const [codebuddyChannel, cronResult] = await Promise.all([
+    detectCodeBuddyChannel(fetchedAt),
     loadCronSnapshot(fetchedAt, workspacesRoot, requirements, workspaces, deps),
   ])
   return {
-    codebuddyChannel: codeBuddyResult.channel,
+    codebuddyChannel,
     cronsChannel: cronResult.channel,
-    jobs: codeBuddyResult.jobs,
     crons: cronResult.crons,
   }
 }
@@ -444,7 +440,6 @@ export function assembleSnapshot(params: {
     requirements: merged.requirements,
     harnessActive: local.harnessActive,
     crons: runtime.crons,
-    jobs: runtime.jobs,
   })
   const inbox = buildInbox(pipelines.workspacePipelines, {
     requirements: local.requirements,
@@ -461,7 +456,6 @@ export function assembleSnapshot(params: {
     openQuestions: local.openQuestions,
     harnessActive: local.harnessActive,
     inbox,
-    jobs: runtime.jobs,
     crons: runtime.crons,
     ...pipelines,
   }
@@ -510,7 +504,7 @@ export async function buildSnapshotResult(
       : {}),
   }
   const [runtime, connectivity] = await Promise.all([
-    // runtime 段每次请求实时拉（不缓存），保证 pipeline/inbox 的 jobs/crons 计数新鲜
+    // runtime 段每次请求实时拉（不缓存），保证 pipeline/inbox 的 crons 事实新鲜
     loadRuntimeSegment(snapshotAt, workspacesRoot, local.requirements, local.workspaces, cronDeps),
     // connectivity 仅在 force 时刷新内存缓存；按段刷新不触达远端连通性检查
     loadConnectivitySegment(snapshotAt, force),
@@ -543,7 +537,7 @@ export async function buildSnapshot(
 }
 
 /** 页面级构建器支持的页面类型 */
-export type PageKind = 'inbox' | 'instances' | 'crons' | 'release-gate' | 'detail'
+export type PageKind = 'inbox' | 'crons' | 'release-gate' | 'detail'
 
 /**
  * 页面级段构建函数集合。buildPageData 只调用当前页需要的那几个，
@@ -559,7 +553,6 @@ export interface PageSegmentLoaders {
     workspaces: WorkspaceSummary[],
     deps?: SnapshotCronDeps,
   ) => Promise<RuntimeSegment>
-  loadCodeBuddySnapshot: typeof loadCodeBuddySnapshot
   loadCronSnapshot: (
     fetchedAt: string,
     workspacesRoot: string,
@@ -576,7 +569,6 @@ const defaultPageLoaders: PageSegmentLoaders = {
   loadLocalSegment,
   loadTapdSegment,
   loadRuntimeSegment,
-  loadCodeBuddySnapshot,
   loadCronSnapshot,
   loadConnectivitySegment,
   assembleSnapshot,
@@ -607,7 +599,6 @@ function emptySnapshot(snapshotAt: string, channels: Record<string, ChannelState
     openQuestions: [],
     harnessActive: [],
     inbox: [],
-    jobs: [],
     crons: [],
     workspacePipelines: [],
   }
@@ -616,7 +607,6 @@ function emptySnapshot(snapshotAt: string, channels: Record<string, ChannelState
 /**
  * 页面级快照构建：按页面只执行必要的段，避免首屏为无关页面等待全部聚合。
  *
- * - instances：只拉 CodeBuddy jobs（跳过 local/tapd/runtime 其余部分/connectivity）
  * - release-gate：只构建 local 段取 harnessActive，devops 通道直接读缓存
  * - crons：local 段 + runtime 的 cron 部分，流水线由纯组装函数派生
  * - inbox：local 段 + runtime 段，流水线与收件箱由纯组装函数派生
@@ -640,15 +630,6 @@ export async function buildPageData(
   const readWorkspaces =
     options.workspaceSummaries ?? (() => new WorkspaceBindingStore().listWorkspaceSummaries())
   const workspaceTapdIds = await resolveWorkspaceTapdIds(options.workspaceTapdIds)
-
-  if (page === 'instances') {
-    // 只取 jobs：不做本地扫描（需求骨架不可得），跳过归属校验，直接读各 Story 服务
-    const codeBuddy = await loaders.loadCodeBuddySnapshot(snapshotAt, workspacesRoot, [], true)
-    return {
-      ...emptySnapshot(snapshotAt, { codebuddy: codeBuddy.channel }),
-      jobs: codeBuddy.jobs,
-    }
-  }
 
   const local = await loaders.loadLocalSegment(
     snapshotAt,
@@ -683,7 +664,7 @@ export async function buildPageData(
   }
 
   if (page === 'crons') {
-    // runtime 只取 cron 部分；jobs 不拉，流水线仍由 assembleSnapshot 派生
+    // runtime 只取 cron 部分，流水线仍由 assembleSnapshot 派生
     const cron = await loaders.loadCronSnapshot(
       snapshotAt,
       workspacesRoot,
@@ -699,7 +680,6 @@ export async function buildPageData(
       runtime: {
         codebuddyChannel: local.channel,
         cronsChannel: cron.channel,
-        jobs: [],
         crons: cron.crons,
       },
       connectivity: emptyConnectivity,
@@ -1129,7 +1109,7 @@ function sameWorkspace(left: string, right: string): boolean {
  * 检测本机 CodeBuddy CLI 是否已安装，并用 `codebuddy --version` 取版本号。
  *
  * 通道健康只取决于 CLI 是否安装：能取到版本即视为已安装（ok=true），
- * 取不到则视为未安装（ok=false），与 Story 服务/jobs 是否可用无关。
+ * 取不到则视为未安装（ok=false），与 Story 服务是否可用无关。
  * 版本或安装提示统一放在 `error` 字段中承载，避免扩展 ChannelState 结构。
  *
  * @param fetchedAt 快照时间
@@ -1150,101 +1130,6 @@ export async function detectCodeBuddyChannel(fetchedAt: string): Promise<Channel
     ok: false,
     stale: false,
     error: `未安装 CodeBuddy CLI，请访问 ${CODEBUDDY_INSTALL_URL} 安装`,
-  }
-}
-
-/**
- * 从运行中的 Story 服务并发拉取 jobs；单服务失败只记原因，不影响其它服务。
- * 通道状态由本机 CodeBuddy CLI 是否安装决定，与 jobs 拉取结果解耦。
- * @param fetchedAt 快照时间
- * @param workspacesRoot 工作区根目录
- * @param requirements 本地需求（skipWorkspaceValidation 为 true 时忽略）
- * @param skipWorkspaceValidation 轻量页专用：跳过「需求骨架 + cwd 归属」校验，只按服务自身端口取 jobs。
- * 实例页不构建 local 段，拿不到需求骨架，但 jobs 本身就来自对应 Story 的服务，校验非必需。
- * 该参数仅为 instances 轻量页新增，默认值为 false，保持既有调用行为完全不变（仅传 true 时跳过校验）。
- * @returns 通道状态与 jobs
- */
-export async function loadCodeBuddySnapshot(
-  fetchedAt: string,
-  workspacesRoot: string,
-  requirements: Snapshot['requirements'],
-  skipWorkspaceValidation = false,
-): Promise<{ channel: ChannelState; jobs: Job[] }> {
-  // 通道状态只看 CLI 是否安装，与后续 jobs 拉取是否成功无关
-  const channel = await detectCodeBuddyChannel(fetchedAt)
-  try {
-    const services = await storyServiceSupervisor.list()
-    if (!services.length) {
-      return { channel, jobs: [] }
-    }
-    // 并发拉取所有服务，单服务耗时不再累加；短超时实例把最坏等待封顶在 3s
-    const results = await Promise.all(
-      services.map(async (service) => {
-        if (!skipWorkspaceValidation) {
-          const requirement = requirements.find((item) => item.storyId === service.storyId)
-          if (!requirement?.workspacePath) {
-            return {
-              jobs: [] as Job[],
-              error: `Story service ${service.storyId} has no associated workspace in the current snapshot.`,
-            }
-          }
-          const expectedCwd = resolve(workspacesRoot, requirement.workspacePath)
-          const isSameWorkspace =
-            process.platform === 'win32'
-              ? resolve(service.cwd).toLowerCase() === expectedCwd.toLowerCase()
-              : resolve(service.cwd) === expectedCwd
-          if (!isSameWorkspace) {
-            return {
-              jobs: [] as Job[],
-              error: `Story service ${service.storyId} workspace mapping no longer matches the snapshot.`,
-            }
-          }
-        }
-        const inspected = await storyServiceSupervisor.inspect(service.storyId)
-        if (!inspected || inspected.status !== 'running') {
-          return {
-            jobs: [] as Job[],
-            error: inspected?.error ?? `Story service ${service.storyId} is unavailable.`,
-          }
-        }
-        try {
-          const query = new URLSearchParams({ all: '1', cwd: inspected.cwd })
-          // 显式传单次超时（方案 §3.8）：runtime 链路封顶 3s，不影响其它 30s 调用方
-          const result = await codeBuddyApi.request(
-            inspected.port,
-            `/api/v1/jobs?${query}`,
-            'GET',
-            undefined,
-            RUNTIME_TIMEOUT_MS,
-          )
-          const parsed = jobSchema.array().safeParse(result)
-          if (!parsed.success) throw new Error('CodeBuddy returned an invalid jobs response.')
-          return {
-            jobs: parsed.data.map((job) => ({ ...job, storyId: service.storyId })) as Job[],
-            error: undefined,
-          }
-        } catch (error) {
-          return {
-            jobs: [] as Job[],
-            error:
-              error instanceof Error
-                ? `${service.storyId}: ${error.message}`
-                : `${service.storyId}: job listing failed.`,
-          }
-        }
-      }),
-    )
-    const jobs = results.flatMap((result) => result.jobs)
-    // jobs 拉取的失败原因仅记录日志，不再作为「CLI 是否安装」的判定依据
-    const errors = results.flatMap((result) => (result.error ? [result.error] : []))
-    if (errors.length) {
-      console.error(`[snapshot] CodeBuddy jobs listing partial failures: ${errors.join(' ')}`)
-    }
-    return { channel, jobs }
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error)
-    console.error(`[snapshot] CodeBuddy jobs listing failed: ${reason}`)
-    return { channel, jobs: [] }
   }
 }
 

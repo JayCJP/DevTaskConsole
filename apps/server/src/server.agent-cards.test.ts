@@ -14,7 +14,6 @@ import { TapdSourceStore } from './storage/tapd-source-store.js'
 import { WorkspaceBindingStore } from './workspaces/bindings.js'
 import { CronMappingStore } from './aggregator/cron-data.js'
 import { StoryServiceSupervisor } from './services/story-service-supervisor.js'
-import type { CodeBuddyApi } from './services/codebuddy-api.js'
 import type { ScheduledTaskClient } from './services/scheduled-tasks.js'
 
 const token = 'a'.repeat(64)
@@ -517,35 +516,6 @@ describe('GET /api/v1/agent/cards', () => {
     // Simulate child instance becoming unhealthy
     childHealthy = false
 
-    const codeBuddyApi = {
-      request: vi.fn(async (port: number) => {
-        if (port === 60214) {
-          return {
-            data: {
-              jobs: [
-                {
-                  id: 'job-1',
-                  name: 'fix-1',
-                  cwd: parentProjPath,
-                  state: 'working',
-                  status: 'busy',
-                },
-                { id: 'job-2', name: 'old-1', cwd: parentProjPath, state: 'done', status: 'idle' },
-                {
-                  id: 'job-3',
-                  name: 'q-1',
-                  cwd: parentProjPath,
-                  state: 'queued',
-                  status: 'waiting',
-                },
-              ],
-            },
-          }
-        }
-        return { data: { jobs: [] } }
-      }),
-    } as unknown as CodeBuddyApi
-
     const scheduledTaskClient = {
       resolveSessionId: vi.fn(async () => 'sess-5001'),
       listSessionIds: vi.fn(async () => ['sess-5001']),
@@ -566,7 +536,6 @@ describe('GET /api/v1/agent/cards', () => {
       dataDirectory,
       workspacesRoot,
       storyServiceSupervisor: supervisor,
-      codeBuddyApi,
       scheduledTaskClient,
     })
     try {
@@ -612,7 +581,6 @@ describe('GET /api/v1/agent/cards', () => {
         instance: {
           status: 'running',
           port: 60214,
-          activeJobs: 2,
         },
         crons: [
           {
@@ -631,6 +599,7 @@ describe('GET /api/v1/agent/cards', () => {
           },
         ],
       })
+      expect(Object.keys(byId.get('tapd:5001')?.instance ?? {}).sort()).toEqual(['port', 'status'])
 
       expect(byId.get('tapd:5002')).toMatchObject({
         cardId: 'tapd:5002',
@@ -649,7 +618,6 @@ describe('GET /api/v1/agent/cards', () => {
         instance: {
           status: 'error',
           port: 60215,
-          activeJobs: 0,
         },
         crons: [],
       })
@@ -736,7 +704,6 @@ describe('GET /api/v1/agent/cards', () => {
     await supervisor.ensureRunning('solo-story-1', workspacesRoot, workspacesRoot)
     await supervisor.stop('solo-story-1')
 
-    const codeBuddyApi = { request: vi.fn(async () => []) } as unknown as CodeBuddyApi
     const scheduledTaskClient = {
       resolveSessionId: vi.fn(async () => undefined),
       listSessionIds: vi.fn(async () => []),
@@ -750,7 +717,6 @@ describe('GET /api/v1/agent/cards', () => {
       storyStore,
       cronMappingStore: cronMappings,
       storyServiceSupervisor: supervisor,
-      codeBuddyApi,
       scheduledTaskClient,
     }
 
@@ -769,8 +735,9 @@ describe('GET /api/v1/agent/cards', () => {
     expect(batch[2]?.instance).toEqual({
       status: 'stopped',
       port: 60300,
-      activeJobs: 0,
     })
+    // 实例维度只保留状态与端口，不再携带活跃 Job 数
+    expect(batch[2]?.instance).not.toHaveProperty('activeJobs')
 
     // Live refresh verification
     await tapdSource.upsert({
@@ -849,7 +816,6 @@ describe('story context cards cron dependency injection', () => {
         },
       ]),
     }
-    const codeBuddyApi = { request: vi.fn(async () => ({ data: { jobs: [] } })) }
     try {
       const cards = await buildStoryContextCards({
         workspacesRoot,
@@ -858,8 +824,6 @@ describe('story context cards cron dependency injection', () => {
         storyStore,
         cronMappingStore,
         storyServiceSupervisor: supervisor,
-        codeBuddyApi: codeBuddyApi as unknown as Pick<CodeBuddyApi, 'request'>,
-
         scheduledTaskClient: { list, resolveSessionId, listSessionIds } as unknown as Pick<
           ScheduledTaskClient,
           'list' | 'resolveSessionId' | 'listSessionIds'
@@ -937,7 +901,6 @@ describe('story context cards cron dependency injection', () => {
       ])
       const resolveSessionId = vi.fn(async () => 'main-session')
       const listSessionIds = vi.fn(async () => ['main-session'])
-      const request = vi.fn(async () => ({ data: { jobs: [] } }))
       const cards = await buildStoryContextCards({
         workspacesRoot,
         tapdSourceStore: tapdSource,
@@ -954,7 +917,6 @@ describe('story context cards cron dependency injection', () => {
           ]),
         },
         storyServiceSupervisor: supervisor,
-        codeBuddyApi: { request } as unknown as Pick<CodeBuddyApi, 'request'>,
         scheduledTaskClient: { list, resolveSessionId, listSessionIds } as unknown as Pick<
           ScheduledTaskClient,
           'list' | 'resolveSessionId' | 'listSessionIds'
@@ -963,16 +925,12 @@ describe('story context cards cron dependency injection', () => {
       // 不兜底主会话：不按主会话查、不调用 resolveSessionId；也不触发 ACP 重建
       expect(resolveSessionId).not.toHaveBeenCalled()
       expect(list).not.toHaveBeenCalled()
-      expect(request).not.toHaveBeenCalledWith(
-        60289,
-        '/api/v1/acp/connect',
-        'POST',
-        expect.anything(),
-      )
       const card = cards.cards.find((item) => item.tapd?.tapdStoryId === '9100')
       expect(card?.crons).toEqual([
         expect.objectContaining({ taskId: 'cron-missing', ownerState: 'owner_missing' }),
       ])
+      // 实例维度仍可用，但不含活跃 Job 数（不再请求上游 /api/v1/jobs）
+      expect(card?.instance).toEqual({ status: 'running', port: 60289 })
     } finally {
       resetDatabaseForTests()
       await rm(workspacesRoot, { recursive: true, force: true })

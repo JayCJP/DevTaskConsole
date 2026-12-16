@@ -43,7 +43,6 @@ function snapshotWithPhase(phase?: number) {
             },
           ],
     inbox: [],
-    jobs: [],
     crons: [],
   }
 }

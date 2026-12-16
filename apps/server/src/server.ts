@@ -61,7 +61,6 @@ import { ServiceMonitor } from './services/service-monitor.js'
 import { registerCronRoutes } from './routes/crons.js'
 import { registerSessionDeleteGuardRoutes } from './routes/session-delete-guard.js'
 import { registerStoryServiceRoutes } from './routes/story-services.js'
-import { registerJobRoutes } from './routes/jobs.js'
 import { registerUploadRoutes } from './routes/uploads.js'
 import { registerDevOpsRoutes } from './routes/devops.js'
 import { registerGitLabRoutes } from './routes/gitlab.js'
@@ -525,7 +524,6 @@ export function buildServer(options: ServerOptions): FastifyInstance {
           storyStore: storyIndex,
           cronMappingStore: cronMappings,
           storyServiceSupervisor,
-          codeBuddyApi,
           scheduledTaskClient: scheduledTasks,
         })),
   )
@@ -603,11 +601,6 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     client: scheduledTasks,
     workspacesRoot,
     snapshotProvider,
-  })
-  registerJobRoutes(app, {
-    supervisor: storyServiceSupervisor,
-    ensureStoryService,
-    api: codeBuddyApi,
   })
   registerUploadRoutes(app, { ensureStoryService })
   registerDevOpsRoutes(app, { devOps, snapshotProvider })

@@ -2,7 +2,6 @@ import { isAbsolute, resolve } from 'node:path'
 import type {
   Cron,
   HarnessActive,
-  Job,
   Requirement,
   WorkspacePipeline,
   WorkspacePipelineStory,
@@ -18,7 +17,6 @@ export interface WorkspacePipelineInput {
   requirements: Requirement[]
   harnessActive: HarnessActive[]
   crons: Cron[]
-  jobs: Job[]
 }
 
 /** 聚合结果：按工作区组织的一对一流水线 */
@@ -40,11 +38,10 @@ export interface WorkspacePipelineResult {
 export function buildWorkspacePipelines(input: WorkspacePipelineInput): WorkspacePipelineResult {
   const root = resolve(input.workspacesRoot)
   const activeStoryIds = new Set(input.harnessActive.map((active) => active.storyId))
-  const jobsByStory = groupByStory(input.jobs)
   const cronsByStory = groupByStory(input.crons)
 
   /**
-   * 构造 Story 节点：挂上属于它的定时任务和实例。
+   * 构造 Story 节点：挂上属于它的定时任务。
    * @param requirement 被选中的需求
    * @returns 工作区流水线中的 Story 节点
    */
@@ -52,7 +49,6 @@ export function buildWorkspacePipelines(input: WorkspacePipelineInput): Workspac
     requirement,
     harnessActive: activeStoryIds.has(requirement.storyId),
     crons: cronsByStory.get(requirement.storyId) ?? [],
-    jobs: jobsByStory.get(requirement.storyId) ?? [],
   })
 
   const workspacePipelines = input.workspaces.map<WorkspacePipeline>((workspace) => {
@@ -61,7 +57,9 @@ export function buildWorkspacePipelines(input: WorkspacePipelineInput): Workspac
       ? input.requirements.filter((requirement) => sameDirectory(root, requirement, primary.path))
       : []
     // 多份 plans 时按 storyId 排序取第一份，保证结果稳定可复现
-    const selected = [...candidates].sort((left, right) => left.storyId.localeCompare(right.storyId))[0]
+    const selected = [...candidates].sort((left, right) =>
+      left.storyId.localeCompare(right.storyId),
+    )[0]
     const story = selected ? toStory(selected) : undefined
     const storyId = selected?.storyId
 
@@ -87,9 +85,12 @@ export function buildWorkspacePipelines(input: WorkspacePipelineInput): Workspac
       // 定时任务 = 该 Story 的任务 + 该项目目录下未关联 Story 的任务
       crons: primary
         ? uniqueCrons([
-            ...(storyId ? cronsByStory.get(storyId) ?? [] : []),
-            ...input.crons.filter((cron) =>
-              !cron.storyId && normalizePath(cronDirectory(root, cron)) === normalizePath(primary.path)),
+            ...(storyId ? (cronsByStory.get(storyId) ?? []) : []),
+            ...input.crons.filter(
+              (cron) =>
+                !cron.storyId &&
+                normalizePath(cronDirectory(root, cron)) === normalizePath(primary.path),
+            ),
           ])
         : [],
     }
@@ -132,7 +133,9 @@ function requirementDirectory(root: string, requirement: Requirement): string | 
  */
 function cronDirectory(root: string, cron: Cron): string | undefined {
   if (!cron.workspacePath) return undefined
-  return isAbsolute(cron.workspacePath) ? resolve(cron.workspacePath) : resolve(root, cron.workspacePath)
+  return isAbsolute(cron.workspacePath)
+    ? resolve(cron.workspacePath)
+    : resolve(root, cron.workspacePath)
 }
 
 /**
@@ -148,7 +151,7 @@ function normalizePath(path: string | undefined): string | undefined {
 
 /**
  * 按 Story ID 对带可选 storyId 的事实分组。
- * @param items 带 storyId 的事实（定时任务 / 实例）
+ * @param items 带 storyId 的事实（定时任务）
  * @returns Story ID 到事实数组的映射
  */
 function groupByStory<T extends { storyId?: string }>(items: T[]): Map<string, T[]> {

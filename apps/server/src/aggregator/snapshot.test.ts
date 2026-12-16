@@ -51,7 +51,6 @@ describe('snapshot schema tolerance', () => {
       openQuestions: [],
       harnessActive: [],
       inbox: [],
-      jobs: [],
       crons: [],
     }
 
