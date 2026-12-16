@@ -74,6 +74,23 @@ describe('AgentThoughtChain 挂载', () => {
     expect(trigger.find('.elx-thinking__label').text()).toBe('思考遇到问题')
   })
 
+  it('把外部 #label 具名插槽转发到通用思考链触发器，覆盖默认文案', () => {
+    const wrapper = mount(AgentThoughtChain, {
+      props: {
+        summary: buildSummary({ status: 'thinking' }),
+        items: [buildItem()],
+        dotColors: { loading: '#aaa', success: '#0f0', error: '#f00' },
+      },
+      slots: {
+        label: '<span>自定义标签</span>',
+      },
+      ...mountOptions,
+    })
+    const label = wrapper.find('.elx-thinking__label')
+    expect(label.text()).toBe('自定义标签')
+    expect(label.text()).not.toBe('思考中...')
+  })
+
   it('loading 占位时触发器禁用交互', () => {
     const wrapper = mount(AgentThoughtChain, {
       props: {
