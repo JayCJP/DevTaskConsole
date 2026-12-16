@@ -56,6 +56,7 @@ import { createAppHcLifecycle, createCliRunner } from './services/app-hc-story-s
 import { CodeBuddyApi } from './services/codebuddy-api.js'
 import { ScheduledTaskClient } from './services/scheduled-tasks.js'
 import { CronExecutionReader } from './services/cron-executions.js'
+import { CronService } from './services/cron/cron-service.js'
 import { ServiceMonitor } from './services/service-monitor.js'
 import { registerCronRoutes } from './routes/crons.js'
 import { registerStoryServiceRoutes } from './routes/story-services.js'
@@ -494,6 +495,21 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   }
   const cronExecutions =
     options.cronExecutionReader ?? new CronExecutionReader(workspacesRoot, scheduledTasks)
+  // 定时巡检用例服务：HTTP 路由与 MCP 工具共用同一实例
+  const cronService = new CronService({
+    cronFacts: cronFactsProvider,
+    // locate 在事实层找不到任务时回退到用户可见快照（例如上游实时任务）
+    snapshotProvider,
+    logSnapshotError:
+      options.cronLogSnapshotError ??
+      ((message) => app.log.warn({ code: 'CRON_LOCATE_SNAPSHOT_FAILED' }, message)),
+    workspacesRoot,
+    supervisor: storyServiceSupervisor,
+    client: scheduledTasks,
+    api: codeBuddyApi,
+    executions: cronExecutions,
+    mappings: cronMappings,
+  })
   // 需求上下文卡 provider：每次请求实时组装，不设派生缓存（ADR-0006）；单飞仅做并发去重
   const storyContextCardsProvider = createSingleFlight(
     options.storyContextCardsProvider ??
@@ -528,6 +544,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     codeBuddyApi,
     cronExecutions,
     cronMappings,
+    cronService,
     gitLab,
     applicationMappings,
     devOps,
@@ -567,21 +584,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     await agentOrchestrator.shutdown()
   })
 
-  // 定时任务与服务生命周期路由共享同一套端口解析
-  registerCronRoutes(app, {
-    cronFacts: cronFactsProvider,
-    // locate 在事实层找不到任务时回退到用户可见快照（例如上游实时任务）
-    snapshotProvider,
-    logSnapshotError:
-      options.cronLogSnapshotError ??
-      ((message) => app.log.warn({ code: 'CRON_LOCATE_SNAPSHOT_FAILED' }, message)),
-    workspacesRoot,
-    supervisor: storyServiceSupervisor,
-    client: scheduledTasks,
-    api: codeBuddyApi,
-    executions: cronExecutions,
-    mappings: cronMappings,
-  })
+  // 定时巡检路由与 MCP 工具共用同一用例服务
+  registerCronRoutes(app, { cronService })
   registerStoryServiceRoutes(app, {
     supervisor: storyServiceSupervisor,
     ...(options.serviceMonitor ? { monitor: options.serviceMonitor } : {}),

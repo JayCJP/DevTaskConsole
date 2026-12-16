@@ -1,0 +1,542 @@
+import { isAbsolute, relative, resolve } from 'node:path'
+import type {
+  Cron,
+  CronCreateRequest,
+  CronExecutionPage,
+  CronUpdateRequest,
+  Snapshot,
+} from '@devtask/shared'
+import { mergeCronFacts } from '../../aggregator/cron-merge.js'
+import type { CronMappingStore, CronTaskMapping } from '../../aggregator/cron-data.js'
+import type { CronFacts } from '../../aggregator/snapshot.js'
+import { extractJob, type CodeBuddyApi } from '../codebuddy-api.js'
+import type { CronExecutionReader, ExecutionReadOptions } from '../cron-executions.js'
+import type { ScheduledTaskClient } from '../scheduled-tasks.js'
+import type { StoryService, StoryServiceSupervisor } from '../story-service-supervisor.js'
+
+/**
+ * 定时巡检领域错误。
+ * HTTP 路由与 MCP 工具各自映射一次即可，业务层不再直接依赖 RouteError/McpToolDomainError。
+ */
+export class CronError extends Error {
+  /**
+   * @param code 机器可读错误码
+   * @param message 可读错误文案
+   * @param status 建议的 HTTP 状态码
+   */
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly status = 409,
+  ) {
+    super(message)
+    this.name = 'CronError'
+  }
+}
+
+/** 任务定位结果 */
+export interface LocatedCron {
+  /** 快照中的任务事实 */
+  cron: Cron
+  /** 任务所在目录绝对路径；无法定位时缺省 */
+  directory?: string
+  /** 归属 Story */
+  storyId?: string
+}
+
+/** 定时巡检列表结果 */
+export interface CronListResult {
+  source: 'api' | 'file'
+  tasks: Cron[]
+  warning?: string
+}
+
+/** 创建任务结果 */
+export interface CronCreateResult {
+  taskId: string | null
+  ownerSessionId: string
+  result: unknown
+  warnings: string[]
+}
+
+/** 派发结果 */
+export interface CronDispatchResult {
+  taskId: string
+  storyId: string
+  jobId?: string
+  sessionId?: string
+}
+
+/** 执行记录查询条件（HTTP/MCP 传入，去掉 taskId 后的部分） */
+export interface CronExecutionsQuery {
+  limit?: number
+  status?: 'queued' | 'running' | 'succeeded' | 'failed'
+  from?: number
+  to?: number
+  query?: string
+  cursor?: string
+  sessionId?: string
+}
+
+/** 定时巡检用例层依赖 */
+export interface CronServiceDeps {
+  /** 只读定时任务事实：不触发 TAPD/GitLab/DevOps 聚合 */
+  cronFacts: () => Promise<CronFacts>
+  /** 用户可见快照，仅供 locate 在事实层找不到任务时兜底 */
+  snapshotProvider?: (force?: boolean) => Promise<Snapshot>
+  /** 快照兜底读取失败时的日志回调 */
+  logSnapshotError?: (message: string) => void
+  /** 工作区根目录 */
+  workspacesRoot: string
+  /** Story 服务注册表 */
+  supervisor: StoryServiceSupervisor
+  /** CodeBuddy 定时任务客户端 */
+  client: ScheduledTaskClient
+  /** CodeBuddy 原始 API，用于派发时创建 Job */
+  api: CodeBuddyApi
+  /** 执行记录读取器 */
+  executions: CronExecutionReader
+  /** 本地 owner/模式映射 */
+  mappings: CronMappingStore
+}
+
+/**
+ * 定时巡检用例服务：承载创建、更新、启停、删除、续期、派发、列表、执行记录与归属映射保存。
+ * HTTP 路由与 MCP 工具只做参数校验与错误映射，不再各自实现业务逻辑。
+ */
+export class CronService {
+  constructor(private readonly deps: CronServiceDeps) {}
+
+  /**
+   * 列出定时巡检任务；指定 storyId 且服务运行中时合并实时运行态。
+   * @param storyId 可选 Story 过滤
+   * @returns 来源、任务列表与可选告警
+   */
+  async listTasks(storyId?: string): Promise<CronListResult> {
+    const facts = await this.deps.cronFacts()
+    const localCrons = storyId
+      ? facts.crons.filter((cron) => cron.storyId === storyId)
+      : facts.crons
+    if (!storyId) return { source: 'file', tasks: localCrons }
+    const service = await this.deps.supervisor.inspect(storyId)
+    if (!service || service.status !== 'running') {
+      return {
+        source: 'file',
+        tasks: localCrons,
+        warning: '该 Story 的 CodeBuddy 服务未运行，展示的是本地任务文件中的数据。',
+      }
+    }
+    try {
+      const bound = localCrons.find((cron) => cron.ownerSessionId || cron.sessionId)
+      const sessionId = await this.deps.client.resolveSessionId(
+        service.port,
+        service.cwd,
+        bound?.ownerSessionId ?? bound?.sessionId,
+      )
+      const tasks = await this.deps.client.list(service.port, { sessionId })
+      const workspacePath = facts.requirements.find(
+        (item) => item.storyId === storyId,
+      )?.workspacePath
+      const merged = mergeCronFacts(
+        localCrons,
+        [{ storyId, ...(workspacePath ? { workspacePath } : {}), tasks }],
+        await this.deps.mappings.list(),
+      )
+      return { source: 'api', tasks: merged }
+    } catch (error) {
+      return {
+        source: 'file',
+        tasks: localCrons,
+        warning: `任务列表接口不可用，已回退本地文件：${messageOf(error)}`,
+      }
+    }
+  }
+
+  /**
+   * 创建定时巡检任务并登记 owner 映射（未指定 mode 时仅返回告警）。
+   * @param body 创建参数
+   * @returns 任务 ID、owner、上游原始响应与告警
+   */
+  async createTask(body: CronCreateRequest): Promise<CronCreateResult> {
+    const service = await this.requireService(body.storyId)
+    const ownerSessionId = await this.deps.client.resolveSessionId(
+      service.port,
+      service.cwd,
+      body.ownerSessionId,
+    )
+    const result = await this.deps.client.create(service.port, { ...body, ownerSessionId })
+    const taskId = extractTaskId(result)
+    const warnings: string[] = []
+    if (!taskId) {
+      warnings.push('上游未返回任务 ID，无法登记 owner 映射。')
+    } else if (body.mode) {
+      await this.deps.mappings.save({
+        taskId,
+        storyId: body.storyId,
+        ownerSessionId,
+        mode: body.mode,
+      })
+    } else {
+      warnings.push('任务已绑定 Story 实例；任务模式尚未设置，不影响启用与调度编辑。')
+    }
+    return { taskId: taskId ?? null, ownerSessionId, result, warnings }
+  }
+
+  /**
+   * 更新定时巡检任务（含启停、调度、提示词、归属/模式变更）。
+   * @param taskId 任务 ID
+   * @param body 更新字段
+   * @returns 无返回值
+   */
+  async updateTask(taskId: string, body: CronUpdateRequest): Promise<void> {
+    const located = await this.locate(taskId)
+    const storyId = this.requireStory(located)
+    const service = await this.requireService(storyId)
+    const ownerSessionId = await this.deps.client.resolveSessionId(
+      service.port,
+      service.cwd,
+      body.ownerSessionId ?? located.cron.ownerSessionId ?? located.cron.sessionId,
+    )
+    await this.deps.client.update(service.port, taskId, { ...body, ownerSessionId })
+    if (body.ownerSessionId || body.mode) {
+      // 映射不存在时必须新建：CronMappingStore.update 找不到记录会直接返回 undefined，
+      // 只调 update 会造成「接口成功但归属没保存」的静默失败。
+      const current = await this.deps.mappings.find(taskId)
+      const nextOwnerSessionId = body.ownerSessionId ?? current?.ownerSessionId
+      const nextMode = body.mode ?? current?.mode
+      if (!nextOwnerSessionId || !nextMode) {
+        throw new CronError(
+          'CRON_MAPPING_INCOMPLETE',
+          '该任务还没有完整的 owner session 与任务模式，请在「归属设置」中一次性填写后保存。',
+        )
+      }
+      await this.deps.mappings.save({
+        taskId,
+        storyId,
+        ownerSessionId: nextOwnerSessionId,
+        mode: nextMode,
+        // 非 nullable 列：缺省显式写 false，避免覆盖已有的停服暂停标记
+        pausedByServiceStop: current?.pausedByServiceStop ?? false,
+      })
+    }
+  }
+
+  /**
+   * 删除定时巡检任务并移除本地归属映射。
+   * @param taskId 任务 ID
+   * @returns 无返回值
+   */
+  async deleteTask(taskId: string): Promise<void> {
+    const located = await this.locate(taskId)
+    const storyId = this.requireStory(located)
+    const service = await this.requireService(storyId)
+    const sessionId = await this.deps.client.resolveSessionId(
+      service.port,
+      service.cwd,
+      located.cron.ownerSessionId ?? located.cron.sessionId,
+    )
+    await this.deps.client.remove(service.port, taskId, sessionId)
+    await this.deps.mappings.remove(taskId)
+  }
+
+  /**
+   * 为定时巡检任务续期。
+   * @param taskId 任务 ID
+   * @returns 上游返回的续期结果；缺省时为 renewed
+   */
+  async renewTask(taskId: string): Promise<unknown> {
+    const located = await this.locate(taskId)
+    const storyId = this.requireStory(located)
+    const service = await this.requireService(storyId)
+    const sessionId = await this.deps.client.resolveSessionId(
+      service.port,
+      service.cwd,
+      located.cron.ownerSessionId ?? located.cron.sessionId,
+    )
+    const result = await this.deps.client.renew(service.port, taskId, sessionId)
+    return result ?? { renewed: true }
+  }
+
+  /**
+   * 查询指定任务的执行记录（API 优先、本地文件兜底）。
+   * @param taskId 任务 ID
+   * @param query 过滤与分页条件
+   * @returns 执行记录分页结果
+   */
+  async listExecutions(taskId: string, query: CronExecutionsQuery): Promise<CronExecutionPage> {
+    const located = await this.locate(taskId)
+    const service = located.storyId
+      ? await this.deps.supervisor.inspect(located.storyId)
+      : undefined
+    const port = service?.status === 'running' ? service.port : undefined
+    const sessionId =
+      service?.status === 'running'
+        ? await this.deps.client.resolveSessionId(
+            service.port,
+            service.cwd,
+            query.sessionId ?? located.cron.ownerSessionId ?? located.cron.sessionId,
+          )
+        : undefined
+    const options: ExecutionReadOptions = {
+      taskId,
+      ...(port !== undefined ? { port } : {}),
+      ...(located.directory ? { taskDirectory: located.directory } : {}),
+      query: { ...query, ...(sessionId ? { sessionId } : {}) },
+    }
+    return this.deps.executions.read(options)
+  }
+
+  /**
+   * 批量删除已完成执行记录。
+   * @param taskId 任务 ID
+   * @param executionIds 待删除的执行记录 ID 列表
+   * @param sessionId 可选的 session 限定
+   * @returns 上游返回的删除结果；缺省时回显 executionIds
+   */
+  async deleteExecutions(
+    taskId: string,
+    executionIds: string[],
+    sessionId?: string,
+  ): Promise<unknown> {
+    const located = await this.locate(taskId)
+    const storyId = this.requireStory(located)
+    const service = await this.requireService(storyId)
+    const resolvedSessionId = await this.deps.client.resolveSessionId(
+      service.port,
+      service.cwd,
+      sessionId ?? located.cron.ownerSessionId ?? located.cron.sessionId,
+    )
+    const result = await this.deps.client.deleteExecutions(
+      service.port,
+      taskId,
+      executionIds,
+      resolvedSessionId,
+    )
+    return result ?? { deleted: executionIds }
+  }
+
+  /**
+   * 手动单次派发定时巡检任务（通过 CodeBuddy jobs 接口创建实时 Job）。
+   * @param taskId 任务 ID
+   * @param prompt 可选派发提示词；缺省为 `/start fixbugs <storyId>`
+   * @returns 派发结果，含任务、Story 与可选 Job/session
+   */
+  async dispatchTask(taskId: string, prompt?: string): Promise<CronDispatchResult> {
+    const located = await this.locate(taskId)
+    const storyId = this.requireStory(located)
+    const service = await this.requireService(storyId)
+    const job = await this.createJob(service, {
+      prompt: prompt ?? `/start fixbugs ${storyId}`,
+      name: `定时任务派发 · ${located.cron.storyTitle ?? storyId}`,
+    })
+    return {
+      taskId,
+      storyId,
+      ...(job.id ? { jobId: job.id } : {}),
+      ...(job.sessionId ? { sessionId: job.sessionId } : {}),
+    }
+  }
+
+  /**
+   * 保存任务归属映射（可先校验 owner 属于工作区并同步上游绑定）。
+   * @param taskId 任务 ID
+   * @param input 保存参数：Story、owner、模式与是否校验
+   * @returns 保存后的映射
+   */
+  async saveMapping(
+    taskId: string,
+    input: {
+      storyId: string
+      ownerSessionId: string
+      mode: CronTaskMapping['mode']
+      verify?: boolean
+    },
+  ): Promise<CronTaskMapping> {
+    const located = await this.locate(taskId)
+    if (located.cron.storyId && located.cron.storyId !== input.storyId) {
+      throw new CronError('CRON_TASK_NOT_FOUND', '该任务不属于所选的 Story。', 404)
+    }
+    const shouldVerify = input.verify !== false
+    if (shouldVerify) {
+      const service = await this.requireService(input.storyId)
+      await this.verifyOwner(service, input.ownerSessionId)
+      await this.deps.client.update(service.port, taskId, { ownerSessionId: input.ownerSessionId })
+    }
+    const previous = await this.deps.mappings.find(taskId)
+    const mapping: CronTaskMapping = {
+      taskId,
+      storyId: input.storyId,
+      ownerSessionId: input.ownerSessionId,
+      mode: input.mode,
+      pausedByServiceStop: previous?.pausedByServiceStop ?? false,
+    }
+    await this.deps.mappings.save(mapping)
+    return mapping
+  }
+
+  /**
+   * 解析 Story 的运行中服务；未登记或不可用时抛出领域错误。
+   * @param storyId Story 标识
+   * @returns 运行中的服务登记
+   */
+  private async requireService(storyId: string): Promise<StoryService> {
+    const service = await this.deps.supervisor.inspect(storyId)
+    if (!service) {
+      throw new CronError(
+        'STORY_SERVICE_NOT_STARTED',
+        `Story ${storyId} 尚未登记 CodeBuddy 服务，请先在实例页启动服务再操作定时任务。`,
+      )
+    }
+    if (service.status !== 'running') {
+      throw new CronError(
+        'STORY_SERVICE_UNAVAILABLE',
+        service.error ?? `Story ${storyId} 的 CodeBuddy 服务当前不可用（状态 ${service.status}）。`,
+      )
+    }
+    return service
+  }
+
+  /**
+   * 校验 owner session 确实属于该 Story 工作区的会话列表。
+   * @param service 运行中的服务
+   * @param ownerSessionId 待校验的 session ID
+   */
+  private async verifyOwner(service: StoryService, ownerSessionId: string): Promise<void> {
+    const sessionIds = await this.deps.client.listSessionIds(service.port, service.cwd)
+    if (!sessionIds.includes(ownerSessionId)) {
+      throw new CronError(
+        'CRON_OWNER_INVALID',
+        `会话 ${ownerSessionId} 不属于该 Story 工作区（共检测到 ${sessionIds.length} 个会话）。`,
+      )
+    }
+  }
+
+  /**
+   * 在事实层与用户可见快照中定位任务并解析工作区目录。
+   * @param taskId 任务 ID
+   * @returns 定位结果
+   */
+  private async locate(taskId: string): Promise<LocatedCron> {
+    const facts = await this.deps.cronFacts()
+    let cron = facts.crons.find((item) => item.id === taskId)
+    let fromSnapshot = false
+    if (!cron && this.deps.snapshotProvider) {
+      try {
+        // 显式传 false：与快照接口共用缓存，不 force 重扫、不触 TAPD
+        const snapshot = await this.deps.snapshotProvider(false)
+        cron = snapshot.crons.find((item) => item.id === taskId)
+        fromSnapshot = Boolean(cron)
+      } catch (cause) {
+        // 快照读取失败不应静默：记录结构化原因，但保持原有 404 语义避免暴露上游故障细节
+        this.deps.logSnapshotError?.(
+          `读取快照定位任务 ${taskId} 失败：${cause instanceof Error ? cause.message : String(cause)}`,
+        )
+      }
+    }
+    if (!cron) {
+      throw new CronError(
+        'CRON_TASK_NOT_FOUND',
+        `定时任务 ${taskId} 不存在或不在任何已登记工作区中。`,
+        404,
+      )
+    }
+    const directory = cron.workspacePath
+      ? safeJoin(this.deps.workspacesRoot, cron.workspacePath)
+      : undefined
+    // 快照里的纯实时任务可能缺少本地归属，用已保存的映射补齐；无归属仍交给 requireStory 抛错
+    const storyId =
+      cron.storyId ?? (fromSnapshot ? (await this.deps.mappings.find(taskId))?.storyId : undefined)
+    return {
+      cron,
+      ...(directory ? { directory } : {}),
+      ...(storyId ? { storyId } : {}),
+    }
+  }
+
+  /**
+   * 要求任务已显式归属 Story。
+   * @param located 定位结果
+   * @returns 归属的 Story ID
+   */
+  private requireStory(located: LocatedCron): string {
+    if (!located.storyId) {
+      throw new CronError('CRON_STORY_UNMAPPED', '该任务尚未显式归属 Story，请先保存 owner 映射。')
+    }
+    return located.storyId
+  }
+
+  /**
+   * 通过 CodeBuddy jobs 接口创建独立的 StoryRound Job。
+   * @param service 运行中的服务
+   * @param body Job 名称与提示词
+   * @returns Job 标识与 session 标识；上游未返回时字段缺省
+   */
+  private async createJob(
+    service: StoryService,
+    body: { prompt: string; name: string },
+  ): Promise<{ id?: string; sessionId?: string }> {
+    const result = await this.deps.api.request(service.port, '/api/v1/jobs', 'POST', {
+      prompt: body.prompt,
+      name: body.name,
+      cwd: service.cwd,
+    })
+    // 上游返回 `{ data: AgentJob }`，需先解包，否则 id/sessionId 永远取不到
+    const record = extractJob(result)
+    if (!record) return {}
+    const id = typeof record.id === 'string' ? record.id : undefined
+    const sessionId = typeof record.sessionId === 'string' ? record.sessionId : undefined
+    return { ...(id ? { id } : {}), ...(sessionId ? { sessionId } : {}) }
+  }
+}
+
+/**
+ * 把相对工作区路径解析为绝对路径，越界时返回 undefined。
+ * @param root 工作区根目录
+ * @param relativePath 相对路径
+ * @returns 绝对路径；越界或非法时返回 undefined
+ */
+function safeJoin(root: string, relativePath: string): string | undefined {
+  const absolute = resolve(root, relativePath)
+  if (!isAbsolute(absolute)) return undefined
+  const fromRoot = relative(resolve(root), absolute)
+  if (
+    fromRoot === '..' ||
+    fromRoot.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) ||
+    isAbsolute(fromRoot)
+  ) {
+    return undefined
+  }
+  return absolute
+}
+
+/**
+ * 从创建任务的响应中提取任务 ID。
+ * @param payload 上游响应
+ * @returns 任务 ID；无法识别时返回 undefined
+ */
+function extractTaskId(payload: unknown): string | undefined {
+  if (typeof payload !== 'object' || payload === null) return undefined
+  const record = payload as Record<string, unknown>
+  if (typeof record.id === 'string') return record.id
+  if (typeof record.taskId === 'string') return record.taskId
+  const task = record.task
+  if (
+    typeof task === 'object' &&
+    task !== null &&
+    typeof (task as Record<string, unknown>).id === 'string'
+  ) {
+    return (task as Record<string, unknown>).id as string
+  }
+  const data = record.data
+  if (typeof data === 'object' && data !== null) return extractTaskId(data)
+  return undefined
+}
+
+/**
+ * 提取错误消息文本。
+ * @param error 原始异常
+ * @returns 错误消息
+ */
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : 'unknown error'
+}
