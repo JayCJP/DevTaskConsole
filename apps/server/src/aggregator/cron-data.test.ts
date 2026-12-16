@@ -1,10 +1,11 @@
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { Requirement } from '@devtask/shared'
 import { CronMappingStore, readLocalCrons } from './cron-data.js'
-import { resetDatabaseForTests } from '../storage/database.js'
+import { getDatabase, resetDatabaseForTests } from '../storage/database.js'
 
 let workspacesRoot: string | undefined
 let dataDirectory: string | undefined
@@ -96,11 +97,22 @@ describe('local scheduled task aggregation', () => {
       mode: 'query_only' as const,
     }
     await store.save(base)
+    // 未传 ownerOrigin 时落库为存量默认值 legacy
+    expect((await store.find('task-1'))?.ownerOrigin).toBe('legacy')
     // 同 taskId 再保存视为覆盖；跨实例可读取，证明落在共享 DB 而非内存
-    await new CronMappingStore(dataDirectory).save({ ...base, mode: 'query_fix' })
+    await new CronMappingStore(dataDirectory).save({
+      ...base,
+      mode: 'query_fix',
+      ownerOrigin: 'console',
+      ownerSessionName: 'cron-task-1',
+    })
     const reopened = new CronMappingStore(dataDirectory)
     expect((await reopened.list()).filter((item) => item.taskId === 'task-1')).toHaveLength(1)
     expect((await reopened.find('task-1'))?.mode).toBe('query_fix')
+    expect(await reopened.find('task-1')).toMatchObject({
+      ownerOrigin: 'console',
+      ownerSessionName: 'cron-task-1',
+    })
     // paused_by_service_stop 非空：新建映射默认未因停服暂停，读出为布尔 false
     expect((await reopened.find('task-1'))?.pausedByServiceStop).toBe(false)
     // owner_verified_at 列已移除：领域对象不再携带该字段
@@ -227,5 +239,55 @@ describe('local scheduled task aggregation', () => {
         expiresAt: new Date(1797124163907).toISOString(),
       }),
     ])
+  })
+
+  it('旧库 cron_mappings 缺少新列时幂等补列，存量行默认 owner_origin=legacy', async () => {
+    dataDirectory = await mkdtemp(join(tmpdir(), 'devtask-cron-migration-'))
+    // 预先建一张不含 owner_origin / owner_session_name 的旧表并插入存量行
+    const legacy = new DatabaseSync(join(dataDirectory, 'devtask.db'))
+    legacy.exec(`CREATE TABLE cron_mappings (
+      task_id TEXT PRIMARY KEY,
+      story_id TEXT NOT NULL,
+      owner_session_id TEXT NOT NULL,
+      mode TEXT NOT NULL CHECK (mode IN ('query_only','query_fix')),
+      paused_by_service_stop INTEGER NOT NULL DEFAULT 0 CHECK (paused_by_service_stop IN (0,1))
+    )`)
+    legacy
+      .prepare(
+        `INSERT INTO cron_mappings (task_id, story_id, owner_session_id, mode, paused_by_service_stop)
+         VALUES ('legacy-task', 'STORY-OLD', 'legacy-session', 'query_only', 0)`,
+      )
+      .run()
+    legacy.close()
+
+    // 首次打开触发补列（列若已存在不再报错）
+    const database = getDatabase(dataDirectory)
+    // 重复补列应幂等：手动再打开一次数据库无需抛错
+    resetDatabaseForTests()
+    const reopened = getDatabase(dataDirectory)
+    expect(reopened).toBeTruthy()
+
+    const store = new CronMappingStore(dataDirectory)
+    expect(await store.find('legacy-task')).toMatchObject({
+      taskId: 'legacy-task',
+      ownerSessionId: 'legacy-session',
+      ownerOrigin: 'legacy',
+      pausedByServiceStop: false,
+    })
+    expect(await store.find('legacy-task')).not.toHaveProperty('ownerSessionName')
+    // 控制台新建写 console
+    await store.save({
+      taskId: 'console-task',
+      storyId: 'STORY-NEW',
+      ownerSessionId: 'owner-new',
+      mode: 'query_fix',
+      ownerOrigin: 'console',
+      ownerSessionName: 'cron-console-task',
+    })
+    expect(await store.find('console-task')).toMatchObject({
+      ownerOrigin: 'console',
+      ownerSessionName: 'cron-console-task',
+    })
+    expect(database).toBeTruthy()
   })
 })

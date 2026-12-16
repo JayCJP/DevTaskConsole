@@ -49,6 +49,8 @@ function stubClient(overrides: Record<string, unknown> = {}) {
     listSessionIds: vi.fn().mockResolvedValue(['session-a']),
     listExecutions: vi.fn().mockResolvedValue({ executions: [], hasMore: false }),
     deleteExecutions: vi.fn().mockResolvedValue({ deleted: ['exec-1'], missing: [] }),
+    renameSession: vi.fn().mockResolvedValue(undefined),
+    deleteSession: vi.fn().mockResolvedValue(undefined),
     ...overrides,
   }
   return client as unknown as ScheduledTaskClient & Record<string, ReturnType<typeof vi.fn>>
@@ -106,7 +108,24 @@ function buildService(
     ...overrides.executions,
   } as unknown as CronExecutionReader
   const api = {
-    request: vi.fn().mockResolvedValue({ data: { id: 'job-1', sessionId: 'job-session' } }),
+    request: vi.fn(async (_port: number, path: string, method: string, body?: unknown) => {
+      if (path === '/api/v1/acp/connect' && method === 'POST') {
+        return { connectionId: 'conn-1', sessionToken: 'token-1' }
+      }
+      if (path === '/api/v1/acp' && method === 'POST') {
+        const record = body as Record<string, unknown>
+        return {
+          jsonrpc: '2.0',
+          id: record.id,
+          result:
+            record.method === 'session/new'
+              ? { sessionId: 'owner-session-new' }
+              : { protocolVersion: 1 },
+        }
+      }
+      if (method === 'DELETE') return undefined
+      return { data: { id: 'job-1', sessionId: 'job-session' } }
+    }),
     ...overrides.api,
   } as unknown as CodeBuddyApi
   const service = new CronService({
@@ -170,8 +189,8 @@ describe('CronService.listTasks', () => {
 })
 
 describe('CronService.createTask', () => {
-  it('通过 Story 服务解析 owner 并保存映射', async () => {
-    const { service, client, mappings } = buildService()
+  it('通过 ACP 新建专属会话并保存映射（忽略调用方传入的 owner）', async () => {
+    const { service, client, mappings, api } = buildService()
     const result = await service.createTask({
       storyId: 'STORY-1',
       cron: '15,45 * * * *',
@@ -179,21 +198,20 @@ describe('CronService.createTask', () => {
       mode: 'query_only',
       ownerSessionId: 'session-a',
     })
-    expect(result).toMatchObject({ taskId: 'task-new', ownerSessionId: 'session-a' })
-    expect(client.resolveSessionId).toHaveBeenCalledWith(
-      runningService.port,
-      runningService.cwd,
-      'session-a',
-    )
+    expect(result).toMatchObject({ taskId: 'task-new', ownerSessionId: 'owner-session-new' })
+    expect(result.warnings.join('')).toContain('已忽略')
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+    expect(api.request).toHaveBeenCalledWith(runningService.port, '/api/v1/acp/connect', 'POST', {})
     expect(client.create).toHaveBeenCalledWith(
       runningService.port,
-      expect.objectContaining({ cron: '15,45 * * * *', ownerSessionId: 'session-a' }),
+      expect.objectContaining({ cron: '15,45 * * * *', ownerSessionId: 'owner-session-new' }),
     )
     expect(mappings.save).toHaveBeenCalledWith({
       taskId: 'task-new',
       storyId: 'STORY-1',
-      ownerSessionId: 'session-a',
+      ownerSessionId: 'owner-session-new',
       mode: 'query_only',
+      ownerOrigin: 'console',
     })
   })
 
