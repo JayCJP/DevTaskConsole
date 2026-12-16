@@ -37,8 +37,8 @@ Status: ready-for-agent
 
 ## Implementation Decisions
 
-- 范围仅 `/agent` 对话流；单需求实例主会话与右栏 5 维上下文检视面板均不在范围。
-- 两阶段推进：先抽公共组件（思考链 / 结果 / **需求上下文卡** / 审批卡，行为与内容不变）并移除 `vue-element-plus-x`；再把结果块接 OpenUI Lang。`element-plus` 仅保留图标等无替代项。
+- 范围以 `/agent` 对话流为主；**补充（2026-12-16）**：`InstancesView`（单需求实例主会话）中的思考链与气泡列表一并纳入，把思考链重构为与小熊 Agent 共用的通用组件，气泡列表换成自有实现，以便彻底移除 `vue-element-plus-x` 依赖。右栏 5 维上下文检视面板仍不在范围。
+- 两阶段推进：先抽公共组件（思考链 / 结果 / **需求上下文卡** / 审批卡，行为与内容不变）并把思考链做成小熊 Agent 与 `InstancesView` 共用的通用组件、气泡列表换成自有实现，从而彻底移除 `vue-element-plus-x`（含 `package.json` 依赖与 `main.ts` 全局 CSS）；再把结果块接 OpenUI Lang。`element-plus` 仅保留图标等无替代项。
 - 技术选型：`@openuidev/lang-core`（prompt 生成、解析）+ `@openuidev/vue-lang`（Vue 3 Renderer）。不接 Thesys Gateway / API Key，复用现有 `CODEBUDDY_API_KEY` 与 `@tencent-ai/agent-sdk`；Autofix 后置可选。
 - 组件库白名单首版：`Stack`（布局）、`StoryCard`（**需求上下文卡**）、`ApprovalCard`（权限确认，带 action 回传）、`Metric`、`Table`、`Text`。思考链是过程文本，不进白名单、保持原生展示。
 - `StoryCard` 一个组件两用：既作为 Renderer 的模型可生成组件，又被 `@` 选择器 / 消息附着区直接调用，规避两套需求卡样式漂移。
@@ -58,7 +58,7 @@ Status: ready-for-agent
 
 ## Out of Scope
 
-- 单需求实例页主会话。
+- 单需求实例页主会话的**业务逻辑**（仅其思考链与气泡列表的呈现层纳入共用组件重构，行为不变）。
 - 右栏 5 维上下文检视面板。
 - Thesys Gateway / Autofix / API Key 接入（后置）。
 - 全项目去 `element-plus` 化（本期仅去 `vue-element-plus-x`）。
