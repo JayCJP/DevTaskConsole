@@ -60,11 +60,18 @@ describe('AgentOpenUiBlock 挂载', () => {
     expect(approval.text()).toContain('删除工作区')
   })
 
-  it('渲染叙述性 Text 文本', () => {
+  it('渲染叙述性 Text 文本，且不泄漏 OpenUI Lang 语法原文', () => {
     const wrapper = mount(AgentOpenUiBlock, {
-      props: { text: 'root = Text("一切正常")', isStreaming: false },
+      props: {
+        text: 'root = Text("你好! 我是 DevTask Console 内置的「小熊 Agent」。请问需要帮你做些什么？")',
+        isStreaming: false,
+      },
     })
-    expect(wrapper.find('.openui-text').text()).toBe('一切正常')
+    expect(wrapper.find('.openui-text').text()).toBe(
+      '你好! 我是 DevTask Console 内置的「小熊 Agent」。请问需要帮你做些什么？',
+    )
+    // 用户报告的症状：气泡直接显示 root = Text(...) 原文，这里断言语法不进入 DOM
+    expect(wrapper.text()).not.toContain('root = Text')
   })
 
   it('流式文本（缺少右括号）不抛错渲染', () => {
