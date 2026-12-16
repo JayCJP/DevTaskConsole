@@ -4,6 +4,7 @@
  * 从 ConsolePage.vue 拆分而来，共享状态由 ConsoleShell 通过 provide 下发。
  */
 import { onMounted } from 'vue'
+import { useRouter } from 'vue-router'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import CronTaskRow from '../components/CronTaskRow.vue'
 import CronExecutionList from '../components/CronExecutionList.vue'
@@ -53,6 +54,21 @@ const {
   cronEditorError,
   submitCronEditor,
 } = useConsoleContext()
+
+const router = useRouter()
+
+/**
+ * 从定时任务行跳转到实例页的专属会话。
+ * @param sessionId 专属会话 ID
+ * @param storyId 任务所属 Story ID
+ * @returns 无返回值
+ */
+function openCronOwnerSession(sessionId: string, storyId?: string): void {
+  void router.push({
+    path: '/instances',
+    query: storyId ? { storyId, sessionId } : { sessionId },
+  })
+}
 
 /** 打开定时页即加载本页数据；编辑器模板需要需求骨架，故同时加载收件箱页的需求数据 */
 onMounted(() => {
@@ -143,6 +159,7 @@ onMounted(() => {
           @renew="renewCron(cron)"
           @dispatch="dispatchCron(cron)"
           @remove="removeCron(cron)"
+          @open-session="openCronOwnerSession"
         >
           <template #executions>
             <CronExecutionList
@@ -189,6 +206,7 @@ onMounted(() => {
             @renew="renewCron(cron)"
             @dispatch="dispatchCron(cron)"
             @remove="removeCron(cron)"
+            @open-session="openCronOwnerSession"
           >
             <template #executions>
               <CronExecutionList
@@ -221,6 +239,7 @@ onMounted(() => {
           @renew="renewCron(cron)"
           @dispatch="dispatchCron(cron)"
           @remove="removeCron(cron)"
+          @open-session="openCronOwnerSession"
         >
           <template #executions>
             <CronExecutionList

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ChannelState, Job } from '@devtask/shared'
+import type { ChannelState } from '@devtask/shared'
 
 vi.mock('../api/client', () => ({ apiRequest: vi.fn() }))
 
@@ -14,9 +14,6 @@ const channel: ChannelState = { fetchedAt: snapshotAt, ok: true, stale: false }
 function responseFor(path: string): unknown {
   if (path.includes('/pages/inbox')) {
     return { inbox: [], requirements: [], workspacePipelines: [], openQuestions: [], snapshotAt }
-  }
-  if (path.includes('/pages/instances')) {
-    return { jobs: [], snapshotAt }
   }
   if (path.includes('/pages/crons')) {
     return { crons: [], workspacePipelines: [], snapshotAt }
@@ -44,10 +41,10 @@ describe('usePageData', () => {
 
     const paths = mockedRequest.mock.calls.map(([path]) => path)
     expect(paths).toContain('/api/v1/pages/inbox')
-    expect(paths).toContain('/api/v1/pages/instances')
     expect(paths).toContain('/api/v1/pages/crons')
     expect(paths).toContain('/api/v1/pages/release-gate')
-    // 实例页需要工作区流水线做分组，复用收件箱接口；并发请求被在途去重合并为一次
+    // 实例页不再请求已下线的 /pages/instances，复用收件箱接口做流水线分组；并发请求被在途去重合并为一次
+    expect(paths).not.toContain('/api/v1/pages/instances')
     expect(paths.filter((path) => path === '/api/v1/pages/inbox').length).toBe(1)
     expect(data.loaded.value).toBe(true)
     expect(data.devopsChannel.value).toEqual(channel)
@@ -113,13 +110,11 @@ describe('usePageData', () => {
     expect(data.inboxOpenQuestions.value).toEqual([question])
   })
 
-  it('writes instance jobs from the instances endpoint', async () => {
-    const job: Job = { id: 'j1', name: 'job', cwd: '/tmp', state: 'running' }
-    mockedRequest.mockImplementation(async (path: string) =>
-      path.includes('/pages/instances') ? { jobs: [job], snapshotAt } : responseFor(path),
-    )
+  it('loads instances page only through inbox pipelines after instances endpoint removal', async () => {
     const data = usePageData()
     await data.loadInstances()
-    expect(data.instancesJobs.value).toEqual([job])
+    expect(mockedRequest).toHaveBeenCalledWith('/api/v1/pages/inbox')
+    expect(mockedRequest.mock.calls.some(([path]) => path.includes('/pages/instances'))).toBe(false)
+    expect(data.loaded.value).toBe(true)
   })
 })

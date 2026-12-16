@@ -6,9 +6,9 @@
  * 切换模型/权限模式/Thinking、工具调用时间线、计划与权限审批。
  */
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import type { UploadFile } from 'element-plus'
 import {
-  ArrowDown,
   Check,
   CopyDocument,
   Delete,
@@ -20,12 +20,13 @@ import {
   StarFilled,
 } from '@element-plus/icons-vue'
 import { BubbleList, Thinking, ThoughtChain } from 'vue-element-plus-x'
-import type { CodeBuddySession, Job, Requirement } from '@devtask/shared'
+import type { CodeBuddySession, Requirement } from '@devtask/shared'
 import { apiRequest } from '../api/client'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { useStoryAgentSession } from '../composables/useStoryAgentSession'
 import { mapAcpToolCallsToThoughtItems, type AcpChatMessage } from '../utils/acp-events'
 import { formatSessionTime, summarizeSessionCost } from '../utils/session-display'
+import { isCronOwnerSessionId } from '../utils/cron-owner'
 import { renderMarkdown } from '../utils/markdown'
 import InstanceStoryCard from '../components/InstanceStoryCard.vue'
 
@@ -45,9 +46,6 @@ const {
   instanceGroups,
   selectEmptyWorkspace,
   storyServices,
-  jobsByStory,
-  jobStateLabel,
-  jobDotClass,
   snapshotLoaded,
   currentServiceDot,
   currentServiceClass,
@@ -67,11 +65,34 @@ const {
   cancelStoryCreate,
   storyCreating,
   submitStoryCreate,
-  prepareJob,
-  jobPrompt,
+  promptTemplateOf,
+  crons,
 } = ctx
 
+const route = useRoute()
 const agent = useStoryAgentSession()
+
+/**
+ * 按路由查询参数打开指定 Story 的专属会话（从定时页跳转而来）。
+ * @returns 无返回值
+ */
+async function openFromQuery(): Promise<void> {
+  const storyId = typeof route.query.storyId === 'string' ? route.query.storyId : ''
+  const sessionId = typeof route.query.sessionId === 'string' ? route.query.sessionId : ''
+  if (!storyId) return
+  if (sessionId) {
+    await openSession(storyId, sessionId)
+  } else {
+    selectStory(storyId)
+  }
+}
+
+watch(
+  () => [route.query.storyId, route.query.sessionId],
+  () => {
+    void openFromQuery()
+  },
+)
 
 /** 输入框草稿 */
 const composerText = ref('')
@@ -81,13 +102,12 @@ const renamingSessionId = ref<string | null>(null)
 const renameDraft = ref('')
 /** 待确认删除的会话 */
 const confirmingDeleteId = ref<string | null>(null)
-/** 每个 Story 下是否展开后台 Job 列表 */
-const jobsExpanded = ref<Record<string, boolean>>({})
 const copiedKey = ref('')
 const bubbleListRef = ref<{ scrollToBottom: (smooth?: boolean) => void } | null>(null)
 
 onMounted(() => {
   void loadInstances()
+  void openFromQuery()
 })
 
 /** 正在运行的 Story ID 列表 */
@@ -134,20 +154,24 @@ async function openSession(storyId: string, sessionId: string): Promise<void> {
   await scrollToBottom()
 }
 
-/** 后台 Job 携带 sessionId 时以会话方式打开，统一对话体验 */
-async function openJob(job: Job): Promise<void> {
-  if (!job.storyId) return
-  if (!job.sessionId) {
-    agent.actionError.value = '该后台 Job 尚未产生会话，稍后刷新再试。'
-    selectStory(job.storyId)
-    return
-  }
-  await openSession(job.storyId, job.sessionId)
-}
-
 async function newSession(storyId: string): Promise<void> {
   ctx.focusStory(storyId)
   await agent.createNewSession(storyId, cwdOf(storyId))
+}
+
+/**
+ * 找出把某会话作为专属会话的定时任务 ID 列表。
+ * @param sessionId 会话 ID
+ * @returns 受影响定时任务 ID 数组
+ */
+function cronTasksOfSession(sessionId: string): string[] {
+  return (crons.value ?? [])
+    .filter((cron) => (cron.ownerSessionId ?? cron.sessionId) === sessionId)
+    .map((cron) => cron.id)
+}
+/** 是否存在把该会话当专属会话的定时任务 */
+function isCronOwner(sessionId: string): boolean {
+  return isCronOwnerSessionId(sessionId) || cronTasksOfSession(sessionId).length > 0
 }
 
 function isSessionActive(storyId: string, sessionId: string): boolean {
@@ -262,8 +286,7 @@ function onComposerKeydown(event: KeyboardEvent): void {
 
 /** 快捷模板：沿用原「需求开发 / Bug 修复」提示词 */
 function applyTemplate(story: Requirement, mode: 'run' | 'fixbugs'): void {
-  prepareJob(story, mode)
-  composerText.value = jobPrompt.value
+  composerText.value = promptTemplateOf(story, mode)
 }
 
 async function onFileChange(file: UploadFile): Promise<void> {
@@ -498,6 +521,12 @@ watch(
                         }"
                       />
                       <span class="ac-session-name">{{ session.name }}</span>
+                      <small
+                        v-if="isCronOwner(session.id)"
+                        class="ac-cron-badge"
+                        title="定时任务的专属会话"
+                        >定时任务</small
+                      >
                       <small class="ac-session-meta tabular"
                         >{{ session.messageCount }} 条 ·
                         {{ formatSessionTime(session.updatedAt) }}</small
@@ -540,7 +569,14 @@ watch(
                     class="ac-delete-confirm"
                     role="alert"
                   >
-                    <span>删除该会话及其记录？</span>
+                    <span v-if="isCronOwner(session.id)"
+                      >该会话是
+                      {{
+                        cronTasksOfSession(session.id).length || 1
+                      }}
+                      个定时任务的专属会话，删除后任务将在下次操作自动重建专属会话；仍删除？</span
+                    >
+                    <span v-else>删除该会话及其记录？</span>
                     <el-button
                       size="small"
                       type="danger"
@@ -550,38 +586,6 @@ watch(
                     <el-button size="small" @click="confirmingDeleteId = null">取消</el-button>
                   </div>
                 </div>
-                <template v-if="jobsByStory(requirement.storyId).length">
-                  <button
-                    type="button"
-                    class="ac-jobs-toggle"
-                    :aria-expanded="Boolean(jobsExpanded[requirement.storyId])"
-                    @click="
-                      jobsExpanded = {
-                        ...jobsExpanded,
-                        [requirement.storyId]: !jobsExpanded[requirement.storyId],
-                      }
-                    "
-                  >
-                    后台 Job（{{ jobsByStory(requirement.storyId).length }}）
-                    <el-icon :class="{ 'is-open': jobsExpanded[requirement.storyId] }"
-                      ><ArrowDown
-                    /></el-icon>
-                  </button>
-                  <template v-if="jobsExpanded[requirement.storyId]">
-                    <button
-                      v-for="job in jobsByStory(requirement.storyId)"
-                      :key="`${job.storyId}:${job.id}`"
-                      type="button"
-                      class="ac-session-select ac-job-row"
-                      :title="`打开后台 Job：${job.name}`"
-                      @click="openJob(job)"
-                    >
-                      <span class="status-dot" :class="jobDotClass(job)" />
-                      <span class="ac-session-name">{{ job.name }}</span>
-                      <code class="ac-session-meta">{{ jobStateLabel(job) }}</code>
-                    </button>
-                  </template>
-                </template>
               </div>
             </div>
           </template>

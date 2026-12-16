@@ -1,0 +1,285 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
+import {
+  codeBuddyLiveSessionSchema,
+  codeBuddySessionCostSchema,
+  codeBuddySessionListResponseSchema,
+  codeBuddySessionPinRequestSchema,
+  codeBuddySessionRenameRequestSchema,
+  codeBuddySessionReplaySchema,
+  codeBuddySessionReplyRequestSchema,
+  codeBuddySessionSchema,
+} from '@devtask/shared'
+import {
+  CodeBuddyApi,
+  CodeBuddyApiError,
+  extractSessionList,
+  extractSessionPins,
+  unwrapCodeBuddyData,
+} from '../services/codebuddy-api.js'
+import type { StoryService, StoryServiceSupervisor } from '../services/story-service-supervisor.js'
+import { codeBuddyError, StoryWorkspaceUnavailableError } from './errors.js'
+import { codeBuddySessionParamsSchema, storyParamsSchema } from './schemas.js'
+import { invalidParameters } from './support.js'
+import { findCronOwnerTasksForSession } from '../services/cron/cron-owner.js'
+import type { CronMappingStore } from '../aggregator/cron-data.js'
+
+/** CodeBuddy 会话路由依赖 */
+export interface CodeBuddySessionRouteDeps {
+  /** 服务登记表；列表接口用它查询服务状态而不触发启动 */
+  supervisor: StoryServiceSupervisor
+  /** 确保某 Story 的 CodeBuddy 服务在运行并返回 */
+  ensureStoryService: (
+    storyId: string,
+    options?: { allowStopped?: boolean },
+  ) => Promise<StoryService>
+  /** CodeBuddy 原始 API 客户端 */
+  api: CodeBuddyApi
+  /** 定时巡检归属映射存储（可选；提供时删除会话前会反查专属会话并需显式确认） */
+  mappings?: Pick<CronMappingStore, 'list'>
+  /** 可选会话删除器（定时巡检客户端提供时优先使用；缺省回退 api.request DELETE） */
+  deleteSession?: (port: number, sessionId: string, cwd?: string) => Promise<void>
+}
+
+/**
+ * 保留上游语义明确的 4xx 错误码（400/404/409），其余仍委托 `codeBuddyError` 映射为 502/503。
+ */
+function sessionUpstreamError(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  error: unknown,
+): FastifyReply | undefined {
+  if (reply.raw.destroyed) return undefined
+  if (error instanceof StoryWorkspaceUnavailableError) {
+    return codeBuddyError(request, reply, error)
+  }
+  if (error instanceof CodeBuddyApiError && [400, 404, 409].includes(error.status)) {
+    return reply.code(error.status).send({
+      error: { code: 'CODEBUDDY_CLIENT_ERROR', message: error.message },
+    })
+  }
+  return codeBuddyError(request, reply, error)
+}
+
+/**
+ * 注册 Story 绑定的 CodeBuddy 原生会话管理路由（`/api/v1/stories/:storyId/sessions*`）。
+ * 只读接口绝不拉起已主动停止的服务；写操作按需确保服务在运行。
+ */
+export function registerCodeBuddySessionRoutes(
+  app: FastifyInstance,
+  deps: CodeBuddySessionRouteDeps,
+): void {
+  app.get('/api/v1/stories/:storyId/sessions', async (request, reply) => {
+    const params = storyParamsSchema.safeParse(request.params)
+    if (!params.success) return invalidParameters(reply)
+    try {
+      const service = await deps.supervisor.inspect(params.data.storyId)
+      if (!service) return codeBuddySessionListResponseSchema.parse({ sessions: [], pinned: [] })
+      if (service.status !== 'running') {
+        return reply.code(503).send({
+          error: {
+            code: 'STORY_SERVICE_UNAVAILABLE',
+            message: service.error ?? 'Start or recover the Story service before listing sessions.',
+          },
+        })
+      }
+      const query = new URLSearchParams({ cwd: service.cwd })
+      const [sessionsRaw, pinsRaw] = await Promise.all([
+        deps.api.request(service.port, `/api/v1/sessions?${query}`, 'GET'),
+        deps.api.request(service.port, `/api/v1/sessions/pins?${query}`, 'GET').catch(() => []),
+      ])
+      const list = extractSessionList(sessionsRaw)
+      if (!list) {
+        throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid sessions response.')
+      }
+      const pinnedIds = extractSessionPins(pinsRaw)
+      const pinnedSet = new Set(pinnedIds)
+      const parsed = codeBuddySessionSchema.array().safeParse(list)
+      if (!parsed.success) {
+        throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid sessions response.')
+      }
+      const sessions = parsed.data
+        .map((session) => ({
+          ...session,
+          pinned: pinnedSet.has(session.id),
+          storyId: params.data.storyId,
+        }))
+        .sort((left, right) => {
+          if (Boolean(left.pinned) !== Boolean(right.pinned)) return left.pinned ? -1 : 1
+          return right.updatedAt - left.updatedAt
+        })
+      return codeBuddySessionListResponseSchema.parse({ sessions, pinned: pinnedIds })
+    } catch (error) {
+      return sessionUpstreamError(request, reply, error)
+    }
+  })
+
+  app.put('/api/v1/stories/:storyId/sessions/pins', async (request, reply) => {
+    const params = storyParamsSchema.safeParse(request.params)
+    const body = codeBuddySessionPinRequestSchema.safeParse(request.body)
+    if (!params.success || !body.success) return invalidParameters(reply)
+    try {
+      const service = await deps.ensureStoryService(params.data.storyId)
+      const query = new URLSearchParams({ cwd: service.cwd })
+      const result = await deps.api.request(
+        service.port,
+        `/api/v1/sessions/pins?${query}`,
+        'PUT',
+        body.data,
+      )
+      return { pinned: extractSessionPins(result) }
+    } catch (error) {
+      return sessionUpstreamError(request, reply, error)
+    }
+  })
+
+  app.get('/api/v1/stories/:storyId/sessions/live', async (request, reply) => {
+    const params = storyParamsSchema.safeParse(request.params)
+    if (!params.success) return invalidParameters(reply)
+    try {
+      const service = await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
+      const result = await deps.api.request(service.port, '/api/v1/sessions/live', 'GET')
+      const parsed = codeBuddyLiveSessionSchema.safeParse(unwrapCodeBuddyData(result))
+      if (!parsed.success) {
+        throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid live session response.')
+      }
+      return parsed.data
+    } catch (error) {
+      return sessionUpstreamError(request, reply, error)
+    }
+  })
+
+  app.get('/api/v1/stories/:storyId/sessions/:sessionId/replay', async (request, reply) => {
+    const params = codeBuddySessionParamsSchema.safeParse(request.params)
+    if (!params.success) return invalidParameters(reply)
+    try {
+      const service = await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
+      const result = await deps.api.request(
+        service.port,
+        `/api/v1/sessions/${encodeURIComponent(params.data.sessionId)}/replay`,
+        'GET',
+      )
+      const parsed = codeBuddySessionReplaySchema.safeParse(unwrapCodeBuddyData(result))
+      if (!parsed.success) {
+        throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid session replay response.')
+      }
+      return parsed.data
+    } catch (error) {
+      return sessionUpstreamError(request, reply, error)
+    }
+  })
+
+  app.get('/api/v1/stories/:storyId/sessions/:sessionId/cost', async (request, reply) => {
+    const params = codeBuddySessionParamsSchema.safeParse(request.params)
+    if (!params.success) return invalidParameters(reply)
+    try {
+      const service = await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
+      const result = await deps.api.request(
+        service.port,
+        `/api/v1/sessions/${encodeURIComponent(params.data.sessionId)}/cost`,
+        'GET',
+      )
+      const parsed = codeBuddySessionCostSchema.safeParse(unwrapCodeBuddyData(result))
+      if (!parsed.success) {
+        throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid session cost response.')
+      }
+      return parsed.data
+    } catch (error) {
+      return sessionUpstreamError(request, reply, error)
+    }
+  })
+
+  app.post('/api/v1/stories/:storyId/sessions/:sessionId/rename', async (request, reply) => {
+    const params = codeBuddySessionParamsSchema.safeParse(request.params)
+    const body = codeBuddySessionRenameRequestSchema.safeParse(request.body)
+    if (!params.success || !body.success) return invalidParameters(reply)
+    try {
+      const service = await deps.ensureStoryService(params.data.storyId)
+      const result = await deps.api.request(
+        service.port,
+        `/api/v1/sessions/${encodeURIComponent(params.data.sessionId)}/rename`,
+        'POST',
+        body.data,
+      )
+      return unwrapCodeBuddyData(result) ?? { ok: true }
+    } catch (error) {
+      return sessionUpstreamError(request, reply, error)
+    }
+  })
+
+  app.post('/api/v1/stories/:storyId/sessions/:sessionId/reply', async (request, reply) => {
+    const params = codeBuddySessionParamsSchema.safeParse(request.params)
+    const body = codeBuddySessionReplyRequestSchema.safeParse(request.body)
+    if (!params.success || !body.success) return invalidParameters(reply)
+    try {
+      const service = await deps.ensureStoryService(params.data.storyId)
+      const result = await deps.api.request(
+        service.port,
+        `/api/v1/sessions/${encodeURIComponent(params.data.sessionId)}/reply`,
+        'POST',
+        body.data,
+      )
+      return unwrapCodeBuddyData(result) ?? { delivered: true }
+    } catch (error) {
+      return sessionUpstreamError(request, reply, error)
+    }
+  })
+
+  app.delete('/api/v1/stories/:storyId/sessions/:sessionId', async (request, reply) => {
+    const params = codeBuddySessionParamsSchema.safeParse(request.params)
+    if (!params.success) return invalidParameters(reply)
+    const { storyId, sessionId } = params.data
+    try {
+      const service = await deps.supervisor.inspect(storyId)
+      if (!service || service.status !== 'running') {
+        return reply.code(service ? 409 : 404).send({
+          error: {
+            code: service ? 'STORY_SERVICE_UNAVAILABLE' : 'STORY_SERVICE_NOT_FOUND',
+            message: service
+              ? `Story ${storyId} 的 CodeBuddy 服务当前不可用（状态 ${service.status}）。`
+              : `Story ${storyId} 尚未登记 CodeBuddy 服务。`,
+          },
+        })
+      }
+      // 删除前反查定时巡检归属映射：命中专属会话且未显式确认时返回 409 与受影响任务列表
+      const mappings = deps.mappings
+      const affected = mappings
+        ? findCronOwnerTasksForSession(await mappings.list(), sessionId, storyId)
+        : []
+      const confirmed = isConfirmQuery(request.query)
+      if (affected.length > 0 && !confirmed) {
+        return reply.code(409).send({
+          error: {
+            code: 'CRON_OWNER_SESSION_DELETE_CONFIRM_REQUIRED',
+            message: `该会话是 ${affected.length} 个定时任务的专属会话，删除后这些任务将在下次操作时自动重建专属会话。`,
+          },
+          affectedTasks: affected.map((mapping) => mapping.taskId),
+          requiresConfirm: true,
+        })
+      }
+      if (deps.deleteSession) {
+        await deps.deleteSession(service.port, sessionId, service.cwd)
+      } else {
+        const query = new URLSearchParams({ cwd: service.cwd })
+        await deps.api.request(
+          service.port,
+          `/api/v1/sessions/${encodeURIComponent(sessionId)}?${query}`,
+          'DELETE',
+        )
+      }
+      return { deleted: true, sessionId, affectedTasks: affected.map((mapping) => mapping.taskId) }
+    } catch (error) {
+      return sessionUpstreamError(request, reply, error)
+    }
+  })
+}
+
+/**
+ * 判断查询参数是否显式确认删除。
+ * @param raw Fastify 解析后的查询串
+ * @returns 已确认返回 true
+ */
+function isConfirmQuery(raw: unknown): boolean {
+  if (typeof raw !== 'object' || raw === null) return false
+  const value = (raw as Record<string, unknown>).confirm
+  return value === true || value === 'true' || value === '1'
+}

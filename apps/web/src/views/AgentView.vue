@@ -2986,10 +2986,6 @@ onBeforeUnmount(() => {
                 }}
               </span>
             </div>
-            <div class="va-kv">
-              <span>活跃 Job 数</span>
-              <span class="tabular">{{ inspectorCard.instance.activeJobs }}</span>
-            </div>
           </section>
           <div v-else class="va-facet-empty-row">
             <span>4. 实例</span>

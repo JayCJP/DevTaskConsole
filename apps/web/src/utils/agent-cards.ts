@@ -182,7 +182,6 @@ export function cardToRequirement(card: DisplayableContextCard): Requirement {
     ...(card.story?.mode ? { mode: card.story.mode } : {}),
     ...(card.tapd ? { bugNew: card.tapd.bugNew, bugReopened: card.tapd.bugReopened } : {}),
     ...(card.workspace?.name ? { workspacePath: card.workspace.name } : {}),
-    ...(card.instance ? { activeJobs: card.instance.activeJobs } : {}),
     cronEnabled: card.crons.some((cron) => cron.enabled),
   }
 }

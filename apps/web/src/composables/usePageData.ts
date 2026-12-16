@@ -12,7 +12,6 @@ import {
   cronSchema,
   harnessActiveSchema,
   inboxItemSchema,
-  jobSchema,
   openQuestionSchema,
   requirementSchema,
   workspacePipelineSchema,
@@ -24,7 +23,6 @@ import {
   type HarnessActive,
   type HarnessBug,
   type InboxItem,
-  type Job,
   type OpenQuestion,
   type Requirement,
   type WorkspacePipeline,
@@ -37,12 +35,6 @@ const inboxPageSchema = z.object({
   requirements: z.array(requirementSchema),
   workspacePipelines: z.array(workspacePipelineSchema),
   openQuestions: z.array(openQuestionSchema),
-  snapshotAt: z.string(),
-})
-
-/** 实例页响应：仅含 CodeBuddy 实例与时间 */
-const instancesPageSchema = z.object({
-  jobs: z.array(jobSchema),
   snapshotAt: z.string(),
 })
 
@@ -82,8 +74,6 @@ export function usePageData() {
   const inboxRequirements = ref<Requirement[]>([])
   /** 收件箱页待确认项：收件箱「建议稿」用其 resolution，取自 local 段 */
   const inboxOpenQuestions = ref<OpenQuestion[]>([])
-  /** 实例页的 CodeBuddy 实例 */
-  const instancesJobs = ref<Job[]>([])
   /** 定时页任务 */
   const cronsTasks = ref<Cron[]>([])
   /** 收件箱/定时页共用的工作区流水线；按最近一次成功加载的页面数据更新 */
@@ -169,24 +159,14 @@ export function usePageData() {
   }
 
   /**
-   * 加载实例页数据。实例页的分组依赖工作区流水线，因此同时加载收件箱接口提供的流水线上下文。
+   * 加载实例页数据。实例页已改为 Sessions + ACP，不再请求 /pages/instances；
+   * 分组依赖工作区流水线，因此只加载收件箱接口提供的流水线上下文。
    * @param force 为 true 强制后端重建本页所需数据段
    * @returns Promise<void>
    */
   async function loadInstances(force = false): Promise<void> {
     try {
-      await Promise.all([
-        fetchPage(
-          `instances:${force}`,
-          `/api/v1/pages/instances${force ? '?refresh=1' : ''}`,
-          instancesPageSchema,
-          (parsed) => {
-            instancesJobs.value = parsed.jobs
-            snapshotAt.value = parsed.snapshotAt
-          },
-        ),
-        loadInbox(force),
-      ])
+      await loadInbox(force)
     } catch (cause) {
       // 子请求内部已吞错并写入 error，此处仅作防御性兜底，避免 unhandled rejection
       console.error('[pageData] 加载实例页数据失败', cause)
@@ -293,7 +273,6 @@ export function usePageData() {
     inboxItems,
     inboxRequirements,
     inboxOpenQuestions,
-    instancesJobs,
     cronsTasks,
     workspacePipelines,
     harnessActive,

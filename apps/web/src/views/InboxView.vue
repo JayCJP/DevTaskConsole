@@ -16,7 +16,6 @@ const {
   actionToasts,
   inbox,
   setInboxAnswer,
-  jobs,
   storyAnswerCount,
   inboxReasonOf,
   inboxGroups,
@@ -69,11 +68,6 @@ async function refreshStoryState(): Promise<void> {
       ><small>{{
         inbox.some((item) => item.priority === 'high') ? '先处理风险项' : '暂无风险项'
       }}</small>
-    </article>
-    <article class="stat-card">
-      <span>运行中实例</span
-      ><strong>{{ jobs.filter((job) => job.status === 'busy').length }}</strong
-      ><small>CodeBuddy jobs</small>
     </article>
   </div>
   <section class="surface">

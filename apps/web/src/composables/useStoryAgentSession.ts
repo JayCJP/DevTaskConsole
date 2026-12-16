@@ -1,0 +1,912 @@
+import { computed, onUnmounted, ref } from 'vue'
+import {
+  acpConnectResponseSchema,
+  codeBuddyLiveSessionSchema,
+  codeBuddySessionCostSchema,
+  codeBuddySessionListResponseSchema,
+  codeBuddySessionReplaySchema,
+  type CodeBuddyLiveSession,
+  type CodeBuddySession,
+  type CodeBuddySessionCost,
+} from '@devtask/shared'
+import { apiRequest, readConsoleToken } from '../api/client'
+import {
+  applySessionInitResult,
+  applySessionUpdate,
+  buildConversationFromReplay,
+  consumeAcpSseStream,
+  createEmptyAcpSettings,
+  createEmptyConversationState,
+  type AcpConversationState,
+  type AcpInterruptionItem,
+} from '../utils/acp-events'
+
+interface AcpRpcResult {
+  result?: unknown
+  error?: { code?: number; message?: string }
+}
+
+/**
+ * Story 实例的「Sessions 会话管理 + ACP 实时对话」组合式状态管理。
+ * 替代过去基于 `AgentJobs`（1 秒轮询 JSONL + 退出后需 respawn）的非实时交互。
+ */
+export function useStoryAgentSession() {
+  const sessionsByStory = ref<Record<string, CodeBuddySession[]>>({})
+  const sessionsLoadingByStory = ref<Record<string, boolean>>({})
+  const sessionsErrorByStory = ref<Record<string, string>>({})
+  const liveSessionByStory = ref<Record<string, CodeBuddyLiveSession | undefined>>({})
+
+  const activeStoryId = ref<string | null>(null)
+  const activeSessionId = ref<string | null>(null)
+  const activeCwd = ref<string>('')
+
+  const conversation = ref<AcpConversationState>(createEmptyConversationState())
+  const sessionCost = ref<CodeBuddySessionCost | null>(null)
+  const historyLoading = ref(false)
+  const connecting = ref(false)
+  const sending = ref(false)
+  const cancelling = ref(false)
+  const actionError = ref('')
+  const settingBusy = ref(false)
+
+  /** 每个 Story 复用一条 ACP 连接 */
+  const connectionsByStory = new Map<string, { connectionId: string; initialized: boolean }>()
+  let notifyAbortController: AbortController | null = null
+  let notifyStoryId: string | null = null
+  let promptAbortController: AbortController | null = null
+  let openSequence = 0
+  let rpcIdCounter = 1
+
+  const activeSessions = computed<CodeBuddySession[]>(() =>
+    activeStoryId.value ? (sessionsByStory.value[activeStoryId.value] ?? []) : [],
+  )
+
+  const activeSessionMeta = computed<CodeBuddySession | null>(() => {
+    if (!activeStoryId.value || !activeSessionId.value) return null
+    return activeSessions.value.find((item) => item.id === activeSessionId.value) ?? null
+  })
+
+  const activeLiveSession = computed<CodeBuddyLiveSession | undefined>(() =>
+    activeStoryId.value ? liveSessionByStory.value[activeStoryId.value] : undefined,
+  )
+
+  const isStreaming = computed(
+    () => sending.value || conversation.value.messages.some((msg) => msg.status === 'streaming'),
+  )
+
+  /**
+   * 外部客户端正在占用当前会话写锁时提示用户（仍允许查看或轻量投递 reply）。
+   */
+  const writerOccupiedByExternal = computed(() => {
+    const live = activeLiveSession.value
+    if (!live || !activeSessionId.value) return false
+    return (
+      live.writerOccupied &&
+      live.sessionId === activeSessionId.value &&
+      !connectionsByStory.has(activeStoryId.value ?? '')
+    )
+  })
+
+  function nextRpcId(): number {
+    rpcIdCounter += 1
+    return rpcIdCounter
+  }
+
+  /**
+   * 底层调用 `POST /api/v1/stories/:storyId/acp` 并解析 SSE 流中的 JSON-RPC 响应。
+   */
+  async function callAcpRpc(
+    storyId: string,
+    connectionId: string,
+    method: string,
+    params?: Record<string, unknown>,
+    options: { signal?: AbortSignal; notification?: boolean } = {},
+  ): Promise<AcpRpcResult> {
+    const token = readConsoleToken()
+    const requestId = options.notification ? undefined : nextRpcId()
+    const response = await fetch(`/api/v1/stories/${encodeURIComponent(storyId)}/acp`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'acp-connection-id': connectionId,
+        ...(token ? { 'x-devtask-token': token } : {}),
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        ...(requestId !== undefined ? { id: requestId } : {}),
+        method,
+        ...(params ? { params } : {}),
+      }),
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
+
+    if (!response.ok) {
+      let detail = `ACP ${method} failed (HTTP ${response.status}).`
+      try {
+        const errBody = (await response.json()) as { error?: { message?: string } }
+        if (errBody?.error?.message) detail = errBody.error.message
+      } catch {
+        // 忽略非 JSON 错误体
+      }
+      throw new Error(detail)
+    }
+
+    if (options.notification || response.status === 204) {
+      return {}
+    }
+
+    const contentType = response.headers.get('content-type') ?? ''
+    if (!contentType.includes('text/event-stream')) {
+      const payload = (await response.json().catch(() => ({}))) as AcpRpcResult
+      return payload
+    }
+
+    let rpcResult: AcpRpcResult = {}
+    let sawReplayBoundary = false
+    await consumeAcpSseStream(
+      response,
+      (msg) => {
+        if (
+          msg.method === 'session/update' &&
+          typeof msg.params === 'object' &&
+          msg.params !== null
+        ) {
+          const p = msg.params as { sessionId?: string; update?: Record<string, unknown> }
+          if (
+            p.update &&
+            (!p.sessionId || !activeSessionId.value || p.sessionId === activeSessionId.value)
+          ) {
+            if (method === 'session/load') {
+              const meta = p.update._meta as Record<string, unknown> | undefined
+              if (meta?.['codebuddy.ai/historyReplay'] === 'start') {
+                sawReplayBoundary = true
+              }
+            }
+            applySessionUpdate(conversation.value, p.update, {
+              isReplay: method === 'session/load' && sawReplayBoundary,
+            })
+          }
+          return
+        }
+        if (requestId !== undefined && msg.id === requestId) {
+          if ('error' in msg && typeof msg.error === 'object' && msg.error !== null) {
+            rpcResult = { error: msg.error as AcpRpcResult['error'] }
+          } else {
+            rpcResult = { result: msg.result }
+          }
+        }
+      },
+      options.signal,
+    )
+
+    if (rpcResult.error?.message) {
+      throw new Error(rpcResult.error.message)
+    }
+    return rpcResult
+  }
+
+  function startNotificationStream(storyId: string, connectionId: string): void {
+    if (
+      notifyStoryId === storyId &&
+      notifyAbortController &&
+      !notifyAbortController.signal.aborted
+    ) {
+      return
+    }
+    notifyAbortController?.abort()
+    const controller = new AbortController()
+    notifyAbortController = controller
+    notifyStoryId = storyId
+
+    const token = readConsoleToken()
+    void (async () => {
+      try {
+        const response = await fetch(`/api/v1/stories/${encodeURIComponent(storyId)}/acp`, {
+          method: 'GET',
+          headers: {
+            'acp-connection-id': connectionId,
+            ...(token ? { 'x-devtask-token': token } : {}),
+          },
+          signal: controller.signal,
+        })
+        if (!response.ok || !response.body) return
+        await consumeAcpSseStream(
+          response,
+          (msg) => {
+            if (
+              msg.method !== 'session/update' ||
+              typeof msg.params !== 'object' ||
+              msg.params === null
+            ) {
+              return
+            }
+            const p = msg.params as { sessionId?: string; update?: Record<string, unknown> }
+            if (!p.update) return
+            if (activeStoryId.value !== storyId) return
+            if (p.sessionId && activeSessionId.value && p.sessionId !== activeSessionId.value)
+              return
+            applySessionUpdate(conversation.value, p.update)
+            // 收到自动标题更新时同步左侧列表
+            if (
+              p.update.sessionUpdate === 'session_info_update' &&
+              typeof p.update.title === 'string' &&
+              p.update.title
+            ) {
+              updateLocalSessionTitle(
+                storyId,
+                p.sessionId ?? activeSessionId.value ?? '',
+                p.update.title,
+              )
+            }
+          },
+          controller.signal,
+        )
+      } catch {
+        // 通知通道断开或取消时静默收尾，由下次 RPC 按需重连
+      }
+    })()
+  }
+
+  function updateLocalSessionTitle(storyId: string, sessionId: string, name: string): void {
+    if (!sessionId) return
+    const list = sessionsByStory.value[storyId]
+    if (!list) return
+    sessionsByStory.value = {
+      ...sessionsByStory.value,
+      [storyId]: list.map((item) => (item.id === sessionId ? { ...item, name } : item)),
+    }
+  }
+
+  async function ensureAcpConnection(storyId: string): Promise<string> {
+    const cached = connectionsByStory.get(storyId)
+    if (cached?.initialized) {
+      startNotificationStream(storyId, cached.connectionId)
+      return cached.connectionId
+    }
+
+    connecting.value = true
+    try {
+      const rawConnect = await apiRequest<unknown>(
+        `/api/v1/stories/${encodeURIComponent(storyId)}/acp/connect`,
+        { method: 'POST' },
+      )
+      const { connectionId } = acpConnectResponseSchema.parse(rawConnect)
+      connectionsByStory.set(storyId, { connectionId, initialized: false })
+      await callAcpRpc(storyId, connectionId, 'initialize', {
+        protocolVersion: 1,
+        clientInfo: { name: 'DevTaskConsole', version: '1.0.0' },
+        clientCapabilities: {},
+      })
+      connectionsByStory.set(storyId, { connectionId, initialized: true })
+      startNotificationStream(storyId, connectionId)
+      return connectionId
+    } catch (error) {
+      connectionsByStory.delete(storyId)
+      throw error
+    } finally {
+      connecting.value = false
+    }
+  }
+
+  async function disconnectAcp(
+    storyId: string,
+    options: { keepalive?: boolean } = {},
+  ): Promise<void> {
+    const cached = connectionsByStory.get(storyId)
+    connectionsByStory.delete(storyId)
+    if (notifyStoryId === storyId) {
+      notifyAbortController?.abort()
+      notifyAbortController = null
+      notifyStoryId = null
+    }
+    if (!cached) return
+    const token = readConsoleToken()
+    try {
+      await fetch(`/api/v1/stories/${encodeURIComponent(storyId)}/acp`, {
+        method: 'DELETE',
+        headers: {
+          'acp-connection-id': cached.connectionId,
+          ...(token ? { 'x-devtask-token': token } : {}),
+        },
+        ...(options.keepalive ? { keepalive: true } : {}),
+      })
+    } catch {
+      // 释放失败忽略，服务端连接会随超时回收
+    }
+  }
+
+  /**
+   * 加载某个已运行 Story 的会话列表与 live 状态。
+   */
+  async function loadStorySessions(storyId: string): Promise<void> {
+    sessionsLoadingByStory.value = { ...sessionsLoadingByStory.value, [storyId]: true }
+    sessionsErrorByStory.value = { ...sessionsErrorByStory.value, [storyId]: '' }
+    try {
+      const [listRaw, liveRaw] = await Promise.all([
+        apiRequest<unknown>(`/api/v1/stories/${encodeURIComponent(storyId)}/sessions`),
+        apiRequest<unknown>(`/api/v1/stories/${encodeURIComponent(storyId)}/sessions/live`).catch(
+          () => undefined,
+        ),
+      ])
+      const parsed = codeBuddySessionListResponseSchema.parse(listRaw)
+      sessionsByStory.value = { ...sessionsByStory.value, [storyId]: parsed.sessions }
+      if (liveRaw) {
+        const liveParsed = codeBuddyLiveSessionSchema.safeParse(liveRaw)
+        if (liveParsed.success) {
+          liveSessionByStory.value = { ...liveSessionByStory.value, [storyId]: liveParsed.data }
+        }
+      }
+    } catch (cause) {
+      sessionsErrorByStory.value = {
+        ...sessionsErrorByStory.value,
+        [storyId]: cause instanceof Error ? cause.message : '读取会话列表失败。',
+      }
+    } finally {
+      sessionsLoadingByStory.value = { ...sessionsLoadingByStory.value, [storyId]: false }
+    }
+  }
+
+  async function loadAllRunningStorySessions(runningStoryIds: readonly string[]): Promise<void> {
+    await Promise.all(runningStoryIds.map((storyId) => loadStorySessions(storyId)))
+  }
+
+  function clearStorySessions(storyId: string): void {
+    const next = { ...sessionsByStory.value }
+    delete next[storyId]
+    sessionsByStory.value = next
+    const nextLive = { ...liveSessionByStory.value }
+    delete nextLive[storyId]
+    liveSessionByStory.value = nextLive
+    void disconnectAcp(storyId)
+    if (activeStoryId.value === storyId) {
+      resetActiveConversation()
+    }
+  }
+
+  function resetActiveConversation(): void {
+    promptAbortController?.abort()
+    promptAbortController = null
+    activeSessionId.value = null
+    conversation.value = createEmptyConversationState()
+    sessionCost.value = null
+    sending.value = false
+    cancelling.value = false
+    actionError.value = ''
+  }
+
+  /**
+   * 聚焦某个 Story（进入「新建对话」草稿态或准备聊天；若指定 cwd 则记住以便 session/new 使用）。
+   */
+  function focusStoryWorkspace(storyId: string, cwd = ''): void {
+    if (activeStoryId.value !== storyId) {
+      promptAbortController?.abort()
+      promptAbortController = null
+    }
+    activeStoryId.value = storyId
+    activeCwd.value = cwd
+    activeSessionId.value = null
+    conversation.value = createEmptyConversationState()
+    sessionCost.value = null
+    actionError.value = ''
+  }
+
+  /**
+   * 创建全新的 ACP 会话并直接激活，适合手动点「+ 新建会话」。
+   */
+  async function createNewSession(storyId: string, cwd = ''): Promise<string | null> {
+    promptAbortController?.abort()
+    promptAbortController = null
+    activeStoryId.value = storyId
+    if (cwd) activeCwd.value = cwd
+    activeSessionId.value = null
+    conversation.value = createEmptyConversationState()
+    sessionCost.value = null
+    actionError.value = ''
+
+    try {
+      const connectionId = await ensureAcpConnection(storyId)
+      const params: Record<string, unknown> = { mcpServers: [] }
+      if (activeCwd.value) params.cwd = activeCwd.value
+      const { result } = await callAcpRpc(storyId, connectionId, 'session/new', params)
+      const sessionId =
+        result && typeof result === 'object' && 'sessionId' in result
+          ? String((result as { sessionId: unknown }).sessionId ?? '')
+          : ''
+      if (!sessionId) throw new Error('ACP session/new did not return a sessionId.')
+      activeSessionId.value = sessionId
+      conversation.value.settings = applySessionInitResult(createEmptyAcpSettings(), result)
+      await loadStorySessions(storyId)
+      return sessionId
+    } catch (cause) {
+      actionError.value = cause instanceof Error ? cause.message : '新建会话失败。'
+      return null
+    }
+  }
+
+  /**
+   * 打开并恢复一个已有会话：
+   * 1. 并行拉取 `/replay` + `/cost` 秒开渲染历史；
+   * 2. 通过 ACP `session/resume`（若不支持或失败再回退 `session/load`）接管运行态并获取模型/模式选项。
+   */
+  async function openSession(storyId: string, sessionId: string, cwd = ''): Promise<void> {
+    const seq = ++openSequence
+    promptAbortController?.abort()
+    promptAbortController = null
+    activeStoryId.value = storyId
+    if (cwd) activeCwd.value = cwd
+    activeSessionId.value = sessionId
+    historyLoading.value = true
+    actionError.value = ''
+    conversation.value = createEmptyConversationState()
+    sessionCost.value = null
+
+    try {
+      const [replayRaw, costRaw] = await Promise.all([
+        apiRequest<unknown>(
+          `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/replay`,
+        ),
+        apiRequest<unknown>(
+          `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/cost`,
+        ).catch(() => undefined),
+      ])
+      if (seq !== openSequence) return
+
+      const replay = codeBuddySessionReplaySchema.parse(replayRaw)
+      conversation.value = buildConversationFromReplay(replay.events, conversation.value.settings)
+      if (costRaw) {
+        const parsedCost = codeBuddySessionCostSchema.safeParse(costRaw)
+        if (parsedCost.success) sessionCost.value = parsedCost.data
+      }
+      historyLoading.value = false
+
+      // 接管 ACP 运行态以支持流式追问与模型/模式切换
+      const connectionId = await ensureAcpConnection(storyId)
+      if (seq !== openSequence) return
+      const resumeParams: Record<string, unknown> = { sessionId }
+      if (activeCwd.value) resumeParams.cwd = activeCwd.value
+      try {
+        const { result } = await callAcpRpc(storyId, connectionId, 'session/resume', resumeParams)
+        if (seq !== openSequence) return
+        conversation.value.settings = applySessionInitResult(conversation.value.settings, result)
+      } catch {
+        // 若远端仅支持 session/load，则用 load 接管并覆盖回放结果；load 失败时回滚到已回放的快照
+        if (seq !== openSequence) return
+        const replaySnapshot = conversation.value
+        const loadParams: Record<string, unknown> = { sessionId, mcpServers: [] }
+        if (activeCwd.value) loadParams.cwd = activeCwd.value
+        conversation.value = createEmptyConversationState()
+        conversation.value.settings = replaySnapshot.settings
+        try {
+          const { result } = await callAcpRpc(storyId, connectionId, 'session/load', loadParams)
+          if (seq !== openSequence) return
+          conversation.value.settings = applySessionInitResult(conversation.value.settings, result)
+          for (const msg of conversation.value.messages) {
+            if (msg.role === 'assistant' && msg.status === 'streaming') msg.status = 'done'
+          }
+        } catch (loadError) {
+          if (seq === openSequence) conversation.value = replaySnapshot
+          throw loadError
+        }
+      }
+    } catch (cause) {
+      if (seq !== openSequence) return
+      actionError.value = cause instanceof Error ? cause.message : '加载会话失败。'
+    } finally {
+      if (seq === openSequence) historyLoading.value = false
+    }
+  }
+
+  /**
+   * 刷新当前会话的成本账本（只读）。
+   */
+  async function refreshSessionCost(storyId: string, sessionId: string): Promise<void> {
+    try {
+      const raw = await apiRequest<unknown>(
+        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/cost`,
+      )
+      const parsed = codeBuddySessionCostSchema.safeParse(raw)
+      if (
+        parsed.success &&
+        activeStoryId.value === storyId &&
+        activeSessionId.value === sessionId
+      ) {
+        sessionCost.value = parsed.data
+      }
+    } catch {
+      // 成本账本属只读增强，失败静默忽略
+    }
+  }
+
+  /**
+   * 发送对话消息：若尚未选中会话，自动创建新会话后立即触发 `session/prompt` 实时流式执行。
+   */
+  async function sendPrompt(rawText: string, cwd = ''): Promise<boolean> {
+    const text = rawText.trim()
+    const storyId = activeStoryId.value
+    if (!storyId || !text || sending.value) return false
+    if (cwd) activeCwd.value = cwd
+
+    actionError.value = ''
+    sending.value = true
+    cancelling.value = false
+    const controller = new AbortController()
+    promptAbortController = controller
+
+    let targetSessionId = activeSessionId.value
+    let optimisticCreated = false
+
+    try {
+      const connectionId = await ensureAcpConnection(storyId)
+      if (!targetSessionId) {
+        const params: Record<string, unknown> = { mcpServers: [] }
+        if (activeCwd.value) params.cwd = activeCwd.value
+        const { result } = await callAcpRpc(storyId, connectionId, 'session/new', params, {
+          signal: controller.signal,
+        })
+        const createdId =
+          result && typeof result === 'object' && 'sessionId' in result
+            ? String((result as { sessionId: unknown }).sessionId ?? '')
+            : ''
+        if (!createdId) throw new Error('ACP session/new did not return a sessionId.')
+        targetSessionId = createdId
+        activeSessionId.value = createdId
+        conversation.value.settings = applySessionInitResult(createEmptyAcpSettings(), result)
+        void loadStorySessions(storyId)
+      }
+
+      // 立即落入本地消息流，保证用户点击发送即见气泡与流式 Thinking
+      const now = Date.now()
+      conversation.value.messages.push(
+        {
+          id: `local-user-${now}`,
+          role: 'user',
+          content: text,
+          thought: '',
+          toolCalls: [],
+          plan: [],
+          interruptions: [],
+          status: 'done',
+          createdAt: now,
+        },
+        {
+          id: `local-assistant-${now}`,
+          role: 'assistant',
+          content: '',
+          thought: '',
+          toolCalls: [],
+          plan: [],
+          interruptions: [],
+          status: 'streaming',
+          createdAt: now,
+        },
+      )
+      optimisticCreated = true
+
+      const { result } = await callAcpRpc(
+        storyId,
+        connectionId,
+        'session/prompt',
+        {
+          sessionId: targetSessionId,
+          prompt: [{ type: 'text', text }],
+        },
+        { signal: controller.signal },
+      )
+
+      const last = conversation.value.messages[conversation.value.messages.length - 1]
+      if (last && last.role === 'assistant' && last.status === 'streaming') {
+        const stopReason =
+          result && typeof result === 'object' && 'stopReason' in result
+            ? (result as { stopReason?: unknown }).stopReason
+            : undefined
+        if (stopReason === 'cancelled') last.status = 'cancelled'
+        else if (stopReason === 'refusal') {
+          last.status = 'error'
+          last.errorMessage =
+            result &&
+            typeof result === 'object' &&
+            typeof (result as { errorMessage?: unknown }).errorMessage === 'string'
+              ? (result as { errorMessage: string }).errorMessage
+              : '模型拒绝执行该请求'
+        } else {
+          last.status = 'done'
+        }
+      }
+
+      if (targetSessionId) {
+        void Promise.all([loadStorySessions(storyId), refreshSessionCost(storyId, targetSessionId)])
+      }
+      return true
+    } catch (cause) {
+      if (controller.signal.aborted) {
+        const last = conversation.value.messages[conversation.value.messages.length - 1]
+        if (last && last.role === 'assistant' && last.status === 'streaming') {
+          last.status = 'cancelled'
+        }
+        return false
+      }
+      const message = cause instanceof Error ? cause.message : '发送消息失败。'
+      actionError.value = message
+      if (optimisticCreated) {
+        const last = conversation.value.messages[conversation.value.messages.length - 1]
+        if (last && last.role === 'assistant' && last.status === 'streaming') {
+          last.status = 'error'
+          last.errorMessage = message
+        }
+      }
+      return false
+    } finally {
+      if (promptAbortController === controller) promptAbortController = null
+      sending.value = false
+      cancelling.value = false
+    }
+  }
+
+  /**
+   * 实时打断当前 ACP 生成（发送 `session/cancel` 通知，不杀进程）。
+   */
+  async function cancelTurn(): Promise<void> {
+    const storyId = activeStoryId.value
+    const sessionId = activeSessionId.value
+    if (!storyId || !sessionId || cancelling.value) return
+    const cached = connectionsByStory.get(storyId)
+    if (!cached) {
+      promptAbortController?.abort()
+      return
+    }
+    cancelling.value = true
+    try {
+      await callAcpRpc(
+        storyId,
+        cached.connectionId,
+        'session/cancel',
+        { sessionId },
+        { notification: true },
+      )
+    } catch (cause) {
+      actionError.value = cause instanceof Error ? cause.message : '停止生成失败。'
+    } finally {
+      cancelling.value = false
+    }
+  }
+
+  /**
+   * 轻量向活会话投递回复（不占用 ACP writer，适合外部窗口占用写锁时）。
+   */
+  async function sendLightReply(
+    storyId: string,
+    sessionId: string,
+    text: string,
+  ): Promise<boolean> {
+    const trimmed = text.trim()
+    if (!trimmed) return false
+    actionError.value = ''
+    try {
+      await apiRequest(
+        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/reply`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ text: trimmed }),
+        },
+      )
+      conversation.value.messages.push({
+        id: `light-user-${Date.now()}`,
+        role: 'user',
+        content: trimmed,
+        thought: '',
+        toolCalls: [],
+        plan: [],
+        interruptions: [],
+        status: 'done',
+        createdAt: Date.now(),
+      })
+      return true
+    } catch (cause) {
+      actionError.value = cause instanceof Error ? cause.message : '投递消息失败。'
+      return false
+    }
+  }
+
+  async function setModel(modelId: string): Promise<void> {
+    const storyId = activeStoryId.value
+    const sessionId = activeSessionId.value
+    if (!storyId || !sessionId || !modelId) return
+    settingBusy.value = true
+    actionError.value = ''
+    try {
+      const connectionId = await ensureAcpConnection(storyId)
+      await callAcpRpc(storyId, connectionId, 'session/set_model', { sessionId, modelId })
+      conversation.value.settings.currentModelId = modelId
+    } catch (cause) {
+      actionError.value = cause instanceof Error ? cause.message : '切换模型失败。'
+    } finally {
+      settingBusy.value = false
+    }
+  }
+
+  async function setMode(modeId: string): Promise<void> {
+    const storyId = activeStoryId.value
+    const sessionId = activeSessionId.value
+    if (!storyId || !sessionId || !modeId) return
+    settingBusy.value = true
+    actionError.value = ''
+    try {
+      const connectionId = await ensureAcpConnection(storyId)
+      const { result } = await callAcpRpc(storyId, connectionId, 'session/set_mode', {
+        sessionId,
+        modeId,
+      })
+      const nextMode =
+        result &&
+        typeof result === 'object' &&
+        typeof (result as { modeId?: unknown }).modeId === 'string'
+          ? (result as { modeId: string }).modeId
+          : modeId
+      conversation.value.settings.currentModeId = nextMode
+    } catch (cause) {
+      actionError.value = cause instanceof Error ? cause.message : '切换权限模式失败。'
+    } finally {
+      settingBusy.value = false
+    }
+  }
+
+  async function setConfigOption(configId: string, value: string): Promise<void> {
+    const storyId = activeStoryId.value
+    const sessionId = activeSessionId.value
+    if (!storyId || !sessionId || !configId) return
+    settingBusy.value = true
+    actionError.value = ''
+    try {
+      const connectionId = await ensureAcpConnection(storyId)
+      const { result } = await callAcpRpc(storyId, connectionId, 'session/set_config_option', {
+        sessionId,
+        configId,
+        value,
+      })
+      if (result && typeof result === 'object' && 'configOptions' in result) {
+        conversation.value.settings = applySessionInitResult(conversation.value.settings, result)
+      } else {
+        conversation.value.settings.configOptions = conversation.value.settings.configOptions.map(
+          (opt) => (opt.id === configId ? { ...opt, currentValue: value } : opt),
+        )
+      }
+    } catch (cause) {
+      actionError.value = cause instanceof Error ? cause.message : '修改配置失败。'
+    } finally {
+      settingBusy.value = false
+    }
+  }
+
+  async function resolveInterruption(
+    interruption: AcpInterruptionItem,
+    decision: 'allow' | 'allowAll' | 'deny' | 'rejectAndExitPlan',
+    feedback?: string,
+  ): Promise<void> {
+    const storyId = activeStoryId.value
+    const sessionId = activeSessionId.value
+    if (!storyId || !sessionId) return
+    const cached = connectionsByStory.get(storyId)
+    if (!cached) return
+    actionError.value = ''
+    try {
+      await callAcpRpc(storyId, cached.connectionId, '_codebuddy.ai/resolveInterruption', {
+        sessionId,
+        toolCallId: interruption.toolCallId ?? interruption.interruptionId,
+        decision,
+        ...(feedback?.trim() ? { answers: { feedback: feedback.trim() } } : {}),
+      })
+      interruption.resolved = true
+      interruption.decision = decision
+    } catch (cause) {
+      actionError.value = cause instanceof Error ? cause.message : '提交审批决策失败。'
+    }
+  }
+
+  async function renameSession(storyId: string, sessionId: string, name: string): Promise<boolean> {
+    const trimmed = name.trim()
+    if (!trimmed) return false
+    actionError.value = ''
+    try {
+      await apiRequest(
+        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/rename`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ name: trimmed }),
+        },
+      )
+      updateLocalSessionTitle(storyId, sessionId, trimmed)
+      return true
+    } catch (cause) {
+      actionError.value = cause instanceof Error ? cause.message : '重命名会话失败。'
+      return false
+    }
+  }
+
+  async function togglePinSession(
+    storyId: string,
+    sessionId: string,
+    pinned: boolean,
+  ): Promise<void> {
+    actionError.value = ''
+    try {
+      await apiRequest(`/api/v1/stories/${encodeURIComponent(storyId)}/sessions/pins`, {
+        method: 'PUT',
+        body: JSON.stringify({ sessionId, pinned }),
+      })
+      await loadStorySessions(storyId)
+    } catch (cause) {
+      actionError.value = cause instanceof Error ? cause.message : '更新置顶状态失败。'
+    }
+  }
+
+  async function deleteSession(storyId: string, sessionId: string): Promise<boolean> {
+    actionError.value = ''
+    try {
+      await apiRequest(
+        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}`,
+        { method: 'DELETE' },
+      )
+      if (activeStoryId.value === storyId && activeSessionId.value === sessionId) {
+        resetActiveConversation()
+      }
+      await loadStorySessions(storyId)
+      return true
+    } catch (cause) {
+      actionError.value = cause instanceof Error ? cause.message : '删除会话失败。'
+      return false
+    }
+  }
+
+  function disposeAll(): void {
+    promptAbortController?.abort()
+    promptAbortController = null
+    notifyAbortController?.abort()
+    notifyAbortController = null
+    for (const storyId of [...connectionsByStory.keys()]) {
+      void disconnectAcp(storyId, { keepalive: true })
+    }
+  }
+
+  onUnmounted(disposeAll)
+
+  return {
+    sessionsByStory,
+    sessionsLoadingByStory,
+    sessionsErrorByStory,
+    liveSessionByStory,
+    activeStoryId,
+    activeSessionId,
+    activeSessions,
+    activeSessionMeta,
+    activeLiveSession,
+    conversation,
+    sessionCost,
+    historyLoading,
+    connecting,
+    sending,
+    cancelling,
+    isStreaming,
+    writerOccupiedByExternal,
+    actionError,
+    settingBusy,
+    loadStorySessions,
+    loadAllRunningStorySessions,
+    clearStorySessions,
+    focusStoryWorkspace,
+    createNewSession,
+    openSession,
+    refreshSessionCost,
+    sendPrompt,
+    cancelTurn,
+    sendLightReply,
+    setModel,
+    setMode,
+    setConfigOption,
+    resolveInterruption,
+    renameSession,
+    togglePinSession,
+    deleteSession,
+    resetActiveConversation,
+    disposeAll,
+  }
+}

@@ -52,7 +52,6 @@ function makeCard(overrides?: Partial<StoryContextCard>): StoryContextCard {
     instance: {
       status: 'running',
       port: 60214,
-      activeJobs: 1,
     },
     crons: [],
     snapshotAt: nowIso,
