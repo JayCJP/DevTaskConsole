@@ -5,7 +5,6 @@ import zhCn from 'element-plus/es/locale/lang/zh-cn'
 // 使用 Element Plus 完整样式：抽屉/弹窗依赖 el-overlay 等基础样式，
 // 之前按需引入缺少 el-overlay.css，导致 el-drawer 遮罩层级与点击区域失效。
 import 'element-plus/dist/index.css'
-import 'vue-element-plus-x/styles/index.css'
 import router from './router'
 import './style.css'
 import App from './App.vue'

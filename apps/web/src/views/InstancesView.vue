@@ -1,45 +1,50 @@
 <script setup lang="ts">
 /**
- * instances 页面视图。
- * 从 ConsolePage.vue 拆分而来，共享状态由 ConsoleShell 通过 provide 下发。
+ * 实例管理页（对话式工作台）。
+ * 左栏：工作区 → Story 服务 → CodeBuddy 原生会话（Sessions API）；
+ * 右栏：基于 ACP（Agent Client Protocol）的实时流式对话，支持新建/恢复会话、打断、
+ * 切换模型/权限模式/Thinking、工具调用时间线、计划与权限审批。
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type { InputInstance } from 'element-plus'
-import { ArrowDown, Check, CopyDocument } from '@element-plus/icons-vue'
-import { BubbleList, Thinking } from 'vue-element-plus-x'
-import { useConsoleContext } from '../composables/useConsoleContext'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import type { UploadFile } from 'element-plus'
 import {
-  buildJobThinkingLabel,
-  isJobOutputActive,
-  isJobOutputTerminal,
-  mapJobOutputToBubbleItems,
-} from '../utils/job-output-elx'
+  Check,
+  CopyDocument,
+  Delete,
+  EditPen,
+  Plus,
+  Promotion,
+  Refresh,
+  Star,
+  StarFilled,
+} from '@element-plus/icons-vue'
+import type { CodeBuddySession, Requirement } from '@devtask/shared'
+import { apiRequest } from '../api/client'
+import { useConsoleContext } from '../composables/useConsoleContext'
+import { useStoryAgentSession } from '../composables/useStoryAgentSession'
+import { mapAcpToolCallsToThoughtItems, type AcpChatMessage } from '../utils/acp-events'
+import { formatSessionTime, summarizeSessionCost } from '../utils/session-display'
+import { isCronOwnerSessionId } from '../utils/cron-owner'
 import { renderMarkdown } from '../utils/markdown'
+import {
+  buildChatBubbleItems,
+  type ChatBubbleItem,
+  type ThoughtSummary,
+} from '../utils/chat-view-model'
+import ChatBubbleList from '../components/chat/ChatBubbleList.vue'
+import ThoughtChain, { type ThoughtDotColors } from '../components/chat/ThoughtChain.vue'
 import InstanceStoryCard from '../components/InstanceStoryCard.vue'
-import JobDetailPanel from '../components/JobDetailPanel.vue'
+
+const ctx = useConsoleContext()
 const {
   loadInstances,
-  jobs,
   emptyWorkspaceGuides,
-  jobStateLabel,
   storyServiceError,
   currentStory,
   currentServiceLabel,
   currentPortLabel,
   serviceErrorOf,
-  selectedJob,
-  currentJobLabel,
-  currentJobSession,
-  jobPrefsError,
-  jobMessages,
-  jobVisibleFrom,
-  JOB_MESSAGE_PAGE_SIZE,
-  loadOlderMessages,
-  storyTargetWorkspace,
-  storyDraft,
-  storyTapdBinding,
-  storyCreateError,
-  jobError,
   activeServiceEvents,
   hasServiceFailure,
   dismissServiceEvent,
@@ -47,13 +52,6 @@ const {
   instanceGroups,
   selectEmptyWorkspace,
   storyServices,
-  jobsByStory,
-  isMainSessionSelected,
-  hasSelectedJob,
-  focusStory,
-  isJobSelected,
-  openJob,
-  jobDotClass,
   snapshotLoaded,
   currentServiceDot,
   currentServiceClass,
@@ -61,258 +59,358 @@ const {
   currentService,
   startingStoryService,
   startStoryService,
-  prepareJob,
-  loadResumableSessions,
-  clearResumableSessions,
   stopStoryService,
   removeStoryService,
   selectedStoryId,
   currentServiceRunning,
-  jobName,
-  jobPrompt,
-  onPromptFileChange,
-  imageUploading,
-  jobActionLoading,
-  createJob,
-  selectedResumableSession,
-  resumableLoading,
-  resumableSessionOptions,
-  resumeSession,
-  currentJobClass,
-  controlJob,
-  renameDraft,
-  renameJob,
-  jobDetail,
-  jobDetailLoading,
-  jobDetailError,
-  selectedJobPinned,
-  jobPinSaving,
-  toggleSelectedJobPin,
-  useSuggestedReply,
-  jobReply,
-  onReplyFileChange,
-  replyToJob,
   selectedEmptyGroupKey,
+  storyTargetWorkspace,
+  storyDraft,
+  storyTapdBinding,
+  storyCreateError,
   cancelStoryCreate,
   storyCreating,
   submitStoryCreate,
-} = useConsoleContext()
+  promptTemplateOf,
+  crons,
+} = ctx
 
-type BubbleListExposed = {
-  scrollToBottom: (smooth?: boolean) => void
+const route = useRoute()
+const agent = useStoryAgentSession()
+
+/**
+ * 按路由查询参数打开指定 Story 的专属会话（从定时页跳转而来）。
+ * @returns 无返回值
+ */
+async function openFromQuery(): Promise<void> {
+  const storyId = typeof route.query.storyId === 'string' ? route.query.storyId : ''
+  const sessionId = typeof route.query.sessionId === 'string' ? route.query.sessionId : ''
+  if (!storyId) return
+  if (sessionId) {
+    await openSession(storyId, sessionId)
+  } else {
+    selectStory(storyId)
+  }
 }
 
-/** 实时输出气泡列表组件实例，用于切换实例或首屏流加载后滚到底部 */
-const outputBubbleListRef = ref<BubbleListExposed | null>(null)
+watch(
+  () => [route.query.storyId, route.query.sessionId],
+  () => {
+    void openFromQuery()
+  },
+)
 
-/** 已复制的消息键，用于展示短暂的复制成功反馈 */
-const copiedMsgKey = ref('')
-let copyResetTimer: ReturnType<typeof setTimeout> | undefined
+/** 输入框草稿 */
+const composerText = ref('')
+const uploading = ref(false)
+/** 正在重命名的会话 */
+const renamingSessionId = ref<string | null>(null)
+const renameDraft = ref('')
+/** 待确认删除的会话 */
+const confirmingDeleteId = ref<string | null>(null)
+const copiedKey = ref('')
+const bubbleListRef = ref<{ scrollToBottom: (smooth?: boolean) => void } | null>(null)
 
-onBeforeUnmount(() => {
-  if (copyResetTimer !== undefined) clearTimeout(copyResetTimer)
-})
-
-/** 打开实例页即加载本页数据 */
 onMounted(() => {
   void loadInstances()
+  void openFromQuery()
 })
 
-/** 当前可见消息：对全量消息数组按游标做尾部切片，首屏只渲染最新一页 */
-const parsedOutput = computed(() => jobMessages.value.slice(jobVisibleFrom.value))
-
-/** 是否还有更早的消息可以加载（游标未回到开头） */
-const hasOlderMessages = computed(() => jobVisibleFrom.value > 0)
-
-/** 用户当前是否停留在最新一页（决定新消息到达时是否自动跟随） */
-const isAtLatestPage = computed(
-  () => jobVisibleFrom.value >= jobMessages.value.length - JOB_MESSAGE_PAGE_SIZE,
+/** 正在运行的 Story ID 列表 */
+const runningStoryIds = computed(() =>
+  Object.values(storyServices.value)
+    .filter((service) => service?.status === 'running')
+    .map((service) => service!.storyId),
 )
 
-/** 回看历史时关闭自动滚动，避免新消息把视图强制拉到底部 */
-const autoScrollEnabled = computed(() => isAtLatestPage.value)
-
-/** 当前选中实例是否处于活跃执行/排队状态 */
-const jobOutputActive = computed(() => isJobOutputActive(selectedJob.value, jobDetail.value))
-
-/** 当前选中实例是否已处于终结态 */
-const jobOutputTerminal = computed(() => isJobOutputTerminal(selectedJob.value, jobDetail.value))
-
-/** Element-Plus-X `Thinking` 指示器展示文案 */
-const jobThinkingLabel = computed(() =>
-  buildJobThinkingLabel(selectedJob.value, jobDetail.value, jobMessages.value.length > 0),
-)
-
-/** 映射到 Element-Plus-X `BubbleList` 的双侧气泡消息列表 */
-const jobBubbleItems = computed(() =>
-  mapJobOutputToBubbleItems(parsedOutput.value, { isActive: jobOutputActive.value }),
-)
-
-/** BubbleList 顶部边界状态：无更早消息时展示「没有更多」，否则空闲可触发上滚加载 */
-const topStatus = computed(() =>
-  hasOlderMessages.value
-    ? { type: 'idle' as const }
-    : { type: 'no-more' as const, text: '没有更早的消息' },
-)
-
-/**
- * 复制单条对话正文到剪贴板，并在按钮上显示短暂成功状态。
- */
-async function copyJobMessageText(key: string, text: string): Promise<void> {
-  if (!text) return
-  try {
-    await navigator.clipboard?.writeText(text)
-    copiedMsgKey.value = key
-    if (copyResetTimer !== undefined) clearTimeout(copyResetTimer)
-    copyResetTimer = setTimeout(() => {
-      if (copiedMsgKey.value === key) copiedMsgKey.value = ''
-    }, 1800)
-  } catch {
-    // 剪贴板不可用时静默忽略
-  }
-}
-
-/**
- * 根据消息角色返回对应的样式类名。
- * @param role 消息角色（user / assistant）
- * @returns 角色对应的 class 字符串
- */
-function jobOutputRoleClass(role: 'user' | 'assistant'): string {
-  return role === 'user' ? 'is-user' : 'is-assistant'
-}
-
-/**
- * 根据消息角色返回角色显示名。
- * @param role 消息角色（user / assistant）
- * @returns 展示给用户的角色标签
- */
-function jobOutputRoleLabel(role: 'user' | 'assistant'): string {
-  return role === 'user' ? '你' : '助手'
-}
-
-/**
- * 把消息时间戳格式化为 HH:mm:ss；无时间戳时返回空串。
- * @param timestamp 毫秒时间戳，或 null
- * @returns 形如 "15:19:11" 的时间字符串，或空串
- */
-function formatMessageTime(timestamp: number | null): string {
-  if (timestamp === null) return ''
-  return new Date(timestamp).toLocaleTimeString('zh-CN', { hour12: false })
-}
-
-/**
- * 把实时输出气泡列表滚动到底部。
- */
-function scrollOutputToBottom(): void {
-  outputBubbleListRef.value?.scrollToBottom(false)
-}
-
-/**
- * 回复输入框快捷键：⌘/Ctrl+Enter 发送，避免与默认换行冲突。
- * @param event 键盘事件，命中快捷键时阻止默认换行并触发发送
- */
-async function handleReplyKeydown(event: KeyboardEvent): Promise<void> {
-  if (!(event.metaKey || event.ctrlKey) || event.key !== 'Enter') return
-  event.preventDefault()
-  if (jobActionLoading.value) return
-  try {
-    await replyToJob()
-  } catch {
-    // 发送失败已由 replyToJob 内部写入 jobError 并提示，这里无需重复处理
-  }
-}
-
-/** 标题是否处于重命名编辑态；默认只读，点击标题才进入编辑 */
-const renaming = ref(false)
-
-/** 进入编辑态时的输入框引用，用于自动聚焦 */
-const renameInputRef = ref<InputInstance | null>(null)
-
-/**
- * 进入重命名编辑态，并确保草稿与当前名称一致。
- */
-async function startRename(): Promise<void> {
-  if (!selectedJob.value) return
-  renameDraft.value = selectedJob.value.name
-  renaming.value = true
-  await nextTick()
-  renameInputRef.value?.focus()
-}
-
-/**
- * 取消重命名：草稿复原为当前名称并退出编辑态。
- */
-function cancelRename(): void {
-  renameDraft.value = selectedJob.value?.name ?? ''
-  renaming.value = false
-}
-
-/**
- * 保存重命名：成功后退出编辑态，失败由 renameJob 写入 jobError。
- */
-async function saveRename(): Promise<void> {
-  try {
-    await renameJob()
-    // renameJob 失败时把原因写入 jobError（内部已 catch），此时保留编辑态让用户修正
-    if (!jobError.value) renaming.value = false
-  } catch {
-    // 兜底：renameJob 内部异常时同样保留编辑态
-  }
-}
-
-/**
- * 处理实例操作下拉菜单的指令。
- * @param command 菜单项指令：pin 切换置顶、stop 暂停、respawn 重启、delete 删除
- */
-async function handleJobCommand(command: string): Promise<void> {
-  try {
-    if (command === 'pin') {
-      await toggleSelectedJobPin()
-    } else if (command === 'stop' || command === 'respawn' || command === 'delete') {
-      await controlJob(command)
+/** 服务进入运行态时加载会话；离开运行态时清理连接与缓存 */
+watch(
+  runningStoryIds,
+  (next, prev) => {
+    const prevSet = new Set(prev ?? [])
+    const nextSet = new Set(next)
+    const added = next.filter((id) => !prevSet.has(id))
+    if (added.length) void agent.loadAllRunningStorySessions(added)
+    for (const id of prevSet) {
+      if (!nextSet.has(id)) agent.clearStorySessions(id)
     }
-  } catch {
-    // 各操作内部已写入 jobError / jobPrefsError，这里仅兜底避免未捕获异常
-  }
+  },
+  { immediate: true },
+)
+
+function cwdOf(storyId: string): string {
+  return storyServices.value[storyId]?.cwd ?? ''
+}
+
+function sessionsOf(storyId: string): CodeBuddySession[] {
+  return agent.sessionsByStory.value[storyId] ?? []
+}
+
+/** 选中 Story（进入草稿新对话态） */
+function selectStory(storyId: string): void {
+  ctx.focusStory(storyId)
+  agent.focusStoryWorkspace(storyId, cwdOf(storyId))
+  confirmingDeleteId.value = null
+}
+
+async function openSession(storyId: string, sessionId: string): Promise<void> {
+  ctx.focusStory(storyId)
+  confirmingDeleteId.value = null
+  await agent.openSession(storyId, sessionId, cwdOf(storyId))
+  await scrollToBottom()
+}
+
+async function newSession(storyId: string): Promise<void> {
+  ctx.focusStory(storyId)
+  await agent.createNewSession(storyId, cwdOf(storyId))
 }
 
 /**
- * 切换左侧实例时，右侧 job-output 是全新会话内容，复位编辑与复制态并滚到底部。
+ * 找出把某会话作为专属会话的定时任务 ID 列表。
+ * @param sessionId 会话 ID
+ * @returns 受影响定时任务 ID 数组
  */
-watch(
-  () => selectedJob.value?.id,
-  async () => {
-    renaming.value = false
-    copiedMsgKey.value = ''
-    await nextTick()
-    scrollOutputToBottom()
-  },
-)
+function cronTasksOfSession(sessionId: string): string[] {
+  return (crons.value ?? [])
+    .filter((cron) => (cron.ownerSessionId ?? cron.sessionId) === sessionId)
+    .map((cron) => cron.id)
+}
+/** 是否存在把该会话当专属会话的定时任务 */
+function isCronOwner(sessionId: string): boolean {
+  return isCronOwnerSessionId(sessionId) || cronTasksOfSession(sessionId).length > 0
+}
 
-/**
- * 实时输出首次从空变成有消息时，BubbleList 刚挂载，主动滚到底部对齐最新输出；
- * 后续流式增量与用户上翻阅读由 BubbleList 内置 autoScroll 接管，避免打断向上翻看历史。
- */
-watch(parsedOutput, async (messages, previous) => {
-  if (previous.length === 0 && messages.length > 0) {
-    await nextTick()
-    scrollOutputToBottom()
-  }
+function isSessionActive(storyId: string, sessionId: string): boolean {
+  return agent.activeStoryId.value === storyId && agent.activeSessionId.value === sessionId
+}
+
+/** 中栏是否展示对话工作台 */
+const showChat = computed(() => Boolean(currentStory.value) && currentServiceRunning.value)
+
+const chatTitle = computed(() => {
+  if (agent.conversation.value.sessionTitle) return agent.conversation.value.sessionTitle
+  if (agent.activeSessionMeta.value) return agent.activeSessionMeta.value.name
+  if (agent.activeSessionId.value) return '新会话'
+  return '新对话'
 })
 
+const messages = computed(() => agent.conversation.value.messages)
+
 /**
- * 左侧切换实例（Story）时刷新「恢复已有会话」列表。
- * 原逻辑只在点「恢复会话」按钮时加载，导致切换后仍显示上一个实例的会话。
- * 这里监听当前 Story 变化：先清空旧列表避免串数据，再按该 Story 重新拉取（仅服务在运行时）。
+ * 自有气泡列表的每一项：在通用气泡项基础上附加原始 ACP 对话消息，
+ * 供 avatar/header/content 插槽读取思考过程、工具调用、审批等字段。
  */
+interface AcpBubbleItem extends ChatBubbleItem {
+  /** 当前泡泡对应的 ACP 对话消息 */
+  message: AcpChatMessage
+}
+
+/** 把 ACP 消息映射为自有气泡列表条目，复用通用视图模型保持两页一致的角色/loading 口径 */
+const bubbleItems = computed<AcpBubbleItem[]>(() =>
+  buildChatBubbleItems(
+    messages.value.map((msg) => ({
+      id: msg.id,
+      role: msg.role,
+      content: msg.content,
+      status: msg.status,
+      hasThought: Boolean(msg.thought),
+      toolCallCount: msg.toolCalls.length,
+    })),
+  ).map((item, idx) => ({ ...item, message: messages.value[idx]! })),
+)
+
+/** 思考链节点圆点颜色（与小熊 Agent 共用同一套色彩语义） */
+const thoughtDotColors: ThoughtDotColors = {
+  loading: '#409eff',
+  success: '#67c23a',
+  error: '#f56c6c',
+}
+
+/** 会话历史加载中的思考链占位摘要 */
+const loadingThinkingSummary: ThoughtSummary = {
+  status: 'thinking',
+  label: '正在加载会话历史…',
+  content: '',
+  defaultExpanded: false,
+  autoCollapse: false,
+}
+
+/** 流式等待首个 token 时的思考链占位摘要 */
+const thinkingPlaceholderSummary: ThoughtSummary = {
+  status: 'thinking',
+  label: 'CodeBuddy 正在思考…',
+  content: '',
+  defaultExpanded: false,
+  autoCollapse: false,
+}
+
+/**
+ * 把一条 ACP 消息的思考文本映射为通用思考链摘要。
+ * @param msg ACP 对话消息
+ * @returns 通用思考链摘要（status 依流式状态切换，正文为思考文本）
+ */
+function thoughtSummaryOf(msg: AcpChatMessage): ThoughtSummary {
+  return {
+    status: msg.status === 'streaming' && !msg.content ? 'thinking' : 'end',
+    label: '思考过程',
+    content: msg.thought,
+    defaultExpanded: false,
+    autoCollapse: false,
+  }
+}
+
+const costSummary = computed(() => summarizeSessionCost(agent.sessionCost.value))
+
+const settings = computed(() => agent.conversation.value.settings)
+/** 深度思考配置项的 id（CodeBuddy ACP 实际下发为 thought_level，兼容旧版 thinking） */
+const THINKING_CONFIG_IDS = new Set(['thought_level', 'thinking'])
+const thinkingOption = computed(() =>
+  settings.value.configOptions.find((opt) => THINKING_CONFIG_IDS.has(opt.id)),
+)
+/** 其余配置项：排除已单独渲染的 Deep Thinking，以及已有专用下拉的 mode/model（避免出现两套不同步的下拉） */
+const otherConfigOptions = computed(() =>
+  settings.value.configOptions.filter((opt) => {
+    if (THINKING_CONFIG_IDS.has(opt.id)) return false
+    if (opt.category === 'mode' && settings.value.availableModes.length) return false
+    if (opt.category === 'model' && settings.value.availableModels.length) return false
+    return true
+  }),
+)
+
+const canSend = computed(
+  () =>
+    showChat.value &&
+    composerText.value.trim().length > 0 &&
+    !agent.sending.value &&
+    !agent.historyLoading.value,
+)
+
+async function scrollToBottom(): Promise<void> {
+  await nextTick()
+  bubbleListRef.value?.scrollToBottom(false)
+}
+
+async function send(): Promise<void> {
+  if (!canSend.value) return
+  const text = composerText.value
+  const storyId = selectedStoryId.value
+  if (!storyId) return
+  if (agent.activeStoryId.value !== storyId) agent.focusStoryWorkspace(storyId, cwdOf(storyId))
+  composerText.value = ''
+  void scrollToBottom()
+  // 外部客户端占用写锁时走轻量投递，避免抢占 writer
+  if (agent.writerOccupiedByExternal.value && agent.activeSessionId.value) {
+    const ok = await agent.sendLightReply(storyId, agent.activeSessionId.value, text)
+    if (!ok) composerText.value = text
+    return
+  }
+  const ok = await agent.sendPrompt(text, cwdOf(storyId))
+  if (!ok && !agent.activeSessionId.value) composerText.value = text
+}
+
+function onComposerKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'Enter' || event.isComposing) return
+  if (event.shiftKey) return
+  event.preventDefault()
+  void send()
+}
+
+/** 快捷模板：沿用原「需求开发 / Bug 修复」提示词 */
+function applyTemplate(story: Requirement, mode: 'run' | 'fixbugs'): void {
+  composerText.value = promptTemplateOf(story, mode)
+}
+
+async function onFileChange(file: UploadFile): Promise<void> {
+  const storyId = selectedStoryId.value
+  if (!file.raw || !storyId) return
+  uploading.value = true
+  try {
+    const form = new FormData()
+    form.append('file', file.raw)
+    const result = await apiRequest<{ relativePath: string; mimeType?: string; name: string }>(
+      `/api/v1/stories/${encodeURIComponent(storyId)}/uploads`,
+      { method: 'POST', body: form },
+    )
+    const ref = result.mimeType?.startsWith('image/')
+      ? `![${result.name}](${result.relativePath})`
+      : `[${result.name}](${result.relativePath})`
+    composerText.value = composerText.value ? `${composerText.value}\n${ref}` : ref
+  } catch (cause) {
+    agent.actionError.value = cause instanceof Error ? cause.message : '上传文件失败。'
+  } finally {
+    uploading.value = false
+  }
+}
+
+function startRename(session: CodeBuddySession): void {
+  renamingSessionId.value = session.id
+  renameDraft.value = session.name
+}
+
+async function commitRename(storyId: string, session: CodeBuddySession): Promise<void> {
+  if (renamingSessionId.value !== session.id) return
+  const name = renameDraft.value.trim()
+  renamingSessionId.value = null
+  if (!name || name === session.name) return
+  await agent.renameSession(storyId, session.id, name)
+}
+
+async function confirmDelete(storyId: string, sessionId: string): Promise<void> {
+  confirmingDeleteId.value = null
+  await agent.deleteSession(storyId, sessionId)
+}
+
+async function copyMessage(msg: AcpChatMessage): Promise<void> {
+  try {
+    await navigator.clipboard?.writeText(msg.content)
+    copiedKey.value = msg.id
+    setTimeout(() => {
+      if (copiedKey.value === msg.id) copiedKey.value = ''
+    }, 1600)
+  } catch {
+    // 剪贴板不可用时忽略
+  }
+}
+
+async function refreshSessions(): Promise<void> {
+  if (selectedStoryId.value) await agent.loadStorySessions(selectedStoryId.value)
+}
+
+async function stopService(storyId: string): Promise<void> {
+  agent.clearStorySessions(storyId)
+  await stopStoryService(storyId)
+}
+
+function messageStatusLabel(msg: AcpChatMessage): string {
+  if (msg.status === 'streaming') return '生成中'
+  if (msg.status === 'cancelled') return '已中断'
+  if (msg.status === 'error') return '异常'
+  return ''
+}
+
+function planIcon(status: string): string {
+  if (status === 'completed') return '✓'
+  if (status === 'in_progress') return '◐'
+  return '○'
+}
+
+const decisionLabels: Record<string, string> = {
+  allow: '允许',
+  allowAll: '总是允许',
+  deny: '拒绝',
+  rejectAndExitPlan: '拒绝并退出计划',
+}
+
+/** 切换 Story 时复位局部编辑态 */
+watch(selectedStoryId, () => {
+  renamingSessionId.value = null
+  confirmingDeleteId.value = null
+})
+
+/** 流式新增内容后，如果用户在底部附近则由 BubbleList autoScroll 接管；首屏强制滚底 */
 watch(
-  () => currentStory.value?.storyId,
-  async (storyId) => {
-    // 先清掉上一个实例的会话，避免服务未运行时残留旧数据造成串数据
-    clearResumableSessions()
-    if (!storyId || !currentStory.value || !currentServiceRunning.value) return
-    await loadResumableSessions(currentStory.value)
-  },
+  () => agent.activeSessionId.value,
+  () => void scrollToBottom(),
 )
 </script>
 
@@ -332,22 +430,21 @@ watch(
       <el-button link size="small" @click="dismissServiceEvent(event.id)">关闭</el-button>
     </div>
   </div>
-  <div class="split-layout">
-    <section class="surface split-list">
+  <div class="split-layout agent-console">
+    <!-- 左栏：工作区 / Story 服务 / 会话 -->
+    <section class="surface split-list" aria-label="Story 实例与会话">
       <div class="section-heading">
         <div>
           <h2>CodeBuddy 实例</h2>
-          <p>主会话进入 Story 总览；定时 Job 子任务进入执行详情</p>
+          <p>每个 Story 一台服务；会话实时对话，定时任务专属会话带徽标</p>
         </div>
-        <span class="count-pill">{{ jobs.length }}</span>
       </div>
       <div class="instance-filter">
-        <el-select v-model="jobStateFilter" size="small" aria-label="筛选 CodeBuddy 实例状态">
+        <el-select v-model="jobStateFilter" size="small" aria-label="筛选 Story 服务状态">
           <el-option label="全部" value="all" />
           <el-option label="运行中" value="running" />
           <el-option label="非运行中" value="other" />
         </el-select>
-        <span class="muted">每 3 分钟自动刷新</span>
       </div>
       <div v-for="group in instanceGroups" :key="group.key" class="workspace-block">
         <div class="workspace-block-head">
@@ -370,7 +467,6 @@ watch(
           <div class="project-head">
             <strong>{{ group.project?.name ?? '未声明项目' }}</strong>
             <code v-if="group.project?.branch">{{ group.project?.branch }}</code>
-            <small class="muted">{{ group.stories.length }} 个 Story</small>
           </div>
           <div v-if="!group.stories.length" class="project-empty">
             <span>{{ emptyWorkspaceGuides[group.key] }}</span>
@@ -382,34 +478,142 @@ watch(
                 :title="requirement.title"
                 :workspace-path="requirement.workspacePath"
                 :service="storyServices[requirement.storyId]"
-                :job-count="jobsByStory(requirement.storyId).length"
-                :active="isMainSessionSelected(requirement.storyId)"
-                :contains-active="hasSelectedJob(requirement.storyId)"
+                :session-count="sessionsOf(requirement.storyId).length"
+                :active="selectedStoryId === requirement.storyId && !agent.activeSessionId.value"
+                :contains-active="
+                  selectedStoryId === requirement.storyId && Boolean(agent.activeSessionId.value)
+                "
                 :error="serviceErrorOf(requirement.storyId)"
-                @focus="focusStory(requirement.storyId)"
+                @focus="selectStory(requirement.storyId)"
               />
               <div
-                v-if="jobsByStory(requirement.storyId).length"
-                class="instance-job-list"
-                :aria-label="`${requirement.title} 的定时 Job 子任务`"
+                v-if="storyServices[requirement.storyId]?.status === 'running'"
+                class="ac-session-list"
+                :aria-label="`${requirement.title} 的会话`"
               >
                 <button
-                  v-for="job in jobsByStory(requirement.storyId)"
-                  :key="`${job.storyId}:${job.id}`"
-                  class="simple-list-row instance-job-row"
-                  :class="{ 'is-selected': isJobSelected(job) }"
                   type="button"
-                  :aria-pressed="isJobSelected(job)"
-                  :aria-label="`打开定时 Job 子任务：${job.name}`"
-                  @click="openJob(job)"
+                  class="ac-session-new"
+                  :disabled="agent.connecting.value"
+                  @click="newSession(requirement.storyId)"
                 >
-                  <span class="status-dot" :class="jobDotClass(job)" />
-                  <span class="instance-job-text">
-                    <strong>{{ job.name }}</strong>
-                    <small>{{ job.id }}</small>
-                  </span>
-                  <code class="instance-job-state">{{ jobStateLabel(job) }}</code>
+                  <el-icon><Plus /></el-icon>新建会话
                 </button>
+                <p
+                  v-if="agent.sessionsErrorByStory.value[requirement.storyId]"
+                  class="mapping-error"
+                  role="alert"
+                >
+                  {{ agent.sessionsErrorByStory.value[requirement.storyId] }}
+                </p>
+                <p
+                  v-else-if="
+                    agent.sessionsLoadingByStory.value[requirement.storyId] &&
+                    !sessionsOf(requirement.storyId).length
+                  "
+                  class="ac-muted"
+                >
+                  正在读取会话…
+                </p>
+                <div
+                  v-for="session in sessionsOf(requirement.storyId)"
+                  :key="session.id"
+                  class="ac-session-item"
+                  :class="{ 'is-active': isSessionActive(requirement.storyId, session.id) }"
+                >
+                  <template v-if="renamingSessionId === session.id">
+                    <input
+                      v-model="renameDraft"
+                      class="ac-rename-input"
+                      aria-label="重命名会话"
+                      @keydown.enter.prevent="commitRename(requirement.storyId, session)"
+                      @keydown.esc.prevent="renamingSessionId = null"
+                      @blur="commitRename(requirement.storyId, session)"
+                    />
+                  </template>
+                  <template v-else>
+                    <button
+                      type="button"
+                      class="ac-session-select"
+                      :aria-current="
+                        isSessionActive(requirement.storyId, session.id) ? 'true' : undefined
+                      "
+                      :title="session.name"
+                      @click="openSession(requirement.storyId, session.id)"
+                      @dblclick="startRename(session)"
+                    >
+                      <span
+                        class="status-dot"
+                        :class="{
+                          'is-active':
+                            agent.liveSessionByStory.value[requirement.storyId]?.sessionId ===
+                            session.id,
+                        }"
+                      />
+                      <span class="ac-session-name">{{ session.name }}</span>
+                      <small
+                        v-if="isCronOwner(session.id)"
+                        class="ac-cron-badge"
+                        title="定时任务的专属会话"
+                        >定时任务</small
+                      >
+                      <small class="ac-session-meta tabular"
+                        >{{ session.messageCount }} 条 ·
+                        {{ formatSessionTime(session.updatedAt) }}</small
+                      >
+                    </button>
+                    <div class="ac-session-actions">
+                      <button
+                        type="button"
+                        class="ac-icon-btn"
+                        :title="session.pinned ? '取消置顶' : '置顶'"
+                        :aria-label="session.pinned ? '取消置顶' : '置顶'"
+                        @click="
+                          agent.togglePinSession(requirement.storyId, session.id, !session.pinned)
+                        "
+                      >
+                        <el-icon><StarFilled v-if="session.pinned" /><Star v-else /></el-icon>
+                      </button>
+                      <button
+                        type="button"
+                        class="ac-icon-btn"
+                        title="重命名"
+                        aria-label="重命名会话"
+                        @click="startRename(session)"
+                      >
+                        <el-icon><EditPen /></el-icon>
+                      </button>
+                      <button
+                        type="button"
+                        class="ac-icon-btn is-danger"
+                        title="删除"
+                        aria-label="删除会话"
+                        @click="confirmingDeleteId = session.id"
+                      >
+                        <el-icon><Delete /></el-icon>
+                      </button>
+                    </div>
+                  </template>
+                  <div
+                    v-if="confirmingDeleteId === session.id"
+                    class="ac-delete-confirm"
+                    role="alert"
+                  >
+                    <span v-if="isCronOwner(session.id)"
+                      >该会话是
+                      {{ cronTasksOfSession(session.id).length || 1 }}
+                      个定时任务的专属会话，删除后任务将在下次操作自动重建专属会话；仍删除？</span
+                    >
+                    <span v-else>删除该会话及其记录？</span>
+                    <el-button
+                      size="small"
+                      type="danger"
+                      @click="confirmDelete(requirement.storyId, session.id)"
+                      >删除</el-button
+                    >
+                    <el-button size="small" @click="confirmingDeleteId = null">取消</el-button>
+                  </div>
+                </div>
               </div>
             </div>
           </template>
@@ -424,399 +628,384 @@ watch(
       </div>
       <p v-if="storyServiceError" class="mapping-error" role="alert">{{ storyServiceError }}</p>
     </section>
-    <section class="surface instance-workspace" :class="{ 'is-job-selected': !!selectedJob }">
-      <!-- 当前上下文：未选中 Job 时单独展示；选中 Job 时信息已并入会话概览卡 -->
-      <div
-        v-if="currentStory && !selectedJob"
-        class="instance-context"
-        aria-label="当前 Story 上下文"
-      >
-        <span
-          class="status-dot"
-          :class="currentServiceDot"
-          :aria-label="`服务状态：${currentServiceLabel}`"
-        />
-        <div class="instance-context-main">
-          <strong>{{ currentStory.title }}</strong>
-          <small
-            ><code>{{ currentStory.storyId }}</code> ·
-            {{ currentStory.workspacePath || '未关联工作区' }}</small
-          >
-        </div>
-        <span class="tag" :class="currentServiceClass">{{ currentServiceLabel }}</span>
-        <code class="service-port">{{ currentPortLabel }}</code>
-        <a
-          v-if="currentServiceUrl"
-          class="instance-open"
-          :href="currentServiceUrl"
-          target="_blank"
-          rel="noreferrer"
-          title="在新窗口打开该 Story 的 CodeBuddy 实例页面"
-        >
-          打开服务页 ↗
-        </a>
-      </div>
-      <!-- 服务操作：未选中 Job 的各分支沿用独立工具条；选中 Job 时并入会话概览卡 -->
-      <div v-if="currentStory && !selectedJob" class="instance-toolbar">
-        <el-button
-          v-if="currentService?.status !== 'running'"
-          type="primary"
-          :loading="startingStoryService === currentStory.storyId"
-          @click="startStoryService(currentStory)"
-        >
-          启动 / 接管
-        </el-button>
-        <template v-else>
-          <el-button type="primary" @click="prepareJob(currentStory, 'run')">需求开发</el-button>
-          <el-button type="warning" plain @click="prepareJob(currentStory, 'fixbugs')"
-            >Bug 修复</el-button
-          >
-          <el-button @click="loadResumableSessions(currentStory)">恢复会话</el-button>
-          <el-button
-            plain
-            :loading="startingStoryService === currentStory.storyId"
-            @click="stopStoryService(currentStory.storyId)"
-          >
-            停止服务
-          </el-button>
-        </template>
-        <el-button
-          type="danger"
-          plain
-          :disabled="currentService?.status !== 'stopped'"
-          @click="removeStoryService(currentStory.storyId)"
-        >
-          删除映射
-        </el-button>
-      </div>
-      <p
-        v-if="currentStory && serviceErrorOf(currentStory.storyId)"
-        class="mapping-error"
-        role="alert"
-      >
-        {{ serviceErrorOf(currentStory.storyId) }}
-      </p>
-      <template v-if="selectedStoryId && !selectedJob">
-        <h2>新建执行轮次</h2>
-        <p class="muted">
-          服务已按 Story 复用，这里创建的是该服务内的一个执行轮次（独立
-          Job/session），不会再启动一台服务。
-        </p>
-        <p v-if="!currentServiceRunning" class="muted">
-          该 Story 的服务尚未运行，请先点上方「启动 / 接管」，再创建轮次。
-        </p>
-        <div class="instance-form">
-          <label class="instance-field">
-            <span>实例名称</span>
-            <el-input v-model="jobName" placeholder="例如：需求开发 · 第 1 轮" />
-          </label>
-          <label class="instance-field">
-            <span>提示词</span>
-            <el-input
-              v-model="jobPrompt"
-              type="textarea"
-              :rows="5"
-              placeholder="发送给 CodeBuddy 的提示词"
+
+    <!-- 右栏 -->
+    <section class="surface instance-workspace ac-workspace" :class="{ 'is-chat': showChat }">
+      <template v-if="currentStory">
+        <!-- 顶栏：Story 上下文 + 服务操作 -->
+        <header class="ac-head">
+          <div class="ac-head-main">
+            <span
+              class="status-dot"
+              :class="currentServiceDot"
+              :aria-label="`服务状态：${currentServiceLabel}`"
             />
-          </label>
-          <div class="instance-upload">
-            <el-upload :auto-upload="false" :show-file-list="false" :on-change="onPromptFileChange">
-              <el-button size="small" :loading="imageUploading">上传文件并插入提示词</el-button>
-            </el-upload>
-            <span class="muted">文件写入 Story 项目的 .docs/&lt;storyId&gt;/ 目录</span>
+            <div class="ac-head-text">
+              <h2 class="ac-title" :title="chatTitle">
+                {{ showChat ? chatTitle : currentStory.title }}
+              </h2>
+              <small class="ac-subtitle">
+                <code>{{ currentStory.storyId }}</code> · {{ currentStory.title }} ·
+                <span class="tag" :class="currentServiceClass">{{ currentServiceLabel }}</span>
+                <code class="service-port">{{ currentPortLabel }}</code>
+                <a
+                  v-if="currentServiceUrl"
+                  class="instance-open"
+                  :href="currentServiceUrl"
+                  target="_blank"
+                  rel="noreferrer"
+                  >服务页 ↗</a
+                >
+              </small>
+            </div>
           </div>
-          <div class="instance-form-actions">
-            <el-button
-              type="primary"
-              :loading="jobActionLoading"
-              :disabled="!jobPrompt.trim() || !jobName.trim() || !currentServiceRunning"
-              @click="createJob"
-              >创建轮次</el-button
-            >
+          <div class="ac-head-actions">
+            <template v-if="!currentServiceRunning">
+              <el-button
+                type="primary"
+                :loading="startingStoryService === currentStory.storyId"
+                @click="startStoryService(currentStory)"
+                >启动 / 接管</el-button
+              >
+              <el-button
+                type="danger"
+                plain
+                :disabled="currentService?.status !== 'stopped'"
+                @click="removeStoryService(currentStory.storyId)"
+                >删除映射</el-button
+              >
+            </template>
+            <template v-else>
+              <span v-if="costSummary" class="ac-cost tabular" :title="costSummary.title">{{
+                costSummary.label
+              }}</span>
+              <el-button
+                size="small"
+                :icon="Refresh"
+                title="刷新会话列表"
+                @click="refreshSessions"
+              />
+              <el-button
+                size="small"
+                plain
+                :loading="startingStoryService === currentStory.storyId"
+                @click="stopService(currentStory.storyId)"
+                >停止服务</el-button
+              >
+            </template>
           </div>
+        </header>
+        <p v-if="serviceErrorOf(currentStory.storyId)" class="mapping-error" role="alert">
+          {{ serviceErrorOf(currentStory.storyId) }}
+        </p>
+
+        <div v-if="!currentServiceRunning" class="ac-placeholder">
+          <p class="eyebrow">SERVICE OFFLINE</p>
+          <p class="muted">
+            该 Story 的 CodeBuddy 服务未运行。点击「启动 / 接管」后即可在此直接对话。
+          </p>
         </div>
-        <div class="instance-resume">
-          <h3>恢复已有会话</h3>
-          <p class="muted">继续该 Story 的历史会话，而不是新开一轮。</p>
-          <div class="job-rename">
+
+        <template v-else>
+          <!-- 会话设置条 -->
+          <div class="ac-toolbar" aria-label="会话设置">
             <el-select
-              v-model="selectedResumableSession"
-              :loading="resumableLoading"
-              placeholder="选择可恢复会话"
+              v-if="settings.availableModels.length"
+              :model-value="settings.currentModelId"
+              size="small"
+              class="ac-select"
+              aria-label="模型"
+              :disabled="agent.settingBusy.value || agent.isStreaming.value"
+              @update:model-value="(v: string) => agent.setModel(v)"
             >
               <el-option
-                v-for="session in resumableSessionOptions"
-                :key="session.sessionId"
-                :label="session.label"
-                :value="session.sessionId"
-                :title="session.summary"
-              /> </el-select
-            ><el-button
-              :loading="jobActionLoading"
-              :disabled="!selectedResumableSession || !currentServiceRunning"
-              @click="resumeSession"
-              >恢复</el-button
-            >
-          </div>
-        </div>
-      </template>
-      <template v-else-if="selectedJob">
-        <!-- 会话概览卡：Story 上下文、服务操作与当前 Job 信息合并为一张卡，减少纵向占用 -->
-        <div class="session-overview" aria-label="当前会话概览">
-          <div class="session-overview-head">
-            <h2 class="session-overview-title">
-              <template v-if="renaming">
-                <el-input
-                  ref="renameInputRef"
-                  v-model="renameDraft"
-                  size="small"
-                  class="session-overview-rename-input"
-                  placeholder="实例名称"
-                  @keydown.enter="saveRename"
-                  @keydown.esc="cancelRename"
-                />
-                <el-button size="small" :loading="jobActionLoading" @click="saveRename"
-                  >保存</el-button
-                >
-                <el-button size="small" text @click="cancelRename">取消</el-button>
-              </template>
-              <button
-                v-else
-                type="button"
-                class="session-overview-title-btn"
-                :title="selectedJob.name"
-                @click="startRename"
-              >
-                {{ selectedJob.name }}
-              </button>
-            </h2>
-            <!-- 操作收敛到一个下拉菜单，避免标题行按钮过多 -->
-            <el-dropdown class="job-actions" trigger="click" @command="handleJobCommand">
-              <el-button size="small" text aria-label="实例操作">···</el-button>
-              <template #dropdown>
-                <el-dropdown-menu>
-                  <el-dropdown-item command="pin" :disabled="jobPinSaving">
-                    {{ selectedJobPinned ? '取消置顶' : '置顶' }}
-                  </el-dropdown-item>
-                  <el-dropdown-item command="stop" :disabled="jobActionLoading"
-                    >暂停</el-dropdown-item
-                  >
-                  <el-dropdown-item command="respawn" :disabled="jobActionLoading"
-                    >重启</el-dropdown-item
-                  >
-                  <el-dropdown-item command="delete" :disabled="jobActionLoading" divided>
-                    删除
-                  </el-dropdown-item>
-                </el-dropdown-menu>
-              </template>
-            </el-dropdown>
-          </div>
-          <div class="session-overview-info-row">
-            <div class="session-overview-meta">
-              <span
-                class="status-dot"
-                :class="currentServiceDot"
-                :aria-label="`服务状态：${currentServiceLabel}`"
+                v-for="m in settings.availableModels"
+                :key="m.modelId"
+                :label="m.name"
+                :value="m.modelId"
               />
-              <strong
-                :title="
-                  currentStory
-                    ? `${currentStory.storyId} · ${currentStory.workspacePath || '未关联工作区'}`
-                    : undefined
-                "
-                >{{ currentStory?.title }}</strong
-              >
-              <code class="service-port">{{ currentPortLabel }}</code>
-              <a
-                v-if="currentServiceUrl"
-                class="instance-open"
-                :href="currentServiceUrl"
-                target="_blank"
-                rel="noreferrer"
-                title="在新窗口打开该 Story 的 CodeBuddy 实例页面"
-              >
-                打开服务页 ↗
-              </a>
-            </div>
-            <div class="session-overview-state">
-              <span class="tag" :class="currentJobClass">{{ currentJobLabel }}</span>
-              <code v-if="currentJobSession" :title="`Job ${selectedJob.id}`">{{
-                currentJobSession
-              }}</code>
-            </div>
-          </div>
-          <!-- 实例详情压缩为单行条目，占用原服务操作按钮区的位置 -->
-          <JobDetailPanel
-            compact
-            :detail="jobDetail"
-            :loading="jobDetailLoading"
-            :error="jobDetailError"
-            :pinned="selectedJobPinned"
-            :pin-saving="jobPinSaving"
-            @toggle-pin="toggleSelectedJobPin"
-            @use-suggestion="useSuggestedReply"
-          />
-        </div>
-        <p v-if="jobPrefsError" class="mapping-error" role="alert">{{ jobPrefsError }}</p>
-        <div class="job-output" aria-label="实例实时输出">
-          <div v-if="!parsedOutput.length" class="job-output-empty">
-            <Thinking
-              v-if="jobOutputActive"
-              status="thinking"
-              :disabled="true"
-              :model-value="false"
-              button-width="fit-content"
-              max-width="100%"
-              class="job-output-thinking"
+            </el-select>
+            <el-select
+              v-if="settings.availableModes.length"
+              :model-value="settings.currentModeId"
+              size="small"
+              class="ac-select"
+              aria-label="权限模式"
+              :disabled="agent.settingBusy.value || agent.isStreaming.value"
+              @update:model-value="(v: string) => agent.setMode(v)"
             >
-              <template #label>
-                <span>{{ jobThinkingLabel }}</span>
-              </template>
-            </Thinking>
-            <Thinking
-              v-else-if="selectedJob?.state === 'failed'"
-              status="error"
-              :disabled="true"
-              :model-value="false"
-              button-width="fit-content"
-              max-width="100%"
-              class="job-output-thinking"
+              <el-option
+                v-for="m in settings.availableModes"
+                :key="m.id"
+                :label="m.name"
+                :value="m.id"
+              />
+            </el-select>
+            <el-select
+              v-if="thinkingOption"
+              :model-value="thinkingOption.currentValue"
+              size="small"
+              class="ac-select"
+              :aria-label="thinkingOption.name"
+              :disabled="agent.settingBusy.value || agent.isStreaming.value"
+              @update:model-value="(v: string) => agent.setConfigOption(thinkingOption!.id, v)"
             >
-              <template #label>
-                <span>实例执行异常，暂无输出</span>
-              </template>
-            </Thinking>
-            <p v-else class="job-output-empty-text">
-              {{ jobOutputTerminal ? '实例已结束，暂无对话输出' : '等待实时输出…' }}
-            </p>
+              <el-option
+                v-for="o in thinkingOption.options"
+                :key="o.value"
+                :label="`${thinkingOption.name}：${o.name}`"
+                :value="o.value"
+              />
+            </el-select>
+            <el-select
+              v-for="opt in otherConfigOptions"
+              :key="opt.id"
+              :model-value="opt.currentValue"
+              size="small"
+              class="ac-select"
+              :aria-label="opt.name"
+              :disabled="agent.settingBusy.value || agent.isStreaming.value"
+              @update:model-value="(v: string) => agent.setConfigOption(opt.id, v)"
+            >
+              <el-option
+                v-for="o in opt.options"
+                :key="o.value"
+                :label="`${opt.name}：${o.name}`"
+                :value="o.value"
+              />
+            </el-select>
+            <span v-if="!agent.activeSessionId.value" class="ac-muted">
+              发送第一条消息将自动创建会话
+            </span>
+            <span v-else class="ac-session-id mono" :title="agent.activeSessionId.value">
+              {{ agent.activeSessionId.value.slice(0, 8) }}
+            </span>
+            <span v-if="agent.connecting.value" class="ac-muted">正在连接 ACP…</span>
           </div>
-          <div v-else class="job-output-scroll-wrap">
-            <div v-if="hasOlderMessages" class="job-output-load-older">
-              <button type="button" class="job-output-load-older-btn" @click="loadOlderMessages">
-                加载更早消息
-              </button>
+
+          <div v-if="agent.writerOccupiedByExternal.value" class="ac-banner is-warn" role="status">
+            该会话正被其它客户端（如原生服务页）占用写入，此处发送将以「轻量投递」方式送达。
+          </div>
+          <div v-if="agent.actionError.value" class="ac-banner is-err" role="alert">
+            <span>{{ agent.actionError.value }}</span>
+            <el-button link size="small" @click="agent.actionError.value = ''">关闭</el-button>
+          </div>
+
+          <!-- 对话流 -->
+          <div class="ac-stream" aria-label="对话">
+            <div v-if="agent.historyLoading.value" class="ac-empty">
+              <ThoughtChain
+                :summary="loadingThinkingSummary"
+                :items="[]"
+                :dot-colors="thoughtDotColors"
+                :loading="true"
+                variant-class="ac-thinking-summary"
+              >
+                <template #label><span>正在加载会话历史…</span></template>
+              </ThoughtChain>
             </div>
-            <BubbleList
-              ref="outputBubbleListRef"
-              class="job-output-bubble-list"
-              :list="jobBubbleItems"
-              :auto-scroll="autoScrollEnabled"
+            <div v-else-if="!messages.length" class="ac-empty">
+              <p class="ac-empty-title">
+                {{ agent.activeSessionId.value ? '会话暂无消息' : '开始一次新的对话' }}
+              </p>
+              <p class="ac-muted">
+                消息通过 ACP
+                实时流式返回：思考过程、工具调用、计划与结果都会逐步呈现，可随时停止生成。
+              </p>
+              <div class="ac-starters">
+                <button
+                  type="button"
+                  class="ac-starter"
+                  @click="applyTemplate(currentStory, 'run')"
+                >
+                  <strong>需求开发</strong><span>使用 start skill 按流程开发本 Story</span>
+                </button>
+                <button
+                  type="button"
+                  class="ac-starter"
+                  @click="applyTemplate(currentStory, 'fixbugs')"
+                >
+                  <strong>Bug 修复</strong><span>查询并修复当前处理人的待解决缺陷</span>
+                </button>
+              </div>
+            </div>
+            <ChatBubbleList
+              v-else
+              ref="bubbleListRef"
+              class="ac-bubble-list job-output-bubble-list"
+              :items="bubbleItems"
+              :auto-scroll="true"
               :show-back-button="true"
               :back-button-threshold="64"
-              :back-button-position="{ right: '14px', bottom: '12px' }"
-              :load-more-top-threshold="40"
-              :top-status="topStatus"
               max-height="100%"
-              @load-more-top="loadOlderMessages"
             >
               <template #avatar="{ item }">
                 <span
                   class="job-output-avatar"
-                  :class="item.message ? jobOutputRoleClass(item.message.role) : 'is-assistant'"
+                  :class="item.message.role === 'user' ? 'is-user' : 'is-assistant'"
                   aria-hidden="true"
+                  >{{ item.message.role === 'user' ? '你' : 'CB' }}</span
                 >
-                  {{ item.message?.role === 'user' ? '你' : '助' }}
-                </span>
               </template>
-
               <template #header="{ item }">
                 <div
-                  v-if="item.message"
                   class="job-output-msg-head"
-                  :class="jobOutputRoleClass(item.message.role)"
+                  :class="{ 'is-user': item.message.role === 'user' }"
                 >
-                  <span class="job-output-role">{{ jobOutputRoleLabel(item.message.role) }}</span>
-                  <span v-if="item.message.summary" class="job-output-summary">{{
-                    item.message.summary
+                  <span class="job-output-role">{{
+                    item.message.role === 'user' ? '你' : 'CodeBuddy'
                   }}</span>
+                  <span
+                    v-if="messageStatusLabel(item.message)"
+                    class="tag"
+                    :class="{
+                      'tag-success': item.message.status === 'streaming',
+                      'tag-danger': item.message.status === 'error',
+                    }"
+                    >{{ messageStatusLabel(item.message) }}</span
+                  >
                   <button
-                    v-if="item.message.text"
+                    v-if="item.message.content"
                     type="button"
                     class="job-output-copy-btn"
-                    :title="copiedMsgKey === item.key ? '已复制消息内容' : '复制消息内容'"
-                    @click="copyJobMessageText(item.key, item.message.text)"
+                    @click="copyMessage(item.message)"
                   >
-                    <el-icon>
-                      <Check v-if="copiedMsgKey === item.key" />
-                      <CopyDocument v-else />
-                    </el-icon>
-                    <span>{{ copiedMsgKey === item.key ? '已复制' : '复制' }}</span>
+                    <el-icon
+                      ><Check v-if="copiedKey === item.message.id" /><CopyDocument v-else
+                    /></el-icon>
+                    <span>{{ copiedKey === item.message.id ? '已复制' : '复制' }}</span>
                   </button>
-                  <span class="job-output-time">{{
-                    formatMessageTime(item.message.timestamp)
-                  }}</span>
                 </div>
               </template>
-
-              <template #loading>
-                <Thinking
-                  status="thinking"
-                  :disabled="true"
-                  :model-value="false"
-                  button-width="fit-content"
-                  max-width="100%"
-                  class="job-output-thinking"
-                >
-                  <template #label>
-                    <span>{{ jobThinkingLabel }}</span>
-                  </template>
-                </Thinking>
-              </template>
-
               <template #content="{ item }">
-                <!-- eslint-disable vue/no-v-html -->
-                <div
-                  v-if="item.message"
-                  class="job-output-text"
-                  v-html="renderMarkdown(item.message.text)"
-                />
-                <!-- eslint-enable vue/no-v-html -->
+                <div class="ac-msg">
+                  <ThoughtChain
+                    v-if="item.message.thought"
+                    :summary="thoughtSummaryOf(item.message)"
+                    :items="[]"
+                    :dot-colors="thoughtDotColors"
+                    class="ac-thought"
+                  >
+                    <template #label><span>思考过程</span></template>
+                  </ThoughtChain>
+                  <ThoughtChain
+                    v-if="item.message.toolCalls.length"
+                    :summary="null"
+                    :items="mapAcpToolCallsToThoughtItems(item.message.toolCalls)"
+                    :dot-colors="thoughtDotColors"
+                    :bare="true"
+                    class="ac-tools"
+                  />
+                  <div v-if="item.message.plan.length" class="ac-plan" aria-label="执行计划">
+                    <div
+                      v-for="(entry, idx) in item.message.plan"
+                      :key="idx"
+                      class="ac-plan-row"
+                      :class="`is-${entry.status}`"
+                    >
+                      <span class="ac-plan-icon">{{ planIcon(entry.status) }}</span>
+                      <span>{{ entry.content }}</span>
+                    </div>
+                  </div>
+                  <!-- eslint-disable vue/no-v-html -->
+                  <div
+                    v-if="item.message.content"
+                    class="job-output-text"
+                    v-html="renderMarkdown(item.message.content)"
+                  />
+                  <!-- eslint-enable vue/no-v-html -->
+                  <div
+                    v-for="intr in item.message.interruptions"
+                    :key="intr.interruptionId"
+                    class="ac-interrupt"
+                    :class="{ 'is-resolved': intr.resolved }"
+                  >
+                    <strong>{{ intr.toolName ? `${intr.toolName} 请求授权` : '需要确认' }}</strong>
+                    <p>{{ intr.reason }}</p>
+                    <div v-if="!intr.resolved" class="ac-interrupt-actions">
+                      <el-button
+                        v-for="opt in intr.options"
+                        :key="opt"
+                        size="small"
+                        :type="opt === 'deny' || opt === 'rejectAndExitPlan' ? 'danger' : 'primary'"
+                        :plain="opt !== 'allow'"
+                        @click="agent.resolveInterruption(intr, opt)"
+                        >{{ decisionLabels[opt] ?? opt }}</el-button
+                      >
+                    </div>
+                    <small v-else class="ac-muted"
+                      >已处理{{
+                        intr.decision ? `：${decisionLabels[intr.decision] ?? intr.decision}` : ''
+                      }}</small
+                    >
+                  </div>
+                  <p v-if="item.message.errorMessage" class="mapping-error">
+                    {{ item.message.errorMessage }}
+                  </p>
+                </div>
               </template>
-
-              <template #backToBottom="{ scrollToBottom }">
-                <button
-                  type="button"
-                  class="job-output-scroll-bottom-btn"
-                  @click="scrollToBottom(true)"
+              <template #loading>
+                <ThoughtChain
+                  :summary="thinkingPlaceholderSummary"
+                  :items="[]"
+                  :dot-colors="thoughtDotColors"
+                  :loading="true"
+                  variant-class="ac-thinking-summary"
                 >
-                  <el-icon><ArrowDown /></el-icon>
-                  <span>回到底部</span>
-                </button>
+                  <template #label><span>CodeBuddy 正在思考…</span></template>
+                </ThoughtChain>
               </template>
-            </BubbleList>
+            </ChatBubbleList>
           </div>
-        </div>
-        <div class="instance-reply">
-          <el-input
-            v-model="jobReply"
-            type="textarea"
-            :rows="3"
-            placeholder="回复实例（不执行 bash），⌘/Ctrl+Enter 发送"
-            @keydown="handleReplyKeydown"
-          />
-          <div class="reply-actions-row">
-            <div class="instance-upload">
-              <el-upload
-                :auto-upload="false"
-                :show-file-list="false"
-                :on-change="onReplyFileChange"
-              >
-                <el-button size="small" :loading="imageUploading">上传文件并插入回复</el-button>
-              </el-upload>
-              <span class="muted">文件写入 Story 项目的 .docs/&lt;storyId&gt;/ 目录</span>
-            </div>
-            <div class="instance-form-actions">
-              <el-button
-                type="primary"
-                :loading="jobActionLoading"
-                :disabled="!jobReply.trim() || jobActionLoading"
-                @click="replyToJob"
-                >发送</el-button
-              >
+
+          <!-- 输入台 -->
+          <div class="ac-composer">
+            <el-input
+              v-model="composerText"
+              type="textarea"
+              :autosize="{ minRows: 2, maxRows: 8 }"
+              resize="none"
+              placeholder="输入消息，Enter 发送，Shift+Enter 换行"
+              aria-label="对话输入框"
+              @keydown="onComposerKeydown"
+            />
+            <div class="ac-composer-actions">
+              <div class="ac-composer-left">
+                <el-upload :auto-upload="false" :show-file-list="false" :on-change="onFileChange">
+                  <el-button size="small" :loading="uploading">附件</el-button>
+                </el-upload>
+                <el-button size="small" text @click="applyTemplate(currentStory, 'run')"
+                  >需求开发模板</el-button
+                >
+                <el-button size="small" text @click="applyTemplate(currentStory, 'fixbugs')"
+                  >Bug 修复模板</el-button
+                >
+              </div>
+              <div class="ac-composer-right">
+                <el-button
+                  v-if="agent.isStreaming.value"
+                  type="danger"
+                  plain
+                  size="small"
+                  :loading="agent.cancelling.value"
+                  @click="agent.cancelTurn()"
+                  >停止生成</el-button
+                >
+                <el-button
+                  type="primary"
+                  size="small"
+                  :icon="Promotion"
+                  :disabled="!canSend"
+                  :loading="agent.sending.value && !agent.isStreaming.value"
+                  @click="send"
+                  >发送</el-button
+                >
+              </div>
             </div>
           </div>
-        </div>
+        </template>
       </template>
+
       <template v-else-if="selectedEmptyGroupKey">
         <p class="eyebrow">NEW STORY</p>
         <h2>新建 Story 骨架</h2>
@@ -863,16 +1052,397 @@ watch(
           >
         </div>
       </template>
+
       <template v-else>
-        <p class="eyebrow">SESSION OUTPUT</p>
-        <h2>选择一个实例</h2>
+        <p class="eyebrow">AGENT CONSOLE</p>
+        <h2>选择一个 Story 开始对话</h2>
         <p class="muted">
-          从左侧点选某个 Story 下的实例即可查看它的实时输出；同一 Story 共用一台服务与端口，每轮
-          run/fixbugs 是独立 Job/session。
+          从左侧选择 Story：服务运行后可新建会话或打开历史会话，与 CodeBuddy 实时对话；同一 Story
+          共用一台服务与端口。
         </p>
-        <div class="terminal-placeholder">等待实例选择<span>_</span></div>
+        <div class="terminal-placeholder">等待选择<span>_</span></div>
       </template>
-      <p v-if="jobError" class="mapping-error" role="alert">{{ jobError }}</p>
     </section>
   </div>
 </template>
+
+<style scoped>
+.ac-session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px 8px;
+  border-top: 1px solid var(--line-subtle);
+  background: var(--bg-surface);
+}
+.ac-session-new,
+.ac-jobs-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  cursor: pointer;
+  transition:
+    color 0.15s ease,
+    border-color 0.15s ease;
+}
+.ac-session-new:hover:not(:disabled) {
+  border-color: var(--brand);
+  color: var(--brand);
+}
+.ac-session-new:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.ac-jobs-toggle {
+  margin-top: 6px;
+  border-style: solid;
+  border-color: transparent;
+  justify-content: space-between;
+}
+.ac-jobs-toggle .el-icon {
+  transition: transform 0.15s ease;
+}
+.ac-jobs-toggle .el-icon.is-open {
+  transform: rotate(180deg);
+}
+.ac-session-item {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  border-radius: var(--radius-sm);
+}
+.ac-session-item:hover,
+.ac-session-item.is-active {
+  background: var(--surface-hover);
+}
+.ac-session-item.is-active {
+  box-shadow: inset 2px 0 0 var(--brand);
+}
+.ac-session-select {
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-areas:
+    'dot name'
+    'dot meta';
+  align-items: center;
+  column-gap: 8px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.ac-session-select .status-dot {
+  grid-area: dot;
+}
+.ac-session-name {
+  grid-area: name;
+  overflow: hidden;
+  font-size: var(--text-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ac-session-meta {
+  grid-area: meta;
+  overflow: hidden;
+  color: var(--text-faint);
+  font-size: var(--text-2xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ac-job-row {
+  width: 100%;
+  border-radius: var(--radius-sm);
+}
+.ac-job-row:hover {
+  background: var(--surface-hover);
+}
+.ac-session-actions {
+  display: none;
+  gap: 2px;
+  padding-right: 4px;
+}
+.ac-session-item:hover .ac-session-actions,
+.ac-session-item:focus-within .ac-session-actions,
+.ac-session-item.is-active .ac-session-actions {
+  display: inline-flex;
+}
+.ac-icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.ac-icon-btn:hover {
+  background: var(--bg-hover);
+  color: var(--brand);
+}
+.ac-icon-btn.is-danger:hover {
+  color: var(--danger);
+}
+.ac-rename-input {
+  flex: 1;
+  height: 28px;
+  margin: 4px 6px;
+  padding: 0 8px;
+  border: 1px solid var(--brand);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: var(--text-sm);
+}
+.ac-delete-confirm {
+  display: flex;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  color: var(--danger);
+  font-size: var(--text-xs);
+}
+.ac-muted {
+  margin: 0;
+  color: var(--text-faint);
+  font-size: var(--text-xs);
+}
+
+/* 右栏：对话工作台 */
+.ac-workspace.is-chat {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.ac-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line-subtle);
+}
+.ac-head-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+.ac-head-text {
+  min-width: 0;
+}
+.ac-title {
+  margin: 0;
+  overflow: hidden;
+  color: var(--text-strong);
+  font-size: 15px;
+  font-weight: 620;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ac-subtitle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+.ac-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ac-cost {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+.ac-placeholder {
+  padding: 24px 0;
+}
+.ac-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 0;
+}
+.ac-select {
+  width: 180px;
+}
+.ac-session-id {
+  color: var(--text-faint);
+  font-size: var(--text-2xs);
+}
+.ac-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+}
+.ac-banner.is-warn {
+  border-color: color-mix(in oklch, var(--warning) 40%, transparent);
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+.ac-banner.is-err {
+  border-color: color-mix(in oklch, var(--danger) 42%, transparent);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.ac-stream {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 160px;
+  overflow: hidden;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+}
+.ac-bubble-list {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.ac-empty {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px;
+  text-align: center;
+}
+.ac-empty-title {
+  margin: 0;
+  color: var(--text-strong);
+  font-size: var(--text-base);
+  font-weight: 600;
+}
+.ac-starters {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 220px));
+  gap: 10px;
+  margin-top: 8px;
+}
+.ac-starter {
+  display: grid;
+  gap: 4px;
+  padding: 12px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+.ac-starter:hover {
+  border-color: var(--brand);
+}
+.ac-starter span {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+.ac-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.ac-plan {
+  display: grid;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  font-size: var(--text-xs);
+}
+.ac-plan-row {
+  display: flex;
+  gap: 6px;
+  color: var(--text-muted);
+}
+.ac-plan-row.is-in_progress {
+  color: var(--brand);
+}
+.ac-plan-row.is-completed {
+  color: var(--text-faint);
+  text-decoration: line-through;
+}
+.ac-plan-icon {
+  width: 12px;
+  flex-shrink: 0;
+}
+.ac-interrupt {
+  padding: 10px;
+  border: 1px solid color-mix(in oklch, var(--warning) 40%, transparent);
+  border-radius: var(--radius-sm);
+  background: var(--warning-soft);
+  font-size: var(--text-xs);
+}
+.ac-interrupt.is-resolved {
+  border-color: var(--line-subtle);
+  background: var(--bg-raised);
+}
+.ac-interrupt p {
+  margin: 4px 0 8px;
+  color: var(--text);
+}
+.ac-interrupt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ac-composer {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+}
+.ac-composer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ac-composer-left,
+.ac-composer-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+@media (max-width: 900px) {
+  .ac-select {
+    width: 140px;
+  }
+  .ac-starters {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+</style>

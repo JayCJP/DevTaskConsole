@@ -107,13 +107,16 @@ const SCHEMA_STATEMENTS = [
     updated_at TEXT NOT NULL
   )`,
 
-  // 定时巡检归属：mode 枚举约束，story_id 为逻辑外键，paused_by_service_stop 非空
+  // 定时巡检归属：mode 枚举约束，story_id 为逻辑外键，paused_by_service_stop 非空；
+  // owner_origin 标识专属会话来源（console=控制台创建，legacy=存量映射），owner_session_name 缓存展示名
   `CREATE TABLE IF NOT EXISTS cron_mappings (
     task_id TEXT PRIMARY KEY,
     story_id TEXT NOT NULL,
     owner_session_id TEXT NOT NULL,
     mode TEXT NOT NULL CHECK (mode IN ('query_only','query_fix')),
-    paused_by_service_stop INTEGER NOT NULL DEFAULT 0 CHECK (paused_by_service_stop IN (0,1))
+    paused_by_service_stop INTEGER NOT NULL DEFAULT 0 CHECK (paused_by_service_stop IN (0,1)),
+    owner_origin TEXT NOT NULL DEFAULT 'legacy' CHECK (owner_origin IN ('console','legacy')),
+    owner_session_name TEXT
   )`,
 
   // 服务实例端口登记：pid 是 number | string，用 kind + 两列保存并在读出时还原
@@ -228,6 +231,41 @@ export function ensureAgentSessionsUsageColumn(database: DatabaseSync): void {
 }
 
 /**
+ * 为旧库补加 cron_mappings.owner_origin 列（幂等）。
+ *
+ * 存量行在补列时由列默认值统一落为 'legacy'，不比对活跃会话、不做迁移；
+ * 控制台新建/重建专属会话时显式写 'console'。
+ * 列已存在时 SQLite 报 "duplicate column name"，视为迁移已完成并忽略。
+ * @param database 已打开、已建表的数据库实例
+ */
+export function ensureCronMappingsOwnerOriginColumn(database: DatabaseSync): void {
+  try {
+    database.exec(
+      "ALTER TABLE cron_mappings ADD COLUMN owner_origin TEXT NOT NULL DEFAULT 'legacy' CHECK (owner_origin IN ('console','legacy'))",
+    )
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('duplicate column name')) return
+    throw error
+  }
+}
+
+/**
+ * 为旧库补加 cron_mappings.owner_session_name 列（幂等）。
+ *
+ * 该列缓存控制台创建的专属会话展示名，允许为空。
+ * 列已存在时 SQLite 报 "duplicate column name"，视为迁移已完成并忽略。
+ * @param database 已打开、已建表的数据库实例
+ */
+export function ensureCronMappingsOwnerSessionNameColumn(database: DatabaseSync): void {
+  try {
+    database.exec('ALTER TABLE cron_mappings ADD COLUMN owner_session_name TEXT')
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('duplicate column name')) return
+    throw error
+  }
+}
+
+/**
  * 返回数据目录对应的数据库单例，首次调用时打开文件并幂等建表。
  *
  * 这是全工程唯一 import `node:sqlite` 的模块；替换驱动只需改这一个文件。
@@ -255,6 +293,9 @@ export function getDatabase(dataDirectory = getDataDirectory()): DatabaseSync {
     ensureWorkspacesMissingProjectsColumn(database)
     // 旧库 agent_sessions 表缺 usage_json 时补列，兼容上下文/积分统计上线前创建的库
     ensureAgentSessionsUsageColumn(database)
+    // 旧库 cron_mappings 表缺 owner_origin/owner_session_name 时补列，存量行默认 legacy
+    ensureCronMappingsOwnerOriginColumn(database)
+    ensureCronMappingsOwnerSessionNameColumn(database)
   } catch (error) {
     database.close()
     throw error

@@ -52,7 +52,6 @@ function makeCard(overrides?: Partial<StoryContextCard>): StoryContextCard {
     instance: {
       status: 'running',
       port: 60214,
-      activeJobs: 1,
     },
     crons: [],
     snapshotAt: nowIso,
@@ -309,6 +308,92 @@ describe('useBearAgent — SSE 流式对话与错误回滚', () => {
     })
     expect(agent.activeMessages.value[1]?.toolCalls[0]?.status).toBe('done')
     expect(agent.activeSession.value?.pinnedCardIds).toEqual([card.cardId])
+  })
+
+  it('按 blockId 累积 content_block 分块，按 kind 区分叙述段与结构化段，并在 turn_done 后保留', async () => {
+    const sess = makeSession({ pinnedCardIds: [] })
+    mockedApiRequest.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/agent/cards') return { cards: [], snapshotAt: nowIso }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
+      if (path === '/api/v1/agent/sessions/sess-1') return { ...sess, messages: [] }
+      throw new Error(`Unexpected path: ${path}`)
+    })
+
+    const persistedAssistant: AgentMessage = {
+      id: 'msg-cb',
+      sessionId: 'sess-1',
+      role: 'assistant',
+      content: '这是叙述段。',
+      citedCards: [],
+      toolCalls: [],
+      status: 'done',
+      createdAt: nowIso,
+    }
+    const ssePayload =
+      encodeSseEvent({
+        type: 'content_block',
+        sessionId: 'sess-1',
+        messageId: 'msg-cb',
+        blockId: 'b-md',
+        kind: 'markdown',
+        text: '这是叙述',
+      }) +
+      encodeSseEvent({
+        type: 'content_block',
+        sessionId: 'sess-1',
+        messageId: 'msg-cb',
+        blockId: 'b-md',
+        kind: 'markdown',
+        text: '段。',
+      }) +
+      encodeSseEvent({
+        type: 'content_block',
+        sessionId: 'sess-1',
+        messageId: 'msg-cb',
+        blockId: 'b-ui',
+        kind: 'openui-lang',
+        text: 'root = ',
+      }) +
+      encodeSseEvent({
+        type: 'content_block',
+        sessionId: 'sess-1',
+        messageId: 'msg-cb',
+        blockId: 'b-ui',
+        kind: 'openui-lang',
+        text: 'Metric("实例数", 3)',
+      }) +
+      encodeSseEvent({
+        type: 'turn_done',
+        sessionId: 'sess-1',
+        userMessage: {
+          id: 'msg-u-cb',
+          sessionId: 'sess-1',
+          role: 'user',
+          content: '展示指标',
+          citedCards: [],
+          toolCalls: [],
+          status: 'done',
+          createdAt: nowIso,
+        },
+        assistantMessage: persistedAssistant,
+        session: { ...sess, status: 'idle' },
+      })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => createSseResponse([ssePayload])),
+    )
+    const agent = useBearAgent()
+    await agent.initialize()
+    agent.draftText.value = '展示指标'
+    await agent.sendMessage()
+
+    const assistant = agent.activeMessages.value[1]
+    expect(assistant?.contentBlocks).toEqual([
+      { blockId: 'b-md', kind: 'markdown', text: '这是叙述段。' },
+      { blockId: 'b-ui', kind: 'openui-lang', text: 'root = Metric("实例数", 3)' },
+    ])
+    expect(assistant?.status).toBe('done')
   })
 
   it('发送被接受后清空 stagedCardIds 避免后续轮次重复附着，切换或新建会话时也清空 stagedCardIds', async () => {

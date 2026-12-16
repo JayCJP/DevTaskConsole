@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { snapshotSchema } from '@devtask/shared'
-import { buildSnapshot, buildSnapshotResult } from './snapshot.js'
+import { buildCronFacts, buildPageData, buildSnapshot, buildSnapshotResult } from './snapshot.js'
+import type { ScheduledTaskClient } from '../services/scheduled-tasks.js'
+import type { StoryServiceSupervisor } from '../services/story-service-supervisor.js'
 import { AppSettingsStore } from '../settings/app-settings-store.js'
 import { CronMappingStore } from './cron-data.js'
 import { resetDatabaseForTests } from '../storage/database.js'
@@ -49,7 +51,6 @@ describe('snapshot schema tolerance', () => {
       openQuestions: [],
       harnessActive: [],
       inbox: [],
-      jobs: [],
       crons: [],
     }
 
@@ -387,5 +388,224 @@ describe('snapshot is assembled live on every request', () => {
     expect(second.segments.tapd.channel.stale).toBe(false)
     // 两段都重新抓取，snapshotAt 反映本次组装时间
     expect(second.snapshot.snapshotAt >= first.snapshot.snapshotAt).toBe(true)
+  })
+})
+describe('snapshot cron dependency injection', () => {
+  /**
+   * 构造一个运行中的假 Story 服务：supervisor 返回一个 running 实例，客户端桩被调用即可被断言。
+   * @returns 注入依赖与桩引用
+   */
+  function createInjectedCronDeps() {
+    const list = vi.fn(async () => [{ id: 'cron-remote', cron: '13 * * * *', enabled: true }])
+    // 只读路径不再调用 resolveSessionId：替换为只读列会话桩用于 owner 存在性判断
+    const listSessionIds = vi.fn(async () => ['injected-session'])
+    const resolveSessionId = vi.fn(async () => 'injected-session')
+    const client = { list, resolveSessionId, listSessionIds } as unknown as Pick<
+      ScheduledTaskClient,
+      'list' | 'resolveSessionId' | 'listSessionIds'
+    >
+    const mappings = {
+      // 该 Story 已有一个映射任务，归属会话 injected-session 仍在会话列表里（只读路径不重建）
+      list: vi.fn(async () => [
+        {
+          taskId: 'cron-remote',
+          storyId: 'STORY-INJECTED',
+          ownerSessionId: 'injected-session',
+          mode: 'query_only' as const,
+        },
+      ]),
+    }
+    const service = {
+      storyId: 'STORY-INJECTED',
+      port: 60299,
+      cwd: '/workspaces/feature-injected/repo-a',
+      status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    }
+    const supervisor = {
+      list: vi.fn(async () => [service]),
+      inspect: vi.fn(async () => service),
+    } as unknown as Pick<StoryServiceSupervisor, 'list' | 'inspect'>
+    return {
+      deps: {
+        scheduledTaskClient: client,
+        cronMappingStore: mappings,
+        storyServiceSupervisor: supervisor,
+      },
+      list,
+      resolveSessionId,
+      listSessionIds,
+      mappingsList: mappings.list,
+    }
+  }
+
+  it('routes cron snapshot aggregation through the injected client, mapping store and supervisor', async () => {
+    const { deps, list, resolveSessionId, mappingsList } = createInjectedCronDeps()
+    workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-snapshot-inject-'))
+    process.env.DEVTASK_MCP_CONFIG = join(workspacesRoot, 'missing-mcp.json')
+
+    const snapshot = await buildSnapshot(workspacesRoot, {
+      ...deps,
+      workspaceSummaries: async () => [],
+    })
+
+    expect(list).toHaveBeenCalledWith(60299, { sessionId: 'injected-session' })
+    // 只读路径不再调用兜底式 resolveSessionId（不落主会话）
+
+    expect(resolveSessionId).not.toHaveBeenCalled()
+    expect(mappingsList).toHaveBeenCalled()
+    const injectedCron = snapshot.crons.find((item) => item.id === 'cron-remote')
+    expect(injectedCron).toBeDefined()
+    expect(injectedCron).not.toHaveProperty('ownerState')
+  })
+
+  it('同一 Story 多个定时任务按各自 owner 查询后合并，不串号且不兜底', async () => {
+    const workspacesRootLocal = await mkdtemp(join(tmpdir(), 'devtask-snapshot-multi-owner-'))
+    process.env.DEVTASK_MCP_CONFIG = join(workspacesRootLocal, 'missing-mcp.json')
+    // 本地文件事实：两个任务在同一 Story 工作区，映射分别指向不同专属会话
+    const plansDirectory = join(
+      workspacesRootLocal,
+      'feature-multi',
+      '.codebuddy',
+      'plans',
+      'STORY-MULTI',
+    )
+    await mkdir(plansDirectory, { recursive: true })
+    await writeFile(
+      join(plansDirectory, 'e2e-state.json'),
+      JSON.stringify({ storyId: 'STORY-MULTI', title: 'Multi', phase: 1, status: 'running' }),
+    )
+    await writeFile(
+      join(workspacesRootLocal, 'feature-multi', '.codebuddy', 'scheduled_tasks.json'),
+      JSON.stringify({
+        tasks: [
+          { id: 'cron-a', cron: '15 * * * *', prompt: 'a' },
+          { id: 'cron-b', cron: '45 * * * *', prompt: 'b' },
+        ],
+      }),
+    )
+    const list = vi.fn(async (_port: number, query: { sessionId?: string }) => {
+      if (query.sessionId === 'owner-a')
+        return [{ id: 'cron-a', cron: '15 * * * *', enabled: true }]
+      if (query.sessionId === 'owner-b')
+        return [{ id: 'cron-b', cron: '45 * * * *', enabled: true }]
+      return [{ id: 'cron-stray', cron: '5 * * * *', enabled: true }]
+    })
+    const listSessionIds = vi.fn(async () => ['owner-a', 'owner-b'])
+    const resolveSessionId = vi.fn(async () => 'main-session')
+    const service = {
+      storyId: 'STORY-MULTI',
+      port: 60301,
+      // 服务 cwd 必须与需求 workspacePath 解析结果一致（Windows 下 resolve 会带盘符）
+      cwd: join(workspacesRootLocal, 'feature-multi'),
+      status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    }
+    const supervisor = {
+      list: vi.fn(async () => [service]),
+      inspect: vi.fn(async () => service),
+    } as unknown as Pick<StoryServiceSupervisor, 'list' | 'inspect'>
+    const result = await buildCronFacts(workspacesRootLocal, undefined, undefined, undefined, {
+      scheduledTaskClient: { list, listSessionIds, resolveSessionId } as unknown as Pick<
+        ScheduledTaskClient,
+        'list' | 'listSessionIds'
+      >,
+      cronMappingStore: {
+        list: vi.fn(async () => [
+          {
+            taskId: 'cron-a',
+            storyId: 'STORY-MULTI',
+            ownerSessionId: 'owner-a',
+            mode: 'query_only' as const,
+          },
+          {
+            taskId: 'cron-b',
+            storyId: 'STORY-MULTI',
+            ownerSessionId: 'owner-b',
+            mode: 'query_only' as const,
+          },
+        ]),
+      },
+      storyServiceSupervisor: supervisor,
+    })
+    expect(list).toHaveBeenCalledWith(60301, { sessionId: 'owner-a' })
+    expect(list).toHaveBeenCalledWith(60301, { sessionId: 'owner-b' })
+    expect(list).not.toHaveBeenCalledWith(60301, {})
+    expect(listSessionIds).toHaveBeenCalledWith(60301, service.cwd)
+    expect(resolveSessionId).not.toHaveBeenCalled()
+    expect(result.crons.map((cron) => cron.id).sort()).toEqual(['cron-a', 'cron-b'])
+  })
+
+  it('loads cron facts through the injected client and mapping store', async () => {
+    const { deps, list, resolveSessionId, mappingsList } = createInjectedCronDeps()
+    workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-snapshot-inject-facts-'))
+    process.env.DEVTASK_MCP_CONFIG = join(workspacesRoot, 'missing-mcp.json')
+
+    const facts = await buildCronFacts(workspacesRoot, undefined, undefined, undefined, {
+      scheduledTaskClient: deps.scheduledTaskClient,
+      cronMappingStore: deps.cronMappingStore,
+      storyServiceSupervisor: deps.storyServiceSupervisor,
+    })
+
+    expect(list).toHaveBeenCalledWith(60299, { sessionId: 'injected-session' })
+
+    expect(resolveSessionId).not.toHaveBeenCalled()
+    expect(mappingsList).toHaveBeenCalled()
+    expect(facts.crons.map((cron) => cron.id)).toContain('cron-remote')
+  })
+
+  it('builds the crons page through the injected cron dependencies', async () => {
+    const { deps, list, resolveSessionId, mappingsList } = createInjectedCronDeps()
+    workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-snapshot-inject-page-'))
+    process.env.DEVTASK_MCP_CONFIG = join(workspacesRoot, 'missing-mcp.json')
+
+    const page = await buildPageData(workspacesRoot, 'crons', {
+      scheduledTaskClient: deps.scheduledTaskClient,
+      cronMappingStore: deps.cronMappingStore,
+      storyServiceSupervisor: deps.storyServiceSupervisor,
+      workspaceSummaries: async () => [],
+      channels: {},
+    })
+
+    expect(list).toHaveBeenCalledWith(60299, { sessionId: 'injected-session' })
+
+    expect(resolveSessionId).not.toHaveBeenCalled()
+    expect(mappingsList).toHaveBeenCalled()
+    expect(page.crons.map((cron) => cron.id)).toContain('cron-remote')
+  })
+
+  it('读路径发现归属会话缺失时只标 ownerState=owner_missing 且不重建、不兜底主会话', async () => {
+    const { deps, list, resolveSessionId } = createInjectedCronDeps()
+    const listSessionIds = (
+      deps.scheduledTaskClient as unknown as { listSessionIds: ReturnType<typeof vi.fn> }
+    ).listSessionIds
+    // 工作区只存在主会话 main-session，映射绑定的专属会话已删除
+    listSessionIds.mockResolvedValue(['main-session'])
+    ;(deps.cronMappingStore.list as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        taskId: 'cron-remote',
+        storyId: 'STORY-INJECTED',
+        ownerSessionId: 'deleted-owner',
+        mode: 'query_only' as const,
+        ownerOrigin: 'console' as const,
+      },
+    ])
+    workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-snapshot-inject-missing-'))
+    process.env.DEVTASK_MCP_CONFIG = join(workspacesRoot, 'missing-mcp.json')
+    await buildCronFacts(workspacesRoot, undefined, undefined, undefined, {
+      scheduledTaskClient: deps.scheduledTaskClient,
+      cronMappingStore: deps.cronMappingStore,
+      storyServiceSupervisor: deps.storyServiceSupervisor,
+    })
+    // 只标缺失：不按缺失的 owner 查询任务列表、不调用 resolveSessionId 兜底、不触发重建
+    expect(list).not.toHaveBeenCalled()
+    expect(resolveSessionId).not.toHaveBeenCalled()
+    // 读路径不重建：映射保持原状（不产生新会话，也不改写 owner）
+    const keptMappings = await (deps.cronMappingStore.list as unknown as () => Promise<unknown[]>)()
+    expect(keptMappings).toHaveLength(1)
+    expect(keptMappings[0]).toMatchObject({ ownerSessionId: 'deleted-owner' })
+    expect(
+      (deps.storyServiceSupervisor as unknown as { inspect: ReturnType<typeof vi.fn> }).inspect,
+    ).toHaveBeenCalled()
   })
 })

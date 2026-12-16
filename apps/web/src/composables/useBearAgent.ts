@@ -13,6 +13,7 @@ import {
   type AgentApprovalDecision,
   type AgentAskAnswers,
   type AgentCitedCard,
+  type AgentContentBlock,
   type AgentMessage,
   type AgentModelCapability,
   type AgentPromptTemplate,
@@ -43,6 +44,27 @@ function extractHttpErrorMessage(payload: unknown, fallback: string): string {
   }
   if (typeof record.message === 'string' && record.message) return record.message
   return fallback
+}
+
+/**
+ * 按 blockId 把流式内容块分片累积到消息的内容块数组中。
+ * 同 blockId 的分片追加到既有文本的末尾；不同 blockId 追加为新块。
+ *
+ * @param blocks 当前消息已有的内容块（可能为空或未定义，兼容历史消息）
+ * @param block 本次 SSE 事件携带的内容块分片
+ * @returns 累积后的新内容块数组（不修改入参）
+ */
+function accumulateContentBlock(
+  blocks: AgentContentBlock[] | undefined,
+  block: AgentContentBlock,
+): AgentContentBlock[] {
+  const current = blocks ?? []
+  const index = current.findIndex((item) => item.blockId === block.blockId)
+  if (index < 0) return [...current, { ...block }]
+  const next = [...current]
+  const existing = next[index]!
+  next[index] = { ...existing, text: existing.text + block.text }
+  return next
 }
 
 /** 将审批状态映射为对应工具调用状态 */
@@ -369,6 +391,21 @@ export function useBearAgent() {
       return
     }
 
+    if (event.type === 'content_block') {
+      updateAssistantMessage(sessionId, assistantIdRef, (msg) => ({
+        ...msg,
+        id: event.messageId || msg.id,
+        contentBlocks: accumulateContentBlock(msg.contentBlocks, {
+          blockId: event.blockId,
+          kind: event.kind,
+          text: event.text,
+        }),
+        status: 'streaming',
+      }))
+      patchLocalSession(sessionId, { status: 'streaming' })
+      return
+    }
+
     if (event.type === 'tool_start' || event.type === 'tool_result') {
       updateAssistantMessage(sessionId, assistantIdRef, (msg) => ({
         ...msg,
@@ -434,7 +471,14 @@ export function useBearAgent() {
       const list = messagesBySession.value[sessionId] ?? []
       const next = list.map((msg) => {
         if (msg.id === userIdRef.current) return event.userMessage
-        if (msg.id === assistantIdRef.current) return event.assistantMessage
+        if (msg.id === assistantIdRef.current || msg.id === event.assistantMessage.id) {
+          // 服务端持久化的消息不含 contentBlocks；保留本地流式累积的结构化块，
+          // 避免 turn_done 替换消息时丢失本轮生成的 OpenUI Lang 内容块。
+          return {
+            ...event.assistantMessage,
+            contentBlocks: msg.contentBlocks ?? event.assistantMessage.contentBlocks,
+          }
+        }
         return msg
       })
       userIdRef.current = event.userMessage.id
@@ -837,6 +881,7 @@ export function useBearAgent() {
       citedCards: [],
       toolCalls: [],
       status: 'streaming',
+      contentBlocks: [],
       createdAt: nowIso,
     }
 

@@ -3,4 +3,6 @@ packages:
   - packages/*
 
 allowBuilds:
+  # 仅安装期遥测，跳过不影响功能；避免 CI 发出网络请求
+  '@openuidev/lang-core': false
   esbuild: true

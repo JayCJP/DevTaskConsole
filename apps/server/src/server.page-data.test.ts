@@ -33,7 +33,6 @@ const fullSnapshot: Snapshot = {
   inbox: [
     { id: 'I1', kind: 'open_question', title: '事项一', reason: '待确认', priority: 'normal' },
   ],
-  jobs: [{ id: 'J1', name: '实例一', cwd: '/ws', state: 'running' }],
   crons: [{ id: 'C1', cron: '0 9 * * *' }],
   workspacePipelines: [
     { name: 'ws', path: '/ws', missingProjects: [], storyCandidates: 1, crons: [] },
@@ -93,19 +92,16 @@ describe('page data endpoints', () => {
     expect(provider).toHaveBeenCalledTimes(1)
   })
 
-  it('instances endpoint returns only jobs and snapshotAt', async () => {
-    buildPageServer()
+  it('instances endpoint is removed and returns 404', async () => {
+    const provider = buildPageServer()
     const response = await server.inject({
       method: 'GET',
       url: '/api/v1/pages/instances',
       headers,
     })
 
-    expect(response.statusCode).toBe(200)
-    expect(response.json()).toEqual({
-      jobs: fullSnapshot.jobs,
-      snapshotAt: fullSnapshot.snapshotAt,
-    })
+    expect(response.statusCode).toBe(404)
+    expect(provider).not.toHaveBeenCalled()
   })
 
   it('crons endpoint returns only crons, workspacePipelines and snapshotAt', async () => {
@@ -159,11 +155,19 @@ describe('page data endpoints', () => {
     const provider = buildPageServer()
     await server.inject({
       method: 'GET',
-      url: '/api/v1/pages/instances?refresh=1',
+      url: '/api/v1/pages/crons?refresh=1',
       headers,
     })
 
-    expect(provider).toHaveBeenCalledWith('instances', true)
+    expect(provider).toHaveBeenCalledWith('crons', true)
+  })
+
+  it('snapshot no longer carries a jobs segment', async () => {
+    buildPageServer()
+    const response = await server.inject({ method: 'GET', url: '/api/v1/snapshot', headers })
+
+    expect(response.statusCode).toBe(200)
+    expect(response.json()).not.toHaveProperty('jobs')
   })
 
   it('does not expose other page data through the snapshot endpoint regression', async () => {
@@ -183,7 +187,7 @@ describe('page data endpoints', () => {
  * @returns 页面数据与各段调用计数
  */
 async function buildWithCountedLoaders(page: PageKind) {
-  const calls = { local: 0, tapd: 0, runtime: 0, codebuddy: 0, cron: 0, assemble: 0 }
+  const calls = { local: 0, tapd: 0, runtime: 0, cron: 0, assemble: 0 }
   const channel = { fetchedAt: null, ok: true, stale: false } as ChannelState
   const local = {
     fetchedAt: '2026-01-01T00:00:00.000Z',
@@ -198,10 +202,6 @@ async function buildWithCountedLoaders(page: PageKind) {
     localRootAvailable: true,
   }
   const loaders: PageSegmentLoaders = {
-    loadCodeBuddySnapshot: vi.fn(async () => {
-      calls.codebuddy++
-      return { channel, jobs: [{ id: 'J1', name: '实例一', cwd: '/ws', state: 'running' }] }
-    }),
     loadLocalSegment: vi.fn(async () => {
       calls.local++
       return local
@@ -216,7 +216,7 @@ async function buildWithCountedLoaders(page: PageKind) {
     }),
     loadRuntimeSegment: vi.fn(async () => {
       calls.runtime++
-      return { codebuddyChannel: channel, cronsChannel: channel, jobs: [], crons: [] }
+      return { codebuddyChannel: channel, cronsChannel: channel, crons: [] }
     }),
     loadConnectivitySegment: vi.fn(async () => {
       throw new Error('页面级构建不应触发连通性段')
@@ -232,7 +232,6 @@ async function buildWithCountedLoaders(page: PageKind) {
         openQuestions: params.local.openQuestions,
         harnessActive: params.local.harnessActive,
         inbox: [],
-        jobs: params.runtime.jobs,
         crons: params.runtime.crons,
         workspacePipelines: [],
       }
@@ -243,30 +242,25 @@ async function buildWithCountedLoaders(page: PageKind) {
 }
 
 describe('page data only builds required segments', () => {
-  it('instances page only loads CodeBuddy jobs', async () => {
-    const { calls } = await buildWithCountedLoaders('instances')
-    expect(calls).toEqual({ local: 0, tapd: 0, runtime: 0, codebuddy: 1, cron: 0, assemble: 0 })
-  })
-
   it('release-gate page only loads local segment', async () => {
     const { calls } = await buildWithCountedLoaders('release-gate')
-    expect(calls).toEqual({ local: 1, tapd: 0, runtime: 0, codebuddy: 0, cron: 0, assemble: 0 })
+    expect(calls).toEqual({ local: 1, tapd: 0, runtime: 0, cron: 0, assemble: 0 })
   })
 
   it('crons page loads local + cron segment', async () => {
     const { calls } = await buildWithCountedLoaders('crons')
-    expect(calls).toEqual({ local: 1, tapd: 0, runtime: 0, codebuddy: 0, cron: 1, assemble: 1 })
+    expect(calls).toEqual({ local: 1, tapd: 0, runtime: 0, cron: 1, assemble: 1 })
   })
 
   it('inbox page loads local + full runtime segment', async () => {
     const { snapshot, calls, local } = await buildWithCountedLoaders('inbox')
-    expect(calls).toEqual({ local: 1, tapd: 0, runtime: 1, codebuddy: 0, cron: 0, assemble: 1 })
+    expect(calls).toEqual({ local: 1, tapd: 0, runtime: 1, cron: 0, assemble: 1 })
     // 建议稿依赖待确认项；该字段来自 local 段，不需要额外触发 TAPD 段
     expect(snapshot.openQuestions).toEqual(local.openQuestions)
   })
 
   it('detail page loads local + tapd segment', async () => {
     const { calls } = await buildWithCountedLoaders('detail')
-    expect(calls).toEqual({ local: 1, tapd: 1, runtime: 0, codebuddy: 0, cron: 0, assemble: 0 })
+    expect(calls).toEqual({ local: 1, tapd: 1, runtime: 0, cron: 0, assemble: 0 })
   })
 })

@@ -17,10 +17,7 @@ import {
   type ConsoleSettings,
   type SetupConfigUpdate,
   defaultTapdOwner,
-  defaultTapdWorkspaceId,
-  jobSchema,
   repositoryCandidateSchema,
-  resumableSessionSchema,
   workspaceDeleteResultSchema,
   workspaceInitializationJobSchema,
   workspaceMergeRequestCreateResultSchema,
@@ -29,11 +26,7 @@ import {
   type Requirement,
   type ApplicationMapping,
   type BoardStory,
-  type Cron,
-  type CronMode,
   type InboxItem,
-  type Job,
-  type JobDetail,
   type RepositoryCandidate,
   type WorkspaceDeleteResult,
   type WorkspaceInitializationJob,
@@ -44,11 +37,10 @@ import {
 } from '@devtask/shared'
 import { z } from 'zod'
 import { useRoute, useRouter } from 'vue-router'
-import type { UploadFile } from 'element-plus'
-import { ApiError, apiRequest, readConsoleToken } from '../api/client'
+import { apiRequest } from '../api/client'
 import { defaultBoardOwner, useBoardStories } from '../composables/useBoardStories'
-import { useCronActions } from '../composables/useCronActions'
-import { useCronExecutions } from '../composables/useCronExecutions'
+import { useCronsPage } from '../composables/useCronsPage'
+import { useStoryUpload } from '../composables/useStoryUpload'
 import { useActionToasts } from '../composables/useActionToasts'
 import { notifyChannelsUpdated, useChannelStatus } from '../composables/useChannelStatus'
 import { useConsoleSettings } from '../composables/useConsoleSettings'
@@ -57,17 +49,12 @@ import {
   splitSuggestion,
   useInboxAnswers,
 } from '../composables/useInboxAnswers'
-import { useJobExtras } from '../composables/useJobExtras'
 import { usePageData } from '../composables/usePageData'
 import { useServiceLifecycle, type StoryServiceInfo } from '../composables/useServiceLifecycle'
-import { useStoryUpload, type UploadedAsset } from '../composables/useStoryUpload'
 import { useConsoleStore } from '../stores/console'
 import { buildMappingRows } from '../utils/application-mapping'
 import { copyToClipboard } from '../utils/clipboard'
-import { formatRelativeTime, formatTime } from '../utils/format-time'
-import { createSseAccumulator, type JobOutputMessage } from '../utils/job-output'
-import { isJobOutputActive } from '../utils/job-output-elx'
-import { isJobReadyForReply, needsRespawnBeforeReply } from '../utils/job-respawn'
+import { formatTime } from '../utils/format-time'
 import { mrStatusClass, mrStatusLabel } from '../utils/mr-status'
 
 export function useConsole() {
@@ -376,163 +363,11 @@ export function useConsole() {
   const inboxAnswerMap = inboxAnswers.answers
   /** 当前展开答案面板的事项 ID */
   const inboxExpandedId = inboxAnswers.expandedId
-  /** 实例详情与列表偏好（置顶/分组） */
-  const jobExtras = useJobExtras()
-  /** 当前实例详情 */
-  const jobDetail = jobExtras.detail
-  /** 详情加载中 */
-  const jobDetailLoading = jobExtras.detailLoading
-  /** 详情读取失败原因 */
-  const jobDetailError = jobExtras.detailError
-  /** 置顶写操作进行中 */
-  const jobPinSaving = jobExtras.pinSaving
-  /** 偏好读取失败原因 */
-  const jobPrefsError = jobExtras.prefsError
-  /**
-   * 已自动重启过的实例集合（key = `${storyId}:${jobId}`）。
-   * 历史实例详情刷新后仍满足判据，用一次性标记阻止 watch 反复触发重启。
-   */
-  const autoRespawnedJobs = ref<Set<string>>(new Set())
-  /** 当前选中实例是否由选中动作自动重启过（供界面展示标记） */
-  const currentJobAutoRespawned = computed(() => {
-    const job = selectedJob.value
-    return !!job?.storyId && autoRespawnedJobs.value.has(`${job.storyId}:${job.id}`)
-  })
+  const selectedStoryId = ref('')
+  /** Story 文件上传：图片上传状态与方法 */
+  const { uploading: imageUploading } = useStoryUpload()
   /** 实例状态筛选 */
   const jobStateFilter = ref<'all' | 'running' | 'other'>('all')
-  const storyJobs = ref<Job[]>([])
-  const selectedJob = ref<Job | null>(null)
-  const selectedStoryId = ref('')
-  /** 可恢复的历史会话候选（字段与 CodeBuddy AgentJobResumeCandidate 对齐） */
-  const resumableSessions = ref<z.infer<typeof resumableSessionSchema>[]>([])
-  const selectedResumableSession = ref('')
-  const resumableLoading = ref(false)
-  let resumableController: AbortController | null = null
-  /**
-   * 下拉框展示用的会话选项：把 label（或旧 name、sessionId）与相对更新时间拼成一行。
-   * @returns 与 resumableSessions 同序的选项数组，每项含 sessionId、展示文案与摘要
-   */
-  const resumableSessionOptions = computed(() =>
-    resumableSessions.value.map((session) => ({
-      sessionId: session.sessionId,
-      label: [
-        session.label || session.name || session.sessionId,
-        formatRelativeTime(session.updatedAt),
-      ]
-        .filter(Boolean)
-        .join(' · '),
-      summary: session.firstUserMessage || session.lastUserMessage || '',
-    })),
-  )
-  const jobName = ref('')
-  const renameDraft = ref('')
-  const jobPrompt = ref('')
-  const jobReply = ref('')
-  /** 文件上传：供新建轮次与回复实例两个输入框共用 */
-  const { uploading: imageUploading, error: uploadError, uploadImage } = useStoryUpload()
-  const jobOutput = ref('')
-  /** 实例消息的唯一真相源：由 SSE 增量累加器解析出的用户/助手消息数组 */
-  const jobMessages = ref<JobOutputMessage[]>([])
-  /** 前端分页：每页展示的消息条数 */
-  const JOB_MESSAGE_PAGE_SIZE = 30
-  /** 前端分页：当前可见消息的起始游标；新会话/切实例时指向末尾一页 */
-  const jobVisibleFrom = ref(0)
-  /**
-   * 统一清空实例的输出相关状态，避免切实例/关详情时残留消息串到下一会话。
-   * @returns 无返回值
-   */
-  function resetJobOutput(): void {
-    jobOutput.value = ''
-    jobMessages.value = []
-    jobVisibleFrom.value = 0
-  }
-  const jobError = ref('')
-  const jobActionLoading = ref(false)
-  /** 定时任务写操作错误 */
-  /* ------------------------- 定时任务：状态、子 composable 与编辑弹层 ------------------------- */
-
-  const cronError = ref('')
-  /** 定时任务搜索关键词 */
-  const cronQuery = ref('')
-  /** 定时任务状态筛选 */
-  const cronStatusFilter = ref<'all' | 'enabled' | 'paused' | 'attention'>('all')
-  /** 定时任务写操作：乐观更新、失败回滚与成功提示 */
-  const cronActions = useCronActions({
-    // 写操作会改变任务状态，强制重拉定时页数据
-    onRefresh: async () => {
-      await pageData.loadCrons(true)
-    },
-    onError: (message: string) => {
-      cronError.value = message
-    },
-  })
-  /** 行内执行记录 */
-  const cronExecutions = useCronExecutions()
-  /** 当前展开执行记录的任务 ID */
-  const expandedCronId = ref('')
-  /** cron 编辑弹层开关 */
-  const cronEditorOpen = ref(false)
-  /** 正在编辑的任务；为空表示新建 */
-  const editingCron = ref<Cron | null>(null)
-  /** 新建任务的目标 Story */
-  const editorStoryId = ref('')
-  /** 编辑保存中 */
-  const cronSaving = ref(false)
-  /** 编辑保存错误 */
-  const cronEditorError = ref('')
-  /* 组合式函数返回的 ref 需要顶层绑定，模板才会自动解包 */
-  /** 执行记录列表 */
-  const cronExecutionRows = cronExecutions.executions
-  /** 执行记录加载中 */
-  const cronExecutionsLoading = cronExecutions.loading
-  /** 执行记录错误 */
-  const cronExecutionsError = cronExecutions.error
-  /** 执行记录来源 */
-  const cronExecutionsSource = cronExecutions.source
-  /** 执行记录兜底告警 */
-  const cronExecutionsWarning = cronExecutions.warning
-  /** 执行记录是否还有下一页 */
-  const cronExecutionsHasMore = cronExecutions.hasMore
-  /** 成功提示条 */
-  const cronNotices = cronActions.notices
-  /** 正在处理的任务 ID */
-  const cronBusyTaskId = cronActions.busyTaskId
-
-  /**
-   * 按任务与过滤条件加载执行记录（模板调用的薄封装）。
-   * @param taskId 任务 ID
-   * @param filters 过滤条件
-   * @returns Promise<void>
-   */
-  async function loadCronExecutions(
-    taskId: string,
-    filters: { status?: 'queued' | 'running' | 'succeeded' | 'failed'; query?: string },
-  ): Promise<void> {
-    await cronExecutions.load(taskId, filters)
-  }
-
-  /**
-   * 加载更多执行记录（模板调用的薄封装）。
-   * @returns Promise<void>
-   */
-  async function loadMoreCronExecutions(): Promise<void> {
-    await cronExecutions.loadMore()
-  }
-
-  /**
-   * 关闭一条定时任务成功提示。
-   * @param id 提示 ID
-   */
-  function dismissCronNotice(id: string): void {
-    cronActions.dismiss(id)
-  }
-  /** MR diff 摘要，按 `projectId:iid` 缓存 */
-  let jobStreamController: AbortController | undefined
-  /** 实例页列表轮询定时器 */
-  let jobsPollTimer: ReturnType<typeof setInterval> | undefined
-  /** 活跃实例状态高频轮询定时器（仅选中执行中实例且页面可见时启用） */
-  let activeJobPollTimer: ReturnType<typeof setInterval> | undefined
-  let activeJobPollInFlight = false
   let workspacePollTimer: ReturnType<typeof setTimeout> | undefined
   /** 工作区初始化轮询代际令牌：每次开启新一轮或取消时自增，用于作废旧 job 的在途回调 */
   let workspacePollGeneration = 0
@@ -802,33 +637,20 @@ export function useConsole() {
     }
   }
 
-  /** 定时任务列表：快照事实 + 本地乐观覆盖（覆盖仅用于写操作期间的即时反馈） */
-  const crons = computed<Cron[]>(() =>
-    pageData.cronsTasks.value.map((cron) => {
-      const override = cronActions.overrides.value[cron.id]
-      return override ? { ...cron, ...override } : cron
-    }),
-  )
-  const jobs = computed(() => [...pageData.instancesJobs.value, ...storyJobs.value])
-  const storyServiceRequirements = computed(() =>
-    requirements.value.filter((requirement) => requirement.workspacePath),
-  )
   /** 工作区流水线视图：一个工作区一条流水线，最多一个 Story */
   const workspacePipelines = computed<WorkspacePipeline[]>(() => pageData.workspacePipelines.value)
-  /** 已被工作区流水线认领的定时任务 ID，用于兜底展示未归属任务 */
-  const assignedCronIds = computed(
-    () =>
-      new Set(
-        workspacePipelines.value.flatMap((pipeline) => [
-          ...pipeline.crons.map((cron) => cron.id),
-          ...(pipeline.story?.crons ?? []).map((cron) => cron.id),
-        ]),
-      ),
-  )
-  /** 未能归属到工作区项目的定时任务（例如工作区扫描失败时的兜底数据） */
-  const unassignedCrons = computed<Cron[]>(() =>
-    crons.value.filter((cron) => !assignedCronIds.value.has(cron.id)),
-  )
+  /** 定时任务页领域状态与操作：筛选、分组、计数、编辑弹层与执行记录 */
+  const cronsPage = useCronsPage({
+    sourceTasks: computed(() => pageData.cronsTasks.value),
+    workspacePipelines,
+    requirements: computed(() => pageData.inboxRequirements.value),
+    storyServices,
+    tapdOwner: computed(() => consoleSettings.settings.value.tapdOwner),
+    refreshCrons: pageData.loadCrons,
+    refreshStoryServices,
+  })
+
+  /** 定时任务列表：快照事实 + 本地乐观覆盖（覆盖仅用于写操作期间的即时反馈） */
   const activeWorkflows = computed(() => pageData.harnessActive.value)
   /* ------------------------- 通道状态展示（看板 / 连接与配置共用） ------------------------- */
 
@@ -916,156 +738,6 @@ export function useConsole() {
   }
 
   /**
-   * 取某个 Story 关联的实例列表：快照聚合的实例与本地新拉的实例合并后按 storyId 过滤。
-   * @param storyId Harness Story ID
-   * @returns 该 Story 下的实例数组
-   */
-  /* ------------------------- 实例页：辅助判断与写操作 ------------------------- */
-
-  function jobsByStory(storyId: string): Job[] {
-    const pinned = new Set(jobExtras.prefs.value.pinned)
-    return (
-      jobs.value
-        .filter((job) => job.storyId === storyId)
-        // 置顶的实例排在前面，多个实例时不用翻找正在关注的那个
-        .sort((left, right) => Number(pinned.has(right.id)) - Number(pinned.has(left.id)))
-    )
-  }
-
-  /**
-   * 判断主会话是否被直接选中；查看子任务时父级只保留弱归属高亮。
-   * @param storyId Story 标识
-   * @returns 正在查看该主会话时返回 true
-   */
-  function isMainSessionSelected(storyId: string): boolean {
-    return selectedStoryId.value === storyId && !selectedJob.value
-  }
-
-  /**
-   * 判断 Story 是否包含当前查看的 Job 子任务。
-   * @param storyId Story 标识
-   * @returns 子任务属于该 Story 时返回 true
-   */
-  function hasSelectedJob(storyId: string): boolean {
-    return selectedJob.value?.storyId === storyId
-  }
-
-  /**
-   * 判断 Job 子任务是否为当前查看对象，同时校验 Story 避免跨服务 ID 冲突。
-   * @param job 待判断的 Job 子任务
-   * @returns 当前选中时返回 true
-   */
-  function isJobSelected(job: Job): boolean {
-    const current = selectedJob.value
-    return current?.id === job.id && current.storyId === job.storyId
-  }
-
-  /**
-   * 获取 Job 子任务的状态点样式。
-   * @param job Job 子任务
-   * @returns 对应状态点 CSS 类名
-   */
-  function jobDotClass(job: Job): string {
-    if (job.state === 'failed') return 'is-error'
-    if (job.status === 'busy' || job.state === 'working') return 'is-active'
-    return ''
-  }
-
-  /**
-   * 获取 Job 子任务的中文状态文案，未知状态保留上游原值。
-   * @param job Job 子任务
-   * @returns 用于列表展示的状态文案
-   */
-  function jobStateLabel(job: Job): string {
-    if (job.state === 'working') return '执行中'
-    if (job.state === 'done') return '已完成'
-    if (job.state === 'stopped') return '已停止'
-    if (job.state === 'failed') return '异常'
-    if (job.state === 'queued') return '等待中'
-    return job.state
-  }
-
-  /**
-   * Story 的服务实例是否命中当前状态筛选。
-   * 筛选作用于 CodeBuddy 实例卡片上的服务状态（主会话徽标）：
-   * 运行中 = status 为 running；其他 = 启动中/已停止/异常/未启动等一切非运行状态。
-   * @param storyId Harness Story ID
-   * @returns 命中返回 true
-   */
-  function storyServiceMatchesFilter(storyId: string): boolean {
-    const filter = jobStateFilter.value
-    if (filter === 'all') return true
-    // 与实例卡片 statusLabel 的「运行中」判定保持一致，避免筛选与徽标显示矛盾
-    const running = storyServices.value[storyId]?.status === 'running'
-    return filter === 'running' ? running : !running
-  }
-
-  /** 当前选中实例是否已置顶 */
-  const selectedJobPinned = computed(() =>
-    selectedJob.value ? jobExtras.prefs.value.pinned.includes(selectedJob.value.id) : false,
-  )
-
-  /**
-   * 切换当前实例的置顶状态。
-   * @returns Promise<void>
-   */
-  async function toggleSelectedJobPin(): Promise<void> {
-    const job = selectedJob.value
-    if (!job?.storyId) return
-    await jobExtras.togglePin(job.storyId, job.id, !selectedJobPinned.value)
-  }
-
-  /**
-   * 把上游给出的建议回复填入回复框。
-   * @param text 建议回复文案
-   */
-  function useSuggestedReply(text: string): void {
-    if (text) jobReply.value = text
-  }
-
-  /**
-   * 处理输入框旁的上传事件：上传文件并把引用追加到目标输入框。
-   * 图片用 Markdown 图片语法 `![名](路径)`，其它类型用普通链接 `[名](路径)`，
-   * 便于 CodeBuddy agent 依据路径读取刚上传的文件。
-   * @param file 用户选择的文件（el-upload 的 UploadRawFile，兼容 File）
-   * @param target 目标输入框：'prompt' 新建轮次，'reply' 回复实例
-   */
-  async function handleStoryFileUpload(file: File, target: 'prompt' | 'reply'): Promise<void> {
-    const storyId = target === 'reply' ? selectedJob.value?.storyId : selectedStoryId.value
-    if (!storyId) {
-      actionToasts.notify('请先选中一个 Story 再上传文件。', 'error')
-      return
-    }
-    let asset: UploadedAsset
-    try {
-      asset = await uploadImage(storyId, file)
-    } catch {
-      actionToasts.notify(uploadError.value || '文件上传失败。', 'error')
-      return
-    }
-    // CodeBuddy 服务以项目根为 cwd，agent 可据此读取 .docs/<storyId>/ 下刚上传的文件。
-    const label = asset.originalName || asset.name
-    const isImage = asset.mimeType.startsWith('image/')
-    const reference = isImage
-      ? `![${label}](${asset.relativePath})`
-      : `[${label}](${asset.relativePath})`
-    const current = target === 'prompt' ? jobPrompt.value : jobReply.value
-    const next = current ? `${current.replace(/\s*$/, '')}\n${reference}` : reference
-    if (target === 'prompt') jobPrompt.value = next
-    else jobReply.value = next
-    actionToasts.notify('文件已上传并插入提示词。', 'success')
-  }
-
-  /** el-upload 的 prompt 输入框上传回调 */
-  function onPromptFileChange(uploadFile: UploadFile): void {
-    if (uploadFile.raw) void handleStoryFileUpload(uploadFile.raw, 'prompt')
-  }
-
-  /** el-upload 的 reply 输入框上传回调 */
-  function onReplyFileChange(uploadFile: UploadFile): void {
-    if (uploadFile.raw) void handleStoryFileUpload(uploadFile.raw, 'reply')
-  }
-
   /** 实例页的「工作区 → 第一个项目 → Story」分组 */
   interface InstanceGroup {
     key: string
@@ -1077,29 +749,22 @@ export function useConsole() {
     stories: Requirement[]
   }
 
-  /** 定时页的「工作区 → 第一个项目 → Story → 定时任务」分组 */
-  interface CronStoryGroup {
-    requirement: Requirement
-    crons: Cron[]
-  }
-  interface CronGroup {
-    key: string
-    name: string
-    path: string
-    /** 第一个项目；`.code-workspace` 没声明项目时缺省 */
-    project?: { name: string; branch?: string }
-    /** 该工作区唯一 Story 的定时任务 */
-    stories: CronStoryGroup[]
-    /** 第一个项目下未关联 Story 的任务 */
-    looseCrons: Cron[]
-    /** 兜底分组：完全无法定位到工作区的任务 */
-    unassignedCrons: Cron[]
-  }
-
   /**
    * 实例页分组：以工作区为根，只展示第一个项目下识别到的 Story。
    * @returns 实例页分组数组
    */
+  /**
+   * 判断 Story 服务状态是否命中实例状态筛选。
+   * @param storyId Harness Story ID
+   * @returns 命中返回 true
+   */
+  function storyServiceMatchesFilter(storyId: string): boolean {
+    const filter = jobStateFilter.value
+    if (filter === 'all') return true
+    const running = storyServices.value[storyId]?.status === 'running'
+    return filter === 'running' ? running : !running
+  }
+
   const instanceGroups = computed<InstanceGroup[]>(() =>
     workspacePipelines.value
       .filter(
@@ -1182,7 +847,6 @@ export function useConsole() {
     storyDraft.value = { storyId: '', title: '' }
     storyCreateError.value = ''
     selectedStoryId.value = ''
-    if (selectedJob.value) closeCurrentJob()
 
     // 自动带出 TAPD 关联：board 仅在看板页加载，实例页可能未加载，这里按需补拉
     storyTapdBinding.value = { state: 'pending' }
@@ -1281,46 +945,6 @@ export function useConsole() {
   }
 
   /**
-   * 定时页分组：同样以工作区为根，一个工作区只展示第一个项目的 Story 任务。
-   * 未归属到任何工作区的任务进入兜底分组。
-   */
-  const cronGroups = computed<CronGroup[]>(() => {
-    const groups: CronGroup[] = workspacePipelines.value.map((pipeline) => ({
-      key: `cron:${pipeline.path}`,
-      name: pipeline.name,
-      path: pipeline.path,
-      ...(pipeline.primaryProject
-        ? {
-            project: {
-              name: pipeline.primaryProject.name,
-              ...(pipeline.primaryProject.branch ? { branch: pipeline.primaryProject.branch } : {}),
-            },
-          }
-        : {}),
-      // 没有任务的 Story 也保留，确保「新建任务」入口不会随空列表一起消失
-      stories: pipeline.story
-        ? [{ requirement: pipeline.story.requirement, crons: pipeline.story.crons }]
-        : [],
-      // pipeline.crons 已含该 Story 的任务，这里只留下未关联 Story 的部分
-      looseCrons: pipeline.crons.filter((cron) => !cron.storyId),
-      unassignedCrons: [],
-    }))
-
-    const unassigned = unassignedCrons.value
-    if (unassigned.length) {
-      groups.push({
-        key: 'cron:unassigned',
-        name: '未归属定时任务',
-        path: '任务无法定位到工作区项目',
-        stories: [],
-        looseCrons: [],
-        unassignedCrons: unassigned,
-      })
-    }
-    return groups
-  })
-
-  /**
    * 右侧工作区当前上下文对应的 Story。
    * 优先从实例分组取（带工作区信息），分组缺失时回退到快照需求，保证深链或数据刷新后不丢上下文。
    * @returns 当前 Story；未选择时返回 undefined
@@ -1385,149 +1009,6 @@ export function useConsole() {
   /** 当前 Story 的服务是否在运行；未运行时禁止创建实例/恢复会话 */
   const currentServiceRunning = computed(() => currentService.value?.status === 'running')
 
-  /** 当前选中实例的状态徽标样式 */
-  const currentJobClass = computed(() =>
-    selectedJob.value?.status === 'busy' ? 'tag-success' : '',
-  )
-
-  /** 当前选中实例的状态文案 */
-  const currentJobLabel = computed(() => (selectedJob.value?.status === 'busy' ? '执行中' : '空闲'))
-
-  /** 当前选中实例的 session 摘要，长 ID 只保留尾段以便辨认 */
-  const currentJobSession = computed(() => {
-    const sessionId = selectedJob.value?.sessionId
-    if (!sessionId) return '无 session'
-    return sessionId.length > 12 ? `session …${sessionId.slice(-8)}` : `session ${sessionId}`
-  })
-
-  /**
-   * 判断定时页某个工作区是否具备任务操作条件。
-   * 定时任务的全部写操作都经该 Story 的服务执行；服务需 running，且该 Story 必须已有会话
-   * （后端 resolveSessionId 需要服务下有会话，否则提交时才报「没有可用会话」）。
-   * 没有 Story 的分组（仅未归属任务）无从判断，按可操作处理，避免误锁只读任务。
-   * @param group 定时页工作区分组
-   * @returns 服务与会话均就绪返回 true
-   */
-  function isCronGroupServiceReady(group: CronGroup): boolean {
-    if (!group.stories.length) return true
-    return group.stories.some((story) => {
-      const storyId = story.requirement.storyId
-      if (storyServices.value[storyId]?.status !== 'running') return false
-      return jobsByStory(storyId).some((job) => Boolean(job.sessionId))
-    })
-  }
-
-  /**
-   * 定时页工作区不可操作的具体原因，供界面在按钮旁提示；可操作时返回空串。
-   * @param group 定时页工作区分组
-   * @returns 中文原因文案，可操作为空串
-   */
-  function cronGroupBlockReason(group: CronGroup): string {
-    if (!group.stories.length || isCronGroupServiceReady(group)) return ''
-    const anyRunning = group.stories.some(
-      (story) => storyServices.value[story.requirement.storyId]?.status === 'running',
-    )
-    return anyRunning
-      ? '该 Story 尚无会话，请先在实例页创建轮次后再操作定时任务'
-      : '服务未启动，任务操作已禁用 · 请在实例页启动该 Story 的服务'
-  }
-
-  /** 定时页是否一条任务都没有（用于空态提示） */
-  const cronGroupsEmpty = computed(() => crons.value.length === 0)
-  /** 运行中的任务数量 */
-  const activeCronCount = computed(() => crons.value.filter((cron) => cron.enabled === true).length)
-  /** 已暂停的任务数量 */
-  const pausedCronCount = computed(
-    () => crons.value.filter((cron) => cron.enabled === false).length,
-  )
-
-  /**
-   * 判断任务是否缺少必要配置或尚未完成归属校验。
-   * @param cron 定时任务
-   * @returns 需要处理时返回 true
-   */
-  function cronNeedsAttention(cron: Cron): boolean {
-    return !cron.storyId || !(cron.sessionId ?? cron.ownerSessionId)
-  }
-
-  /** 待完善配置的任务数量 */
-  const attentionCronCount = computed(() => crons.value.filter(cronNeedsAttention).length)
-
-  /**
-   * 判断任务是否匹配当前关键词与状态筛选。
-   * @param cron 定时任务
-   * @param query 已转为小写的搜索关键词
-   * @returns 匹配时返回 true
-   */
-  function matchesCronFilters(cron: Cron, query: string): boolean {
-    const matchesStatus =
-      cronStatusFilter.value === 'all' ||
-      (cronStatusFilter.value === 'enabled' && cron.enabled === true) ||
-      (cronStatusFilter.value === 'paused' && cron.enabled === false) ||
-      (cronStatusFilter.value === 'attention' && cronNeedsAttention(cron))
-    if (!matchesStatus) return false
-    if (!query) return true
-    const searchable = [
-      cron.id,
-      cron.storyTitle,
-      cron.storyId,
-      cron.cron,
-      cron.promptFirstLine,
-      cron.ownerSessionId,
-    ]
-      .filter(Boolean)
-      .join(' ')
-      .toLocaleLowerCase()
-    return searchable.includes(query)
-  }
-
-  /** 应用搜索与状态筛选后的定时任务分组 */
-  const visibleCronGroups = computed<CronGroup[]>(() => {
-    const query = cronQuery.value.trim().toLocaleLowerCase()
-    const hasFilters = Boolean(query) || cronStatusFilter.value !== 'all'
-    return cronGroups.value
-      .map((group) => ({
-        ...group,
-        stories: group.stories
-          .map((story) => ({
-            ...story,
-            crons: story.crons.filter((cron) => matchesCronFilters(cron, query)),
-          }))
-          .filter((story) => story.crons.length > 0 || !hasFilters),
-        looseCrons: group.looseCrons.filter((cron) => matchesCronFilters(cron, query)),
-        unassignedCrons: group.unassignedCrons.filter((cron) => matchesCronFilters(cron, query)),
-      }))
-      .filter(
-        (group) =>
-          group.stories.length > 0 ||
-          group.looseCrons.length > 0 ||
-          group.unassignedCrons.length > 0,
-      )
-  })
-
-  /** 当前筛选结果中的任务数量 */
-  const filteredCronCount = computed(() =>
-    visibleCronGroups.value.reduce(
-      (total, group) =>
-        total +
-        group.looseCrons.length +
-        group.unassignedCrons.length +
-        group.stories.reduce((storyTotal, story) => storyTotal + story.crons.length, 0),
-      0,
-    ),
-  )
-
-  /** 是否已设置搜索或筛选条件 */
-  const cronHasActiveFilters = computed(
-    () => Boolean(cronQuery.value.trim()) || cronStatusFilter.value !== 'all',
-  )
-
-  /** 清空定时任务搜索与状态筛选。 */
-  function resetCronFilters(): void {
-    cronQuery.value = ''
-    cronStatusFilter.value = 'all'
-  }
-
   const pageHeading = computed(() =>
     page.value === 'tools' ? '连接与配置' : String(route.meta.title ?? 'DevTask'),
   )
@@ -1572,11 +1053,6 @@ export function useConsole() {
     })
     // 运行期监督事件由后端巡检产生，页面按固定间隔拉取
     lifecycle.startEventPolling()
-    // 多个实例并行时状态会变化，实例页按 3 分钟轮询刷新；后台标签页不发起请求
-    jobsPollTimer = setInterval(() => {
-      if (page.value !== 'instances' || document.visibilityState !== 'visible') return
-      void refreshStoryServices()
-    }, 180_000)
   })
 
   watch([page, () => route.query.storyId], ([value, storyId]) => {
@@ -1593,52 +1069,8 @@ export function useConsole() {
     { deep: true },
   )
 
-  // 选中历史实例（进程已退出）时自动重启，让后续回复即时投递而不是落盘为「下次启动再发」。
-  // 用 watch 详情而非在 openJob 里 await，避免阻塞实时输出流的首屏连接。
-  watch(jobDetail, (detail) => {
-    syncSelectedJobFromDetail(detail)
-    const job = selectedJob.value
-    if (!job?.storyId || !detail) return
-    if (!needsRespawnBeforeReply(detail, job)) return
-    if (autoRespawnedJobs.value.has(`${job.storyId}:${job.id}`)) return
-    void triggerAutoRespawn(job)
-  })
-
-  // 选中实例处于活跃/排队状态时，每 2.5 秒静默刷新详情与列表，确保轮次完成转 idle 后及时结束 loading
-  const activeSelectedJobKey = computed(() => {
-    if (page.value !== 'instances') return ''
-    const job = selectedJob.value
-    if (!job?.storyId) return ''
-    return isJobOutputActive(job, jobDetail.value) ? `${job.storyId}:${job.id}` : ''
-  })
-
-  watch(activeSelectedJobKey, (key) => {
-    if (activeJobPollTimer) {
-      clearInterval(activeJobPollTimer)
-      activeJobPollTimer = undefined
-    }
-    if (!key) return
-    activeJobPollTimer = setInterval(() => {
-      if (document.visibilityState !== 'visible' || activeJobPollInFlight) return
-      const current = selectedJob.value
-      if (!current?.storyId) return
-      activeJobPollInFlight = true
-      void Promise.all([
-        jobExtras.loadDetail(current.storyId, current.id, { silent: true }),
-        loadStoryJobs(),
-      ]).finally(() => {
-        activeJobPollInFlight = false
-      })
-    }, 2_500)
-  })
-
   onUnmounted(() => {
     cancelWorkspacePolling()
-    if (jobsPollTimer) clearInterval(jobsPollTimer)
-    if (activeJobPollTimer) clearInterval(activeJobPollTimer)
-    jobStreamController?.abort()
-    resumableController?.abort()
-    jobExtras.clearDetail()
     inboxAnswers.flushPending()
   })
 
@@ -1658,179 +1090,11 @@ export function useConsole() {
   }
 
   /**
-   * 关闭当前实例详情：中止在途日志流、清空选中态与详情/输出缓存。
-   * 切换 Story、选中空工作区等场景共用，避免各处重复同一组清理。
+   * 打开某个 Story 的主会话总览。
+   * @param storyId Story 标识
    */
-  function closeCurrentJob(): void {
-    jobStreamController?.abort()
-    selectedJob.value = null
-    jobExtras.clearDetail()
-    resetJobOutput()
-  }
-
-  /**
-   * 流水线定时节点跳转到定时任务页。
-   * @returns Promise<void>，忽略导航结果
-   */
-  function goCrons(): void {
-    void router.push('/crons')
-  }
-
-  /**
-   * 切换任务的启用状态。
-   * @param cron 任务
-   * @param enabled 目标状态
-   * @returns Promise<void>
-   */
-  async function toggleCron(cron: Cron, enabled: boolean): Promise<void> {
-    await cronActions.toggle(cron, enabled)
-  }
-
-  /**
-   * 打开编辑弹层。
-   * @param cron 任务
-   */
-  function openCronEditor(cron: Cron): void {
-    editingCron.value = cron
-    editorStoryId.value = cron.storyId ?? ''
-    cronEditorError.value = ''
-    cronEditorOpen.value = true
-  }
-
-  /**
-   * 打开新建弹层。
-   * @param storyId 目标 Story
-   */
-  function openCronCreator(storyId: string): void {
-    editingCron.value = null
-    editorStoryId.value = storyId
-    cronEditorError.value = ''
-    cronEditorOpen.value = true
-    // 新建弹层需要 Story 服务 cwd 才能拼出自动修复模板的 plans 目录。
-    // 这里补拉一次，覆盖服务在其它页面启动、当前页状态尚未同步的情况。
-    void refreshStoryServices()
-  }
-
-  /** 新建弹层对应的 Story 与 TAPD 上下文；处理人统一取当前项目配置，与巡检口径一致 */
-  const editorRequirement = computed(() => {
-    const requirement = pageData.inboxRequirements.value.find(
-      (item) => item.storyId === editorStoryId.value,
-    )
-    if (!requirement) return null
-    return {
-      ...requirement,
-      owner: consoleSettings.settings.value.tapdOwner?.trim() || defaultTapdOwner,
-      tapdWorkspaceId: requirement.tapdWorkspaceId ?? defaultTapdWorkspaceId,
-    }
-  })
-
-  /** 当前 Story 工作区中的 plans 绝对路径，供自动修复模板读取 harness 状态 */
-  const editorPlansDir = computed(() => {
-    const cwd = storyServices.value[editorStoryId.value]?.cwd
-    return cwd ? `${cwd.replaceAll('\\', '/').replace(/\/$/, '')}/.codebuddy/plans` : ''
-  })
-
-  /** 编辑弹层对应的 Story 是否有可用服务端口 */
-  const editorServiceReady = computed(
-    () => storyServices.value[editorStoryId.value]?.status === 'running',
-  )
-
-  /**
-   * 提交编辑弹层：新建走创建接口，编辑走更新接口。
-   * @param payload 表达式与可选提示词
-   * @returns Promise<void>
-   */
-  async function submitCronEditor(payload: {
-    cron: string
-    prompt?: string
-    mode?: CronMode
-  }): Promise<void> {
-    cronSaving.value = true
-    cronEditorError.value = ''
-    try {
-      if (editingCron.value) {
-        const ok = await cronActions.update(editingCron.value, payload)
-        if (ok) cronEditorOpen.value = false
-        return
-      }
-      const created = await apiRequest<{ taskId: string | null; warnings?: string[] }>(
-        '/api/v1/crons',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            storyId: editorStoryId.value,
-            cron: payload.cron,
-            prompt: payload.prompt,
-            mode: payload.mode ?? 'query_only',
-            durable: true,
-            expiryDays: 30,
-          }),
-        },
-      )
-      await pageData.loadCrons(true)
-      cronEditorOpen.value = false
-      // 上游创建成功但缺少归属配置时必须告知用户，否则任务会静默地没有 owner
-      if (created?.warnings?.length) cronError.value = created.warnings.join('；')
-    } catch (cause) {
-      cronEditorError.value = cause instanceof Error ? cause.message : '保存定时任务失败。'
-    } finally {
-      cronSaving.value = false
-    }
-  }
-
-  /**
-   * 展开或收起行内执行记录。
-   * @param cron 任务
-   * @returns Promise<void>
-   */
-  async function toggleCronExecutions(cron: Cron): Promise<void> {
-    if (expandedCronId.value === cron.id) {
-      expandedCronId.value = ''
-      cronExecutions.reset()
-      return
-    }
-    expandedCronId.value = cron.id
-    await cronExecutions.load(cron.id)
-  }
-
-  /**
-   * 续期任务。
-   * @param cron 任务
-   * @returns Promise<void>
-   */
-  async function renewCron(cron: Cron): Promise<void> {
-    await cronActions.renew(cron)
-  }
-
-  /**
-   * 派发到独立 StoryRound 轮次。
-   * @param cron 任务
-   * @returns Promise<void>
-   */
-  async function dispatchCron(cron: Cron): Promise<void> {
-    const confirmed = window.confirm(
-      `将任务「${cron.id}」派发为一个独立的 StoryRound Job（提示词 \`/start fixbugs ${cron.storyId}\`）？`,
-    )
-    if (confirmed) await cronActions.dispatch(cron)
-  }
-
-  /**
-   * 删除任务（组件内已二次确认）。
-   * @param cron 任务
-   * @returns Promise<void>
-   */
-  async function removeCron(cron: Cron): Promise<void> {
-    expandedCronId.value = ''
-    await cronActions.remove(cron)
-  }
-
-  /**
-   * 复制文本到剪贴板。
-   * @param text 待复制文本
-   * @returns Promise<void>
-   */
-  async function copyText(text: string): Promise<void> {
-    await copyToClipboard(text)
+  function focusStory(storyId: string): void {
+    selectedStoryId.value = storyId
   }
 
   /**
@@ -1838,25 +1102,11 @@ export function useConsole() {
    * @param requirement 需求
    * @returns Promise<void>
    */
-  /**
-   * 打开某个 Story 的主会话总览。
-   * 即使 Story 没有变化，也会退出当前 Job 子任务，保证左侧主会话始终可作为返回入口。
-   * @param storyId Story 标识
-   * @returns 无返回值
-   */
-  function focusStory(storyId: string): void {
-    selectedStoryId.value = storyId
-    if (!selectedJob.value) return
-    closeCurrentJob()
-    jobError.value = ''
-  }
-
   async function startStoryService(requirement: Requirement): Promise<void> {
     if (!requirement.workspacePath) return
     // 启动后把该 Story 设为当前上下文，右侧立刻显示它对应的服务信息
-    if (!selectedJob.value) selectedStoryId.value = requirement.storyId
+    selectedStoryId.value = requirement.storyId
     await lifecycle.start(requirement.storyId)
-    await loadStoryJobs()
   }
 
   /**
@@ -1865,14 +1115,7 @@ export function useConsole() {
    * @returns Promise<void>
    */
   async function stopStoryService(storyId: string): Promise<void> {
-    if (selectedStoryId.value === storyId) {
-      clearResumableSessions()
-    }
-    if (selectedJob.value?.storyId === storyId) {
-      closeCurrentJob()
-    }
     await lifecycle.stop(storyId)
-    await loadStoryJobs()
   }
 
   /**
@@ -1882,557 +1125,14 @@ export function useConsole() {
    */
   async function removeStoryService(storyId: string): Promise<void> {
     await lifecycle.remove(storyId)
-    await loadStoryJobs()
   }
 
   /**
-   * 刷新服务状态并重新加载已运行服务的实例列表。
+   * 刷新服务状态。
    * @returns Promise<void>
    */
   async function refreshStoryServices(): Promise<void> {
     await lifecycle.refresh()
-    await loadStoryJobs()
-  }
-
-  /**
-   * 拉取已运行 Story 下的实例列表。
-   * @returns Promise<void>
-   */
-  async function loadStoryJobs(): Promise<void> {
-    const activeRequirements = storyServiceRequirements.value.filter(
-      (requirement) => storyServices.value[requirement.storyId]?.status === 'running',
-    )
-    const jobLists = await Promise.all(
-      activeRequirements.map(async (requirement) => {
-        try {
-          return await apiRequest<Job[]>(
-            `/api/v1/stories/${encodeURIComponent(requirement.storyId)}/jobs`,
-          )
-        } catch {
-          return []
-        }
-      }),
-    )
-    storyJobs.value = jobLists.flat()
-    if (selectedJob.value) {
-      const current = selectedJob.value
-      const latest = storyJobs.value.find(
-        (item) => item.id === current.id && (!current.storyId || item.storyId === current.storyId),
-      )
-      if (latest) selectedJob.value = latest
-    }
-  }
-
-  /**
-   * 用最新实例详情同步当前选中的列表项状态（如 status/tempo/state），
-   * 避免重启或刚完成轮次时 `selectedJob` 仍滞留在旧的 busy 快照。
-   */
-  function syncSelectedJobFromDetail(detail: JobDetail | null): void {
-    const current = selectedJob.value
-    if (!current || !detail || detail.id !== current.id) return
-    if (current.storyId && detail.storyId && detail.storyId !== current.storyId) return
-    selectedJob.value = {
-      ...current,
-      name: detail.name,
-      state: detail.state,
-      status: detail.status ?? current.status,
-      ...(detail.tempo !== undefined ? { tempo: detail.tempo } : {}),
-      ...(detail.sessionId !== undefined ? { sessionId: detail.sessionId } : {}),
-    }
-  }
-
-  /**
-   * Bug 修复轮次的补充口径：限定处理人与缺陷状态，并要求按查询+修复流程执行。
-   * 处理人取自可编辑配置，未配置时回落到共享默认常量。
-   */
-  const bugFixPromptSuffix = computed(
-    () =>
-      `处理人${consoleSettings.settings.value.tapdOwner?.trim() || defaultTapdOwner}，缺陷状态待解决和重新打开，根据结果使用查询+修复按流程修复bug`,
-  )
-
-  /**
-   * 清空可恢复会话列表与选中项，并中止在途的拉取请求，避免切换实例、新建轮次或停服后串数据或报错。
-   * @returns 无返回值
-   */
-  function clearResumableSessions(): void {
-    resumableController?.abort()
-    resumableController = null
-    resumableLoading.value = false
-    resumableSessions.value = []
-    selectedResumableSession.value = ''
-  }
-
-  function prepareJob(requirement: Requirement, mode: 'run' | 'fixbugs'): void {
-    selectedStoryId.value = requirement.storyId
-    clearResumableSessions()
-    jobName.value = `${requirement.title} · ${mode === 'run' ? '需求开发' : 'Bug 修复'}`
-    // 修复模式在 start skill 入口文案之后追加本次缺陷口径，避免把无关缺陷纳入本轮
-    jobPrompt.value =
-      mode === 'run'
-        ? `使用 start skill 按流程，需求开发，story id 是 ${requirement.storyId}`
-        : `使用 start skill 按流程，bug修复，story id 是 ${requirement.storyId}\n${bugFixPromptSuffix.value}`
-    jobError.value = ''
-  }
-
-  async function loadResumableSessions(requirement: Requirement): Promise<void> {
-    selectedStoryId.value = requirement.storyId
-    resumableController?.abort()
-    const controller = new AbortController()
-    resumableController = controller
-    resumableLoading.value = true
-    jobError.value = ''
-    try {
-      const result: unknown = await apiRequest(
-        `/api/v1/stories/${encodeURIComponent(requirement.storyId)}/jobs/resumable`,
-        { signal: controller.signal },
-      )
-      if (controller.signal.aborted || resumableController !== controller) return
-      resumableSessions.value = resumableSessionSchema.array().parse(result)
-      selectedResumableSession.value = resumableSessions.value[0]?.sessionId ?? ''
-    } catch (cause) {
-      if (controller.signal.aborted || resumableController !== controller) return
-      jobError.value = cause instanceof Error ? cause.message : 'Unable to list resumable sessions.'
-    } finally {
-      if (resumableController === controller) {
-        resumableController = null
-        resumableLoading.value = false
-      }
-    }
-  }
-
-  async function resumeSession(): Promise<void> {
-    if (!selectedStoryId.value || !selectedResumableSession.value) return
-    jobActionLoading.value = true
-    jobError.value = ''
-    try {
-      await apiRequest(`/api/v1/stories/${encodeURIComponent(selectedStoryId.value)}/jobs/resume`, {
-        method: 'POST',
-        body: JSON.stringify({ sessionId: selectedResumableSession.value }),
-      })
-      selectedJob.value = null
-      await refreshStoryServices()
-    } catch (cause) {
-      jobError.value = cause instanceof Error ? cause.message : 'Unable to resume the session.'
-    } finally {
-      jobActionLoading.value = false
-    }
-  }
-
-  /**
-   * 从创建轮次的响应里解析出刚创建的实例。
-   * CodeBuddy `POST /api/v1/jobs` 返回 `{ data: AgentJob }`，这里解包并补上 Story 归属。
-   * @param payload 创建接口原始响应
-   * @returns 可用于直接展示的实例；无法识别时返回 null
-   */
-  function createdJobOf(payload: unknown): Job | null {
-    const wrapped =
-      payload && typeof payload === 'object' && 'data' in payload
-        ? (payload as { data: unknown }).data
-        : payload
-    const candidate = typeof wrapped === 'object' && wrapped !== null ? wrapped : {}
-    const parsed = jobSchema.safeParse({ ...candidate, storyId: selectedStoryId.value })
-    return parsed.success ? parsed.data : null
-  }
-
-  async function createJob(): Promise<void> {
-    if (!selectedStoryId.value || !jobName.value.trim() || !jobPrompt.value.trim()) return
-    jobActionLoading.value = true
-    jobError.value = ''
-    try {
-      const created = await apiRequest<unknown>(
-        `/api/v1/stories/${encodeURIComponent(selectedStoryId.value)}/jobs`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ name: jobName.value.trim(), prompt: jobPrompt.value.trim() }),
-        },
-      )
-      await refreshStoryServices()
-      // 创建成功后直接打开该轮次，用户能立刻看到它在跑，而不是「按钮闪一下就没下文」
-      const job = createdJobOf(created)
-      if (job) await openJob(job)
-      await refreshStoryServices()
-    } catch (cause) {
-      jobError.value =
-        cause instanceof Error ? cause.message : 'Unable to create the CodeBuddy job.'
-    } finally {
-      jobActionLoading.value = false
-    }
-  }
-
-  /**
-   * 为指定实例建立一条新的实时输出 SSE 流（用于 respawn 后恢复连接，避免重复累加旧输出）。
-   */
-  function reopenJobStream(targetJob: Job): void {
-    jobStreamController?.abort()
-    const controller = new AbortController()
-    jobStreamController = controller
-    resetJobOutput()
-    void streamJobOutput(targetJob, controller).catch((cause) => {
-      if (!controller.signal.aborted) {
-        jobError.value = cause instanceof Error ? cause.message : 'Unable to open Job stream.'
-      }
-    })
-  }
-
-  async function openJob(job: Job): Promise<void> {
-    jobStreamController?.abort()
-    selectedJob.value = job
-    // 同步记录实例所属 Story：右侧上下文与左侧高亮都依赖它，否则多服务并存时看不出在看哪个
-    if (job.storyId) selectedStoryId.value = job.storyId
-    // 详情与偏好都属于该 Story 的服务，随选中实例一起加载
-    if (job.storyId) {
-      void jobExtras.loadDetail(job.storyId, job.id)
-      void jobExtras.loadPrefs(job.storyId)
-    }
-    renameDraft.value = job.name
-    resetJobOutput()
-    jobError.value = ''
-    const controller = new AbortController()
-    jobStreamController = controller
-    // 直接接入实时输出流，不再请求历史 transcript：历史记录体积大，串行加载会阻塞首屏并造成卡顿。
-    try {
-      await streamJobOutput(job, controller)
-    } catch (cause) {
-      if (!controller.signal.aborted) {
-        jobError.value = cause instanceof Error ? cause.message : 'Unable to open Job stream.'
-      }
-    }
-  }
-
-  /**
-   * 追加本次解析出的新消息，并根据用户是否停留在最新页决定是否自动跟随。
-   * 用户上滚回看历史时不强制跳转，避免新消息把视图拉到底部。
-   * @param added 本次新增的可展示消息数组
-   * @returns 无返回值
-   */
-  function appendJobMessages(added: JobOutputMessage[]): void {
-    if (added.length === 0) return
-    const previousLength = jobMessages.value.length
-    const wasAtLatestPage = jobVisibleFrom.value >= previousLength - JOB_MESSAGE_PAGE_SIZE
-    jobMessages.value.push(...added)
-    if (wasAtLatestPage) {
-      jobVisibleFrom.value = Math.max(0, jobMessages.value.length - JOB_MESSAGE_PAGE_SIZE)
-    }
-  }
-
-  async function streamJobOutput(job: Job, controller: AbortController): Promise<void> {
-    // 复用统一的令牌读取（localStorage 优先、兼容 sessionStorage），与 apiRequest 保持一致；
-    // 之前只读 sessionStorage 会在 token 存于 localStorage 时漏带请求头，导致 stream 返回 401。
-    const token = readConsoleToken()
-    // 累加器跨重连复用：按 event id 去重，避免 last-event-id 续传的重叠事件产生重复消息。
-    const accumulator = createSseAccumulator()
-    for (let attempt = 0; attempt < 5 && !controller.signal.aborted; attempt += 1) {
-      try {
-        const response = await fetch(
-          `/api/v1/stories/${encodeURIComponent(job.storyId ?? '')}/jobs/${encodeURIComponent(job.id)}/stream`,
-          {
-            headers: {
-              ...(token ? { 'x-devtask-token': token } : {}),
-              ...(accumulator.getLastEventId()
-                ? { 'last-event-id': accumulator.getLastEventId() }
-                : {}),
-            },
-            signal: controller.signal,
-          },
-        )
-        if (!response.ok) {
-          throw new ApiError(
-            `Unable to open Job stream (HTTP ${response.status}).`,
-            response.status,
-          )
-        }
-        if (!response.body) throw new ApiError('Job stream has no response body.', 502)
-        const reader = response.body.getReader()
-        const decoder = new TextDecoder()
-        try {
-          while (!controller.signal.aborted) {
-            const { done, value } = await reader.read()
-            if (done) break
-            appendJobMessages(accumulator.push(decoder.decode(value, { stream: true })))
-          }
-          // 冲刷解码器尾字节与累加器残留缓冲，避免末尾最后一个事件丢失。
-          const tail = decoder.decode()
-          if (tail) appendJobMessages(accumulator.push(tail))
-          appendJobMessages(accumulator.flush())
-        } finally {
-          reader.releaseLock()
-        }
-        const liveJob = selectedJob.value?.id === job.id ? selectedJob.value : job
-        if (isTerminalJob(liveJob)) return
-      } catch (cause) {
-        if (controller.signal.aborted) return
-        if (cause instanceof ApiError && cause.status < 500) throw cause
-        if (attempt === 4) throw cause
-      }
-      await waitForStreamRetry(
-        [1000, 2000, 5000, 10_000, 30_000][attempt] ?? 30_000,
-        controller.signal,
-      )
-    }
-  }
-
-  /**
-   * 上滚加载更早的一页消息：把可见起始游标前移一页（不小于 0）。
-   * @returns 无返回值
-   */
-  function loadOlderMessages(): void {
-    jobVisibleFrom.value = Math.max(0, jobVisibleFrom.value - JOB_MESSAGE_PAGE_SIZE)
-  }
-
-  function isTerminalJob(job: Job): boolean {
-    return ['done', 'failed', 'stopped'].includes(job.state) || job.status === 'stopped'
-  }
-
-  function waitForStreamRetry(milliseconds: number, signal: AbortSignal): Promise<void> {
-    if (signal.aborted) return Promise.resolve()
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        signal.removeEventListener('abort', abort)
-        resolve()
-      }, milliseconds)
-      const abort = () => {
-        clearTimeout(timer)
-        resolve()
-      }
-      signal.addEventListener('abort', abort, { once: true })
-    })
-  }
-
-  /**
-   * 从回复接口响应中取出用户可见的投递结果。
-   * CodeBuddy 返回 `{ data: { delivered, saved, notice } }`：
-   * delivered 表示活会话已立即收到，saved 表示已存为待消费回复（实例重启后继续）。
-   * @param payload 原始响应
-   * @returns 提示文案；无法识别时返回 undefined
-   */
-  function replyNoticeOf(payload: unknown): string | undefined {
-    if (typeof payload !== 'object' || payload === null) return undefined
-    const data = (payload as Record<string, unknown>).data
-    if (typeof data !== 'object' || data === null) return undefined
-    const record = data as Record<string, unknown>
-    if (typeof record.notice === 'string' && record.notice) return record.notice
-    if (record.delivered === true) return '已发送到实例。'
-    if (record.saved === true) return '实例已退出，回复已保存；点「重启」后会继续处理。'
-    return undefined
-  }
-
-  async function replyToJob(): Promise<void> {
-    if (!selectedJob.value?.storyId || !jobReply.value.trim()) return
-    const job = selectedJob.value
-    const storyId = job.storyId
-    if (!storyId) return
-    // 回复文本先快照：自动重启会刷新选中实例与详情，避免输入被并发流程清掉
-    const text = jobReply.value.trim()
-    jobActionLoading.value = true
-    jobError.value = ''
-    try {
-      // 历史实例进程已退出，直接回复会被上游落盘为「下次会话启动再发」；
-      // 若详情到达时还没来得及自动重启，在发送前补一次，保证消息即时投递。
-      if (
-        needsRespawnBeforeReply(jobDetail.value, job) &&
-        !autoRespawnedJobs.value.has(`${storyId}:${job.id}`)
-      ) {
-        const restarted = await triggerAutoRespawn(job)
-        // 重启失败或等待就绪超时时明确中止，不静默发送导致消息被落盘而用户不知情
-        if (!restarted) {
-          jobError.value = '实例自动重启后仍未就绪，请稍后重试或手动重启。'
-          actionToasts.notify(jobError.value, 'error')
-          return
-        }
-      }
-      // 重启后若用户已切换到别的实例，不能把为 A 快照的文本发到 B
-      const target = selectedJob.value
-      if (!target || target.id !== job.id || target.storyId !== storyId) {
-        jobError.value = '实例已切换，回复未发送。'
-        actionToasts.notify(jobError.value, 'error')
-        return
-      }
-      const result = await apiRequest<unknown>(
-        `/api/v1/stories/${encodeURIComponent(storyId)}/jobs/${encodeURIComponent(target.id)}/reply`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ text, bash: false }),
-        },
-      )
-      jobReply.value = ''
-      actionToasts.notify(replyNoticeOf(result) ?? '回复已提交。', 'success')
-      void Promise.all([
-        jobExtras.loadDetail(storyId, target.id, { silent: true }),
-        loadStoryJobs(),
-      ])
-    } catch (cause) {
-      const message = cause instanceof Error ? cause.message : '发送回复失败。'
-      jobError.value = message
-      actionToasts.notify(`回复失败：${message}`, 'error')
-    } finally {
-      jobActionLoading.value = false
-    }
-  }
-
-  async function renameJob(): Promise<void> {
-    const job = selectedJob.value
-    if (!job?.storyId || !renameDraft.value.trim()) return
-    jobActionLoading.value = true
-    jobError.value = ''
-    try {
-      await apiRequest(
-        `/api/v1/stories/${encodeURIComponent(job.storyId)}/jobs/${encodeURIComponent(job.id)}/name`,
-        {
-          method: 'PATCH',
-          body: JSON.stringify({ name: renameDraft.value.trim() }),
-        },
-      )
-      selectedJob.value = { ...job, name: renameDraft.value.trim() }
-      storyJobs.value = storyJobs.value.map((item) =>
-        item.storyId === job.storyId && item.id === job.id
-          ? { ...item, name: renameDraft.value.trim() }
-          : item,
-      )
-    } catch (cause) {
-      jobError.value = cause instanceof Error ? cause.message : 'Unable to rename the instance.'
-    } finally {
-      jobActionLoading.value = false
-    }
-  }
-
-  /** 实例写操作的中文动作名，用于结果提示 */
-  const jobActionLabels = { stop: '暂停', respawn: '重启', delete: '删除' } as const
-
-  /**
-   * 对当前选中实例执行暂停 / 重启 / 删除。
-   * 操作完成后刷新列表与详情，并重新选中同一实例（重启沿用同一 id）。
-   * @param action 操作类型
-   * @param noticeOverride 成功提示文案覆盖（自动重启时给出专门说明，避免与手动操作混淆）
-   * @returns 操作成功返回 true，取消或失败返回 false
-   */
-  async function controlJob(
-    action: 'stop' | 'respawn' | 'delete',
-    noticeOverride?: string,
-  ): Promise<boolean> {
-    const job = selectedJob.value
-    if (!job?.storyId) return false
-    const label = jobActionLabels[action]
-    if (action === 'delete' && !window.confirm(`删除实例「${job.name}」？此操作不能撤销。`))
-      return false
-    jobActionLoading.value = true
-    jobError.value = ''
-    try {
-      const jobPath = `/api/v1/stories/${encodeURIComponent(job.storyId)}/jobs/${encodeURIComponent(job.id)}`
-      const result: unknown = await apiRequest(
-        action === 'delete' ? jobPath : `${jobPath}/${action}`,
-        {
-          method: action === 'delete' ? 'DELETE' : 'POST',
-        },
-      )
-      if (action === 'delete') {
-        // CodeBuddy 的删除接口把结果包在 `{ data: { deleted } }` 里，
-        // 老版本上游则直接返回 `{ deleted }`，两种形态都需要识别，
-        // 否则实例明明删掉了却被误判为「响应非法」。
-        const payload =
-          result && typeof result === 'object' && 'data' in result
-            ? (result as { data: unknown }).data
-            : result
-        if (
-          typeof payload !== 'object' ||
-          payload === null ||
-          !('deleted' in payload) ||
-          typeof payload.deleted !== 'boolean'
-        ) {
-          throw new Error('CodeBuddy returned an invalid deletion response.')
-        }
-        if (!payload.deleted) {
-          const reason =
-            'reason' in payload && typeof payload.reason === 'string'
-              ? payload.reason
-              : 'CodeBuddy did not delete the instance.'
-          throw new Error(reason)
-        }
-        selectedJob.value = null
-        jobExtras.clearDetail()
-      }
-      jobStreamController?.abort()
-      // 操作完成后同时刷新左侧列表与右侧详情，状态不停留在旧值
-      await refreshStoryServices()
-      if (action !== 'delete') {
-        const refreshed = storyJobs.value.find(
-          (item) => item.id === job.id && item.storyId === job.storyId,
-        )
-        if (refreshed) {
-          selectedJob.value = refreshed
-          await jobExtras.loadDetail(job.storyId, job.id)
-          // respawn 会中止旧 SSE 流；实例已恢复为非终态时立即重连，保证后续对话继续实时输出
-          if (
-            action === 'respawn' &&
-            selectedJob.value?.id === job.id &&
-            !isTerminalJob(selectedJob.value)
-          ) {
-            reopenJobStream(selectedJob.value)
-          }
-        } else if (action === 'respawn') {
-          // 重启可能生成新的实例 ID，旧实例不在列表时退出详情回到列表
-          selectedJob.value = null
-          jobExtras.clearDetail()
-        }
-      }
-      actionToasts.notify(noticeOverride ?? `已${label}实例「${job.name}」`, 'success')
-      return true
-    } catch (cause) {
-      const message = cause instanceof Error ? cause.message : `${label}实例失败。`
-      jobError.value = message
-      actionToasts.notify(`${label}实例失败：${message}`, 'error')
-      return false
-    } finally {
-      jobActionLoading.value = false
-    }
-  }
-
-  /**
-   * 轮询等待实例详情脱离历史终态，确保进程真正就绪后再回复。
-   * respawn 接口只返回 `{ accepted: true }`，不保证进程已切换完成；
-   * 直接回复仍可能被上游落盘为「下次启动再发」，因此短暂轮询详情。
-   * @param storyId Story 标识
-   * @param jobId 实例 ID
-   * @returns 详情已就绪返回 true，轮询超时返回 false
-   */
-  /** 重启就绪轮询：最多 6 次、间隔 400ms（约 2.4 秒），超时即中止发送 */
-  const JOB_READY_POLL_ATTEMPTS = 6
-  const JOB_READY_POLL_INTERVAL_MS = 400
-
-  async function waitForJobReady(storyId: string, jobId: string): Promise<boolean> {
-    for (let attempt = 0; attempt < JOB_READY_POLL_ATTEMPTS; attempt += 1) {
-      await jobExtras.loadDetail(storyId, jobId, { silent: true })
-      // 只依据目标 id 的详情判定，不依赖实时选中项，避免轮询期间切换实例造成误判
-      if (isJobReadyForReply(jobExtras.detail.value, storyId, jobId)) return true
-      await new Promise((resolve) => setTimeout(resolve, JOB_READY_POLL_INTERVAL_MS))
-    }
-    return false
-  }
-
-  /**
-   * 自动重启历史实例：仅在请求成功后写入一次性标记，并等待实例就绪。
-   * 标记在成功后再写，避免失败后无法重试；但需在等待前写入，防止详情刷新触发 watch 循环。
-   * @param job 待重启的历史实例
-   * @returns 重启成功且实例已就绪返回 true，请求失败或等待超时返回 false
-   */
-  async function triggerAutoRespawn(job: Job): Promise<boolean> {
-    if (!job.storyId) return false
-    const succeeded = await controlJob('respawn', '检测到历史实例，已自动重启，可直接发消息')
-    if (!succeeded) return false
-    autoRespawnedJobs.value = new Set(autoRespawnedJobs.value).add(`${job.storyId}:${job.id}`)
-    const streamDeferredUntilReady =
-      selectedJob.value?.id === job.id && isTerminalJob(selectedJob.value)
-    // respawn 是异步接受，轮询等待进程就绪；超时则返回 false 让调用方中止发送
-    const ready = await waitForJobReady(job.storyId, job.id)
-    if (!ready) return false
-    await loadStoryJobs()
-    if (
-      streamDeferredUntilReady &&
-      selectedJob.value?.id === job.id &&
-      !isTerminalJob(selectedJob.value)
-    ) {
-      reopenJobStream(selectedJob.value)
-    }
-    return true
   }
 
   /**
@@ -3572,8 +2272,35 @@ export function useConsole() {
     return true
   }
 
+  /** 修复模式 prompt 后缀：追加当前处理人与缺陷状态口径，避免把无关缺陷纳入本轮 */
+  const bugFixPromptSuffix = computed(
+    () =>
+      `处理人${consoleSettings.settings.value.tapdOwner?.trim() || defaultTapdOwner}，缺陷状态待解决和重新打开，根据结果使用查询+修复按流程修复bug`,
+  )
+
+  /**
+   * 生成快捷模板提示词（需求开发 / Bug 修复）。
+   * @param story 需求
+   * @param mode 快捷模式
+   * @returns 提示词文本
+   */
+  function promptTemplateOf(story: Requirement, mode: 'run' | 'fixbugs'): string {
+    return mode === 'run'
+      ? `使用 start skill 按流程，需求开发，story id 是 ${story.storyId}`
+      : `使用 start skill 按流程，bug修复，story id 是 ${story.storyId}
+${bugFixPromptSuffix.value}`
+  }
+
+  /** 跳转到定时任务页 */
+  function goCrons(): void {
+    void router.push('/crons')
+  }
+
   return {
     route,
+    goCrons,
+    jobStateFilter,
+    promptTemplateOf,
     defaultDevOpsGroup,
     deleteConfirmationPhrase,
     imageUploading,
@@ -3672,56 +2399,7 @@ export function useConsole() {
     inboxAnswers,
     inboxAnswerMap,
     inboxExpandedId,
-    jobExtras,
-    jobDetail,
-    jobDetailLoading,
-    jobDetailError,
-    currentJobAutoRespawned,
-    jobPinSaving,
-    jobPrefsError,
-    jobStateFilter,
-    storyJobs,
-    selectedJob,
     selectedStoryId,
-    resumableSessions,
-    resumableSessionOptions,
-    selectedResumableSession,
-    resumableLoading,
-    jobName,
-    renameDraft,
-    jobPrompt,
-    jobReply,
-    jobOutput,
-    jobMessages,
-    jobVisibleFrom,
-    JOB_MESSAGE_PAGE_SIZE,
-    loadOlderMessages,
-    jobError,
-    jobActionLoading,
-    cronError,
-    cronQuery,
-    cronStatusFilter,
-    cronActions,
-    cronExecutions,
-    expandedCronId,
-    cronEditorOpen,
-    editingCron,
-    editorStoryId,
-    cronSaving,
-    cronEditorError,
-    cronExecutionRows,
-    cronExecutionsLoading,
-    cronExecutionsError,
-    cronExecutionsSource,
-    cronExecutionsWarning,
-    cronExecutionsHasMore,
-    cronNotices,
-    cronBusyTaskId,
-    loadCronExecutions,
-    loadMoreCronExecutions,
-    dismissCronNotice,
-    jobStreamController,
-    jobsPollTimer,
     workspacePollTimer,
     workspacePollGeneration,
     cancelWorkspacePolling,
@@ -3740,29 +2418,13 @@ export function useConsole() {
     toggleInboxAnswer,
     inboxAnswerText,
     copyStoryAnswers,
-    crons,
-    jobs,
-    storyServiceRequirements,
+    ...cronsPage,
     workspacePipelines,
-    assignedCronIds,
-    unassignedCrons,
     activeWorkflows,
     describeChannelError,
     boardErrorHint,
     boardStatusTag,
     codebuddyChannelView,
-    jobsByStory,
-    isMainSessionSelected,
-    hasSelectedJob,
-    isJobSelected,
-    jobDotClass,
-    jobStateLabel,
-    selectedJobPinned,
-    toggleSelectedJobPin,
-    useSuggestedReply,
-    handleStoryFileUpload,
-    onPromptFileChange,
-    onReplyFileChange,
     instanceGroups,
     emptyWorkspaceGuides,
     storyDraft,
@@ -3775,7 +2437,6 @@ export function useConsole() {
     selectEmptyWorkspace,
     cancelStoryCreate,
     submitStoryCreate,
-    cronGroups,
     currentStory,
     currentService,
     currentServiceDot,
@@ -3784,56 +2445,13 @@ export function useConsole() {
     currentPortLabel,
     currentServiceUrl,
     currentServiceRunning,
-    currentJobClass,
-    currentJobLabel,
-    currentJobSession,
-    cronGroupsEmpty,
-    isCronGroupServiceReady,
-    cronGroupBlockReason,
-    activeCronCount,
-    pausedCronCount,
-    cronNeedsAttention,
-    attentionCronCount,
-    matchesCronFilters,
-    visibleCronGroups,
-    filteredCronCount,
-    cronHasActiveFilters,
-    resetCronFilters,
     pageHeading,
     openRequirement,
-    goCrons,
-    toggleCron,
-    openCronEditor,
-    openCronCreator,
-    editorRequirement,
-    editorPlansDir,
-    editorServiceReady,
-    submitCronEditor,
-    toggleCronExecutions,
-    renewCron,
-    dispatchCron,
-    removeCron,
-    copyText,
     focusStory,
     startStoryService,
     stopStoryService,
     removeStoryService,
     refreshStoryServices,
-    loadStoryJobs,
-    prepareJob,
-    loadResumableSessions,
-    clearResumableSessions,
-    resumeSession,
-    createdJobOf,
-    createJob,
-    openJob,
-    streamJobOutput,
-    isTerminalJob,
-    waitForStreamRetry,
-    replyNoticeOf,
-    replyToJob,
-    renameJob,
-    controlJob,
     refreshRepositoryCandidates,
     loadApplicationMappings,
     openMappingDialog,

@@ -3,13 +3,6 @@ import { z } from 'zod'
 /** 通用 Story ID：非空，长度 1~200 */
 export const storyIdSchema = z.string().min(1).max(200)
 
-/** 通用 Job ID：非空，仅允许字母、数字、点、下划线、冒号与连字符 */
-export const jobIdSchema = z
-  .string()
-  .min(1)
-  .max(200)
-  .regex(/^[A-Za-z0-9._:-]+$/)
-
 /**
  * 用于拼接上传目录的严格 Story ID：只允许字母、数字、点、下划线与连字符。
  * 拒绝 `..` 与任意路径分隔符，防止写入 `.docs/<storyId>/` 时发生路径穿越。
@@ -24,5 +17,30 @@ export const uploadStoryIdSchema = z
 /** 仅含 storyId 的路由参数 */
 export const storyParamsSchema = z.object({ storyId: storyIdSchema })
 
-/** 同时含 storyId 与 jobId 的路由参数 */
-export const jobParamsSchema = z.object({ storyId: storyIdSchema, jobId: jobIdSchema })
+/** CodeBuddy 会话 ID：非空，1~200 字符，禁止空白、控制字符或路径分隔符 */
+export const codeBuddySessionIdSchema = z
+  .string()
+  .min(1)
+  .max(200)
+  .refine(
+    (value) =>
+      !/[\s/\\]/.test(value) &&
+      !Array.from(value).some((ch) => {
+        const code = ch.codePointAt(0) ?? 0
+        return code < 0x20 || code === 0x7f
+      }),
+    'Invalid sessionId.',
+  )
+
+/** 同时含 storyId 与 CodeBuddy sessionId 的路由参数 */
+export const codeBuddySessionParamsSchema = z.object({
+  storyId: storyIdSchema,
+  sessionId: codeBuddySessionIdSchema,
+})
+
+/** ACP 连接 ID Header 校验：非空、无换行或控制字符 */
+export const acpConnectionIdSchema = z
+  .string()
+  .min(1)
+  .max(200)
+  .refine((value) => !/[\r\n]/.test(value), 'Invalid acp-connection-id.')

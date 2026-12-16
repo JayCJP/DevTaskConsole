@@ -1,4 +1,3 @@
-import { resolve } from 'node:path'
 import { tool } from '@tencent-ai/agent-sdk'
 import { z } from 'zod'
 import {
@@ -14,32 +13,28 @@ import {
   mergeRequestTargetBranchSchema,
   validateCronExpression,
 } from '@devtask/shared'
-import { mergeCronFacts } from '../aggregator/cron-merge.js'
+import { resolve } from 'node:path'
 import { isDevOpsSessionExpired } from '../integrations/devops.js'
 import { checkHarnessGate } from '../routes/gate.js'
 import { storyIdSchema } from '../routes/schemas.js'
-import { extractJob } from '../services/codebuddy-api.js'
+import { CronError } from '../services/cron/cron-service.js'
+import { pauseOwnedCronTasks, resumePausedCronTasks } from '../services/cron/cron-lifecycle.js'
 import { createWorkspaceMergeRequests } from '../workspaces/merge-requests.js'
 import { WorkspaceNotFoundError } from '../workspaces/registry.js'
 import {
   extractBuildNumber,
-  extractTaskId,
-  locateCronTask,
   mcpError,
   mcpOk,
   McpToolDomainError,
   messageOf,
-  pauseOwnedCronTasks,
   publicStoryService,
-  requireCronStory,
-  requireRunningService,
-  resumePausedCronTasks,
   type DevtaskMcpDeps,
 } from './devtask-mcp-helpers.js'
 import type { DevtaskToolList } from './devtask-mcp-tools-core.js'
 
 /**
  * 统一转换领域错误与普通异常为 MCP 结构化错误。
+ * CronError 保留原有错误码；其它未知异常回退到工具默认错误码。
  * @param error 捕获到的异常
  * @param fallbackCode 默认错误码
  * @param fallbackMessage 默认错误文案
@@ -49,17 +44,15 @@ function handleToolError(error: unknown, fallbackCode: string, fallbackMessage: 
   if (error instanceof McpToolDomainError) {
     return mcpError(error.code, error.message, error.details)
   }
+  if (error instanceof CronError) {
+    return mcpError(error.code, error.message)
+  }
   return mcpError(fallbackCode, messageOf(error, fallbackMessage))
 }
 
 /**
- * 构造实例生命周期、定时巡检、GitLab 与 DevOps（含安全闸门）相关的 `devtask` MCP 工具集。
- *
- * 严格遵守 Out of Scope 边界：
- * - 不暴露单需求实例内部 Job（创建/回复/停止/transcript）工具；
- * - 不暴露超出既有适配器的 GitLab 写接口（合并/审批/评论/Pipeline/分支）；
- * - DevOps 构建与批量部署严格复用 `checkHarnessGate`（`HARNESS_PHASE_GATE`）与 `deployEnvironments` 白名单。
- *
+ * 构造实例生命周期、定时巡检、GitLab 与 DevOps（含安全闸门）相关的 devtask MCP 工具集。
+ * 定时巡检的读写与生命周期全部委托给 CronService 与 cron-lifecycle，工具层只做参数校验与错误映射。
  * @param deps 进程内业务依赖
  * @returns 工具定义数组
  */
@@ -158,17 +151,19 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
         if (!service) {
           return mcpError('STORY_SERVICE_NOT_FOUND', `需求 ${args.storyId} 尚未登记实例。`)
         }
+        const lifecycle = { mappings: deps.cronMappings, client: deps.scheduledTasks }
         const pause = await pauseOwnedCronTasks(
-          deps,
+          lifecycle,
           args.storyId,
           service.port,
           service.status === 'running',
+          '实例不在运行态，无法暂停其定时巡检；这些定时巡检可能仍会按原计划触发。',
         )
         let stopped
         try {
           stopped = await deps.storyServiceSupervisor.stop(args.storyId)
         } catch (error) {
-          const restored = await resumePausedCronTasks(deps, service.port, pause.paused)
+          const restored = await resumePausedCronTasks(lifecycle, service.port, pause.paused)
           return mcpError(
             'STORY_SERVICE_STOP_FAILED',
             `${messageOf(error)}（已尝试恢复 ${restored}/${pause.paused.length} 个被暂停的定时巡检，请确认后再重试。）`,
@@ -209,7 +204,7 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
     },
   )
 
-  // === 2. 定时巡检查询与管理/派发 ===
+  // === 2. 定时巡检查询与管理/派发（统一走 CronService 用例层） ===
 
   const listCronsTool = tool(
     'list_crons',
@@ -219,53 +214,13 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
     },
     async (args) => {
       try {
-        const facts = await deps.cronFactsProvider()
-        const localCrons = args.storyId
-          ? facts.crons.filter((cron) => cron.storyId === args.storyId)
-          : facts.crons
-        if (!args.storyId) {
-          return mcpOk({ source: 'file', tasks: localCrons, total: localCrons.length })
-        }
-        const service = await deps.storyServiceSupervisor.inspect(args.storyId)
-        if (!service || service.status !== 'running') {
-          return mcpOk({
-            source: 'file',
-            tasks: localCrons,
-            total: localCrons.length,
-            warning: '该需求的实例未运行，展示的是本地定时巡检文件中的数据。',
-          })
-        }
-        try {
-          const bound = localCrons.find((cron) => cron.ownerSessionId || cron.sessionId)
-          const sessionId = await deps.scheduledTasks.resolveSessionId(
-            service.port,
-            service.cwd,
-            bound?.ownerSessionId ?? bound?.sessionId,
-          )
-          const tasks = await deps.scheduledTasks.list(service.port, { sessionId })
-          const workspacePath = facts.requirements.find(
-            (item) => item.storyId === args.storyId,
-          )?.workspacePath
-          const merged = mergeCronFacts(
-            localCrons,
-            [
-              {
-                storyId: args.storyId,
-                ...(workspacePath ? { workspacePath } : {}),
-                tasks,
-              },
-            ],
-            await deps.cronMappings.list(),
-          )
-          return mcpOk({ source: 'api', tasks: merged, total: merged.length })
-        } catch (error) {
-          return mcpOk({
-            source: 'file',
-            tasks: localCrons,
-            total: localCrons.length,
-            warning: `定时巡检实时接口不可用，已回退本地文件：${messageOf(error)}`,
-          })
-        }
+        const result = await deps.cronService.listTasks(args.storyId)
+        return mcpOk({
+          source: result.source,
+          tasks: result.tasks,
+          total: result.tasks.length,
+          ...(result.warning ? { warning: result.warning } : {}),
+        })
       } catch (error) {
         return handleToolError(error, 'CRON_LIST_FAILED', '查询定时巡检列表失败。')
       }
@@ -286,27 +241,9 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
       sessionId: z.string().max(200).optional().describe('可选 sessionId'),
     },
     async (args) => {
+      const { taskId, ...query } = args
       try {
-        const located = await locateCronTask(deps, args.taskId)
-        const service = located.storyId
-          ? await deps.storyServiceSupervisor.inspect(located.storyId)
-          : undefined
-        const port = service?.status === 'running' ? service.port : undefined
-        const sessionId =
-          service?.status === 'running'
-            ? await deps.scheduledTasks.resolveSessionId(
-                service.port,
-                service.cwd,
-                args.sessionId ?? located.cron.ownerSessionId ?? located.cron.sessionId,
-              )
-            : undefined
-        const { taskId, ...restQuery } = args
-        const page = await deps.cronExecutions.read({
-          taskId,
-          ...(port !== undefined ? { port } : {}),
-          ...(located.directory ? { taskDirectory: located.directory } : {}),
-          query: { ...restQuery, ...(sessionId ? { sessionId } : {}) },
-        })
+        const page = await deps.cronService.listExecutions(taskId, query)
         return mcpOk(page)
       } catch (error) {
         return handleToolError(error, 'CRON_EXECUTIONS_FAILED', '查询定时巡检执行记录失败。')
@@ -324,28 +261,26 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
         return mcpError('CRON_EXPRESSION_INVALID', validation.message)
       }
       try {
-        const service = await requireRunningService(deps.storyServiceSupervisor, args.storyId)
-        const ownerSessionId = await deps.scheduledTasks.resolveSessionId(
-          service.port,
-          service.cwd,
-          args.ownerSessionId,
-        )
-        const result = await deps.scheduledTasks.create(service.port, { ...args, ownerSessionId })
-        const taskId = extractTaskId(result)
-        const warnings: string[] = []
-        if (!taskId) {
-          warnings.push('上游未返回任务 ID，无法登记 owner 映射。')
-        } else if (args.mode) {
-          await deps.cronMappings.save({
-            taskId,
-            storyId: args.storyId,
-            ownerSessionId,
-            mode: args.mode,
-          })
-        } else {
-          warnings.push('任务已绑定需求实例；巡检模式尚未设置，不影响启用与调度编辑。')
-        }
-        return mcpOk({ taskId: taskId ?? null, ownerSessionId, result, warnings })
+        const result = await deps.cronService.createTask(args)
+        // MCP 与 HTTP 共用用例层，仅历史文案差异在适配层做替换
+        const warnings = result.warnings.map((warning) => {
+          if (warning.startsWith('任务已绑定 Story 实例')) {
+            return warning
+              .replace('任务已绑定 Story 实例', '任务已绑定需求实例')
+              .replace('任务模式', '巡检模式')
+          }
+          if (warning.includes('ownerSessionId')) {
+            // 调用方传入的 owner 一律忽略：统一口径提示专属会话由控制台自动创建
+            return '调用方传入的 ownerSessionId 已忽略，专属会话由控制台自动创建。'
+          }
+          return warning
+        })
+        return mcpOk({
+          taskId: result.taskId,
+          ownerSessionId: result.ownerSessionId,
+          result: result.result,
+          warnings,
+        })
       } catch (error) {
         return handleToolError(error, 'CRON_CREATE_FAILED', '创建定时巡检失败。')
       }
@@ -386,34 +321,8 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
         }
       }
       try {
-        const located = await locateCronTask(deps, taskId)
-        const storyId = requireCronStory(located)
-        const service = await requireRunningService(deps.storyServiceSupervisor, storyId)
-        const ownerSessionId = await deps.scheduledTasks.resolveSessionId(
-          service.port,
-          service.cwd,
-          patch.ownerSessionId ?? located.cron.ownerSessionId ?? located.cron.sessionId,
-        )
-        await deps.scheduledTasks.update(service.port, taskId, { ...patch, ownerSessionId })
-        if (patch.ownerSessionId || patch.mode) {
-          const current = await deps.cronMappings.find(taskId)
-          const nextOwnerSessionId = patch.ownerSessionId ?? current?.ownerSessionId
-          const nextMode = patch.mode ?? current?.mode
-          if (!nextOwnerSessionId || !nextMode) {
-            throw new McpToolDomainError(
-              'CRON_MAPPING_INCOMPLETE',
-              '该任务还没有完整的 ownerSessionId 与 mode，请一次性提供后保存。',
-            )
-          }
-          await deps.cronMappings.save({
-            taskId,
-            storyId,
-            ownerSessionId: nextOwnerSessionId,
-            mode: nextMode,
-            pausedByServiceStop: current?.pausedByServiceStop ?? false,
-          })
-        }
-        return mcpOk({ taskId, updated: true })
+        const result = await deps.cronService.updateTask(taskId, patch)
+        return mcpOk(result)
       } catch (error) {
         return handleToolError(error, 'CRON_UPDATE_FAILED', '修改定时巡检失败。')
       }
@@ -428,16 +337,7 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
     },
     async (args) => {
       try {
-        const located = await locateCronTask(deps, args.taskId)
-        const storyId = requireCronStory(located)
-        const service = await requireRunningService(deps.storyServiceSupervisor, storyId)
-        const sessionId = await deps.scheduledTasks.resolveSessionId(
-          service.port,
-          service.cwd,
-          located.cron.ownerSessionId ?? located.cron.sessionId,
-        )
-        await deps.scheduledTasks.remove(service.port, args.taskId, sessionId)
-        await deps.cronMappings.remove(args.taskId)
+        await deps.cronService.deleteTask(args.taskId)
         return mcpOk({ taskId: args.taskId, deleted: true })
       } catch (error) {
         return handleToolError(error, 'CRON_DELETE_FAILED', '删除定时巡检失败。')
@@ -453,15 +353,7 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
     },
     async (args) => {
       try {
-        const located = await locateCronTask(deps, args.taskId)
-        const storyId = requireCronStory(located)
-        const service = await requireRunningService(deps.storyServiceSupervisor, storyId)
-        const sessionId = await deps.scheduledTasks.resolveSessionId(
-          service.port,
-          service.cwd,
-          located.cron.ownerSessionId ?? located.cron.sessionId,
-        )
-        const result = await deps.scheduledTasks.renew(service.port, args.taskId, sessionId)
+        const result = await deps.cronService.renewTask(args.taskId)
         return mcpOk(result ?? { taskId: args.taskId, renewed: true })
       } catch (error) {
         return handleToolError(error, 'CRON_RENEW_FAILED', '续期定时巡检失败。')
@@ -471,32 +363,15 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
 
   const dispatchCronTool = tool(
     'dispatch_cron',
-    '立即单次派发指定定时巡检任务执行（缺省提示词为 `/start fixbugs <storyId>`）。需经人工审批后执行。',
+    '立即单次派发指定定时巡检任务到专属会话（ACP 直发，不创建 Job；缺省提示词为 `/start fixbugs <storyId>`）。需经人工审批后执行。',
     {
       taskId: z.string().trim().min(1).max(200).describe('定时巡检任务 ID'),
       prompt: z.string().trim().min(1).max(40_000).optional().describe('可选派发提示词'),
     },
     async (args) => {
       try {
-        const located = await locateCronTask(deps, args.taskId)
-        const storyId = requireCronStory(located)
-        const service = await requireRunningService(deps.storyServiceSupervisor, storyId)
-        const prompt = args.prompt ?? `/start fixbugs ${storyId}`
-        const result = await deps.codeBuddyApi.request(service.port, '/api/v1/jobs', 'POST', {
-          prompt,
-          name: `定时巡检派发 · ${located.cron.storyTitle ?? storyId}`,
-          cwd: service.cwd,
-        })
-        const record = extractJob(result)
-        const jobId = record && typeof record.id === 'string' ? record.id : undefined
-        const sessionId =
-          record && typeof record.sessionId === 'string' ? record.sessionId : undefined
-        return mcpOk({
-          taskId: args.taskId,
-          storyId,
-          ...(jobId ? { jobId } : {}),
-          ...(sessionId ? { sessionId } : {}),
-        })
+        const result = await deps.cronService.dispatchTask(args.taskId, args.prompt)
+        return mcpOk(result)
       } catch (error) {
         return handleToolError(error, 'CRON_DISPATCH_FAILED', '派发定时巡检失败。')
       }
@@ -770,7 +645,6 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
         )
       }
       const input = parsed.data
-
       const gate = await checkHarnessGate(() => deps.snapshotProvider(false), '批量发布')
       if (!gate.ok) {
         const gateError = gate.body.error as Record<string, unknown> | undefined
@@ -782,7 +656,6 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
           typeof gateError?.phase === 'number' ? { phase: gateError.phase } : undefined,
         )
       }
-
       try {
         const raw = await deps.devOps.deployMultiple({
           urls: input.urls,

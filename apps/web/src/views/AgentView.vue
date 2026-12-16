@@ -28,9 +28,11 @@ import {
   Timer,
   WarningFilled,
 } from '@element-plus/icons-vue'
+import type { ActionEvent } from '@openuidev/vue-lang'
 import type {
   AgentAskAnswers,
   AgentAskQuestion,
+  AgentContentBlock,
   AgentMessage,
   AgentPromptTemplate,
   AgentSession,
@@ -38,8 +40,11 @@ import type {
   AgentToolCatalogItem,
 } from '@devtask/shared'
 import { defaultAgentModel } from '@devtask/shared'
-import { Attachments, BubbleList, FilesCard, Thinking, ThoughtChain } from 'vue-element-plus-x'
-import AgentAskQuestionPanel from '../components/AgentAskQuestionPanel.vue'
+import AgentApprovalCard from '../components/agent/AgentApprovalCard.vue'
+import AgentOpenUiBlock from '../components/agent/AgentOpenUiBlock.vue'
+import AgentResultBlock from '../components/agent/AgentResultBlock.vue'
+import AgentStoryCard from '../components/agent/AgentStoryCard.vue'
+import AgentThoughtChain from '../components/agent/AgentThoughtChain.vue'
 import AgentMcpPickerPopover from '../components/AgentMcpPickerPopover.vue'
 import AgentModelPickerPopover from '../components/AgentModelPickerPopover.vue'
 import AgentPromptTemplateBar from '../components/AgentPromptTemplateBar.vue'
@@ -48,14 +53,12 @@ import { useBearAgent } from '../composables/useBearAgent'
 import { CHANNELS_UPDATED_EVENT, useChannelStatus } from '../composables/useChannelStatus'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { formatAgentChannelSummary } from '../utils/channels'
-import { renderMarkdown } from '../utils/markdown'
+import { resolveOpenUiApprovalDecision } from '../utils/openui-actions'
 import {
   findFirstPlaceholderRange,
   formatMcpToolReference,
-  formatToolParamsDisplay,
   formatToolResultDisplay,
   insertTextAtCursor,
-  isEmptyToolParams,
   parseAgentSlashCommand,
   rankPromptTemplates,
   resolveAskQuestions,
@@ -81,6 +84,7 @@ import {
   mapStagedCardsToAttachmentItems,
   mapToolCallsToThoughtItems,
   partitionMessageToolCalls,
+  type AgentThinkingSummary,
 } from '../utils/agent-elx'
 
 const route = useRoute()
@@ -343,14 +347,10 @@ const isNearBottom = ref(true)
 const copiedKey = ref('')
 const liveAnnouncement = ref('')
 
-type BubbleListExposed = {
-  $el?: HTMLElement
-  scrollToBottom: (smooth?: boolean) => void
-  scrollToTop: (smooth?: boolean) => void
-  currentScrollState?: 'AT_BOTTOM' | 'SCROLLED_UP' | 'HAS_NEW_MESSAGES'
-}
-
-const bubbleListRef = ref<BubbleListExposed | null>(null)
+/** 对话流滚动容器（原生 BubbleList 替代实现） */
+const bubbleListRef = ref<HTMLElement | null>(null)
+/** 对话流可滚动列表元素 */
+const bubbleListScrollerRef = ref<HTMLElement | null>(null)
 const streamRef = ref<HTMLElement | null>(null)
 const pickerPopRef = ref<HTMLElement | null>(null)
 const pickerListRef = ref<HTMLElement | null>(null)
@@ -702,6 +702,40 @@ async function submitApprovalDecision(
   }
 }
 
+/**
+ * 取消息的结构化内容块；无内容块时返回空数组。
+ * 供模板按块分流渲染 Markdown 叙述段与 OpenUI Lang 结构化段。
+ *
+ * @param message 助手消息
+ * @returns 内容块数组（可能为空）
+ */
+function resultBlocksOf(message: AgentMessage): AgentContentBlock[] {
+  return message.contentBlocks ?? []
+}
+
+/**
+ * 处理 OpenUI Renderer 抛出的组件动作。
+ * 审批类动作按 approvalId 找到对应工具调用后，复用既有 `submitApprovalDecision` 链路，
+ * 后端审批逻辑零改动。
+ *
+ * @param event Renderer 动作事件
+ * @param message 触发动作的消息（用于定位其工具调用审批）
+ * @returns 无返回值
+ */
+function handleOpenUiAction(event: ActionEvent, message: AgentMessage): void {
+  const params = event.params ?? {}
+  const approvalId = typeof params.approvalId === 'string' ? params.approvalId : undefined
+  // 显式 params.decision 优先，事件类型正则仅作后备（见 utils/openui-actions）
+  const decision = resolveOpenUiApprovalDecision(event.type, params)
+  if (!decision) return
+
+  const target =
+    (approvalId && message.toolCalls.find((tc) => getApprovalId(tc) === approvalId)) ||
+    message.toolCalls.find((tc) => tc.status === 'awaiting_approval')
+  if (!target) return
+  void submitApprovalDecision(target, decision)
+}
+
 const thoughtDotColors = {
   loading: '#409eff',
   success: '#67c23a',
@@ -726,13 +760,58 @@ function getMessageToolView(msg: AgentMessage) {
   }
 }
 
+/** 消息思考中、正文与工具链均为空时的加载占位摘要 */
+const loadingThinkingSummary: AgentThinkingSummary = {
+  status: 'thinking',
+  label: '小熊正在结合实时需求快照思考…',
+  content: '',
+  defaultExpanded: false,
+  autoCollapse: false,
+}
+
+/**
+ * 为审批卡组件装配全部展示 props，集中复用 AgentView 既有 helper。
+ * @param tc 工具调用
+ * @returns AgentApprovalCard 的 props 集合
+ */
+function buildApprovalCardView(tc: AgentToolCall) {
+  const approvalId = getApprovalId(tc)
+  return {
+    toolCall: tc,
+    expanded: isToolExpanded(tc),
+    urgent: isApprovalUrgent(tc),
+    display: getToolDisplay(tc),
+    resultView: getToolResultView(tc),
+    statusLabel: toolStatusLabel(tc),
+    statusPillClass: toolStatusPillClass(tc),
+    approvalId,
+    expired: isApprovalExpired(tc),
+    submitting: Boolean(agent.approvingIds.value[approvalId]),
+    submittingDecision: approvalSubmittingDecision.value[approvalId],
+    approveLabel: approveButtonLabel(tc),
+    rejectLabel: rejectButtonLabel(tc),
+    riskNotice: approvalRiskNotice(tc),
+    rejectReason: rejectReasonByApproval.value[approvalId] ?? '',
+    askQuestions: getAskQuestions(tc),
+    copiedKey: copiedKey.value,
+  }
+}
+
+/** 回到/定位底部按钮的定位样式（复刻 BubbleList 的 back-button-position） */
+const backButtonStyle = { right: '18px', bottom: '14px' }
+
+/** 原生滚动列表滚动时更新"是否贴近底部"状态 */
+function onBubbleNativeScroll(): void {
+  onStreamScroll()
+}
+
 function getBubbleMaxWidth(role: 'user' | 'assistant'): string {
   if (isCompactViewport.value) return role === 'user' ? '88%' : '94%'
   return role === 'user' ? '78%' : '90%'
 }
 
 function resolveStreamContainerElement(): HTMLElement | null {
-  return bubbleListRef.value?.$el ?? streamRef.value
+  return bubbleListRef.value ?? streamRef.value
 }
 
 function scrollToPendingApproval(): void {
@@ -1180,16 +1259,8 @@ function sessionStatusLabel(status: AgentSession['status']): string {
   return ''
 }
 
-function onBubbleScrollStateChange(state: 'AT_BOTTOM' | 'SCROLLED_UP' | 'HAS_NEW_MESSAGES'): void {
-  isNearBottom.value = state === 'AT_BOTTOM'
-}
-
 function onStreamScroll(): void {
-  if (bubbleListRef.value?.currentScrollState) {
-    isNearBottom.value = bubbleListRef.value.currentScrollState === 'AT_BOTTOM'
-    return
-  }
-  const el = streamRef.value
+  const el = bubbleListScrollerRef.value ?? streamRef.value
   if (!el) return
   isNearBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 64
 }
@@ -1197,12 +1268,7 @@ function onStreamScroll(): void {
 function scrollStreamToBottom(force = false): void {
   if (!force && !isNearBottom.value) return
   void nextTick(() => {
-    if (bubbleListRef.value) {
-      bubbleListRef.value.scrollToBottom(false)
-      isNearBottom.value = true
-      return
-    }
-    const el = streamRef.value
+    const el = bubbleListScrollerRef.value ?? streamRef.value
     if (!el) return
     el.scrollTop = el.scrollHeight
     isNearBottom.value = true
@@ -1775,474 +1841,236 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 对话流：使用 Element-Plus-X BubbleList + Bubble + ThoughtChain + FilesCard -->
-        <BubbleList
-          v-else
-          ref="bubbleListRef"
-          class="va-bubble-list"
-          :list="
-            bubbleListItems.map((entry) => ({
-              ...entry,
-              maxWidth: getBubbleMaxWidth(entry.message.role),
-            }))
-          "
-          :auto-scroll="true"
-          :show-back-button="true"
-          :back-button-threshold="64"
-          :back-button-position="{ right: '18px', bottom: '14px' }"
-          max-height="100%"
-          @scroll-state-change="onBubbleScrollStateChange"
-        >
-          <template #avatar="{ item }">
-            <span class="va-role-avatar" :class="`is-${item.message.role}`" aria-hidden="true">
-              {{ item.message.role === 'user' ? '我' : '熊' }}
-            </span>
-          </template>
-
-          <template #header="{ item }">
-            <div class="va-msg-head" :class="`is-${item.message.role}`">
-              <div class="va-msg-author">
-                <span class="va-role-badge" :class="`is-${item.message.role}`">
-                  {{ item.message.role === 'user' ? '我' : '小熊 Agent' }}
-                </span>
-                <span v-if="item.message.status === 'streaming'" class="va-pill va-pill-brand">
-                  流式输出中
-                </span>
-                <span
-                  v-else-if="item.message.status === 'awaiting_approval'"
-                  class="va-pill va-pill-warn"
-                >
-                  等待审批
-                </span>
-                <span v-else-if="item.message.status === 'aborted'" class="va-pill va-pill-err">
-                  已中断
-                </span>
-              </div>
-              <div class="va-msg-meta-actions">
-                <button
-                  v-if="item.message.role === 'user' && item.message.content"
-                  type="button"
-                  class="va-msg-action-btn"
-                  title="将此条指令重新填入输入框"
-                  @click="refillMessageToComposer(item.message.content)"
-                >
-                  <el-icon><RefreshLeft /></el-icon>
-                  <span>重填</span>
-                </button>
-                <button
-                  v-if="item.message.role === 'assistant' && item.message.content"
-                  type="button"
-                  class="va-msg-action-btn"
-                  :title="
-                    copiedKey === `msg-${item.message.id}` ? '已复制回复内容' : '复制整条回复'
-                  "
-                  @click="copyText(`msg-${item.message.id}`, item.message.content)"
-                >
-                  <el-icon>
-                    <Check v-if="copiedKey === `msg-${item.message.id}`" />
-                    <CopyDocument v-else />
-                  </el-icon>
-                  <span>{{ copiedKey === `msg-${item.message.id}` ? '已复制' : '复制' }}</span>
-                </button>
-                <span class="mono tabular va-time">{{
-                  formatAgentTimestamp(item.message.createdAt)
-                }}</span>
-              </div>
-            </div>
-          </template>
-
-          <template #loading>
-            <Thinking
-              status="thinking"
-              :disabled="true"
-              :model-value="false"
-              button-width="fit-content"
-              max-width="100%"
-              class="va-thinking-loading"
-            >
-              <template #label>
-                <span>小熊正在结合实时需求快照思考…</span>
-              </template>
-            </Thinking>
-          </template>
-
-          <template #content="{ item }">
+        <!-- 对话流：自有 BubbleList / Bubble / 思考链 / 需求卡 / 审批卡渲染（已移除 vue-element-plus-x） -->
+        <div v-else ref="bubbleListRef" class="va-bubble-list">
+          <div
+            ref="bubbleListScrollerRef"
+            class="elx-bubble-list__list"
+            @scroll.passive="onBubbleNativeScroll"
+          >
             <div
-              class="va-bubble-body"
-              :class="[
-                `is-${item.message.role}`,
-                {
-                  'has-tools': item.message.toolCalls.length > 0,
-                  'has-cards': item.message.citedCards.length > 0,
-                },
-              ]"
+              v-for="entry in bubbleListItems"
+              :key="entry.key"
+              class="elx-bubble"
+              :class="`elx-bubble--${entry.placement}`"
+              :style="{ '--elx-bubble-content-max-width': getBubbleMaxWidth(entry.message.role) }"
             >
-              <!-- 发送时固化的需求上下文卡摘要（Element-Plus-X FilesCard） -->
-              <div v-if="item.message.citedCards.length > 0" class="va-cited-stack">
-                <FilesCard
-                  v-for="card in item.message.citedCards"
-                  :key="`${item.message.id}-${card.cardId}`"
-                  :uid="`${item.message.id}-${card.cardId}`"
-                  :name="cardTitle(card)"
-                  file-type="link"
-                  max-width="100%"
-                  class="va-cited-files-card"
-                >
-                  <template #icon>
-                    <button
-                      type="button"
-                      class="va-cited-icon-btn"
-                      :aria-label="`展开或折叠 ${cardTitle(card)}`"
-                      :aria-expanded="
-                        Boolean(expandedMessageCards[`${item.message.id}-${card.cardId}`])
-                      "
-                      @click="toggleMessageCard(`${item.message.id}-${card.cardId}`)"
-                    >
-                      <el-icon class="va-chevron" aria-hidden="true">
-                        <ArrowDown
-                          v-if="expandedMessageCards[`${item.message.id}-${card.cardId}`]"
-                        />
-                        <ArrowRight v-else />
-                      </el-icon>
-                    </button>
-                  </template>
-                  <template #content>
-                    <div class="va-inline-card">
-                      <button
-                        type="button"
-                        class="va-inline-card-head"
-                        :aria-expanded="
-                          Boolean(expandedMessageCards[`${item.message.id}-${card.cardId}`])
-                        "
-                        @click="toggleMessageCard(`${item.message.id}-${card.cardId}`)"
-                      >
-                        <span class="mono va-card-id">{{ cardShortId(card) }}</span>
-                        <span class="va-card-title">{{ cardTitle(card) }}</span>
-                        <span class="va-meta-chip">{{ cardKindLabel(card.kind) }}</span>
-                        <span
-                          v-if="card.instance"
-                          class="va-pill tabular"
-                          :class="
-                            card.instance.status === 'running' ? 'va-pill-live' : 'va-pill-muted'
-                          "
-                        >
-                          实例
-                          {{
-                            card.instance.status === 'running'
-                              ? card.instance.port
-                                ? `:${card.instance.port}`
-                                : '运行中'
-                              : formatInstanceStatus(card.instance.status)
-                          }}
-                        </span>
-                        <span class="va-snap-time tabular">
-                          快照 {{ formatAgentTimestamp(card.snapshotAt) }}
-                        </span>
-                      </button>
+              <div class="elx-bubble__avatar">
+                <span class="va-role-avatar" :class="`is-${entry.message.role}`" aria-hidden="true">
+                  {{ entry.message.role === 'user' ? '我' : '熊' }}
+                </span>
+              </div>
 
-                      <div
-                        v-if="expandedMessageCards[`${item.message.id}-${card.cardId}`]"
-                        class="va-inline-card-body"
+              <div class="elx-bubble__content-wrapper">
+                <div class="elx-bubble__header" :class="`is-${entry.message.role}`">
+                  <div class="va-msg-head" :class="`is-${entry.message.role}`">
+                    <div class="va-msg-author">
+                      <span class="va-role-badge" :class="`is-${entry.message.role}`">
+                        {{ entry.message.role === 'user' ? '我' : '小熊 Agent' }}
+                      </span>
+                      <span
+                        v-if="entry.message.status === 'streaming'"
+                        class="va-pill va-pill-brand"
                       >
-                        <div class="va-kv">
-                          <span>工作区</span>
-                          <code v-if="card.workspace" class="mono">{{
-                            card.workspace.localPath
-                          }}</code>
-                          <em v-else>未创建 / 未绑定</em>
-                        </div>
-                        <div class="va-kv">
-                          <span>需求阶段</span>
-                          <span class="tabular">
-                            {{
-                              card.story
-                                ? `${card.story.mode} · Phase ${card.story.phase}${card.story.harnessActive ? '（Harness 活跃）' : ''}`
-                                : '无 story-info.json'
-                            }}
-                          </span>
-                        </div>
-                        <div class="va-kv">
-                          <span>定时巡检</span>
-                          <span class="tabular">
-                            {{ card.crons.length }} 条（启用
-                            {{ card.crons.filter((c) => c.enabled).length }}）
-                          </span>
-                        </div>
-                        <div class="va-inline-actions">
-                          <button
-                            type="button"
-                            class="va-link-btn"
-                            @click="openCardDetailDrawer(card)"
-                          >
-                            打开实时详情抽屉 →
-                          </button>
-                        </div>
-                      </div>
+                        流式输出中
+                      </span>
+                      <span
+                        v-else-if="entry.message.status === 'awaiting_approval'"
+                        class="va-pill va-pill-warn"
+                      >
+                        等待审批
+                      </span>
+                      <span
+                        v-else-if="entry.message.status === 'aborted'"
+                        class="va-pill va-pill-err"
+                      >
+                        已中断
+                      </span>
                     </div>
-                  </template>
-                </FilesCard>
-              </div>
-
-              <div v-if="item.message.role === 'user'" class="va-msg-text">
-                {{ item.message.content }}
-              </div>
-              <!-- eslint-disable vue/no-v-html -->
-              <div
-                v-else-if="item.message.content"
-                class="va-msg-markdown"
-                v-html="renderMarkdown(item.message.content)"
-              />
-              <!-- eslint-enable vue/no-v-html -->
-
-              <!-- 工具调用时间线（Element-Plus-X Thinking + ThoughtChain）与高风险交互审批卡片 -->
-              <div v-if="item.message.toolCalls.length > 0" class="va-tools">
-                <Thinking
-                  v-if="getMessageToolView(item.message).thinkingSummary"
-                  :model-value="getMessageToolView(item.message).thinkingSummary!.defaultExpanded"
-                  :status="getMessageToolView(item.message).thinkingSummary!.status"
-                  :content="getMessageToolView(item.message).thinkingSummary!.content"
-                  :auto-collapse="getMessageToolView(item.message).thinkingSummary!.autoCollapse"
-                  button-width="fit-content"
-                  max-width="100%"
-                  class="va-thinking-summary"
-                >
-                  <template #label>
-                    <span>{{ getMessageToolView(item.message).thinkingSummary!.label }}</span>
-                  </template>
-                  <template #content>
-                    <ThoughtChain
-                      class="va-thought-chain"
-                      :thinking-items="getMessageToolView(item.message).thoughtItems"
-                      :dot-background-color="thoughtDotColors"
-                      dot-size="small"
-                      max-width="100%"
-                    />
-                  </template>
-                  <template #error>
-                    <ThoughtChain
-                      class="va-thought-chain"
-                      :thinking-items="getMessageToolView(item.message).thoughtItems"
-                      :dot-background-color="thoughtDotColors"
-                      dot-size="small"
-                      max-width="100%"
-                    />
-                  </template>
-                </Thinking>
+                    <div class="va-msg-meta-actions">
+                      <button
+                        v-if="entry.message.role === 'user' && entry.message.content"
+                        type="button"
+                        class="va-msg-action-btn"
+                        title="将此条指令重新填入输入框"
+                        @click="refillMessageToComposer(entry.message.content)"
+                      >
+                        <el-icon><RefreshLeft /></el-icon>
+                        <span>重填</span>
+                      </button>
+                      <button
+                        v-if="entry.message.role === 'assistant' && entry.message.content"
+                        type="button"
+                        class="va-msg-action-btn"
+                        :title="
+                          copiedKey === `msg-${entry.message.id}`
+                            ? '已复制回复内容'
+                            : '复制整条回复'
+                        "
+                        @click="copyText(`msg-${entry.message.id}`, entry.message.content)"
+                      >
+                        <el-icon>
+                          <Check v-if="copiedKey === `msg-${entry.message.id}`" />
+                          <CopyDocument v-else />
+                        </el-icon>
+                        <span>{{
+                          copiedKey === `msg-${entry.message.id}` ? '已复制' : '复制'
+                        }}</span>
+                      </button>
+                      <span class="mono tabular va-time">{{
+                        formatAgentTimestamp(entry.message.createdAt)
+                      }}</span>
+                    </div>
+                  </div>
+                </div>
 
                 <div
-                  v-for="tc in getMessageToolView(item.message).interactiveTools"
-                  :key="tc.id"
-                  class="va-tool-card"
+                  class="elx-bubble__content elx-bubble__content--corner"
                   :class="[
-                    `is-${tc.status}`,
-                    {
-                      'is-expanded': isToolExpanded(tc),
-                      'is-urgent': tc.status === 'awaiting_approval' && isApprovalUrgent(tc),
-                    },
+                    entry.message.role === 'user'
+                      ? 'elx-bubble__content--filled'
+                      : 'elx-bubble__content--borderless',
+                    { 'elx-bubble__content--loading': entry.loading },
+                    { 'va-bubble-body-loading': entry.loading },
                   ]"
-                  :data-approval-card="
-                    tc.status === 'awaiting_approval' ? getApprovalId(tc) || tc.id : undefined
-                  "
                 >
-                  <component
-                    :is="tc.status === 'awaiting_approval' ? 'div' : 'button'"
-                    :type="tc.status === 'awaiting_approval' ? undefined : 'button'"
-                    class="va-tool-head"
-                    :class="{ 'is-clickable': tc.status !== 'awaiting_approval' }"
-                    :aria-expanded="
-                      tc.status === 'awaiting_approval' ? undefined : isToolExpanded(tc)
-                    "
-                    @click="tc.status === 'awaiting_approval' ? undefined : toggleToolCard(tc)"
+                  <div v-if="entry.loading" class="elx-bubble__loading-wrap">
+                    <AgentThoughtChain
+                      :summary="loadingThinkingSummary"
+                      :items="[]"
+                      :dot-colors="thoughtDotColors"
+                      :loading="true"
+                      variant-class="va-thinking-loading"
+                    >
+                      <template #label><span>小熊正在结合实时需求快照思考…</span></template>
+                    </AgentThoughtChain>
+                  </div>
+
+                  <div
+                    v-else
+                    class="va-bubble-body"
+                    :class="[
+                      `is-${entry.message.role}`,
+                      {
+                        'has-tools': entry.message.toolCalls.length > 0,
+                        'has-cards': entry.message.citedCards.length > 0,
+                      },
+                    ]"
                   >
-                    <el-icon
-                      v-if="tc.status !== 'awaiting_approval'"
-                      class="va-chevron"
-                      aria-hidden="true"
-                    >
-                      <ArrowDown v-if="isToolExpanded(tc)" />
-                      <ArrowRight v-else />
-                    </el-icon>
-                    <el-icon v-else class="va-approval-warn-icon" aria-hidden="true">
-                      <WarningFilled />
-                    </el-icon>
-
-                    <span class="va-tool-zh">{{ getToolDisplay(tc).labelZh }}</span>
-                    <code class="mono va-tool-short">{{ getToolDisplay(tc).shortName }}</code>
-                    <span class="va-meta-chip" :class="{ 'is-native': tc.source === 'native' }">
-                      {{ tc.source === 'native' ? '原生工具' : '控制台 MCP' }}
-                    </span>
-
-                    <span
-                      v-if="!isToolExpanded(tc) && tc.resultPreview"
-                      class="va-tool-inline-summary"
-                      :title="getToolResultView(tc).summary"
-                    >
-                      {{ getToolResultView(tc).summary }}
-                    </span>
-                    <span
-                      v-else-if="!isToolExpanded(tc) && tc.summary"
-                      class="va-tool-inline-summary"
-                      :title="tc.summary"
-                    >
-                      {{ tc.summary }}
-                    </span>
-                    <span
-                      v-else-if="tc.targetLabel"
-                      class="va-tool-target mono"
-                      :title="tc.targetLabel"
-                    >
-                      {{ tc.targetLabel }}
-                    </span>
-
-                    <span
-                      class="va-pill tabular va-tool-status-pill"
-                      :class="toolStatusPillClass(tc)"
-                      aria-live="off"
-                    >
-                      {{ toolStatusLabel(tc) }}
-                    </span>
-                  </component>
-
-                  <div v-if="isToolExpanded(tc)" class="va-tool-body">
-                    <template v-if="isAskUserQuestionTool(tc)">
-                      <AgentAskQuestionPanel
-                        :approval-id="getApprovalId(tc)"
-                        :questions="getAskQuestions(tc)"
-                        :status="tc.status"
-                        :submitted-answers="tc.approval?.answers"
-                        :expired="isApprovalExpired(tc)"
-                        :submitting="Boolean(agent.approvingIds.value[getApprovalId(tc)])"
-                        :submitting-decision="approvalSubmittingDecision[getApprovalId(tc)]"
-                        @submit="(answers) => submitApprovalDecision(tc, 'approve', answers)"
-                        @reject="
-                          (reason) => submitApprovalDecision(tc, 'reject', undefined, reason)
-                        "
-                      />
-                    </template>
-
-                    <template v-else>
-                      <p v-if="tc.status === 'awaiting_approval'" class="va-approval-risk-note">
-                        {{ approvalRiskNotice(tc) }}
-                      </p>
-                      <p v-if="tc.summary" class="va-tool-summary">{{ tc.summary }}</p>
-
-                      <div v-if="!isEmptyToolParams(tc.paramsPreview)" class="va-tool-inset-group">
-                        <div class="va-inset-head">
-                          <span class="va-inset-label">调用参数</span>
+                    <!-- 发送时固化的需求上下文卡摘要 -->
+                    <div v-if="entry.message.citedCards.length > 0" class="va-cited-stack">
+                      <div
+                        v-for="card in entry.message.citedCards"
+                        :key="`${entry.message.id}-${card.cardId}`"
+                        class="elx-files-card va-cited-files-card"
+                      >
+                        <div class="elx-files-card-icon">
                           <button
                             type="button"
-                            class="va-copy-mini"
-                            @click="
-                              copyText(`params-${tc.id}`, formatToolParamsDisplay(tc.paramsPreview))
+                            class="va-cited-icon-btn"
+                            :aria-label="`展开或折叠 ${cardTitle(card)}`"
+                            :aria-expanded="
+                              Boolean(expandedMessageCards[`${entry.message.id}-${card.cardId}`])
                             "
+                            @click="toggleMessageCard(`${entry.message.id}-${card.cardId}`)"
                           >
-                            <el-icon>
-                              <Check v-if="copiedKey === `params-${tc.id}`" />
-                              <CopyDocument v-else />
+                            <el-icon class="va-chevron" aria-hidden="true">
+                              <ArrowDown
+                                v-if="expandedMessageCards[`${entry.message.id}-${card.cardId}`]"
+                              />
+                              <ArrowRight v-else />
                             </el-icon>
-                            <span>{{ copiedKey === `params-${tc.id}` ? '已复制' : '复制' }}</span>
                           </button>
                         </div>
-                        <pre class="va-tool-pre mono">{{
-                          formatToolParamsDisplay(tc.paramsPreview)
-                        }}</pre>
+                        <div class="elx-files-card-content">
+                          <AgentStoryCard
+                            variant="inline"
+                            :card="card"
+                            :card-key="`${entry.message.id}-${card.cardId}`"
+                            :expanded="
+                              Boolean(expandedMessageCards[`${entry.message.id}-${card.cardId}`])
+                            "
+                            @toggle="toggleMessageCard"
+                            @open-detail="openCardDetailDrawer"
+                          />
+                        </div>
                       </div>
-                    </template>
-
-                    <div v-if="tc.resultPreview" class="va-tool-inset-group">
-                      <div class="va-inset-head">
-                        <span class="va-inset-label">
-                          返回结果 · {{ getToolResultView(tc).summary }}
-                        </span>
-                        <button
-                          type="button"
-                          class="va-copy-mini"
-                          @click="copyText(`result-${tc.id}`, getToolResultView(tc).formatted)"
-                        >
-                          <el-icon>
-                            <Check v-if="copiedKey === `result-${tc.id}`" />
-                            <CopyDocument v-else />
-                          </el-icon>
-                          <span>{{ copiedKey === `result-${tc.id}` ? '已复制' : '复制' }}</span>
-                        </button>
-                      </div>
-                      <pre class="va-tool-result-pre mono">{{
-                        getToolResultView(tc).formatted
-                      }}</pre>
                     </div>
 
-                    <p v-if="tc.error" class="va-tool-error">{{ tc.error }}</p>
-                    <p
-                      v-else-if="tc.approval?.reason && tc.status !== 'awaiting_approval'"
-                      class="va-muted"
-                    >
-                      审批备注：{{ tc.approval.reason }}
-                    </p>
+                    <div v-if="entry.message.role === 'user'" class="va-msg-text">
+                      {{ entry.message.content }}
+                    </div>
+                    <template v-if="resultBlocksOf(entry.message).length > 0">
+                      <template
+                        v-for="block in resultBlocksOf(entry.message)"
+                        :key="`${entry.message.id}-${block.blockId}`"
+                      >
+                        <AgentResultBlock v-if="block.kind === 'markdown'" :content="block.text" />
+                        <AgentOpenUiBlock
+                          v-else
+                          :text="block.text"
+                          :is-streaming="entry.message.status === 'streaming'"
+                          @action="handleOpenUiAction($event, entry.message)"
+                        />
+                      </template>
+                    </template>
+                    <AgentResultBlock
+                      v-else-if="entry.message.content"
+                      :content="entry.message.content"
+                    />
 
-                    <!-- 高风险审批决策区：支持可选拒绝原因，超时归零后禁用按钮 -->
-                    <div
-                      v-if="
-                        !isAskUserQuestionTool(tc) &&
-                        tc.status === 'awaiting_approval' &&
-                        getApprovalId(tc)
-                      "
-                      class="va-approval-panel"
-                    >
-                      <input
-                        v-model="rejectReasonByApproval[getApprovalId(tc)]"
-                        type="text"
-                        class="va-reject-input"
-                        aria-label="可选拒绝理由"
-                        placeholder="可选：拒绝时填写原因（例如：请先切到 test 分支）"
-                        :disabled="
-                          isApprovalExpired(tc) ||
-                          Boolean(agent.approvingIds.value[getApprovalId(tc)])
+                    <!-- 工具调用时间线与高风险交互审批卡片 -->
+                    <div v-if="entry.message.toolCalls.length > 0" class="va-tools">
+                      <AgentThoughtChain
+                        v-if="getMessageToolView(entry.message).thinkingSummary"
+                        :summary="getMessageToolView(entry.message).thinkingSummary!"
+                        :items="getMessageToolView(entry.message).thoughtItems"
+                        :dot-colors="thoughtDotColors"
+                      >
+                        <template #label>
+                          <span>{{
+                            getMessageToolView(entry.message).thinkingSummary!.label
+                          }}</span>
+                        </template>
+                      </AgentThoughtChain>
+
+                      <AgentApprovalCard
+                        v-for="tc in getMessageToolView(entry.message).interactiveTools"
+                        :key="tc.id"
+                        v-bind="buildApprovalCardView(tc)"
+                        @toggle="toggleToolCard(tc)"
+                        @copy="copyText"
+                        @submit-decision="
+                          (decision, answers, reason) =>
+                            submitApprovalDecision(tc, decision, answers, reason)
+                        "
+                        @update:reject-reason="
+                          (value) => (rejectReasonByApproval[getApprovalId(tc)] = value)
                         "
                       />
-                      <div class="va-approval-bar">
-                        <button
-                          type="button"
-                          class="va-btn-approve"
-                          :class="tc.source === 'native' ? 'is-native' : 'is-mcp'"
-                          :disabled="
-                            isApprovalExpired(tc) ||
-                            Boolean(agent.approvingIds.value[getApprovalId(tc)])
-                          "
-                          @click="submitApprovalDecision(tc, 'approve')"
-                        >
-                          {{ approveButtonLabel(tc) }}
-                        </button>
-                        <button
-                          type="button"
-                          class="va-btn-reject"
-                          :disabled="
-                            isApprovalExpired(tc) ||
-                            Boolean(agent.approvingIds.value[getApprovalId(tc)])
-                          "
-                          @click="submitApprovalDecision(tc, 'reject')"
-                        >
-                          {{ rejectButtonLabel(tc) }}
-                        </button>
-                      </div>
                     </div>
                   </div>
                 </div>
               </div>
             </div>
-          </template>
+          </div>
 
-          <template #backToBottom="{ scrollToBottom }">
+          <div
+            v-if="!isNearBottom"
+            class="elx-bubble-list__back-button elx-bubble-list__back-button--slot"
+            :style="backButtonStyle"
+          >
             <button
               type="button"
               class="va-scroll-bottom-btn"
               :class="{ 'is-approval': Boolean(firstPendingApproval) }"
-              @click="firstPendingApproval ? scrollToPendingApproval() : scrollToBottom(true)"
+              @click="firstPendingApproval ? scrollToPendingApproval() : scrollStreamToBottom(true)"
             >
               <el-icon><ArrowDown /></el-icon>
               <span>{{ firstPendingApproval ? '定位到待审批' : '回到底部' }}</span>
             </button>
-          </template>
-        </BubbleList>
+          </div>
+        </div>
       </div>
 
       <!-- 底部输入区 -->
@@ -2310,37 +2138,16 @@ onBeforeUnmount(() => {
             <div v-else-if="filteredPickerCards.length === 0" class="va-empty-small">
               未找到匹配的需求上下文卡。
             </div>
-            <button
+            <AgentStoryCard
               v-for="(card, idx) in filteredPickerCards"
               :key="card.cardId"
-              type="button"
-              class="va-picker-item"
-              :class="{
-                'is-staged': agent.stagedCardIds.value.includes(card.cardId),
-                'is-highlighted': idx === pickerHighlightedIndex,
-              }"
-              @mouseenter="pickerHighlightedIndex = idx"
-              @click="pickCard(card)"
-            >
-              <div class="va-picker-title-row">
-                <span class="mono va-card-id">{{ cardShortId(card) }}</span>
-                <strong class="va-picker-card-title">{{ cardTitle(card) }}</strong>
-                <span
-                  v-if="agent.stagedCardIds.value.includes(card.cardId)"
-                  class="va-pill va-pill-brand"
-                >
-                  已附着
-                </span>
-              </div>
-              <div class="va-picker-sub tabular">
-                <span>{{ cardKindLabel(card.kind) }}</span>
-                <span v-if="card.workspace">{{ card.workspace.name }}</span>
-                <span v-if="card.story">Phase {{ card.story.phase }}</span>
-                <span v-if="card.instance">
-                  实例 {{ formatInstanceStatus(card.instance.status) }}
-                </span>
-              </div>
-            </button>
+              variant="picker"
+              :card="card"
+              :staged="agent.stagedCardIds.value.includes(card.cardId)"
+              :highlighted="idx === pickerHighlightedIndex"
+              @hover="pickerHighlightedIndex = idx"
+              @pick="pickCard"
+            />
           </div>
         </div>
 
@@ -2390,54 +2197,29 @@ onBeforeUnmount(() => {
           @close="closePopoversAndRestoreFocus"
         />
 
-        <!-- 已附着的需求上下文卡（Element-Plus-X Attachments + FilesCard） -->
-        <Attachments
-          v-if="agent.stagedCards.value.length > 0"
-          :items="stagedAttachmentItems"
-          :hide-upload="true"
-          overflow="wrap"
-          class="va-attachments-tray"
-        >
-          <template #file-list>
-            <div class="va-chip-tray">
-              <FilesCard
-                v-for="entry in stagedAttachmentItems"
-                :key="entry.uid"
-                :uid="entry.uid"
-                :name="entry.name"
-                :file-type="entry.fileType"
-                :description="entry.description"
-                :max-width="entry.maxWidth"
-                class="va-staged-files-card"
-              >
-                <template #icon>
-                  <el-icon class="va-staged-card-icon" aria-hidden="true"><FolderOpened /></el-icon>
-                </template>
-                <template #content>
-                  <div class="va-staged-card-inner">
-                    <button
-                      type="button"
-                      class="va-chip-main"
-                      :title="`在右侧检视 ${cardTitle(entry.card)}`"
-                      @click="focusInspectorCard(entry.uid)"
-                    >
-                      <span class="mono va-chip-id">{{ cardShortId(entry.card) }}</span>
-                      <span class="va-chip-text">{{ cardTitle(entry.card) }}</span>
-                    </button>
-                    <button
-                      type="button"
-                      class="va-chip-x"
-                      :aria-label="`移除引用 ${cardTitle(entry.card)}`"
-                      @click="agent.unstageCard(entry.uid)"
-                    >
-                      <el-icon><Close /></el-icon>
-                    </button>
-                  </div>
-                </template>
-              </FilesCard>
+        <!-- 已附着的需求上下文卡（自有 FilesCard 样式 + 公共需求卡组件） -->
+        <div v-if="agent.stagedCards.value.length > 0" class="va-attachments-tray">
+          <div class="va-chip-tray">
+            <div
+              v-for="entry in stagedAttachmentItems"
+              :key="entry.uid"
+              class="elx-files-card va-staged-files-card"
+            >
+              <div class="elx-files-card-icon">
+                <el-icon class="va-staged-card-icon" aria-hidden="true"><FolderOpened /></el-icon>
+              </div>
+              <div class="elx-files-card-content">
+                <AgentStoryCard
+                  variant="staged"
+                  :card="entry.card"
+                  :card-key="entry.uid"
+                  @focus="focusInspectorCard"
+                  @remove="agent.unstageCard"
+                />
+              </div>
             </div>
-          </template>
-        </Attachments>
+          </div>
+        </div>
 
         <div class="va-input-row">
           <textarea
@@ -2985,10 +2767,6 @@ onBeforeUnmount(() => {
                     : formatInstanceStatus(inspectorCard.instance.status)
                 }}
               </span>
-            </div>
-            <div class="va-kv">
-              <span>活跃 Job 数</span>
-              <span class="tabular">{{ inspectorCard.instance.activeJobs }}</span>
             </div>
           </section>
           <div v-else class="va-facet-empty-row">
@@ -3707,8 +3485,61 @@ onBeforeUnmount(() => {
 
 /* 对话双侧排布（Element-Plus-X BubbleList + Bubble）：小熊 Agent 固定靠左，我的消息固定靠右 */
 .va-bubble-list {
+  position: relative;
   height: 100%;
   width: 100%;
+}
+
+/* 原生 BubbleList 基础布局（复刻 elx-bubble-list / elx-bubble 基础样式） */
+.va-bubble-list :deep(.elx-bubble-list__list) {
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  position: relative;
+  overscroll-behavior: contain;
+}
+.va-bubble-list :deep(.elx-bubble-list__list::-webkit-scrollbar) {
+  width: 6px;
+  height: 8px;
+}
+.va-bubble-list :deep(.elx-bubble-list__list::-webkit-scrollbar-thumb) {
+  background-color: #0003;
+  border-radius: 10px;
+}
+.va-bubble-list :deep(.elx-bubble) {
+  display: flex;
+}
+.va-bubble-list :deep(.elx-bubble--end) {
+  justify-content: end;
+  flex-direction: row-reverse;
+}
+.va-bubble-list :deep(.elx-bubble__content-wrapper) {
+  flex: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  max-width: 100%;
+}
+.va-bubble-list :deep(.elx-bubble__content) {
+  background: var(--elx-bubble-bg, var(--bg-raised));
+  box-sizing: border-box;
+  position: relative;
+  color: var(--elx-bubble-text-color, var(--text));
+  font-size: var(--el-font-size-base, 14px);
+  line-height: var(--el-font-line-height-primary, 1.5);
+  word-break: break-word;
+}
+.va-bubble-list :deep(.elx-bubble__header) {
+  font-size: var(--el-font-size-base, 14px);
+  color: var(--text);
+  line-height: var(--el-font-line-height-primary, 1.5);
+}
+.va-bubble-list :deep(.elx-bubble__loading-wrap) {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 5px;
 }
 
 .va-bubble-list :deep(.elx-bubble-list__list) {
@@ -4009,6 +3840,24 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+/* 原生 FilesCard 基础布局（复刻 elx-files-card 基础样式） */
+.va-cited-files-card,
+.va-staged-files-card {
+  display: flex;
+  flex-wrap: nowrap;
+  position: relative;
+}
+.elx-files-card-icon {
+  flex: none;
+}
+.elx-files-card-content {
+  flex: auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
 }
 
 .va-cited-files-card {
@@ -4498,7 +4347,7 @@ onBeforeUnmount(() => {
   color: var(--text-muted);
 }
 
-.va-attachments-tray :deep(.elx-attachments) {
+.va-attachments-tray {
   width: 100%;
 }
 

@@ -4,7 +4,7 @@ import {
   type CronCreateRequest,
   type CronUpdateRequest,
 } from '@devtask/shared'
-import { CodeBuddyApi, CodeBuddyApiError } from './codebuddy-api.js'
+import { CodeBuddyApi, CodeBuddyApiError, sameWorkspacePath } from './codebuddy-api.js'
 
 /**
  * CodeBuddy 侧的定时任务事实。
@@ -252,7 +252,9 @@ export class ScheduledTaskClient {
    * @returns 会话摘要数组
    */
   async listSessions(port: number, cwd: string): Promise<CodeBuddySession[]> {
-    const search = new URLSearchParams({ cwd })
+    // 用 cwd=* 拉全量后本地按工作目录归一化过滤：上游按 cwd 精确匹配，
+    // 而 ACP session/new 建的会话 cwd 在 Windows 上可能是小写盘符，按 cwd= 直查会漏掉它们。
+    const search = new URLSearchParams({ cwd: '*' })
     const payload = await this.api.request(port, `/api/v1/sessions?${search}`, 'GET')
     const container = extractRecord(payload, 'data') ?? payload
     const sessions = isRecord(container) ? container.sessions : undefined
@@ -260,6 +262,9 @@ export class ScheduledTaskClient {
       throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid session list.')
     return sessions.flatMap((session) => {
       if (!isRecord(session) || typeof session.id !== 'string' || !session.id) return []
+      // 响应未携带 cwd 时（兼容测试桩）不按目录过滤；携带时按归一化路径过滤
+      if (typeof session.cwd === 'string' && session.cwd && !sameWorkspacePath(session.cwd, cwd))
+        return []
       const updatedAt = timestampOf(session.updatedAt)
       const createdAt = timestampOf(session.createdAt)
       return [
@@ -270,6 +275,36 @@ export class ScheduledTaskClient {
         },
       ]
     })
+  }
+
+  /**
+   * 重命名会话。
+   * @param port CodeBuddy 实例端口
+   * @param sessionId 会话 ID
+   * @param name 新的会话展示名
+   * @returns 无返回值；上游失败时抛错
+   */
+  async renameSession(port: number, sessionId: string, name: string): Promise<void> {
+    await this.api.request(
+      port,
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/rename`,
+      'POST',
+      { name },
+    )
+  }
+
+  /**
+   * 删除会话。
+   * @param port CodeBuddy 实例端口
+   * @param sessionId 会话 ID
+   * @param cwd 会话所属项目工作目录（可选；传入时一并清理置顶记录）
+   * @returns 无返回值；上游失败时抛错
+   */
+  async deleteSession(port: number, sessionId: string, cwd?: string): Promise<void> {
+    const search = new URLSearchParams()
+    if (cwd) search.set('cwd', cwd)
+    const path = `/api/v1/sessions/${encodeURIComponent(sessionId)}${search.size ? `?${search}` : ''}`
+    await this.api.request(port, path, 'DELETE')
   }
 
   /**

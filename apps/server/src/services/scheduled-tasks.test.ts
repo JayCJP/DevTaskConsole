@@ -67,7 +67,10 @@ describe('ScheduledTaskClient', () => {
 
   it('更新任务时把 ownerSessionId 映射为 sessionId 并保留 enabled', async () => {
     const { api, call } = stubApi({ ok: true })
-    await new ScheduledTaskClient(api).update(60201, 'task-1', { enabled: false, ownerSessionId: 'session-a' })
+    await new ScheduledTaskClient(api).update(60201, 'task-1', {
+      enabled: false,
+      ownerSessionId: 'session-a',
+    })
     expect(call).toHaveBeenCalledWith(60201, '/api/v1/scheduled-tasks/task-1', 'PATCH', {
       enabled: false,
       sessionId: 'session-a',
@@ -77,14 +80,44 @@ describe('ScheduledTaskClient', () => {
   it('删除任务带 sessionId 查询参数', async () => {
     const { api, call } = stubApi(undefined)
     await new ScheduledTaskClient(api).remove(60201, 'task-1', 'session-a')
-    expect(call).toHaveBeenCalledWith(60201, '/api/v1/scheduled-tasks/task-1?sessionId=session-a', 'DELETE')
+    expect(call).toHaveBeenCalledWith(
+      60201,
+      '/api/v1/scheduled-tasks/task-1?sessionId=session-a',
+      'DELETE',
+    )
+  })
+
+  it('重命名会话走 POST /api/v1/sessions/{id}/rename 并提交 name', async () => {
+    const { api, call } = stubApi(undefined)
+    await new ScheduledTaskClient(api).renameSession(60201, 'session x', 'cron-task-1')
+    expect(call).toHaveBeenCalledWith(60201, '/api/v1/sessions/session%20x/rename', 'POST', {
+      name: 'cron-task-1',
+    })
+  })
+
+  it('删除会话走 DELETE /api/v1/sessions/{id} 并可带 cwd 查询参数', async () => {
+    const { api, call } = stubApi(undefined)
+    await new ScheduledTaskClient(api).deleteSession(60201, 'session-1', 'C:/workspaces/repo')
+    expect(call).toHaveBeenCalledWith(
+      60201,
+      '/api/v1/sessions/session-1?cwd=C%3A%2Fworkspaces%2Frepo',
+      'DELETE',
+    )
+    await new ScheduledTaskClient(api).deleteSession(60201, 'session-1')
+    expect(call).toHaveBeenLastCalledWith(60201, '/api/v1/sessions/session-1', 'DELETE')
   })
 
   it('查询执行记录时编码全部过滤条件', async () => {
     const { api, call } = stubApi({
       data: {
         executions: [
-          { id: 'exec-1', taskId: 'task-1', status: 'failed', startedAt: 1_700_000_000_000, runId: 'run-1' },
+          {
+            id: 'exec-1',
+            taskId: 'task-1',
+            status: 'failed',
+            startedAt: 1_700_000_000_000,
+            runId: 'run-1',
+          },
         ],
         nextCursor: 'cursor-2',
         hasMore: true,
@@ -110,7 +143,12 @@ describe('ScheduledTaskClient', () => {
 
   it('单条执行记录形状异常时跳过而不是整体失败', async () => {
     const { api } = stubApi({
-      data: { executions: [{ id: 'exec-1' }, { id: 'exec-2', taskId: 'task-1', status: 'succeeded', startedAt: 1 }] },
+      data: {
+        executions: [
+          { id: 'exec-1' },
+          { id: 'exec-2', taskId: 'task-1', status: 'succeeded', startedAt: 1 },
+        ],
+      },
     })
     const page = await new ScheduledTaskClient(api).listExecutions(60201, 'task-1')
     expect(page.executions.map((execution) => execution.id)).toEqual(['exec-2'])
@@ -128,10 +166,27 @@ describe('ScheduledTaskClient', () => {
   })
 
   it('列出会话 ID 用于 owner 校验', async () => {
-    const { api, call } = stubApi({ data: { sessions: [{ id: 'session-a' }, { id: 'session-b' }] } })
+    const { api, call } = stubApi({
+      data: { sessions: [{ id: 'session-a' }, { id: 'session-b' }] },
+    })
     const ids = await new ScheduledTaskClient(api).listSessionIds(60201, 'D:/workspace/repo')
-    expect(call.mock.calls[0]?.[1]).toBe('/api/v1/sessions?cwd=D%3A%2Fworkspace%2Frepo')
+    // 统一用 cwd=* 拉全量后在本地按归一化路径过滤（兼容 Windows 大小写盘符）
+    expect(call.mock.calls[0]?.[1]).toBe('/api/v1/sessions?cwd=*')
     expect(ids).toEqual(['session-a', 'session-b'])
+  })
+
+  it('按 cwd 过滤会话时忽略 Windows 盘符大小写与分隔符差异', async () => {
+    const { api } = stubApi({
+      data: {
+        sessions: [
+          { id: 'session-upper', cwd: 'D:/workspace/repo' },
+          { id: 'session-lower', cwd: 'd:/workspace/repo' },
+          { id: 'session-other', cwd: 'd:/workspace/other' },
+        ],
+      },
+    })
+    const ids = await new ScheduledTaskClient(api).listSessionIds(60201, 'D:/workspace/repo')
+    expect(ids).toEqual(['session-upper', 'session-lower'])
   })
 
   it('自动绑定优先保留有效绑定，其次使用当前活会话', async () => {
@@ -143,7 +198,9 @@ describe('ScheduledTaskClient', () => {
       throw new Error(`unexpected path: ${path}`)
     })
     const client = new ScheduledTaskClient({ request } as unknown as CodeBuddyApi)
-    await expect(client.resolveSessionId(60201, 'D:/workspace/repo', 'session-b')).resolves.toBe('session-b')
+    await expect(client.resolveSessionId(60201, 'D:/workspace/repo', 'session-b')).resolves.toBe(
+      'session-b',
+    )
     await expect(client.resolveSessionId(60201, 'D:/workspace/repo')).resolves.toBe('session-a')
   })
 

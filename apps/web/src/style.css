@@ -3275,7 +3275,7 @@
   gap: 6px;
 }
 
-/* 主会话与 Job 子任务组成一张层级卡，选中态只落在当前查看的那一层 */
+/* Story 主会话与其下会话组成一张层级卡，选中态只落在当前查看的那一层 */
 .instance-story {
   margin: 6px 0 0;
 }
@@ -3296,7 +3296,7 @@
     border-color 0.15s ease,
     background 0.15s ease;
 }
-.instance-story.has-jobs .instance-story-button {
+.instance-story.has-sessions .instance-story-button {
   border-radius: var(--radius-sm) var(--radius-sm) 0 0;
 }
 .instance-story-button:hover {
@@ -4533,7 +4533,7 @@
   font-size: var(--text-2xs);
 }
 
-/* 第三、四层：Story 主会话与 Job 子任务合成一张卡，层级靠背景与连接线表达 */
+/* 第三、四层：Story 主会话与其下会话合成一张卡，层级靠背景与连接线表达 */
 .story-group {
   overflow: hidden;
   margin-bottom: 10px;

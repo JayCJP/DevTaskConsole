@@ -14,7 +14,7 @@ export class StoryWorkspaceUnavailableError extends Error {
 }
 
 /**
- * 映射 Story CodeBuddy 转发链路（jobs / uploads）的错误。
+ * 映射 Story CodeBuddy 转发链路（uploads）的错误。
  * 工作区未关联 → 409；上游返回错误 → 502；本地服务不可用 → 503。
  * @param request Fastify 请求，用于写日志
  * @param reply Fastify 响应

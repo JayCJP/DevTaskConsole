@@ -35,7 +35,6 @@ const stubSnapshotProvider = async () => ({
   openQuestions: [],
   harnessActive: [],
   inbox: [],
-  jobs: [],
   crons: [],
 })
 

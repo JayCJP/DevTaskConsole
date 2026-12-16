@@ -3,7 +3,7 @@
   "info": {
     "title": "CodeBuddy Code API (Beta)",
     "description": "CodeBuddy Code 公开 REST API（Beta），面向开发者构建 Agent 应用。接口可能会有调整，欢迎反馈。",
-    "version": "2.184.0",
+    "version": "2.191.1",
     "contact": {
       "name": "CodeBuddy",
       "url": "https://cnb.cool/codebuddy/codebuddy-code"
@@ -120,9 +120,7 @@
   "paths": {
     "/api/v1/update/check": {
       "post": {
-        "tags": [
-          "Envd"
-        ],
+        "tags": ["Envd"],
         "summary": "立即检查 CLI 新版本",
         "description": "自动更新开启时按安装方式后台安装，就绪后按 daemon.autoRestartOnUpdate 空闲自动重启；关闭时只检查不安装",
         "operationId": "checkUpdate",
@@ -138,9 +136,7 @@
                       "$ref": "#/components/schemas/AutoUpdateStatus"
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -160,9 +156,7 @@
     },
     "/api/v1/health": {
       "get": {
-        "tags": [
-          "Envd"
-        ],
+        "tags": ["Envd"],
         "summary": "健康检查",
         "operationId": "getHealth",
         "responses": {
@@ -181,9 +175,7 @@
     },
     "/api/v1/info": {
       "get": {
-        "tags": [
-          "Envd"
-        ],
+        "tags": ["Envd"],
         "summary": "环境信息",
         "operationId": "getInfo",
         "responses": {
@@ -202,9 +194,7 @@
     },
     "/api/v1/auth/status": {
       "get": {
-        "tags": [
-          "Auth"
-        ],
+        "tags": ["Auth"],
         "summary": "获取认证状态",
         "operationId": "getAuthStatus",
         "responses": {
@@ -231,9 +221,7 @@
     },
     "/api/v1/auth/login": {
       "post": {
-        "tags": [
-          "Auth"
-        ],
+        "tags": ["Auth"],
         "summary": "密码登录",
         "operationId": "login",
         "requestBody": {
@@ -247,9 +235,7 @@
                     "type": "string"
                   }
                 },
-                "required": [
-                  "password"
-                ]
+                "required": ["password"]
               }
             }
           }
@@ -299,9 +285,7 @@
     },
     "/api/v1/runs": {
       "post": {
-        "tags": [
-          "Runs"
-        ],
+        "tags": ["Runs"],
         "summary": "发起 Agent 执行",
         "description": "发送消息给 Agent，异步执行。返回 runId，可通过 SSE 流获取实时结果。",
         "operationId": "createRun",
@@ -327,9 +311,7 @@
                         "type": "string"
                       }
                     },
-                    "required": [
-                      "id"
-                    ]
+                    "required": ["id"]
                   }
                 }
               }
@@ -353,16 +335,12 @@
                         },
                         "status": {
                           "type": "string",
-                          "enum": [
-                            "accepted"
-                          ]
+                          "enum": ["accepted"]
                         }
                       }
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -392,9 +370,7 @@
     },
     "/api/v1/runs/{runId}": {
       "get": {
-        "tags": [
-          "Runs"
-        ],
+        "tags": ["Runs"],
         "summary": "查询执行状态",
         "operationId": "getRun",
         "parameters": [
@@ -428,9 +404,7 @@
                       }
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -440,9 +414,7 @@
     },
     "/api/v1/runs/{runId}/stream": {
       "get": {
-        "tags": [
-          "Runs"
-        ],
+        "tags": ["Runs"],
         "summary": "SSE 流式输出",
         "description": "通过 Server-Sent Events 实时获取 Agent 执行结果。",
         "operationId": "streamRun",
@@ -483,9 +455,7 @@
     },
     "/api/v1/runs/{runId}/cancel": {
       "post": {
-        "tags": [
-          "Runs"
-        ],
+        "tags": ["Runs"],
         "summary": "取消执行",
         "operationId": "cancelRun",
         "parameters": [
@@ -515,16 +485,12 @@
                         },
                         "status": {
                           "type": "string",
-                          "enum": [
-                            "cancelled"
-                          ]
+                          "enum": ["cancelled"]
                         }
                       }
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -544,9 +510,7 @@
     },
     "/api/v1/webhooks/{platform}": {
       "get": {
-        "tags": [
-          "Webhooks"
-        ],
+        "tags": ["Webhooks"],
         "summary": "平台 URL 验证",
         "description": "部分平台（如企业微信）设置回调 URL 时发送的验证请求。",
         "operationId": "verifyWebhook",
@@ -588,9 +552,7 @@
         }
       },
       "post": {
-        "tags": [
-          "Webhooks"
-        ],
+        "tags": ["Webhooks"],
         "summary": "平台消息 Webhook",
         "description": "接收第三方平台推送的消息，异步处理后通过平台 API 回复。",
         "operationId": "handleWebhook",
@@ -625,9 +587,7 @@
                       }
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -667,9 +627,7 @@
     },
     "/api/v1/sessions": {
       "get": {
-        "tags": [
-          "Sessions"
-        ],
+        "tags": ["Sessions"],
         "summary": "获取会话列表",
         "description": "默认读取当前工作目录；传入具体 cwd 可读取指定项目，cwd=* 读取所有项目并在每项中返回 cwd/projectId。",
         "operationId": "listSessions",
@@ -703,9 +661,7 @@
                       "$ref": "#/components/schemas/SessionList"
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -715,9 +671,7 @@
     },
     "/api/v1/sessions/across-projects": {
       "get": {
-        "tags": [
-          "Sessions"
-        ],
+        "tags": ["Sessions"],
         "summary": "跨项目获取会话列表",
         "description": "向后兼容端点，新集成请使用 GET /api/v1/sessions?cwd=*。",
         "deprecated": true,
@@ -731,9 +685,7 @@
     },
     "/api/v1/sessions/workspaces": {
       "get": {
-        "tags": [
-          "Sessions"
-        ],
+        "tags": ["Sessions"],
         "summary": "获取工作区列表",
         "description": "向后兼容端点，新集成可从 GET /api/v1/sessions?cwd=* 的 cwd 字段派生工作区。",
         "deprecated": true,
@@ -747,9 +699,7 @@
     },
     "/api/v1/sessions/pins": {
       "get": {
-        "tags": [
-          "Sessions"
-        ],
+        "tags": ["Sessions"],
         "summary": "读取会话置顶集合",
         "description": "置顶按项目目录分片维护，与会话文件同处一个目录。",
         "operationId": "listSessionPins",
@@ -781,14 +731,10 @@
                           }
                         }
                       },
-                      "required": [
-                        "pinned"
-                      ]
+                      "required": ["pinned"]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -796,9 +742,7 @@
         }
       },
       "put": {
-        "tags": [
-          "Sessions"
-        ],
+        "tags": ["Sessions"],
         "summary": "设置或取消会话置顶",
         "operationId": "setSessionPin",
         "parameters": [
@@ -826,10 +770,7 @@
                     "type": "boolean"
                   }
                 },
-                "required": [
-                  "sessionId",
-                  "pinned"
-                ]
+                "required": ["sessionId", "pinned"]
               }
             }
           }
@@ -852,14 +793,10 @@
                           }
                         }
                       },
-                      "required": [
-                        "pinned"
-                      ]
+                      "required": ["pinned"]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -872,9 +809,7 @@
     },
     "/api/v1/sessions/{id}": {
       "delete": {
-        "tags": [
-          "Sessions"
-        ],
+        "tags": ["Sessions"],
         "summary": "删除会话",
         "operationId": "deleteSession",
         "parameters": [
@@ -915,9 +850,7 @@
     },
     "/api/v1/sessions/{id}/rename": {
       "post": {
-        "tags": [
-          "Sessions"
-        ],
+        "tags": ["Sessions"],
         "summary": "重命名会话",
         "operationId": "renameSession",
         "parameters": [
@@ -942,9 +875,7 @@
                     "type": "string"
                   }
                 },
-                "required": [
-                  "name"
-                ]
+                "required": ["name"]
               }
             }
           }
@@ -968,9 +899,7 @@
     },
     "/api/v1/sessions/{id}/history": {
       "get": {
-        "tags": [
-          "Sessions"
-        ],
+        "tags": ["Sessions"],
         "summary": "获取会话历史摘要",
         "operationId": "getSessionHistory",
         "parameters": [
@@ -1013,23 +942,14 @@
                                 "type": "string"
                               }
                             },
-                            "required": [
-                              "userInput",
-                              "finalReply"
-                            ]
+                            "required": ["userInput", "finalReply"]
                           }
                         }
                       },
-                      "required": [
-                        "sessionId",
-                        "name",
-                        "requests"
-                      ]
+                      "required": ["sessionId", "name", "requests"]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -1049,9 +969,7 @@
     },
     "/api/v1/sessions/live": {
       "get": {
-        "tags": [
-          "Sessions"
-        ],
+        "tags": ["Sessions"],
         "summary": "当前活会话与 writer 占用（不建立 ACP）",
         "operationId": "getLiveSession",
         "responses": {
@@ -1066,24 +984,16 @@
                       "type": "object",
                       "properties": {
                         "sessionId": {
-                          "type": [
-                            "string",
-                            "null"
-                          ]
+                          "type": ["string", "null"]
                         },
                         "writerOccupied": {
                           "type": "boolean"
                         }
                       },
-                      "required": [
-                        "sessionId",
-                        "writerOccupied"
-                      ]
+                      "required": ["sessionId", "writerOccupied"]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -1093,9 +1003,7 @@
     },
     "/api/v1/sessions/{id}/reply": {
       "post": {
-        "tags": [
-          "Sessions"
-        ],
+        "tags": ["Sessions"],
         "summary": "向当前活会话投递回复（不占用 ACP writer）",
         "operationId": "replySession",
         "parameters": [
@@ -1120,9 +1028,7 @@
                     "type": "string"
                   }
                 },
-                "required": [
-                  "text"
-                ]
+                "required": ["text"]
               }
             }
           }
@@ -1142,14 +1048,10 @@
                           "type": "boolean"
                         }
                       },
-                      "required": [
-                        "delivered"
-                      ]
+                      "required": ["delivered"]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -1169,9 +1071,7 @@
     },
     "/api/v1/sessions/{id}/replay": {
       "get": {
-        "tags": [
-          "Sessions"
-        ],
+        "tags": ["Sessions"],
         "summary": "获取会话回放事件",
         "operationId": "getSessionReplay",
         "parameters": [
@@ -1211,15 +1111,76 @@
                           }
                         }
                       },
-                      "required": [
-                        "sessionId",
-                        "events"
-                      ]
+                      "required": ["sessionId", "events"]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "会话不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sessions/{id}/cost": {
+      "get": {
+        "tags": ["Sessions"],
+        "summary": "获取整段会话成本账本（只读）",
+        "operationId": "getSessionCost",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "会话 ID（支持 runtime sessionId 或 storeId）"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "会话成本账本",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/SessionCostReport"
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "无效的会话 ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未认证",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1239,9 +1200,7 @@
     },
     "/api/v1/jobs": {
       "get": {
-        "tags": [
-          "AgentJobs"
-        ],
+        "tags": ["AgentJobs"],
         "summary": "列出智能体实例",
         "description": "返回与 `agents --jobs` 同形的列表。all=true 保留 complete / failed / stopped 实例。",
         "operationId": "listAgentJobs",
@@ -1276,9 +1235,7 @@
                       "$ref": "#/components/schemas/AgentJobList"
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -1296,9 +1253,7 @@
         }
       },
       "post": {
-        "tags": [
-          "AgentJobs"
-        ],
+        "tags": ["AgentJobs"],
         "summary": "派发智能体",
         "description": "默认派发后台 Agent 会话；bash=true 时派发 shell job。sourceSessionId 用于受限的上下文继承，bgIsolation 可按 job 覆盖后台写隔离。",
         "operationId": "dispatchAgentJob",
@@ -1323,12 +1278,7 @@
                   },
                   "toolMode": {
                     "type": "string",
-                    "enum": [
-                      "cli",
-                      "ptc",
-                      "minimal",
-                      "create"
-                    ],
+                    "enum": ["cli", "ptc", "minimal", "create"],
                     "description": "独立工具交付模式；缺省跟随当前会话"
                   },
                   "model": {
@@ -1336,14 +1286,7 @@
                   },
                   "effort": {
                     "type": "string",
-                    "enum": [
-                      "minimal",
-                      "low",
-                      "medium",
-                      "high",
-                      "xhigh",
-                      "max"
-                    ]
+                    "enum": ["minimal", "low", "medium", "high", "xhigh", "max"]
                   },
                   "permissionMode": {
                     "type": "string",
@@ -1376,16 +1319,17 @@
                   },
                   "bgIsolation": {
                     "type": "string",
-                    "enum": [
-                      "none",
-                      "worktree"
-                    ],
+                    "enum": ["none", "worktree"],
                     "description": "首次写文件时是否自动进入隔离 worktree；缺省跟随全局设置"
+                  },
+                  "authToken": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "maxLength": 8192,
+                    "description": "本次 job 启动专用的个人认证令牌（`ck_`/`pt_` 静态 API Key 注入 `CODEBUDDY_API_KEY` 并剥离宿主 `CODEBUDDY_AUTH_TOKEN`；其余 OAuth/Bearer 令牌注入 `CODEBUDDY_AUTH_TOKEN` 并禁用继承宿主 `CODEBUDDY_API_KEY`；不落盘、不回显、不写入命令行参数；bash=true 不支持）"
                   }
                 },
-                "required": [
-                  "prompt"
-                ]
+                "required": ["prompt"]
               }
             }
           }
@@ -1402,9 +1346,7 @@
                       "$ref": "#/components/schemas/AgentJob"
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -1434,9 +1376,7 @@
     },
     "/api/v1/jobs/events": {
       "get": {
-        "tags": [
-          "AgentJobs"
-        ],
+        "tags": ["AgentJobs"],
         "summary": "订阅智能体列表变化",
         "description": "首帧为 snapshot，后续推送 added / changed / removed / keepalive。事件帧形式为 `event: <name>\\ndata: <JSON>`。",
         "operationId": "subscribeAgentJobEvents",
@@ -1456,9 +1396,7 @@
     },
     "/api/v1/jobs/prefs": {
       "get": {
-        "tags": [
-          "AgentJobs"
-        ],
+        "tags": ["AgentJobs"],
         "summary": "读取智能体列表偏好",
         "operationId": "getAgentJobPrefs",
         "responses": {
@@ -1476,14 +1414,10 @@
                           "$ref": "#/components/schemas/AgentJobPrefs"
                         }
                       },
-                      "required": [
-                        "prefs"
-                      ]
+                      "required": ["prefs"]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -1491,9 +1425,7 @@
         }
       },
       "put": {
-        "tags": [
-          "AgentJobs"
-        ],
+        "tags": ["AgentJobs"],
         "summary": "批量更新智能体列表偏好",
         "operationId": "updateAgentJobPrefs",
         "requestBody": {
@@ -1517,11 +1449,7 @@
                           "type": "boolean"
                         }
                       },
-                      "required": [
-                        "op",
-                        "id",
-                        "pinned"
-                      ]
+                      "required": ["op", "id", "pinned"]
                     },
                     {
                       "type": "object",
@@ -1536,10 +1464,7 @@
                           "type": "string"
                         }
                       },
-                      "required": [
-                        "op",
-                        "id"
-                      ]
+                      "required": ["op", "id"]
                     }
                   ]
                 }
@@ -1562,14 +1487,10 @@
                           "$ref": "#/components/schemas/AgentJobPrefs"
                         }
                       },
-                      "required": [
-                        "prefs"
-                      ]
+                      "required": ["prefs"]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -1589,9 +1510,7 @@
     },
     "/api/v1/jobs/dispatch-context": {
       "get": {
-        "tags": [
-          "AgentJobs"
-        ],
+        "tags": ["AgentJobs"],
         "summary": "获取智能体派发上下文",
         "description": "返回可用自定义 Agent 与项目/分支目标，数据源与 TUI 派发器一致。",
         "operationId": "getAgentJobDispatchContext",
@@ -1617,9 +1536,7 @@
                       "$ref": "#/components/schemas/AgentJobDispatchContext"
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -1629,9 +1546,7 @@
     },
     "/api/v1/jobs/resumable": {
       "get": {
-        "tags": [
-          "AgentJobs"
-        ],
+        "tags": ["AgentJobs"],
         "summary": "列出可恢复的归档会话",
         "description": "默认仅返回有实际对话内容且尚未在智能体列表中的会话。includeAttached=1 时包含已对应智能体行的会话，用于在当前智能体内切换对话。Web 调用可用 offset/limit 分页，默认每页 20 条。",
         "operationId": "listResumableAgentSessions",
@@ -1700,16 +1615,10 @@
                           "nullable": true
                         }
                       },
-                      "required": [
-                        "candidates",
-                        "hasMore",
-                        "nextOffset"
-                      ]
+                      "required": ["candidates", "hasMore", "nextOffset"]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -1719,9 +1628,7 @@
     },
     "/api/v1/jobs/resume": {
       "post": {
-        "tags": [
-          "AgentJobs"
-        ],
+        "tags": ["AgentJobs"],
         "summary": "恢复归档会话为智能体",
         "description": "使用 --resume 启动常驻 worker，不重放 prompt；恢复后以 idle 状态出现在智能体列表。",
         "operationId": "resumeAgentJob",
@@ -1744,11 +1651,15 @@
                 "properties": {
                   "sessionId": {
                     "type": "string"
+                  },
+                  "authToken": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "maxLength": 8192,
+                    "description": "本次恢复专用的个人认证令牌（`ck_`/`pt_` 静态 API Key 注入 `CODEBUDDY_API_KEY` 并剥离宿主 `CODEBUDDY_AUTH_TOKEN`；其余 OAuth/Bearer 令牌注入 `CODEBUDDY_AUTH_TOKEN` 并禁用继承宿主 `CODEBUDDY_API_KEY`；不落盘、不回显）"
                   }
                 },
-                "required": [
-                  "sessionId"
-                ]
+                "required": ["sessionId"]
               }
             }
           }
@@ -1765,9 +1676,7 @@
                       "$ref": "#/components/schemas/AgentJob"
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -1787,9 +1696,7 @@
     },
     "/api/v1/jobs/{id}": {
       "get": {
-        "tags": [
-          "AgentJobs"
-        ],
+        "tags": ["AgentJobs"],
         "summary": "获取智能体详情",
         "operationId": "getAgentJob",
         "parameters": [
@@ -1818,14 +1725,10 @@
                           "$ref": "#/components/schemas/AgentJob"
                         }
                       },
-                      "required": [
-                        "job"
-                      ]
+                      "required": ["job"]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -1843,9 +1746,7 @@
         }
       },
       "delete": {
-        "tags": [
-          "AgentJobs"
-        ],
+        "tags": ["AgentJobs"],
         "summary": "删除智能体",
         "description": "执行与 TUI 相同的 worktree 安全检查。守卫拒绝时仍返回 200，但 deleted=false 并附带 reason。",
         "operationId": "deleteAgentJob",
@@ -1872,9 +1773,7 @@
                       "$ref": "#/components/schemas/AgentJobDeleteResult"
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -1894,9 +1793,7 @@
     },
     "/api/v1/jobs/{id}/session": {
       "get": {
-        "tags": [
-          "AgentJobs"
-        ],
+        "tags": ["AgentJobs"],
         "summary": "读取智能体跨页面当前会话",
         "operationId": "getAgentJobSession",
         "parameters": [
@@ -1926,14 +1823,10 @@
                           "nullable": true
                         }
                       },
-                      "required": [
-                        "sessionId"
-                      ]
+                      "required": ["sessionId"]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -1951,9 +1844,7 @@
         }
       },
       "post": {
-        "tags": [
-          "AgentJobs"
-        ],
+        "tags": ["AgentJobs"],
         "summary": "广播智能体当前会话",
         "operationId": "setAgentJobSession",
         "parameters": [
@@ -1978,9 +1869,7 @@
                     "type": "string"
                   }
                 },
-                "required": [
-                  "sessionId"
-                ]
+                "required": ["sessionId"]
               }
             }
           }
@@ -2000,14 +1889,10 @@
                           "type": "string"
                         }
                       },
-                      "required": [
-                        "sessionId"
-                      ]
+                      "required": ["sessionId"]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -2037,9 +1922,7 @@
     },
     "/api/v1/jobs/{id}/name": {
       "patch": {
-        "tags": [
-          "AgentJobs"
-        ],
+        "tags": ["AgentJobs"],
         "summary": "重命名智能体",
         "operationId": "renameAgentJob",
         "parameters": [
@@ -2064,9 +1947,7 @@
                     "type": "string"
                   }
                 },
-                "required": [
-                  "name"
-                ]
+                "required": ["name"]
               }
             }
           }
@@ -2086,14 +1967,10 @@
                           "$ref": "#/components/schemas/AgentJob"
                         }
                       },
-                      "required": [
-                        "job"
-                      ]
+                      "required": ["job"]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -2123,9 +2000,7 @@
     },
     "/api/v1/jobs/{id}/reply": {
       "post": {
-        "tags": [
-          "AgentJobs"
-        ],
+        "tags": ["AgentJobs"],
         "summary": "向智能体发送后续指令",
         "description": "活会话立即投递 inbox，已退出会话保存为 pending reply。bash=true 仅能对活会话执行。",
         "operationId": "replyAgentJob",
@@ -2155,9 +2030,7 @@
                     "default": false
                   }
                 },
-                "required": [
-                  "text"
-                ]
+                "required": ["text"]
               }
             }
           }
@@ -2174,9 +2047,7 @@
                       "$ref": "#/components/schemas/AgentJobReplyResult"
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -2196,9 +2067,7 @@
     },
     "/api/v1/jobs/{id}/stop": {
       "post": {
-        "tags": [
-          "AgentJobs"
-        ],
+        "tags": ["AgentJobs"],
         "summary": "停止智能体",
         "description": "先发送 SIGTERM，超时后使用 SIGKILL，并将实例标记为 stopped。",
         "operationId": "stopAgentJob",
@@ -2229,14 +2098,145 @@
                           "const": true
                         }
                       },
-                      "required": [
-                        "stopped"
-                      ]
+                      "required": ["stopped"]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "智能体不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/jobs/{id}/wecom": {
+      "get": {
+        "tags": ["AgentJobs"],
+        "summary": "智能体接着的企微会话",
+        "description": "智能体往某个企微会话发过消息后，用户在该会话里的回复会进它的收件箱而不是主会话。本接口只读地列出这些会话（最近绑定的在前）。",
+        "operationId": "listAgentJobWecomBindings",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "智能体 job ID"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "绑定的企微会话",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "bindings": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "chatId": {
+                                "type": "string",
+                                "description": "企微会话 ID"
+                              },
+                              "chattype": {
+                                "type": "string",
+                                "enum": ["single", "group"],
+                                "description": "单聊或群聊；旧记录未知时缺省"
+                              },
+                              "boundAt": {
+                                "type": "integer",
+                                "description": "绑定时间（毫秒时间戳）"
+                              }
+                            },
+                            "required": ["chatId", "boundAt"]
+                          }
+                        }
+                      },
+                      "required": ["bindings"]
+                    }
+                  },
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "智能体不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": ["AgentJobs"],
+        "summary": "把企微会话收回主会话",
+        "description": "等同于在企微里发 /main。不带 chatId 时收回该智能体名下全部会话；只解除仍属于该智能体的绑定，已被别的智能体接管的会话不受影响。没有绑定也算成功。",
+        "operationId": "releaseAgentJobWecomBindings",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "智能体 job ID"
+          },
+          {
+            "name": "chatId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "只收回这一个企微会话"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "被收回的企微会话",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "released": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      "required": ["released"]
+                    }
+                  },
+                  "required": ["data"]
                 }
               }
             }
@@ -2256,11 +2256,9 @@
     },
     "/api/v1/jobs/{id}/respawn": {
       "post": {
-        "tags": [
-          "AgentJobs"
-        ],
+        "tags": ["AgentJobs"],
         "summary": "重新拉起智能体",
-        "description": "停止旧进程，消费 pending reply，并基于原会话恢复 worker。",
+        "description": "停止旧进程，消费 pending reply，并基于原会话恢复 worker。支持可选传入 authToken 为新拉起的 worker 注入个人认证令牌（不落盘、不回显）。",
         "operationId": "respawnAgentJob",
         "parameters": [
           {
@@ -2273,6 +2271,24 @@
             "description": "智能体 job ID"
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "authToken": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "maxLength": 8192,
+                    "description": "本次重启专用的个人认证令牌（`ck_`/`pt_` 静态 API Key 注入 `CODEBUDDY_API_KEY` 并剥离宿主 `CODEBUDDY_AUTH_TOKEN`；其余 OAuth/Bearer 令牌注入 `CODEBUDDY_AUTH_TOKEN` 并禁用继承宿主 `CODEBUDDY_API_KEY`；不落盘、不回显；Bash 任务不支持重启）"
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "重启后的智能体",
@@ -2288,14 +2304,20 @@
                           "$ref": "#/components/schemas/AgentJob"
                         }
                       },
-                      "required": [
-                        "job"
-                      ]
+                      "required": ["job"]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数错误（如 authToken 非法或目标为 Bash 任务）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -2309,15 +2331,23 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "智能体正在重启中且携带不同凭据语义，不可合并请求",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
     },
     "/api/v1/jobs/{id}/stream": {
       "get": {
-        "tags": [
-          "AgentJobs"
-        ],
+        "tags": ["AgentJobs"],
         "summary": "回放并尾随智能体 transcript",
         "description": "先回放最近的原生 AgentInputItem，再每秒尾随新增 JSONL 记录。SSE event 名为 message。",
         "operationId": "streamAgentJobTranscript",
@@ -2358,9 +2388,7 @@
     },
     "/api/v1/jobs/{id}/transcript": {
       "get": {
-        "tags": [
-          "AgentJobs"
-        ],
+        "tags": ["AgentJobs"],
         "summary": "立即读取智能体 transcript replay",
         "description": "只读持久化 transcript，最多转换最近 1000 行为 ACP replay updates；可用 offset/limit 在服务端取得有限页；不会启动或接管 worker。",
         "operationId": "getAgentJobTranscript",
@@ -2446,22 +2474,13 @@
                               "nullable": true
                             }
                           },
-                          "required": [
-                            "offset",
-                            "limit",
-                            "hasMore",
-                            "nextOffset"
-                          ]
+                          "required": ["offset", "limit", "hasMore", "nextOffset"]
                         }
                       },
-                      "required": [
-                        "updates"
-                      ]
+                      "required": ["updates"]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -2481,9 +2500,7 @@
     },
     "/api/v1/pty": {
       "post": {
-        "tags": [
-          "PTY"
-        ],
+        "tags": ["PTY"],
         "summary": "创建 PTY 会话",
         "operationId": "createPty",
         "requestBody": {
@@ -2521,9 +2538,7 @@
                       "$ref": "#/components/schemas/PtySession"
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -2531,9 +2546,7 @@
         }
       },
       "get": {
-        "tags": [
-          "PTY"
-        ],
+        "tags": ["PTY"],
         "summary": "列出 PTY 会话",
         "operationId": "listPty",
         "responses": {
@@ -2556,9 +2569,7 @@
                       }
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -2568,9 +2579,7 @@
     },
     "/api/v1/pty/{id}": {
       "get": {
-        "tags": [
-          "PTY"
-        ],
+        "tags": ["PTY"],
         "summary": "查询 PTY 会话",
         "operationId": "getPty",
         "parameters": [
@@ -2596,9 +2605,7 @@
                       "$ref": "#/components/schemas/PtySession"
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -2616,9 +2623,7 @@
         }
       },
       "delete": {
-        "tags": [
-          "PTY"
-        ],
+        "tags": ["PTY"],
         "summary": "销毁 PTY 会话",
         "operationId": "deletePty",
         "parameters": [
@@ -2651,9 +2656,7 @@
     },
     "/api/v1/pty/{id}/output": {
       "get": {
-        "tags": [
-          "PTY"
-        ],
+        "tags": ["PTY"],
         "summary": "SSE 流式获取 PTY 输出",
         "operationId": "ptyOutput",
         "parameters": [
@@ -2679,9 +2682,7 @@
     },
     "/api/v1/pty/{id}/input/send": {
       "post": {
-        "tags": [
-          "PTY"
-        ],
+        "tags": ["PTY"],
         "summary": "发送 PTY 输入",
         "operationId": "ptySendInput",
         "parameters": [
@@ -2700,9 +2701,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "data"
-                ],
+                "required": ["data"],
                 "properties": {
                   "data": {
                     "type": "string"
@@ -2724,9 +2723,7 @@
     },
     "/api/v1/pty/{id}/resize": {
       "post": {
-        "tags": [
-          "PTY"
-        ],
+        "tags": ["PTY"],
         "summary": "调整 PTY 大小",
         "operationId": "ptyResize",
         "parameters": [
@@ -2745,10 +2742,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "cols",
-                  "rows"
-                ],
+                "required": ["cols", "rows"],
                 "properties": {
                   "cols": {
                     "type": "integer"
@@ -2773,9 +2767,7 @@
     },
     "/api/v1/instances": {
       "get": {
-        "tags": [
-          "Instances"
-        ],
+        "tags": ["Instances"],
         "summary": "获取实例列表",
         "operationId": "listInstances",
         "responses": {
@@ -2785,9 +2777,7 @@
         }
       },
       "post": {
-        "tags": [
-          "Instances"
-        ],
+        "tags": ["Instances"],
         "summary": "添加远程实例",
         "operationId": "addInstance",
         "requestBody": {
@@ -2804,9 +2794,7 @@
                     "type": "string"
                   }
                 },
-                "required": [
-                  "url"
-                ]
+                "required": ["url"]
               }
             }
           }
@@ -2823,9 +2811,7 @@
     },
     "/api/v1/instances/{id}": {
       "delete": {
-        "tags": [
-          "Instances"
-        ],
+        "tags": ["Instances"],
         "summary": "删除实例",
         "operationId": "deleteInstance",
         "parameters": [
@@ -2851,9 +2837,7 @@
     },
     "/api/v1/channels": {
       "get": {
-        "tags": [
-          "Channels"
-        ],
+        "tags": ["Channels"],
         "summary": "获取远程控制客户端列表",
         "operationId": "listChannels",
         "responses": {
@@ -2880,12 +2864,7 @@
                           },
                           "status": {
                             "type": "string",
-                            "enum": [
-                              "connected",
-                              "disconnected",
-                              "connecting",
-                              "error"
-                            ]
+                            "enum": ["connected", "disconnected", "connecting", "error"]
                           },
                           "hidden": {
                             "type": "boolean"
@@ -2900,7 +2879,31 @@
                           },
                           "topicEvents": {
                             "type": "boolean",
-                            "description": "企微机器人是否接收频道（话题）里的全部新帖与回复；默认关闭"
+                            "description": "是否启用企微频道原生事件；开启后仅 @ 该机器人的帖子和评论能发起智能体新一轮；默认关闭"
+                          },
+                          "routeAgentId": {
+                            "type": "string",
+                            "description": "企微机器人默认接话的智能体 id；缺省 = 进主会话"
+                          },
+                          "boundJobs": {
+                            "type": "array",
+                            "description": "企微机器人：正接着它会话的智能体（job），用户在这些会话里的回复会进入对应 job；最近绑定的在前",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "jobId": {
+                                  "type": "string"
+                                },
+                                "chats": {
+                                  "type": "integer",
+                                  "description": "该 job 在此机器人上接着的会话数"
+                                },
+                                "lastBoundAt": {
+                                  "type": "integer",
+                                  "description": "最近一次绑定时间（毫秒时间戳）"
+                                }
+                              }
+                            }
                           }
                         }
                       }
@@ -2932,9 +2935,7 @@
     },
     "/api/v1/channels/{type}/{instanceId}/start": {
       "post": {
-        "tags": [
-          "Channels"
-        ],
+        "tags": ["Channels"],
         "summary": "启动客户端",
         "operationId": "startChannel",
         "parameters": [
@@ -2966,9 +2967,7 @@
     },
     "/api/v1/channels/{type}/{instanceId}/stop": {
       "post": {
-        "tags": [
-          "Channels"
-        ],
+        "tags": ["Channels"],
         "summary": "停止客户端",
         "operationId": "stopChannel",
         "parameters": [
@@ -3000,9 +2999,7 @@
     },
     "/api/v1/channels/{type}/{instanceId}/unbind": {
       "post": {
-        "tags": [
-          "Channels"
-        ],
+        "tags": ["Channels"],
         "summary": "解绑客户端",
         "operationId": "unbindChannel",
         "parameters": [
@@ -3034,9 +3031,7 @@
     },
     "/api/v1/channels/{type}/{instanceId}": {
       "patch": {
-        "tags": [
-          "Channels"
-        ],
+        "tags": ["Channels"],
         "summary": "更新客户端选项",
         "operationId": "updateChannel",
         "parameters": [
@@ -3073,6 +3068,11 @@
                   },
                   "topicEvents": {
                     "type": "boolean"
+                  },
+                  "routeAgentId": {
+                    "type": "string",
+                    "nullable": true,
+                    "description": "企微机器人默认接话的智能体 id；null 清除（回主会话）"
                   }
                 }
               }
@@ -3086,9 +3086,7 @@
         }
       },
       "delete": {
-        "tags": [
-          "Channels"
-        ],
+        "tags": ["Channels"],
         "summary": "删除客户端",
         "operationId": "deleteChannel",
         "parameters": [
@@ -3120,9 +3118,7 @@
     },
     "/api/v1/channels/{type}/{instanceId}/qr": {
       "get": {
-        "tags": [
-          "Channels"
-        ],
+        "tags": ["Channels"],
         "summary": "获取扫码状态",
         "operationId": "getChannelQr",
         "parameters": [
@@ -3154,9 +3150,7 @@
     },
     "/api/v1/channels/wechat": {
       "post": {
-        "tags": [
-          "Channels"
-        ],
+        "tags": ["Channels"],
         "summary": "创建微信实例",
         "operationId": "createWechatChannel",
         "responses": {
@@ -3168,9 +3162,7 @@
     },
     "/api/v1/channels/wecom": {
       "post": {
-        "tags": [
-          "Channels"
-        ],
+        "tags": ["Channels"],
         "summary": "创建企微实例",
         "operationId": "createWecomChannel",
         "requestBody": {
@@ -3208,9 +3200,7 @@
     },
     "/api/v1/fs/search": {
       "get": {
-        "tags": [
-          "Filesystem"
-        ],
+        "tags": ["Filesystem"],
         "summary": "文件模糊搜索（CBC 增强，E2B 无对应接口）",
         "description": "基于 ripgrep 的高性能模糊搜索，是 E2B POST /api/v1/fs/list（精确列目录）的增强补充。",
         "operationId": "searchFiles",
@@ -3245,9 +3235,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": [
-                "file"
-              ]
+              "enum": ["file"]
             },
             "description": "为 file 时只返回文件"
           },
@@ -3256,9 +3244,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": [
-                "1"
-              ]
+              "enum": ["1"]
             },
             "description": "为 1 时只在后台预热文件索引并返回空列表"
           }
@@ -3272,9 +3258,7 @@
     },
     "/api/v1/fs/locate": {
       "get": {
-        "tags": [
-          "Filesystem"
-        ],
+        "tags": ["Filesystem"],
         "summary": "定位对话里的文件引用（CBC 增强，E2B 无对应接口）",
         "description": "相对路径先在 cwd 及其上级目录（止于 git 根）里精确查找，找不到再按路径后缀匹配工作区文件索引；绝对路径只确认是否存在。",
         "operationId": "locateFile",
@@ -3319,10 +3303,7 @@
                               },
                               "type": {
                                 "type": "string",
-                                "enum": [
-                                  "file",
-                                  "directory"
-                                ]
+                                "enum": ["file", "directory"]
                               },
                               "displayPath": {
                                 "type": "string",
@@ -3350,9 +3331,7 @@
     },
     "/api/v1/fs/locate-batch": {
       "post": {
-        "tags": [
-          "Filesystem"
-        ],
+        "tags": ["Filesystem"],
         "summary": "批量定位对话里的文件引用（CBC 增强，E2B 无对应接口）",
         "description": "消息定稿后一次性校验这条消息里的全部文件引用，只有找得到的才渲染成可点击。规则与 GET /api/v1/fs/locate 一致，结果带 5 秒缓存（命中与未命中都缓存）；单次最多处理 100 个，超出的返回 unknown。",
         "operationId": "locateFileBatch",
@@ -3361,9 +3340,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "references"
-                ],
+                "required": ["references"],
                 "properties": {
                   "references": {
                     "type": "array",
@@ -3403,12 +3380,7 @@
                               },
                               "status": {
                                 "type": "string",
-                                "enum": [
-                                  "found",
-                                  "ambiguous",
-                                  "missing",
-                                  "unknown"
-                                ]
+                                "enum": ["found", "ambiguous", "missing", "unknown"]
                               },
                               "matches": {
                                 "type": "array",
@@ -3420,10 +3392,7 @@
                                     },
                                     "type": {
                                       "type": "string",
-                                      "enum": [
-                                        "file",
-                                        "directory"
-                                      ]
+                                      "enum": ["file", "directory"]
                                     },
                                     "displayPath": {
                                       "type": "string"
@@ -3456,9 +3425,7 @@
     },
     "/api/v1/fs/stat": {
       "post": {
-        "tags": [
-          "Filesystem"
-        ],
+        "tags": ["Filesystem"],
         "summary": "获取文件/目录信息（对齐 E2B Filesystem.Stat）",
         "operationId": "fsStat",
         "requestBody": {
@@ -3466,9 +3433,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "path"
-                ],
+                "required": ["path"],
                 "properties": {
                   "path": {
                     "type": "string"
@@ -3490,9 +3455,7 @@
     },
     "/api/v1/fs/list": {
       "post": {
-        "tags": [
-          "Filesystem"
-        ],
+        "tags": ["Filesystem"],
         "summary": "列出目录内容（对齐 E2B Filesystem.ListDir）",
         "operationId": "fsList",
         "requestBody": {
@@ -3500,9 +3463,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "path"
-                ],
+                "required": ["path"],
                 "properties": {
                   "path": {
                     "type": "string"
@@ -3527,9 +3488,7 @@
     },
     "/api/v1/fs/mkdir": {
       "post": {
-        "tags": [
-          "Filesystem"
-        ],
+        "tags": ["Filesystem"],
         "summary": "创建目录（对齐 E2B Filesystem.MakeDir）",
         "operationId": "fsMkdir",
         "requestBody": {
@@ -3537,9 +3496,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "path"
-                ],
+                "required": ["path"],
                 "properties": {
                   "path": {
                     "type": "string"
@@ -3558,9 +3515,7 @@
     },
     "/api/v1/fs/remove": {
       "post": {
-        "tags": [
-          "Filesystem"
-        ],
+        "tags": ["Filesystem"],
         "summary": "删除文件或目录（对齐 E2B Filesystem.Remove）",
         "operationId": "fsRemove",
         "requestBody": {
@@ -3568,9 +3523,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "path"
-                ],
+                "required": ["path"],
                 "properties": {
                   "path": {
                     "type": "string"
@@ -3589,9 +3542,7 @@
     },
     "/api/v1/fs/move": {
       "post": {
-        "tags": [
-          "Filesystem"
-        ],
+        "tags": ["Filesystem"],
         "summary": "移动/重命名（对齐 E2B Filesystem.Move）",
         "operationId": "fsMove",
         "requestBody": {
@@ -3599,10 +3550,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "source",
-                  "destination"
-                ],
+                "required": ["source", "destination"],
                 "properties": {
                   "source": {
                     "type": "string"
@@ -3627,9 +3575,7 @@
     },
     "/api/v1/fs/watch": {
       "post": {
-        "tags": [
-          "Filesystem"
-        ],
+        "tags": ["Filesystem"],
         "summary": "流式目录监听 SSE（对齐 E2B Filesystem.WatchDir）",
         "operationId": "fsWatch",
         "requestBody": {
@@ -3637,9 +3583,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "path"
-                ],
+                "required": ["path"],
                 "properties": {
                   "path": {
                     "type": "string"
@@ -3661,9 +3605,7 @@
     },
     "/api/v1/fs/watcher/create": {
       "post": {
-        "tags": [
-          "Filesystem"
-        ],
+        "tags": ["Filesystem"],
         "summary": "创建文件监听器（对齐 E2B Filesystem.CreateWatcher）",
         "operationId": "fsWatcherCreate",
         "requestBody": {
@@ -3671,9 +3613,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "path"
-                ],
+                "required": ["path"],
                 "properties": {
                   "path": {
                     "type": "string"
@@ -3695,9 +3635,7 @@
     },
     "/api/v1/fs/watcher/events": {
       "post": {
-        "tags": [
-          "Filesystem"
-        ],
+        "tags": ["Filesystem"],
         "summary": "获取监听器事件（对齐 E2B Filesystem.GetWatcherEvents）",
         "operationId": "fsWatcherEvents",
         "requestBody": {
@@ -3705,9 +3643,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "watcherId"
-                ],
+                "required": ["watcherId"],
                 "properties": {
                   "watcherId": {
                     "type": "string"
@@ -3726,9 +3662,7 @@
     },
     "/api/v1/fs/watcher/remove": {
       "post": {
-        "tags": [
-          "Filesystem"
-        ],
+        "tags": ["Filesystem"],
         "summary": "删除监听器（对齐 E2B Filesystem.RemoveWatcher）",
         "operationId": "fsWatcherRemove",
         "requestBody": {
@@ -3736,9 +3670,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "watcherId"
-                ],
+                "required": ["watcherId"],
                 "properties": {
                   "watcherId": {
                     "type": "string"
@@ -3760,9 +3692,7 @@
     },
     "/api/v1/files/download": {
       "get": {
-        "tags": [
-          "Filesystem"
-        ],
+        "tags": ["Filesystem"],
         "summary": "下载文件，目录自动打包为 ZIP（扩展 E2B envd GET /files）",
         "operationId": "filesDownload",
         "parameters": [
@@ -3780,10 +3710,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "enum": [
-                "download",
-                "preview"
-              ]
+              "enum": ["download", "preview"]
             },
             "description": "动作意图（T3b）：download=落盘下载，走审批校验（未授权 403）；preview=在线预览，放行；缺省=legacy 兼容放行"
           }
@@ -3806,9 +3733,7 @@
     },
     "/api/v1/files/upload": {
       "post": {
-        "tags": [
-          "Filesystem"
-        ],
+        "tags": ["Filesystem"],
         "summary": "上传文件（对齐 E2B envd POST /files）",
         "operationId": "filesUpload",
         "parameters": [
@@ -3843,9 +3768,7 @@
     },
     "/api/v1/files/compose": {
       "post": {
-        "tags": [
-          "Filesystem"
-        ],
+        "tags": ["Filesystem"],
         "summary": "合并多文件（对齐 E2B envd POST /files/compose）",
         "operationId": "filesCompose",
         "requestBody": {
@@ -3853,10 +3776,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "sourcePaths",
-                  "destination"
-                ],
+                "required": ["sourcePaths", "destination"],
                 "properties": {
                   "sourcePaths": {
                     "type": "array",
@@ -3881,9 +3801,7 @@
     },
     "/api/v1/process/start": {
       "post": {
-        "tags": [
-          "Process"
-        ],
+        "tags": ["Process"],
         "summary": "启动进程（对齐 E2B Process.Start）",
         "description": "Accept: text/event-stream 返回 SSE，否则 202 JSON",
         "operationId": "processStart",
@@ -3892,15 +3810,11 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "process"
-                ],
+                "required": ["process"],
                 "properties": {
                   "process": {
                     "type": "object",
-                    "required": [
-                      "cmd"
-                    ],
+                    "required": ["cmd"],
                     "properties": {
                       "cmd": {
                         "type": "string"
@@ -3942,9 +3856,7 @@
     },
     "/api/v1/process/list": {
       "get": {
-        "tags": [
-          "Process"
-        ],
+        "tags": ["Process"],
         "summary": "列出运行中进程（对齐 E2B Process.List）",
         "operationId": "processList",
         "responses": {
@@ -3956,9 +3868,7 @@
     },
     "/api/v1/process/connect": {
       "post": {
-        "tags": [
-          "Process"
-        ],
+        "tags": ["Process"],
         "summary": "连接进程 SSE（对齐 E2B Process.Connect）",
         "operationId": "processConnect",
         "requestBody": {
@@ -3966,9 +3876,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "process"
-                ],
+                "required": ["process"],
                 "properties": {
                   "process": {
                     "type": "object"
@@ -3990,9 +3898,7 @@
     },
     "/api/v1/process/input/send": {
       "post": {
-        "tags": [
-          "Process"
-        ],
+        "tags": ["Process"],
         "summary": "发送 stdin（对齐 E2B Process.SendInput）",
         "operationId": "processSendInput",
         "requestBody": {
@@ -4000,10 +3906,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "process",
-                  "input"
-                ],
+                "required": ["process", "input"],
                 "properties": {
                   "process": {
                     "type": "object"
@@ -4033,9 +3936,7 @@
     },
     "/api/v1/process/input/stream": {
       "post": {
-        "tags": [
-          "Process"
-        ],
+        "tags": ["Process"],
         "summary": "流式 stdin（对齐 E2B Process.StreamInput）",
         "operationId": "processStreamInput",
         "parameters": [
@@ -4066,9 +3967,7 @@
     },
     "/api/v1/process/signal/send": {
       "post": {
-        "tags": [
-          "Process"
-        ],
+        "tags": ["Process"],
         "summary": "发送信号（对齐 E2B Process.SendSignal）",
         "operationId": "processSendSignal",
         "requestBody": {
@@ -4076,10 +3975,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "process",
-                  "signal"
-                ],
+                "required": ["process", "signal"],
                 "properties": {
                   "process": {
                     "type": "object"
@@ -4105,9 +4001,7 @@
     },
     "/api/v1/process/stdin/close": {
       "post": {
-        "tags": [
-          "Process"
-        ],
+        "tags": ["Process"],
         "summary": "关闭 stdin（对齐 E2B Process.CloseStdin）",
         "operationId": "processCloseStdin",
         "requestBody": {
@@ -4115,9 +4009,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "process"
-                ],
+                "required": ["process"],
                 "properties": {
                   "process": {
                     "type": "object"
@@ -4139,9 +4031,7 @@
     },
     "/api/v1/process/update": {
       "post": {
-        "tags": [
-          "Process"
-        ],
+        "tags": ["Process"],
         "summary": "更新进程如 PTY resize（对齐 E2B Process.Update）",
         "operationId": "processUpdate",
         "requestBody": {
@@ -4149,10 +4039,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "process",
-                  "pty"
-                ],
+                "required": ["process", "pty"],
                 "properties": {
                   "process": {
                     "type": "object"
@@ -4177,9 +4064,7 @@
     },
     "/api/v1/stats": {
       "get": {
-        "tags": [
-          "Stats"
-        ],
+        "tags": ["Stats"],
         "summary": "历史使用统计（跨所有项目）",
         "description": "返回所有会话的聚合统计数据，包括活动热力图、模型使用、工具使用、连续活跃天数等。",
         "operationId": "getStats",
@@ -4202,9 +4087,7 @@
     },
     "/api/v1/stats/session": {
       "get": {
-        "tags": [
-          "Stats"
-        ],
+        "tags": ["Stats"],
         "summary": "当前会话实时统计",
         "description": "返回当前会话的 API 时长、运行时长、文件变更和 Token 使用量。",
         "operationId": "getSessionStats",
@@ -4227,9 +4110,7 @@
     },
     "/api/v1/traces": {
       "get": {
-        "tags": [
-          "Traces"
-        ],
+        "tags": ["Traces"],
         "summary": "列出 Agent 执行链路",
         "description": "支持分页和过滤。可通过 worker_pid 参数代理请求到远程 worker。",
         "operationId": "listTraces",
@@ -4265,12 +4146,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": [
-                "ok",
-                "error",
-                "cancelled",
-                "running"
-              ]
+              "enum": ["ok", "error", "cancelled", "running"]
             },
             "description": "按状态过滤"
           },
@@ -4279,12 +4155,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": [
-                "main",
-                "subagent",
-                "job",
-                "auxiliary"
-              ]
+              "enum": ["main", "subagent", "job", "auxiliary"]
             },
             "description": "按执行者过滤：主会话/子智能体/后台或同事/辅助"
           },
@@ -4319,9 +4190,7 @@
         }
       },
       "delete": {
-        "tags": [
-          "Traces"
-        ],
+        "tags": ["Traces"],
         "summary": "清空所有 Traces",
         "operationId": "deleteTraces",
         "parameters": [
@@ -4343,9 +4212,7 @@
     },
     "/api/v1/traces/{traceId}": {
       "get": {
-        "tags": [
-          "Traces"
-        ],
+        "tags": ["Traces"],
         "summary": "获取 Trace 详情",
         "operationId": "getTraceDetail",
         "parameters": [
@@ -4393,9 +4260,7 @@
     },
     "/api/v1/metrics": {
       "get": {
-        "tags": [
-          "Envd"
-        ],
+        "tags": ["Envd"],
         "summary": "系统资源指标 + 实例进程指标",
         "description": "返回系统级 CPU/内存/磁盘指标（对齐 E2B envd GET /metrics），以及所有活跃实例的进程级指标（RSS、heap、uptime）。",
         "operationId": "getMetrics",
@@ -4408,9 +4273,7 @@
     },
     "/api/v1/envs": {
       "get": {
-        "tags": [
-          "Envd"
-        ],
+        "tags": ["Envd"],
         "summary": "环境变量（对齐 E2B envd GET /envs）",
         "description": "过滤敏感 key",
         "operationId": "getEnvs",
@@ -4423,9 +4286,7 @@
     },
     "/api/v1/tasks/templates": {
       "get": {
-        "tags": [
-          "Tasks"
-        ],
+        "tags": ["Tasks"],
         "summary": "获取任务模板",
         "operationId": "getTaskTemplates",
         "responses": {
@@ -4437,9 +4298,7 @@
     },
     "/api/v1/tasks/templates/refresh": {
       "post": {
-        "tags": [
-          "Tasks"
-        ],
+        "tags": ["Tasks"],
         "summary": "刷新任务模板（触发 AI 推荐）",
         "operationId": "refreshTaskTemplates",
         "responses": {
@@ -4451,9 +4310,7 @@
     },
     "/api/v1/scheduled-tasks": {
       "get": {
-        "tags": [
-          "ScheduledTasks"
-        ],
+        "tags": ["ScheduledTasks"],
         "summary": "列出定时任务",
         "operationId": "listScheduledTasks",
         "parameters": [
@@ -4472,9 +4329,7 @@
         }
       },
       "post": {
-        "tags": [
-          "ScheduledTasks"
-        ],
+        "tags": ["ScheduledTasks"],
         "summary": "创建定时任务",
         "operationId": "createScheduledTask",
         "requestBody": {
@@ -4482,10 +4337,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "cron",
-                  "prompt"
-                ],
+                "required": ["cron", "prompt"],
                 "properties": {
                   "cron": {
                     "type": "string",
@@ -4519,6 +4371,17 @@
                     "maxLength": 128,
                     "description": "Agent Home智能体ID；持久化任务默认分身，任务仍在创建项目执行"
                   },
+                  "daemonOnly": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "历史兼容字段：标记为仅旧版后台服务执行的任务将处于待迁移暂停状态，需迁移为独立进程执行（daemonOnly: false）"
+                  },
+                  "maxDurationMs": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 86400000,
+                    "description": "单次独立子进程执行的最大允许时长（毫秒，默认 30 分钟）"
+                  },
                   "sessionId": {
                     "type": "string",
                     "description": "关联的 session ID"
@@ -4538,11 +4401,21 @@
         }
       }
     },
+    "/api/v1/scheduled-tasks/scheduler-status": {
+      "get": {
+        "tags": ["ScheduledTasks"],
+        "summary": "查询后台服务是否在承载持久化定时任务",
+        "operationId": "getScheduledTaskSchedulerStatus",
+        "responses": {
+          "200": {
+            "description": "{ daemonReady: boolean }"
+          }
+        }
+      }
+    },
     "/api/v1/scheduled-tasks/{id}": {
       "patch": {
-        "tags": [
-          "ScheduledTasks"
-        ],
+        "tags": ["ScheduledTasks"],
         "summary": "修改、启用或禁用定时任务",
         "operationId": "updateScheduledTask",
         "parameters": [
@@ -4588,6 +4461,15 @@
                     "minLength": 1,
                     "maxLength": 128
                   },
+                  "daemonOnly": {
+                    "type": "boolean"
+                  },
+                  "maxDurationMs": {
+                    "type": "integer",
+                    "nullable": true,
+                    "minimum": 1000,
+                    "maximum": 86400000
+                  },
                   "sessionId": {
                     "type": "string"
                   }
@@ -4606,9 +4488,7 @@
         }
       },
       "delete": {
-        "tags": [
-          "ScheduledTasks"
-        ],
+        "tags": ["ScheduledTasks"],
         "summary": "删除定时任务",
         "operationId": "deleteScheduledTask",
         "parameters": [
@@ -4638,9 +4518,7 @@
     },
     "/api/v1/scheduled-tasks/{id}/renew": {
       "post": {
-        "tags": [
-          "ScheduledTasks"
-        ],
+        "tags": ["ScheduledTasks"],
         "summary": "续期持久化任务；不解除手动暂停",
         "operationId": "renewScheduledTask",
         "parameters": [
@@ -4676,9 +4554,7 @@
     },
     "/api/v1/scheduled-tasks/{id}/executions": {
       "get": {
-        "tags": [
-          "ScheduledTasks"
-        ],
+        "tags": ["ScheduledTasks"],
         "summary": "查询定时任务执行记录",
         "operationId": "listScheduledTaskExecutions",
         "parameters": [
@@ -4703,12 +4579,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": [
-                "queued",
-                "running",
-                "succeeded",
-                "failed"
-              ]
+              "enum": ["queued", "running", "succeeded", "failed"]
             }
           },
           {
@@ -4778,15 +4649,10 @@
                           "type": "boolean"
                         }
                       },
-                      "required": [
-                        "executions",
-                        "hasMore"
-                      ]
+                      "required": ["executions", "hasMore"]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -4802,9 +4668,7 @@
     },
     "/api/v1/scheduled-tasks/{id}/executions/delete": {
       "post": {
-        "tags": [
-          "ScheduledTasks"
-        ],
+        "tags": ["ScheduledTasks"],
         "summary": "批量删除已完成的定时任务执行记录",
         "operationId": "deleteScheduledTaskExecutions",
         "parameters": [
@@ -4824,9 +4688,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "executionIds"
-                ],
+                "required": ["executionIds"],
                 "properties": {
                   "executionIds": {
                     "type": "array",
@@ -4870,15 +4732,10 @@
                           }
                         }
                       },
-                      "required": [
-                        "deletedIds",
-                        "missingIds"
-                      ]
+                      "required": ["deletedIds", "missingIds"]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -4918,9 +4775,7 @@
     },
     "/api/v1/plugins": {
       "get": {
-        "tags": [
-          "Plugins"
-        ],
+        "tags": ["Plugins"],
         "summary": "列出已安装插件",
         "operationId": "listPlugins",
         "parameters": [
@@ -4929,9 +4784,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": [
-                "false"
-              ]
+              "enum": ["false"]
             },
             "description": "传 \"false\" 时过滤掉内置市场下的插件；不传或传其他值均返回全部（默认行为，向后兼容）"
           }
@@ -4951,9 +4804,7 @@
                       }
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -4961,9 +4812,7 @@
         }
       },
       "post": {
-        "tags": [
-          "Plugins"
-        ],
+        "tags": ["Plugins"],
         "summary": "安装插件",
         "operationId": "installPlugin",
         "requestBody": {
@@ -4982,9 +4831,7 @@
                     "description": "可选；安装到该已注册工作空间（project scope）"
                   }
                 },
-                "required": [
-                  "plugin"
-                ]
+                "required": ["plugin"]
               }
             }
           }
@@ -5008,9 +4855,7 @@
     },
     "/api/v1/plugins/validate": {
       "post": {
-        "tags": [
-          "Plugins"
-        ],
+        "tags": ["Plugins"],
         "summary": "验证插件/市场清单文件",
         "operationId": "validatePluginManifest",
         "requestBody": {
@@ -5025,9 +4870,7 @@
                     "description": "清单文件路径"
                   }
                 },
-                "required": [
-                  "path"
-                ]
+                "required": ["path"]
               }
             }
           }
@@ -5051,9 +4894,7 @@
     },
     "/api/v1/plugins/reconcile": {
       "post": {
-        "tags": [
-          "Plugins"
-        ],
+        "tags": ["Plugins"],
         "summary": "物化 Host configured state；旧 required roots 请求仅只读验证已提交 cache",
         "operationId": "reconcileConfiguredPlugins",
         "requestBody": {
@@ -5149,9 +4990,7 @@
     },
     "/api/v1/plugins/reload": {
       "post": {
-        "tags": [
-          "Plugins"
-        ],
+        "tags": ["Plugins"],
         "summary": "重新扫描并激活当前已提交的插件状态",
         "operationId": "reloadPlugins",
         "responses": {
@@ -5206,9 +5045,7 @@
                       ]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -5238,9 +5075,7 @@
     },
     "/api/v1/plugins/workspace": {
       "get": {
-        "tags": [
-          "Plugins"
-        ],
+        "tags": ["Plugins"],
         "summary": "按工作空间列出插件启用态",
         "operationId": "listWorkspacePlugins",
         "parameters": [
@@ -5273,9 +5108,7 @@
     },
     "/api/v1/plugins/workspace/toggle": {
       "post": {
-        "tags": [
-          "Plugins"
-        ],
+        "tags": ["Plugins"],
         "summary": "写入或清除工作空间插件启用覆盖",
         "operationId": "toggleWorkspacePlugin",
         "requestBody": {
@@ -5298,11 +5131,7 @@
                     "description": "true/false 写入工作空间 settings.json；null 恢复继承"
                   }
                 },
-                "required": [
-                  "cwd",
-                  "plugin",
-                  "enabled"
-                ]
+                "required": ["cwd", "plugin", "enabled"]
               }
             }
           }
@@ -5336,9 +5165,7 @@
     },
     "/api/v1/plugins/enable": {
       "post": {
-        "tags": [
-          "Plugins"
-        ],
+        "tags": ["Plugins"],
         "summary": "启用插件",
         "operationId": "enablePlugin",
         "requestBody": {
@@ -5352,9 +5179,7 @@
                     "type": "string"
                   }
                 },
-                "required": [
-                  "plugin"
-                ]
+                "required": ["plugin"]
               }
             }
           }
@@ -5371,9 +5196,7 @@
     },
     "/api/v1/plugins/disable": {
       "post": {
-        "tags": [
-          "Plugins"
-        ],
+        "tags": ["Plugins"],
         "summary": "禁用插件",
         "operationId": "disablePlugin",
         "requestBody": {
@@ -5387,9 +5210,7 @@
                     "type": "string"
                   }
                 },
-                "required": [
-                  "plugin"
-                ]
+                "required": ["plugin"]
               }
             }
           }
@@ -5406,9 +5227,7 @@
     },
     "/api/v1/plugins/batch-toggle": {
       "post": {
-        "tags": [
-          "Plugins"
-        ],
+        "tags": ["Plugins"],
         "summary": "批量启用/禁用插件",
         "operationId": "batchTogglePlugins",
         "requestBody": {
@@ -5428,25 +5247,17 @@
                         },
                         "operation": {
                           "type": "string",
-                          "enum": [
-                            "enable",
-                            "disable"
-                          ]
+                          "enum": ["enable", "disable"]
                         }
                       },
-                      "required": [
-                        "plugin",
-                        "operation"
-                      ]
+                      "required": ["plugin", "operation"]
                     }
                   },
                   "persist": {
                     "type": "boolean"
                   }
                 },
-                "required": [
-                  "items"
-                ]
+                "required": ["items"]
               }
             }
           }
@@ -5463,9 +5274,7 @@
     },
     "/api/v1/plugins/uninstall": {
       "post": {
-        "tags": [
-          "Plugins"
-        ],
+        "tags": ["Plugins"],
         "summary": "卸载插件",
         "operationId": "uninstallPlugin",
         "requestBody": {
@@ -5479,9 +5288,7 @@
                     "type": "string"
                   }
                 },
-                "required": [
-                  "plugin"
-                ]
+                "required": ["plugin"]
               }
             }
           }
@@ -5498,9 +5305,7 @@
     },
     "/api/v1/plugins/update": {
       "post": {
-        "tags": [
-          "Plugins"
-        ],
+        "tags": ["Plugins"],
         "summary": "更新插件到最新版本",
         "operationId": "updatePlugin",
         "requestBody": {
@@ -5516,11 +5321,7 @@
                   },
                   "scope": {
                     "type": "string",
-                    "enum": [
-                      "user",
-                      "project",
-                      "local"
-                    ],
+                    "enum": ["user", "project", "local"],
                     "description": "安装作用域，默认 user"
                   },
                   "waitForApply": {
@@ -5528,9 +5329,7 @@
                     "description": "true 时等待 product/agent 重建完成后再返回（返回后即为最新且已生效）"
                   }
                 },
-                "required": [
-                  "plugin"
-                ]
+                "required": ["plugin"]
               }
             }
           }
@@ -5547,9 +5346,7 @@
     },
     "/api/v1/plugins/marketplaces": {
       "get": {
-        "tags": [
-          "Plugins"
-        ],
+        "tags": ["Plugins"],
         "summary": "列出已配置的插件市场",
         "operationId": "listMarketplaces",
         "parameters": [
@@ -5558,9 +5355,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": [
-                "false"
-              ]
+              "enum": ["false"]
             },
             "description": "传 \"false\" 时过滤掉内置市场；不传或传其他值均返回全部（默认行为，向后兼容）"
           }
@@ -5580,9 +5375,7 @@
                       }
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -5590,9 +5383,7 @@
         }
       },
       "post": {
-        "tags": [
-          "Plugins"
-        ],
+        "tags": ["Plugins"],
         "summary": "添加插件市场",
         "operationId": "addMarketplace",
         "requestBody": {
@@ -5614,9 +5405,7 @@
                     "description": "添加时即开启市场自动更新（后台周期性同步并升级已安装插件）；默认 false。市场已存在时若传 true 会补开其自动更新开关"
                   }
                 },
-                "required": [
-                  "source"
-                ]
+                "required": ["source"]
               }
             }
           }
@@ -5633,9 +5422,7 @@
     },
     "/api/v1/plugins/marketplaces/browse": {
       "post": {
-        "tags": [
-          "Plugins"
-        ],
+        "tags": ["Plugins"],
         "summary": "浏览市场中的可用插件",
         "operationId": "browseMarketplace",
         "requestBody": {
@@ -5649,9 +5436,7 @@
                     "type": "string"
                   }
                 },
-                "required": [
-                  "marketplace"
-                ]
+                "required": ["marketplace"]
               }
             }
           }
@@ -5668,9 +5453,7 @@
     },
     "/api/v1/plugins/marketplaces/update": {
       "post": {
-        "tags": [
-          "Plugins"
-        ],
+        "tags": ["Plugins"],
         "summary": "更新市场（同步远端仓库内容）",
         "operationId": "updateMarketplace",
         "requestBody": {
@@ -5689,9 +5472,7 @@
                     "description": "是否强制更新（绕过本地缓存）"
                   }
                 },
-                "required": [
-                  "marketplace"
-                ]
+                "required": ["marketplace"]
               }
             }
           }
@@ -5718,9 +5499,7 @@
     },
     "/api/v1/plugins/marketplaces/auto-update": {
       "post": {
-        "tags": [
-          "Plugins"
-        ],
+        "tags": ["Plugins"],
         "summary": "开启/关闭市场自动更新",
         "operationId": "setMarketplaceAutoUpdate",
         "requestBody": {
@@ -5739,10 +5518,7 @@
                     "description": "true 开启自动更新（后台周期性同步并升级已安装插件），false 关闭"
                   }
                 },
-                "required": [
-                  "marketplace",
-                  "autoUpdate"
-                ]
+                "required": ["marketplace", "autoUpdate"]
               }
             }
           }
@@ -5769,9 +5545,7 @@
     },
     "/api/v1/plugins/marketplaces/{name}": {
       "delete": {
-        "tags": [
-          "Plugins"
-        ],
+        "tags": ["Plugins"],
         "summary": "删除插件市场",
         "operationId": "removeMarketplace",
         "parameters": [
@@ -5797,9 +5571,7 @@
     },
     "/api/v1/settings": {
       "get": {
-        "tags": [
-          "Settings"
-        ],
+        "tags": ["Settings"],
         "summary": "列出所有配置",
         "operationId": "listSettings",
         "parameters": [
@@ -5808,11 +5580,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": [
-                "user",
-                "project",
-                "project-local"
-              ]
+              "enum": ["user", "project", "project-local"]
             },
             "description": "配置作用域"
           }
@@ -5830,9 +5598,7 @@
                       "description": "Settings 键值对"
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -5842,9 +5608,7 @@
     },
     "/api/v1/settings/{key}": {
       "get": {
-        "tags": [
-          "Settings"
-        ],
+        "tags": ["Settings"],
         "summary": "获取单个配置值",
         "operationId": "getSetting",
         "parameters": [
@@ -5862,11 +5626,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": [
-                "user",
-                "project",
-                "project-local"
-              ]
+              "enum": ["user", "project", "project-local"]
             }
           }
         ],
@@ -5888,9 +5648,7 @@
                       }
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -5898,9 +5656,7 @@
         }
       },
       "put": {
-        "tags": [
-          "Settings"
-        ],
+        "tags": ["Settings"],
         "summary": "设置配置值",
         "operationId": "setSetting",
         "parameters": [
@@ -5918,11 +5674,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": [
-                "user",
-                "project",
-                "project-local"
-              ]
+              "enum": ["user", "project", "project-local"]
             },
             "description": "默认 project-local"
           }
@@ -5938,9 +5690,7 @@
                     "description": "配置值"
                   }
                 },
-                "required": [
-                  "value"
-                ]
+                "required": ["value"]
               }
             }
           }
@@ -5957,9 +5707,7 @@
     },
     "/api/v1/settings/{key}/items": {
       "post": {
-        "tags": [
-          "Settings"
-        ],
+        "tags": ["Settings"],
         "summary": "向数组类配置追加值",
         "operationId": "addSettingItems",
         "parameters": [
@@ -5977,11 +5725,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": [
-                "user",
-                "project",
-                "project-local"
-              ]
+              "enum": ["user", "project", "project-local"]
             }
           }
         ],
@@ -5997,9 +5741,7 @@
                     "items": {}
                   }
                 },
-                "required": [
-                  "values"
-                ]
+                "required": ["values"]
               }
             }
           }
@@ -6016,9 +5758,7 @@
     },
     "/api/v1/settings/{key}/remove": {
       "post": {
-        "tags": [
-          "Settings"
-        ],
+        "tags": ["Settings"],
         "summary": "从数组类配置移除值",
         "operationId": "removeSettingItems",
         "parameters": [
@@ -6036,11 +5776,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": [
-                "user",
-                "project",
-                "project-local"
-              ]
+              "enum": ["user", "project", "project-local"]
             }
           }
         ],
@@ -6056,9 +5792,7 @@
                     "items": {}
                   }
                 },
-                "required": [
-                  "values"
-                ]
+                "required": ["values"]
               }
             }
           }
@@ -6075,9 +5809,7 @@
     },
     "/api/v1/model-variants/lite": {
       "get": {
-        "tags": [
-          "ModelVariants"
-        ],
+        "tags": ["ModelVariants"],
         "summary": "查询 Lite 场景模型",
         "description": "返回与 /model:lite 相同的模型目录、用户配置、当前有效模型和来源。传 sessionId 时按该内存中会话的主模型计算默认 Lite。",
         "operationId": "getLiteModelVariant",
@@ -6103,9 +5835,7 @@
                       "$ref": "#/components/schemas/LiteModelVariantState"
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -6133,9 +5863,7 @@
         }
       },
       "put": {
-        "tags": [
-          "ModelVariants"
-        ],
+        "tags": ["ModelVariants"],
         "summary": "设置 Lite 场景模型",
         "description": "等价于 /model:lite <model-id>，写入用户级 variantModels.lite，并保留 reasoning 等其他设置；值未变化时不写盘。",
         "operationId": "setLiteModelVariant",
@@ -6155,9 +5883,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "modelId"
-                ],
+                "required": ["modelId"],
                 "properties": {
                   "modelId": {
                     "type": "string",
@@ -6180,9 +5906,7 @@
                       "$ref": "#/components/schemas/LiteModelVariantState"
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -6212,9 +5936,7 @@
     },
     "/api/v1/model-variants/lite/reset": {
       "post": {
-        "tags": [
-          "ModelVariants"
-        ],
+        "tags": ["ModelVariants"],
         "summary": "恢复 Lite 默认解析",
         "description": "等价于 /model:lite default，仅删除用户级 variantModels.lite。",
         "operationId": "resetLiteModelVariant",
@@ -6240,9 +5962,7 @@
                       "$ref": "#/components/schemas/LiteModelVariantState"
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -6272,9 +5992,7 @@
     },
     "/api/v1/storage": {
       "get": {
-        "tags": [
-          "Storage"
-        ],
+        "tags": ["Storage"],
         "summary": "列出所有存储键值",
         "operationId": "listStorage",
         "description": "不指定 scope 时合并 global 和 workspace（workspace 覆盖 global）。",
@@ -6284,10 +6002,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": [
-                "global",
-                "workspace"
-              ]
+              "enum": ["global", "workspace"]
             },
             "description": "存储作用域。省略时合并两个 scope"
           }
@@ -6305,9 +6020,7 @@
                       "description": "扁平 key-value，key 使用 namespace.property 格式"
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -6315,9 +6028,7 @@
         }
       },
       "put": {
-        "tags": [
-          "Storage"
-        ],
+        "tags": ["Storage"],
         "summary": "批量设置多个值",
         "operationId": "setStorageBatch",
         "description": "原子操作。value 为 null 时删除对应 key。",
@@ -6327,10 +6038,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": [
-                "global",
-                "workspace"
-              ]
+              "enum": ["global", "workspace"]
             },
             "description": "存储作用域，默认 global"
           }
@@ -6352,16 +6060,11 @@
                         },
                         "value": {}
                       },
-                      "required": [
-                        "key",
-                        "value"
-                      ]
+                      "required": ["key", "value"]
                     }
                   }
                 },
-                "required": [
-                  "entries"
-                ]
+                "required": ["entries"]
               }
             }
           }
@@ -6378,9 +6081,7 @@
     },
     "/api/v1/storage/ns/{namespace}": {
       "get": {
-        "tags": [
-          "Storage"
-        ],
+        "tags": ["Storage"],
         "summary": "获取命名空间下所有值",
         "operationId": "getStorageByNamespace",
         "description": "返回以 namespace. 为前缀的所有 key，前缀被剥离。如 getNamespace(\"theme\") 返回 { mode: \"dark\" }。",
@@ -6399,10 +6100,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": [
-                "global",
-                "workspace"
-              ]
+              "enum": ["global", "workspace"]
             }
           }
         ],
@@ -6418,9 +6116,7 @@
                       "type": "object"
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -6430,9 +6126,7 @@
     },
     "/api/v1/storage/{key}": {
       "get": {
-        "tags": [
-          "Storage"
-        ],
+        "tags": ["Storage"],
         "summary": "获取单个存储值",
         "operationId": "getStorage",
         "parameters": [
@@ -6450,10 +6144,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": [
-                "global",
-                "workspace"
-              ]
+              "enum": ["global", "workspace"]
             }
           }
         ],
@@ -6475,9 +6166,7 @@
                       }
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -6485,9 +6174,7 @@
         }
       },
       "put": {
-        "tags": [
-          "Storage"
-        ],
+        "tags": ["Storage"],
         "summary": "设置单个存储值",
         "operationId": "setStorage",
         "parameters": [
@@ -6505,10 +6192,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": [
-                "global",
-                "workspace"
-              ]
+              "enum": ["global", "workspace"]
             }
           }
         ],
@@ -6523,9 +6207,7 @@
                     "description": "任意 JSON 值"
                   }
                 },
-                "required": [
-                  "value"
-                ]
+                "required": ["value"]
               }
             }
           }
@@ -6540,9 +6222,7 @@
         }
       },
       "delete": {
-        "tags": [
-          "Storage"
-        ],
+        "tags": ["Storage"],
         "summary": "删除单个存储值",
         "operationId": "removeStorage",
         "parameters": [
@@ -6560,10 +6240,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": [
-                "global",
-                "workspace"
-              ]
+              "enum": ["global", "workspace"]
             }
           }
         ],
@@ -6576,9 +6253,7 @@
     },
     "/api/v1/workspace-dirs": {
       "get": {
-        "tags": [
-          "Workspace Directories"
-        ],
+        "tags": ["Workspace Directories"],
         "summary": "列出当前附加工作目录",
         "operationId": "listWorkspaceDirs",
         "description": "返回当前 CLI scope 内的 additionalDirectories 列表。这些目录已被权限系统放行。",
@@ -6600,14 +6275,10 @@
                           }
                         }
                       },
-                      "required": [
-                        "dirs"
-                      ]
+                      "required": ["dirs"]
                     }
                   },
-                  "required": [
-                    "data"
-                  ]
+                  "required": ["data"]
                 }
               }
             }
@@ -6615,9 +6286,7 @@
         }
       },
       "post": {
-        "tags": [
-          "Workspace Directories"
-        ],
+        "tags": ["Workspace Directories"],
         "summary": "添加单个工作目录",
         "operationId": "addWorkspaceDir",
         "description": "将目录添加到 CLI scope 的 additionalDirectories，使权限系统放行该目录下的文件操作。幂等：重复添加同一路径不会报错。",
@@ -6633,9 +6302,7 @@
                     "description": "绝对路径"
                   }
                 },
-                "required": [
-                  "path"
-                ]
+                "required": ["path"]
               }
             }
           }
@@ -6650,9 +6317,7 @@
         }
       },
       "delete": {
-        "tags": [
-          "Workspace Directories"
-        ],
+        "tags": ["Workspace Directories"],
         "summary": "移除单个工作目录",
         "operationId": "removeWorkspaceDir",
         "description": "从 additionalDirectories 中移除指定路径。幂等：移除不存在的路径不会报错。",
@@ -6679,9 +6344,7 @@
     },
     "/api/v1/workspace-dirs/sync": {
       "put": {
-        "tags": [
-          "Workspace Directories"
-        ],
+        "tags": ["Workspace Directories"],
         "summary": "全量同步工作目录",
         "operationId": "syncWorkspaceDirs",
         "description": "用提供的列表完整替换当前 additionalDirectories。通常在页面刷新后从前端持久化恢复时调用。",
@@ -6700,9 +6363,7 @@
                     "description": "绝对路径数组"
                   }
                 },
-                "required": [
-                  "dirs"
-                ]
+                "required": ["dirs"]
               }
             }
           }
@@ -6719,9 +6380,7 @@
     },
     "/api/v1/acp/connect": {
       "post": {
-        "tags": [
-          "ACP"
-        ],
+        "tags": ["ACP"],
         "summary": "建立 ACP 连接（轻量级）",
         "operationId": "acpConnect",
         "description": "轻量级连接建立端点。返回 JSON `{ connectionId, sessionToken }`，不建立 SSE 长连接。\n\n用于规避 cloudflared Quick Tunnel 对 GET SSE 响应体缓冲的问题：\n客户端先调用此端点获取凭证，再异步建立 GET SSE。\n\n后续所有 POST/GET/DELETE 请求都需要在 Header 中携带 `acp-connection-id`。",
@@ -6743,9 +6402,7 @@
                       "description": "Session token，用于服务端连接验证"
                     }
                   },
-                  "required": [
-                    "connectionId"
-                  ]
+                  "required": ["connectionId"]
                 }
               }
             }
@@ -6758,9 +6415,7 @@
     },
     "/api/v1/acp": {
       "get": {
-        "tags": [
-          "ACP"
-        ],
+        "tags": ["ACP"],
         "summary": "SSE 通知订阅",
         "operationId": "acpGetSse",
         "description": "建立 SSE 长连接，接收异步 notifications（team 事件、多页面广播等）。\n\n需要在 Header 中传递 `acp-connection-id`（通过 POST /acp/connect 获取）。\n\n## SSE 事件格式\n\nNDJSON，每行一个 JSON-RPC notification：\n```json\n{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"...\",\"update\":{...}}}\n```\n\n## SessionUpdate 类型\n\n| sessionUpdate | 说明 |\n|---------------|------|\n| `agent_message_chunk` | Agent 文本流式输出。`content.type` 为 `text` |\n| `agent_thought_chunk` | Agent 思考/推理流式输出（Extended Thinking / reasoning_content） |\n| `user_message_chunk` | 用户消息回显（多页面广播） |\n| `tool_call` | 工具调用开始，含 toolName、title、kind、input、diff content |\n| `tool_call_update` | 工具调用结果，status = running/completed/failed |\n| `interruption_request` | 工具权限请求，需调用 resolveInterruption 响应 |\n| `session_end` | 本轮对话结束，stopReason = end_turn/cancelled/refusal |\n| `session_info_update` | 通用扩展通道，通过 `_meta` 传递 phase、team、checkpoint 等信息 |\n| `model_update` | 可用模型列表和当前模型变化 |\n| `mode_update` | 权限模式列表变化 |\n| `current_mode_update` | 当前权限模式变化 |\n| `config_option_update` | 配置选项变化 |\n| `available_commands_update` | 可用斜杠命令列表变化 |\n| `plan` | TODO 列表/计划更新 |\n\n## _meta 扩展字段\n\n`session_info_update` 的 `_meta` 是核心扩展机制：\n\n| key | 数据 | 说明 |\n|-----|------|------|\n| `codebuddy.ai/agentPhase` | AgentPhaseInfo | Agent 执行阶段 |\n| `codebuddy.ai/teamUpdate` | TeamUpdate | Team 状态变化 |\n| `codebuddy.ai/memberEvent` | string | Team 成员事件标记 |\n| `codebuddy.ai/historyReplay` | \"start\"/\"end\" | loadSession 历史回放边界 |\n| `codebuddy.ai/interruptionRequest` | object | 广播中断请求 |\n| `codebuddy.ai/permissionResolved` | boolean | 权限已解决通知 |",
@@ -6791,9 +6446,7 @@
         }
       },
       "post": {
-        "tags": [
-          "ACP"
-        ],
+        "tags": ["ACP"],
         "summary": "发送 JSON-RPC 请求",
         "operationId": "acpPost",
         "description": "发送 ACP JSON-RPC 2.0 请求。响应以 SSE 流返回（包含 JSON-RPC result 和 sessionUpdate notifications）。\n\n## 支持的方法\n\n### initialize\n初始化连接，交换协议版本和能力。\n```json\n// 请求 params:\n{ \"protocolVersion\": 1, \"clientInfo\": { \"name\": \"my-app\", \"version\": \"1.0\" },\n  \"clientCapabilities\": { \"fs\": { \"readTextFile\": true, \"writeTextFile\": true }, \"terminal\": true } }\n// 响应 result:\n{ \"connectionId\": \"uuid\", \"protocolVersion\": \"1\", \"serverInfo\": { \"name\": \"CodeBuddy Code\", \"version\": \"...\" },\n  \"capabilities\": {...}, \"agentCapabilities\": { \"loadSession\": true, \"delegateToolsSupport\": true } }\n```\n\n### authenticate\n触发 OAuth 登录流程。\n```json\n// 请求 params: { \"methodId\": \"external\" }\n// 响应 result: {} + _meta: { \"authUrl\": \"https://...\", \"authenticated\": false }\n```\n\n### session/new\n创建新会话。\n```json\n// 请求 params:\n{ \"workingDirectory\": \"/path/to/project\", \"mcpServers\": [...],\n  \"_meta\": { \"codebuddy.ai/continue\": true } }  // 可选：继续上次对话\n// 响应 result:\n{ \"sessionId\": \"uuid\",\n  \"models\": { \"availableModels\": [{ \"modelId\": \"...\", \"name\": \"...\" }], \"currentModelId\": \"...\" },\n  \"modes\": { \"availableModes\": [{ \"id\": \"default\", \"name\": \"Default\" }], \"currentModeId\": \"default\" },\n  \"configOptions\": [{ \"type\": \"select\", \"id\": \"thinking\", \"name\": \"Extended Thinking\", \"currentValue\": \"disabled\", \"options\": [...] }] }\n```\n\n### session/load\n加载已有会话（含历史回放）。回放期间通过 SSE 推送 `session_info_update` (_meta: historyReplay=start/end) 和历史事件。\n```json\n// 请求 params: { \"sessionId\": \"uuid\" }\n// 响应 result: { \"models\": {...}, \"modes\": {...}, \"configOptions\": [...] }\n```\n\n### session/resume\n恢复已有会话的运行态，但不回放历史。\n```json\n// 请求 params: { \"sessionId\": \"uuid\" }\n// 响应 result: { \"models\": {...}, \"modes\": {...}, \"configOptions\": [...] }\n```\n\n### session/prompt\n发送用户消息，触发 Agent 执行。SSE 流返回实时事件（agent_message_chunk、tool_call 等）。\n```json\n// 请求 params:\n{ \"sessionId\": \"uuid\",\n  \"prompt\": [\n    { \"type\": \"text\", \"text\": \"Help me fix this bug\" },\n    { \"type\": \"image\", \"data\": \"base64...\", \"mimeType\": \"image/png\" },\n    { \"type\": \"resource\", \"resource\": { \"uri\": \"file:///path\", \"text\": \"content\" } }\n  ] }\n// 响应 result: { \"stopReason\": \"end_turn\"|\"cancelled\"|\"refusal\", \"errorMessage\": \"...\" }\n```\n\n### session/cancel\nNotification（无 id 字段）。取消当前 Agent 运行。\n```json\n// 请求 params: { \"sessionId\": \"uuid\" }\n```\n\n### session/set_model\n切换模型。\n```json\n// 请求 params: { \"sessionId\": \"uuid\", \"modelId\": \"claude-sonnet-4-20250514\" }\n// 响应 result: {}\n```\n\n### session/set_mode\n切换权限模式。\n```json\n// 请求 params: { \"sessionId\": \"uuid\", \"modeId\": \"bypassPermissions\" }\n// 响应 result: { \"modeId\": \"bypassPermissions\" }\n```\n\n### session/set_config_option\n修改会话配置（如 Extended Thinking 开关）。\n```json\n// 请求 params: { \"sessionId\": \"uuid\", \"configId\": \"thinking\", \"value\": \"enabled\" }\n// 响应 result: { \"configOptions\": [...] }\n```\n\n### _codebuddy.ai/getUserInfo (extMethod)\n获取当前登录用户信息。\n```json\n// 请求 params: {}\n// 响应 result: { \"userInfo\": { \"userId\": \"...\", \"userName\": \"...\", \"userNickname\": \"...\", \"enterpriseId\": \"...\" } }\n```\n\n### _codebuddy.ai/resolveInterruption (extMethod)\n响应工具权限请求。当收到 `interruption_request` sessionUpdate 时，用此方法发送决策。\n```json\n// 请求 params:\n{ \"sessionId\": \"uuid\", \"toolCallId\": \"...\", \"decision\": \"allow\"|\"deny\"|\"allowAll\",\n  \"answers\": { \"feedback\": \"optional user comment\" } }\n// 响应 result: {}\n```\n\n### _codebuddy.ai/delegateToolsChanged (extMethod)\n通知服务端客户端注册的委托工具发生变化。\n```json\n// 请求 params: { \"sessionId\": \"uuid\", \"changeType\": \"added\"|\"removed\", \"tools\": [...] }\n// 响应 result: {}\n```\n\n### _codebuddy.ai/sideQuestion (extMethod)\n在当前会话上下文的临时 fork 中回答 Web UI `/btw` 侧问；侧问及追问不会写入主会话。\n```json\n// 请求 params: { \"sessionId\": \"uuid\", \"question\": \"...\", \"answer\": \"optional current side answer\", \"turns\": [{ \"question\": \"...\", \"answer\": \"...\" }], \"tools\": false }\n// 响应 result: { \"answer\": \"...\", \"started\": true, \"taskId\": \"...\" }\n```",
@@ -6835,9 +6488,7 @@
         }
       },
       "delete": {
-        "tags": [
-          "ACP"
-        ],
+        "tags": ["ACP"],
         "summary": "断开 ACP 连接",
         "operationId": "acpDelete",
         "description": "断开指定的 ACP 连接，释放服务端资源。",
@@ -6864,9 +6515,7 @@
     },
     "/api/v1/workers": {
       "get": {
-        "tags": [
-          "Workers"
-        ],
+        "tags": ["Workers"],
         "summary": "列出所有 Worker 实例",
         "operationId": "listWorkers",
         "parameters": [
@@ -6894,9 +6543,7 @@
         }
       },
       "post": {
-        "tags": [
-          "Workers"
-        ],
+        "tags": ["Workers"],
         "summary": "手动添加远程 Worker",
         "operationId": "addWorker",
         "requestBody": {
@@ -6915,9 +6562,7 @@
                     "type": "string"
                   }
                 },
-                "required": [
-                  "url"
-                ]
+                "required": ["url"]
               }
             }
           }
@@ -6934,9 +6579,7 @@
     },
     "/api/v1/workers/{id}": {
       "get": {
-        "tags": [
-          "Workers"
-        ],
+        "tags": ["Workers"],
         "summary": "获取 Worker 详情",
         "operationId": "getWorker",
         "parameters": [
@@ -6960,9 +6603,7 @@
         }
       },
       "delete": {
-        "tags": [
-          "Workers"
-        ],
+        "tags": ["Workers"],
         "summary": "终止 Worker",
         "operationId": "deleteWorker",
         "parameters": [
@@ -6988,9 +6629,7 @@
     },
     "/api/v1/workers/{id}/logs": {
       "get": {
-        "tags": [
-          "Workers"
-        ],
+        "tags": ["Workers"],
         "summary": "获取 Worker 日志",
         "operationId": "getWorkerLogs",
         "parameters": [
@@ -7008,12 +6647,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": [
-                "telemetry",
-                "process",
-                "debug",
-                "transcript"
-              ]
+              "enum": ["telemetry", "process", "debug", "transcript"]
             },
             "description": "日志类型"
           },
@@ -7035,9 +6669,7 @@
     },
     "/api/v1/daemon/status": {
       "get": {
-        "tags": [
-          "Daemon"
-        ],
+        "tags": ["Daemon"],
         "summary": "查询 Daemon 状态",
         "operationId": "getDaemonStatus",
         "responses": {
@@ -7049,9 +6681,7 @@
     },
     "/api/v1/daemon/start": {
       "post": {
-        "tags": [
-          "Daemon"
-        ],
+        "tags": ["Daemon"],
         "summary": "启动 Daemon",
         "operationId": "startDaemon",
         "requestBody": {
@@ -7080,9 +6710,7 @@
     },
     "/api/v1/daemon/stop": {
       "post": {
-        "tags": [
-          "Daemon"
-        ],
+        "tags": ["Daemon"],
         "summary": "停止 Daemon",
         "operationId": "stopDaemon",
         "responses": {
@@ -7094,9 +6722,7 @@
     },
     "/api/v1/daemon/restart": {
       "post": {
-        "tags": [
-          "Daemon"
-        ],
+        "tags": ["Daemon"],
         "summary": "重启 Daemon",
         "operationId": "restartDaemon",
         "requestBody": {
@@ -7128,9 +6754,7 @@
     },
     "/api/v1/daemon/workspace": {
       "post": {
-        "tags": [
-          "Daemon"
-        ],
+        "tags": ["Daemon"],
         "summary": "切换 Daemon 工作目录",
         "description": "校验目录后以新 cwd 优雅自重启 daemon（保留后台会话 worker）；进行中的主对话会中断。目标与当前目录相同时返回 status=unchanged 且不重启。",
         "operationId": "switchDaemonWorkspace",
@@ -7145,9 +6769,7 @@
                     "description": "目标目录的绝对路径"
                   }
                 },
-                "required": [
-                  "cwd"
-                ]
+                "required": ["cwd"]
               }
             }
           }
@@ -7167,9 +6789,7 @@
     },
     "/api/v1/keybindings": {
       "get": {
-        "tags": [
-          "Keybindings"
-        ],
+        "tags": ["Keybindings"],
         "summary": "获取所有快捷键",
         "operationId": "listKeybindings",
         "responses": {
@@ -7179,9 +6799,7 @@
         }
       },
       "put": {
-        "tags": [
-          "Keybindings"
-        ],
+        "tags": ["Keybindings"],
         "summary": "保存用户快捷键",
         "operationId": "saveKeybindings",
         "requestBody": {
@@ -7197,9 +6815,7 @@
                     }
                   }
                 },
-                "required": [
-                  "bindings"
-                ]
+                "required": ["bindings"]
               }
             }
           }
@@ -7213,9 +6829,7 @@
     },
     "/api/v1/keybindings/reset": {
       "post": {
-        "tags": [
-          "Keybindings"
-        ],
+        "tags": ["Keybindings"],
         "summary": "重置为默认快捷键",
         "operationId": "resetKeybindings",
         "responses": {
@@ -7227,9 +6841,7 @@
     },
     "/api/v1/keybindings/validate": {
       "post": {
-        "tags": [
-          "Keybindings"
-        ],
+        "tags": ["Keybindings"],
         "summary": "验证快捷键配置",
         "operationId": "validateKeybindings",
         "requestBody": {
@@ -7245,9 +6857,7 @@
                     }
                   }
                 },
-                "required": [
-                  "bindings"
-                ]
+                "required": ["bindings"]
               }
             }
           }
@@ -7261,9 +6871,7 @@
     },
     "/api/v1/permission-bridge/request": {
       "post": {
-        "tags": [
-          "AgentTeam"
-        ],
+        "tags": ["AgentTeam"],
         "summary": "提交工具权限审批请求（teammate → leader，long-poll）",
         "description": "独立进程 teammate 的工具调用需要审批时 POST 到此端点。\nLeader 将请求注入 InterruptionService，**阻塞直到用户做出决策**（最长 5 分钟超时）。\n\n这是一个 long-poll 端点 — 响应会延迟到用户审批。\n\n**请求示例:**\n```json\n{\n  \"requestId\": \"req_abc123\",\n  \"teammateName\": \"researcher\",\n  \"teamName\": \"my-team\",\n  \"toolName\": \"Bash\",\n  \"toolArguments\": \"{\\\"command\\\":\\\"ls -la\\\"}\",\n  \"toolCallId\": \"call_xyz789\",\n  \"timestamp\": \"2026-04-12T10:00:00Z\"\n}\n```\n\n**响应示例:**\n```json\n{\n  \"requestId\": \"req_abc123\",\n  \"decision\": \"allow\",\n  \"reason\": null\n}\n```",
         "operationId": "requestTeammatePermission",
@@ -7303,9 +6911,7 @@
     },
     "/api/v1/team/messages/send": {
       "post": {
-        "tags": [
-          "AgentTeam"
-        ],
+        "tags": ["AgentTeam"],
         "summary": "发送消息到 team 成员（远程通信通道）",
         "description": "远程 teammate 通过此端点发送消息。本机 teammate 使用文件 Mailbox（更快）。",
         "operationId": "sendTeamMessage",
@@ -7340,18 +6946,10 @@
                         "format": "date-time"
                       }
                     },
-                    "required": [
-                      "from",
-                      "text",
-                      "timestamp"
-                    ]
+                    "required": ["from", "text", "timestamp"]
                   }
                 },
-                "required": [
-                  "teamName",
-                  "recipient",
-                  "message"
-                ]
+                "required": ["teamName", "recipient", "message"]
               }
             }
           }
@@ -7365,9 +6963,7 @@
     },
     "/api/v1/team/messages/unread": {
       "get": {
-        "tags": [
-          "AgentTeam"
-        ],
+        "tags": ["AgentTeam"],
         "summary": "获取未读消息（远程通信通道）",
         "operationId": "getUnreadTeamMessages",
         "parameters": [
@@ -7412,9 +7008,7 @@
     },
     "/api/v1/team/messages/read": {
       "post": {
-        "tags": [
-          "AgentTeam"
-        ],
+        "tags": ["AgentTeam"],
         "summary": "标记消息为已读（远程通信通道）",
         "operationId": "markTeamMessagesRead",
         "requestBody": {
@@ -7430,10 +7024,7 @@
                     "type": "string"
                   }
                 },
-                "required": [
-                  "teamName",
-                  "memberName"
-                ]
+                "required": ["teamName", "memberName"]
               }
             }
           }
@@ -7467,15 +7058,10 @@
                 "description": "可选附加详情"
               }
             },
-            "required": [
-              "code",
-              "message"
-            ]
+            "required": ["code", "message"]
           }
         },
-        "required": [
-          "error"
-        ]
+        "required": ["error"]
       },
       "HealthResponse": {
         "type": "object",
@@ -7485,9 +7071,7 @@
             "properties": {
               "status": {
                 "type": "string",
-                "enum": [
-                  "ok"
-                ]
+                "enum": ["ok"]
               },
               "uptime": {
                 "type": "number",
@@ -7511,9 +7095,7 @@
             }
           }
         },
-        "required": [
-          "data"
-        ]
+        "required": ["data"]
       },
       "InfoResponse": {
         "type": "object",
@@ -7555,9 +7137,7 @@
             }
           }
         },
-        "required": [
-          "data"
-        ]
+        "required": ["data"]
       },
       "AutoUpdateStatus": {
         "type": "object",
@@ -7573,14 +7153,7 @@
           },
           "state": {
             "type": "string",
-            "enum": [
-              "none",
-              "available",
-              "installing",
-              "ready",
-              "restarting",
-              "failed"
-            ],
+            "enum": ["none", "available", "installing", "ready", "restarting", "failed"],
             "description": "available=有新版本但需手动升级；ready=已安装待重启"
           },
           "currentVersion": {
@@ -7618,12 +7191,7 @@
       },
       "LiteModelVariantState": {
         "type": "object",
-        "required": [
-          "configuredModelId",
-          "effectiveModelId",
-          "source",
-          "models"
-        ],
+        "required": ["configuredModelId", "effectiveModelId", "source", "models"],
         "properties": {
           "configuredModelId": {
             "type": "string",
@@ -7656,11 +7224,7 @@
       },
       "LiteModelChoice": {
         "type": "object",
-        "required": [
-          "id",
-          "name",
-          "disabled"
-        ],
+        "required": ["id", "name", "disabled"],
         "properties": {
           "id": {
             "type": "string"
@@ -7718,26 +7282,14 @@
                 },
                 "isUserDefinedTitle": {
                   "type": "integer",
-                  "enum": [
-                    0,
-                    1
-                  ]
+                  "enum": [0, 1]
                 }
               },
-              "required": [
-                "id",
-                "name",
-                "createdAt",
-                "updatedAt",
-                "messageCount",
-                "isCurrent"
-              ]
+              "required": ["id", "name", "createdAt", "updatedAt", "messageCount", "isCurrent"]
             }
           }
         },
-        "required": [
-          "sessions"
-        ]
+        "required": ["sessions"]
       },
       "AgentJob": {
         "type": "object",
@@ -7757,36 +7309,19 @@
           },
           "kind": {
             "type": "string",
-            "enum": [
-              "background"
-            ]
+            "enum": ["background"]
           },
           "state": {
             "type": "string",
-            "enum": [
-              "working",
-              "blocked",
-              "done",
-              "failed",
-              "stopped"
-            ]
+            "enum": ["working", "blocked", "done", "failed", "stopped"]
           },
           "status": {
             "type": "string",
-            "enum": [
-              "busy",
-              "idle",
-              "waiting",
-              "stopped"
-            ]
+            "enum": ["busy", "idle", "waiting", "stopped"]
           },
           "tempo": {
             "type": "string",
-            "enum": [
-              "active",
-              "idle",
-              "blocked"
-            ]
+            "enum": ["active", "idle", "blocked"]
           },
           "name": {
             "type": "string"
@@ -7861,15 +7396,11 @@
                             "type": "string"
                           }
                         },
-                        "required": [
-                          "label"
-                        ]
+                        "required": ["label"]
                       }
                     }
                   },
-                  "required": [
-                    "question"
-                  ]
+                  "required": ["question"]
                 }
               }
             }
@@ -7890,9 +7421,7 @@
               "properties": {
                 "kind": {
                   "type": "string",
-                  "enum": [
-                    "pr"
-                  ]
+                  "enum": ["pr"]
                 },
                 "number": {
                   "type": "integer"
@@ -7902,20 +7431,10 @@
                 },
                 "status": {
                   "type": "string",
-                  "enum": [
-                    "open",
-                    "checks-failed",
-                    "checks-passed",
-                    "merged",
-                    "draft",
-                    "closed"
-                  ]
+                  "enum": ["open", "checks-failed", "checks-passed", "merged", "draft", "closed"]
                 }
               },
-              "required": [
-                "kind",
-                "number"
-              ]
+              "required": ["kind", "number"]
             }
           },
           "worktreePath": {
@@ -7935,12 +7454,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "id",
-          "state",
-          "cwd",
-          "startedAt"
-        ]
+        "required": ["id", "state", "cwd", "startedAt"]
       },
       "AgentJobList": {
         "type": "object",
@@ -7952,9 +7466,7 @@
             }
           }
         },
-        "required": [
-          "jobs"
-        ]
+        "required": ["jobs"]
       },
       "AgentJobPrefs": {
         "type": "object",
@@ -7972,10 +7484,7 @@
             }
           }
         },
-        "required": [
-          "pinned",
-          "groups"
-        ]
+        "required": ["pinned", "groups"]
       },
       "AgentJobDispatchContext": {
         "type": "object",
@@ -8019,12 +7528,7 @@
                   "type": "string"
                 }
               },
-              "required": [
-                "name",
-                "displayName",
-                "source",
-                "custom"
-              ]
+              "required": ["name", "displayName", "source", "custom"]
             }
           },
           "repoTargets": {
@@ -8042,18 +7546,11 @@
                   "type": "string"
                 }
               },
-              "required": [
-                "name",
-                "path"
-              ]
+              "required": ["name", "path"]
             }
           }
         },
-        "required": [
-          "cwd",
-          "agents",
-          "repoTargets"
-        ]
+        "required": ["cwd", "agents", "repoTargets"]
       },
       "AgentJobResumeCandidate": {
         "type": "object",
@@ -8081,11 +7578,7 @@
             "description": "是否被置顶"
           }
         },
-        "required": [
-          "sessionId",
-          "label",
-          "updatedAt"
-        ]
+        "required": ["sessionId", "label", "updatedAt"]
       },
       "AgentJobReplyResult": {
         "type": "object",
@@ -8103,11 +7596,7 @@
             "description": "用户可见结果说明"
           }
         },
-        "required": [
-          "delivered",
-          "saved",
-          "notice"
-        ]
+        "required": ["delivered", "saved", "notice"]
       },
       "AgentJobDeleteResult": {
         "oneOf": [
@@ -8122,9 +7611,7 @@
                 "type": "string"
               }
             },
-            "required": [
-              "deleted"
-            ]
+            "required": ["deleted"]
           },
           {
             "type": "object",
@@ -8137,10 +7624,7 @@
                 "type": "string"
               }
             },
-            "required": [
-              "deleted",
-              "reason"
-            ]
+            "required": ["deleted", "reason"]
           }
         ]
       },
@@ -8178,11 +7662,7 @@
           },
           "status": {
             "type": "string",
-            "enum": [
-              "enabled",
-              "disabled",
-              "installed"
-            ]
+            "enum": ["enabled", "disabled", "installed"]
           },
           "marketplace": {
             "type": "string"
@@ -8219,12 +7699,7 @@
           },
           "type": {
             "type": "string",
-            "enum": [
-              "directory",
-              "github",
-              "git",
-              "url"
-            ]
+            "enum": ["directory", "github", "git", "url"]
           },
           "description": {
             "type": "string"
@@ -8360,6 +7835,116 @@
             "description": "本次会话费用（美元）"
           }
         }
+      },
+      "SessionCostTokenUsage": {
+        "type": "object",
+        "properties": {
+          "inputTokens": {
+            "type": "integer"
+          },
+          "outputTokens": {
+            "type": "integer"
+          },
+          "cacheReadTokens": {
+            "type": "integer"
+          },
+          "cacheWriteTokens": {
+            "type": "integer"
+          }
+        },
+        "required": ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"]
+      },
+      "SessionMemberCost": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "isTeamMember": {
+            "type": "boolean"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "credits": {
+            "type": "number"
+          },
+          "hasCredits": {
+            "type": "boolean"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/SessionCostTokenUsage"
+          },
+          "modelCalls": {
+            "type": "integer"
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "name",
+          "isTeamMember",
+          "credits",
+          "hasCredits",
+          "usage",
+          "modelCalls",
+          "models"
+        ]
+      },
+      "SessionCostReport": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "integer",
+            "enum": [1]
+          },
+          "scope": {
+            "type": "string",
+            "enum": ["session"]
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "enum": ["live", "persisted"]
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionMemberCost"
+            }
+          },
+          "total": {
+            "type": "object",
+            "properties": {
+              "credits": {
+                "type": "number"
+              },
+              "hasCredits": {
+                "type": "boolean"
+              },
+              "usage": {
+                "$ref": "#/components/schemas/SessionCostTokenUsage"
+              },
+              "modelCalls": {
+                "type": "integer"
+              }
+            },
+            "required": ["credits", "hasCredits", "usage", "modelCalls"]
+          },
+          "usageByModel": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SessionCostTokenUsage"
+            }
+          }
+        },
+        "required": ["version", "scope", "sessionId", "source", "members", "total", "usageByModel"]
       },
       "TraceListResult": {
         "type": "object",
@@ -8520,12 +8105,7 @@
           },
           "decision": {
             "type": "string",
-            "enum": [
-              "allow",
-              "allowAll",
-              "deny",
-              "rejectAndExitPlan"
-            ],
+            "enum": ["allow", "allowAll", "deny", "rejectAndExitPlan"],
             "description": "审批决策"
           },
           "reason": {
@@ -8533,10 +8113,7 @@
             "description": "拒绝原因（可选）"
           }
         },
-        "required": [
-          "requestId",
-          "decision"
-        ]
+        "required": ["requestId", "decision"]
       },
       "InboxMessage": {
         "type": "object",
@@ -8566,12 +8143,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "from",
-          "text",
-          "timestamp",
-          "read"
-        ]
+        "required": ["from", "text", "timestamp", "read"]
       },
       "TeammateStatus": {
         "type": "object",
@@ -8586,20 +8158,11 @@
           },
           "backendType": {
             "type": "string",
-            "enum": [
-              "in-process",
-              "detached-process",
-              "tmux"
-            ]
+            "enum": ["in-process", "detached-process", "tmux"]
           },
           "status": {
             "type": "string",
-            "enum": [
-              "running",
-              "completed",
-              "failed",
-              "killed"
-            ]
+            "enum": ["running", "completed", "failed", "killed"]
           },
           "pid": {
             "type": "integer",
@@ -8621,12 +8184,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "agentId",
-          "name",
-          "backendType",
-          "status"
-        ]
+        "required": ["agentId", "name", "backendType", "status"]
       },
       "AcpJsonRpcRequest": {
         "type": "object",
@@ -8634,9 +8192,7 @@
         "properties": {
           "jsonrpc": {
             "type": "string",
-            "enum": [
-              "2.0"
-            ]
+            "enum": ["2.0"]
           },
           "id": {
             "oneOf": [
@@ -8674,10 +8230,7 @@
             "description": "方法参数（各方法不同，详见 POST /api/v1/acp 的 description）"
           }
         },
-        "required": [
-          "jsonrpc",
-          "method"
-        ]
+        "required": ["jsonrpc", "method"]
       },
       "SessionUpdateNotification": {
         "type": "object",
@@ -8685,15 +8238,11 @@
         "properties": {
           "jsonrpc": {
             "type": "string",
-            "enum": [
-              "2.0"
-            ]
+            "enum": ["2.0"]
           },
           "method": {
             "type": "string",
-            "enum": [
-              "session/update"
-            ]
+            "enum": ["session/update"]
           },
           "params": {
             "type": "object",
@@ -8705,10 +8254,7 @@
                 "$ref": "#/components/schemas/SessionUpdate"
               }
             },
-            "required": [
-              "sessionId",
-              "update"
-            ]
+            "required": ["sessionId", "update"]
           }
         }
       },
@@ -8768,38 +8314,28 @@
         "properties": {
           "sessionUpdate": {
             "type": "string",
-            "enum": [
-              "agent_message_chunk"
-            ]
+            "enum": ["agent_message_chunk"]
           },
           "content": {
             "type": "object",
             "properties": {
               "type": {
                 "type": "string",
-                "enum": [
-                  "text"
-                ],
+                "enum": ["text"],
                 "description": "内容类型"
               },
               "text": {
                 "type": "string"
               }
             },
-            "required": [
-              "type",
-              "text"
-            ]
+            "required": ["type", "text"]
           },
           "_meta": {
             "type": "object",
             "description": "可选元数据（parentToolCallId、messageId、isCompactInternal 等）"
           }
         },
-        "required": [
-          "sessionUpdate",
-          "content"
-        ]
+        "required": ["sessionUpdate", "content"]
       },
       "AgentThoughtChunk": {
         "type": "object",
@@ -8807,18 +8343,14 @@
         "properties": {
           "sessionUpdate": {
             "type": "string",
-            "enum": [
-              "agent_thought_chunk"
-            ]
+            "enum": ["agent_thought_chunk"]
           },
           "content": {
             "type": "object",
             "properties": {
               "type": {
                 "type": "string",
-                "enum": [
-                  "text"
-                ],
+                "enum": ["text"],
                 "description": "标准 ACP ContentBlock 类型"
               },
               "text": {
@@ -8826,20 +8358,14 @@
                 "description": "思考/推理内容"
               }
             },
-            "required": [
-              "type",
-              "text"
-            ]
+            "required": ["type", "text"]
           },
           "_meta": {
             "type": "object",
             "description": "可选元数据（parentToolCallId 等）"
           }
         },
-        "required": [
-          "sessionUpdate",
-          "content"
-        ]
+        "required": ["sessionUpdate", "content"]
       },
       "UserMessageChunk": {
         "type": "object",
@@ -8847,9 +8373,7 @@
         "properties": {
           "sessionUpdate": {
             "type": "string",
-            "enum": [
-              "user_message_chunk"
-            ]
+            "enum": ["user_message_chunk"]
           },
           "content": {
             "type": "object",
@@ -8857,10 +8381,7 @@
             "properties": {
               "type": {
                 "type": "string",
-                "enum": [
-                  "text",
-                  "image"
-                ]
+                "enum": ["text", "image"]
               },
               "text": {
                 "type": "string",
@@ -8875,19 +8396,14 @@
                 "description": "图片 MIME 类型（type=image 时）"
               }
             },
-            "required": [
-              "type"
-            ]
+            "required": ["type"]
           },
           "_meta": {
             "type": "object",
             "description": "可选元数据（messageId、channelSource、channelSender 等）"
           }
         },
-        "required": [
-          "sessionUpdate",
-          "content"
-        ]
+        "required": ["sessionUpdate", "content"]
       },
       "ToolCall": {
         "type": "object",
@@ -8895,9 +8411,7 @@
         "properties": {
           "sessionUpdate": {
             "type": "string",
-            "enum": [
-              "tool_call"
-            ]
+            "enum": ["tool_call"]
           },
           "toolCallId": {
             "type": "string",
@@ -8957,12 +8471,7 @@
           },
           "status": {
             "type": "string",
-            "enum": [
-              "pending",
-              "in_progress",
-              "completed",
-              "failed"
-            ]
+            "enum": ["pending", "in_progress", "completed", "failed"]
           },
           "_meta": {
             "type": "object",
@@ -8999,10 +8508,7 @@
             }
           }
         },
-        "required": [
-          "sessionUpdate",
-          "toolCallId"
-        ]
+        "required": ["sessionUpdate", "toolCallId"]
       },
       "ToolCallUpdate": {
         "type": "object",
@@ -9010,22 +8516,14 @@
         "properties": {
           "sessionUpdate": {
             "type": "string",
-            "enum": [
-              "tool_call_update"
-            ]
+            "enum": ["tool_call_update"]
           },
           "toolCallId": {
             "type": "string"
           },
           "status": {
             "type": "string",
-            "enum": [
-              "running",
-              "completed",
-              "failed",
-              "in_progress",
-              "pending"
-            ]
+            "enum": ["running", "completed", "failed", "in_progress", "pending"]
           },
           "toolResult": {
             "description": "工具执行结果"
@@ -9045,10 +8543,7 @@
             "type": "object"
           }
         },
-        "required": [
-          "sessionUpdate",
-          "toolCallId"
-        ]
+        "required": ["sessionUpdate", "toolCallId"]
       },
       "InterruptionRequest": {
         "type": "object",
@@ -9056,9 +8551,7 @@
         "properties": {
           "sessionUpdate": {
             "type": "string",
-            "enum": [
-              "interruption_request"
-            ]
+            "enum": ["interruption_request"]
           },
           "interruptionId": {
             "type": "string",
@@ -9072,12 +8565,7 @@
             "type": "array",
             "items": {
               "type": "string",
-              "enum": [
-                "allow",
-                "allowAll",
-                "deny",
-                "rejectAndExitPlan"
-              ]
+              "enum": ["allow", "allowAll", "deny", "rejectAndExitPlan"]
             },
             "description": "决策选项列表（服务端根据工具类型动态确定可用选项）"
           },
@@ -9089,12 +8577,7 @@
             "description": "工具输入参数"
           }
         },
-        "required": [
-          "sessionUpdate",
-          "interruptionId",
-          "reason",
-          "options"
-        ]
+        "required": ["sessionUpdate", "interruptionId", "reason", "options"]
       },
       "SessionEnd": {
         "type": "object",
@@ -9102,17 +8585,11 @@
         "properties": {
           "sessionUpdate": {
             "type": "string",
-            "enum": [
-              "session_end"
-            ]
+            "enum": ["session_end"]
           },
           "stopReason": {
             "type": "string",
-            "enum": [
-              "end_turn",
-              "cancelled",
-              "refusal"
-            ],
+            "enum": ["end_turn", "cancelled", "refusal"],
             "description": "停止原因"
           },
           "errorMessage": {
@@ -9124,10 +8601,7 @@
             "description": "模型原始 finish_reason"
           }
         },
-        "required": [
-          "sessionUpdate",
-          "stopReason"
-        ]
+        "required": ["sessionUpdate", "stopReason"]
       },
       "SessionInfoUpdate": {
         "type": "object",
@@ -9135,9 +8609,7 @@
         "properties": {
           "sessionUpdate": {
             "type": "string",
-            "enum": [
-              "session_info_update"
-            ]
+            "enum": ["session_info_update"]
           },
           "title": {
             "type": "string",
@@ -9159,10 +8631,7 @@
               },
               "codebuddy.ai/historyReplay": {
                 "type": "string",
-                "enum": [
-                  "start",
-                  "end"
-                ],
+                "enum": ["start", "end"],
                 "description": "loadSession 历史回放边界信号"
               },
               "codebuddy.ai/historyReplayTotalItems": {
@@ -9189,6 +8658,11 @@
                 "type": "string",
                 "description": "权限决策"
               },
+              "codebuddy.ai/decisionSource": {
+                "type": "string",
+                "enum": ["unattended"],
+                "description": "决策来源；unattended = 无人值守宿主（wb）按策略作出，不是人的决定。缺省为人或交互宿主"
+              },
               "codebuddy.ai/requestId": {
                 "type": "string",
                 "description": "关联原始请求 ID"
@@ -9208,18 +8682,14 @@
             }
           }
         },
-        "required": [
-          "sessionUpdate"
-        ]
+        "required": ["sessionUpdate"]
       },
       "ModelUpdate": {
         "type": "object",
         "properties": {
           "sessionUpdate": {
             "type": "string",
-            "enum": [
-              "model_update"
-            ]
+            "enum": ["model_update"]
           },
           "availableModels": {
             "type": "array",
@@ -9239,19 +8709,14 @@
             "type": "string"
           }
         },
-        "required": [
-          "sessionUpdate",
-          "currentModelId"
-        ]
+        "required": ["sessionUpdate", "currentModelId"]
       },
       "ModeUpdate": {
         "type": "object",
         "properties": {
           "sessionUpdate": {
             "type": "string",
-            "enum": [
-              "mode_update"
-            ]
+            "enum": ["mode_update"]
           },
           "availableModes": {
             "type": "array",
@@ -9271,37 +8736,27 @@
             "type": "string"
           }
         },
-        "required": [
-          "sessionUpdate",
-          "currentModeId"
-        ]
+        "required": ["sessionUpdate", "currentModeId"]
       },
       "CurrentModeUpdate": {
         "type": "object",
         "properties": {
           "sessionUpdate": {
             "type": "string",
-            "enum": [
-              "current_mode_update"
-            ]
+            "enum": ["current_mode_update"]
           },
           "currentModeId": {
             "type": "string"
           }
         },
-        "required": [
-          "sessionUpdate",
-          "currentModeId"
-        ]
+        "required": ["sessionUpdate", "currentModeId"]
       },
       "ConfigOptionUpdate": {
         "type": "object",
         "properties": {
           "sessionUpdate": {
             "type": "string",
-            "enum": [
-              "config_option_update"
-            ]
+            "enum": ["config_option_update"]
           },
           "configOptions": {
             "type": "array",
@@ -9310,19 +8765,14 @@
             }
           }
         },
-        "required": [
-          "sessionUpdate",
-          "configOptions"
-        ]
+        "required": ["sessionUpdate", "configOptions"]
       },
       "AvailableCommandsUpdate": {
         "type": "object",
         "properties": {
           "sessionUpdate": {
             "type": "string",
-            "enum": [
-              "available_commands_update"
-            ]
+            "enum": ["available_commands_update"]
           },
           "availableCommands": {
             "type": "array",
@@ -9350,10 +8800,7 @@
             }
           }
         },
-        "required": [
-          "sessionUpdate",
-          "availableCommands"
-        ]
+        "required": ["sessionUpdate", "availableCommands"]
       },
       "PlanUpdate": {
         "type": "object",
@@ -9361,9 +8808,7 @@
         "properties": {
           "sessionUpdate": {
             "type": "string",
-            "enum": [
-              "plan"
-            ]
+            "enum": ["plan"]
           },
           "entries": {
             "type": "array",
@@ -9375,28 +8820,17 @@
                 },
                 "status": {
                   "type": "string",
-                  "enum": [
-                    "pending",
-                    "in_progress",
-                    "completed"
-                  ]
+                  "enum": ["pending", "in_progress", "completed"]
                 },
                 "priority": {
                   "type": "string",
-                  "enum": [
-                    "low",
-                    "medium",
-                    "high"
-                  ]
+                  "enum": ["low", "medium", "high"]
                 }
               }
             }
           }
         },
-        "required": [
-          "sessionUpdate",
-          "entries"
-        ]
+        "required": ["sessionUpdate", "entries"]
       },
       "ScheduledTaskExecution": {
         "type": "object",
@@ -9429,25 +8863,22 @@
           },
           "status": {
             "type": "string",
-            "enum": [
-              "queued",
-              "running",
-              "succeeded",
-              "failed"
-            ]
+            "enum": ["queued", "running", "succeeded", "failed"]
           },
           "ownerKind": {
             "type": "string",
-            "enum": [
-              "daemon",
-              "webui",
-              "cli"
-            ]
+            "enum": ["daemon", "webui", "cli"]
           },
           "ownerId": {
             "type": "string"
           },
           "ownerPid": {
+            "type": "integer"
+          },
+          "maxDurationMs": {
+            "type": "integer"
+          },
+          "deadlineAt": {
             "type": "integer"
           },
           "sessionId": {
@@ -9478,14 +8909,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "id",
-          "taskId",
-          "schedule",
-          "prompt",
-          "status",
-          "startedAt"
-        ]
+        "required": ["id", "taskId", "schedule", "prompt", "status", "startedAt"]
       },
       "AgentPhaseInfo": {
         "type": "object",
@@ -9519,10 +8943,7 @@
             "description": "阶段开始时间戳（毫秒）"
           }
         },
-        "required": [
-          "phase",
-          "startedAt"
-        ]
+        "required": ["phase", "startedAt"]
       },
       "SessionConfigOption": {
         "type": "object",
@@ -9530,9 +8951,7 @@
         "properties": {
           "type": {
             "type": "string",
-            "enum": [
-              "select"
-            ]
+            "enum": ["select"]
           },
           "id": {
             "type": "string",
@@ -9572,13 +8991,7 @@
             }
           }
         },
-        "required": [
-          "type",
-          "id",
-          "name",
-          "currentValue",
-          "options"
-        ]
+        "required": ["type", "id", "name", "currentValue", "options"]
       },
       "TeamUpdate": {
         "type": "object",
@@ -9606,9 +9019,7 @@
             }
           }
         },
-        "required": [
-          "type"
-        ]
+        "required": ["type"]
       },
       "TeamMemberStatus": {
         "type": "object",
@@ -9632,13 +9043,7 @@
           },
           "status": {
             "type": "string",
-            "enum": [
-              "pending",
-              "running",
-              "completed",
-              "failed",
-              "killed"
-            ]
+            "enum": ["pending", "running", "completed", "failed", "killed"]
           },
           "taskId": {
             "type": "string"
@@ -9664,10 +9069,7 @@
             "type": "integer"
           }
         },
-        "required": [
-          "name",
-          "status"
-        ]
+        "required": ["name", "status"]
       },
       "UserInfo": {
         "type": "object",
@@ -9696,10 +9098,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "userId",
-          "userName"
-        ]
+        "required": ["userId", "userName"]
       }
     },
     "securitySchemes": {

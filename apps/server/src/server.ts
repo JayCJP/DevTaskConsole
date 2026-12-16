@@ -18,11 +18,10 @@ import {
   buildSnapshot,
   createChannelStatusDeps,
   getWorkspacesRoot,
-  invalidateInstancesCache,
-  loadInstancesPage,
   type CronFacts,
   type PageKind,
 } from './aggregator/snapshot.js'
+import { invalidateSessionsCache } from './aggregator/sessions-cache.js'
 import { buildBoard } from './aggregator/board.js'
 import {
   buildStoryContextCards,
@@ -58,11 +57,13 @@ import { createAppHcLifecycle, createCliRunner } from './services/app-hc-story-s
 import { CodeBuddyApi } from './services/codebuddy-api.js'
 import { ScheduledTaskClient } from './services/scheduled-tasks.js'
 import { CronExecutionReader } from './services/cron-executions.js'
+import { CronService } from './services/cron/cron-service.js'
 import { ServiceMonitor } from './services/service-monitor.js'
 import { registerCronRoutes } from './routes/crons.js'
 import { registerStoryServiceRoutes } from './routes/story-services.js'
-import { registerJobRoutes } from './routes/jobs.js'
 import { registerUploadRoutes } from './routes/uploads.js'
+import { registerCodeBuddySessionRoutes } from './routes/codebuddy-sessions.js'
+import { registerAcpRoutes } from './routes/acp.js'
 import { registerDevOpsRoutes } from './routes/devops.js'
 import { registerGitLabRoutes } from './routes/gitlab.js'
 import { registerWorkspaceRoutes } from './routes/workspaces.js'
@@ -146,8 +147,10 @@ export interface ServerOptions {
   serviceMonitor?: ServiceMonitor
   /** 执行记录读取器；测试可注入桩 */
   cronExecutionReader?: CronExecutionReader
-  /** CodeBuddy 原始 API；测试可注入桩，用于派发轮次等直连调用 */
+  /** CodeBuddy 原始 API；测试可注入桩，用于定时任务派发等直连调用 */
   codeBuddyApi?: CodeBuddyApi
+  /** 定时巡检错误/补偿日志回调；测试可注入桩 */
+  cronLog?: (message: string) => void
   /** 控制台可编辑配置存储；测试可注入临时目录 */
   settingsStore?: SettingsStore
   /** 全局配置表存储；测试可注入隔离实例以控制 initialized/password */
@@ -362,6 +365,13 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     options.storyServiceSupervisor ??
     createStoryServiceSupervisor(workspacesRoot, dataDirectory, appSettings)
   const codeBuddyApi = options.codeBuddyApi ?? new CodeBuddyApi()
+  // 定时任务客户端与归属映射存储：路由、MCP 与聚合器共用同一份注入实例
+  const scheduledTasks = options.scheduledTaskClient ?? new ScheduledTaskClient(codeBuddyApi)
+  const defaultCronAggregatorDeps = {
+    scheduledTaskClient: scheduledTasks,
+    cronMappingStore: cronMappings,
+    storyServiceSupervisor,
+  }
   app.addHook('onClose', async () => {
     await workspaceInitializer.flush()
     await mcpClientRegistry.close()
@@ -393,6 +403,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
           channels: channelStatus.channels,
           // 工作区列表走 DB 派生数据，不再每次请求扫盘
           workspaceSummaries: () => workspaceBindings.listWorkspaceSummaries(),
+          // 定时任务聚合与路由共用同一份注入实例，避免模块级隐藏客户端
+          ...defaultCronAggregatorDeps,
         })
       }),
   )
@@ -401,34 +413,6 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   const pageDataProvider = createSingleFlight(
     options.pageDataProvider ??
       (async (page: PageKind, force?: boolean): Promise<Snapshot> => {
-        // instances 页对 jobs 做内存 TTL 缓存：缓存命中时跳过通道探测与各 Story 服务读取。
-        if (page === 'instances') {
-          const cached = await loadInstancesPage(async () => {
-            const channels = (await channelStatusProvider(force)).channels
-            const built = await buildPageData(workspacesRoot, page, {
-              force,
-              channels,
-              workspaceTapdIds: () =>
-                readWorkspaceTapdIds(workspaceBindings, (message) => app.log.warn(message)),
-              storyIndex,
-              workspaceSummaries: () => workspaceBindings.listWorkspaceSummaries(),
-            })
-            return { jobs: built.jobs, snapshotAt: built.snapshotAt }
-          }, force)
-          return {
-            snapshotAt: cached.snapshotAt,
-            channels: {},
-            requirements: [],
-            bugs: [],
-            harnessBugs: [],
-            openQuestions: [],
-            harnessActive: [],
-            inbox: [],
-            jobs: cached.jobs,
-            crons: [],
-            workspacePipelines: [],
-          }
-        }
         const channels = (await channelStatusProvider(force)).channels
         return buildPageData(workspacesRoot, page, {
           force,
@@ -437,6 +421,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
             readWorkspaceTapdIds(workspaceBindings, (message) => app.log.warn(message)),
           storyIndex,
           workspaceSummaries: () => workspaceBindings.listWorkspaceSummaries(),
+          ...defaultCronAggregatorDeps,
         })
       }),
   )
@@ -449,6 +434,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
           await readWorkspaceTapdIds(workspaceBindings, (message) => app.log.warn(message)),
           storyIndex,
           () => workspaceBindings.listWorkspaceSummaries(),
+          defaultCronAggregatorDeps,
         )),
   )
   // 看板 provider：每次请求实时组装；单飞只做并发去重，不缓存数据。
@@ -511,9 +497,24 @@ export function buildServer(options: ServerOptions): FastifyInstance {
           workspacesRoot,
         )
   }
-  const scheduledTasks = options.scheduledTaskClient ?? new ScheduledTaskClient(codeBuddyApi)
   const cronExecutions =
     options.cronExecutionReader ?? new CronExecutionReader(workspacesRoot, scheduledTasks)
+  // 定时巡检用例服务：HTTP 路由与 MCP 工具共用同一实例
+  const cronService = new CronService({
+    cronFacts: cronFactsProvider,
+    // locate 在事实层找不到任务时回退到用户可见快照（例如上游实时任务）
+    snapshotProvider,
+    logSnapshotError:
+      options.cronLogSnapshotError ??
+      ((message) => app.log.warn({ code: 'CRON_LOCATE_SNAPSHOT_FAILED' }, message)),
+    workspacesRoot,
+    supervisor: storyServiceSupervisor,
+    client: scheduledTasks,
+    api: codeBuddyApi,
+    executions: cronExecutions,
+    mappings: cronMappings,
+    log: options.cronLog ?? ((message) => app.log.warn(message)),
+  })
   // 需求上下文卡 provider：每次请求实时组装，不设派生缓存（ADR-0006）；单飞仅做并发去重
   const storyContextCardsProvider = createSingleFlight(
     options.storyContextCardsProvider ??
@@ -525,7 +526,6 @@ export function buildServer(options: ServerOptions): FastifyInstance {
           storyStore: storyIndex,
           cronMappingStore: cronMappings,
           storyServiceSupervisor,
-          codeBuddyApi,
           scheduledTaskClient: scheduledTasks,
         })),
   )
@@ -548,6 +548,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     codeBuddyApi,
     cronExecutions,
     cronMappings,
+    cronService,
     gitLab,
     applicationMappings,
     devOps,
@@ -584,25 +585,12 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       : {}),
   })
   app.addHook('onClose', async () => {
-    invalidateInstancesCache()
+    invalidateSessionsCache()
     await agentOrchestrator.shutdown()
   })
 
-  // 定时任务与服务生命周期路由共享同一套端口解析
-  registerCronRoutes(app, {
-    cronFacts: cronFactsProvider,
-    // locate 在事实层找不到任务时回退到用户可见快照（例如上游实时任务）
-    snapshotProvider,
-    logSnapshotError:
-      options.cronLogSnapshotError ??
-      ((message) => app.log.warn({ code: 'CRON_LOCATE_SNAPSHOT_FAILED' }, message)),
-    workspacesRoot,
-    supervisor: storyServiceSupervisor,
-    client: scheduledTasks,
-    api: codeBuddyApi,
-    executions: cronExecutions,
-    mappings: cronMappings,
-  })
+  // 定时巡检路由与 MCP 工具共用同一用例服务
+  registerCronRoutes(app, { cronService })
   registerStoryServiceRoutes(app, {
     supervisor: storyServiceSupervisor,
     ...(options.serviceMonitor ? { monitor: options.serviceMonitor } : {}),
@@ -611,13 +599,16 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     workspacesRoot,
     snapshotProvider,
   })
-  registerJobRoutes(app, {
+  registerUploadRoutes(app, { ensureStoryService })
+  registerCodeBuddySessionRoutes(app, {
     supervisor: storyServiceSupervisor,
     ensureStoryService,
     api: codeBuddyApi,
-    invalidateInstancesCache,
+    mappings: cronMappings,
+    deleteSession: (port, sessionId, cwd) => scheduledTasks.deleteSession(port, sessionId, cwd),
+    invalidateSessionsCache,
   })
-  registerUploadRoutes(app, { ensureStoryService })
+  registerAcpRoutes(app, { ensureStoryService, api: codeBuddyApi, invalidateSessionsCache })
   registerDevOpsRoutes(app, { devOps, snapshotProvider })
   registerGitLabRoutes(app, { gitLab })
   registerWorkspaceRoutes(app, {
@@ -779,7 +770,8 @@ export async function startServer(): Promise<void> {
   // 启动扫描与业务路由共用同一 store 实例，确保启动时写入的派生数据立即可见
   const workspaceBindings = new WorkspaceBindingStore(getDataDirectory())
   const cronMappings = new CronMappingStore(getDataDirectory())
-  const scheduledTasks = new ScheduledTaskClient()
+  const codeBuddyApi = new CodeBuddyApi()
+  const scheduledTasks = new ScheduledTaskClient(codeBuddyApi)
   const serviceMonitor = new ServiceMonitor({ supervisor: storyServiceSupervisor, workspacesRoot })
   const app = buildServer({
     storyServiceSupervisor,
@@ -787,6 +779,7 @@ export async function startServer(): Promise<void> {
     cronMappingStore: cronMappings,
     workspaceBindingStore: workspaceBindings,
     scheduledTaskClient: scheduledTasks,
+    codeBuddyApi,
     serviceMonitor,
   })
   const port = Number(process.env.PORT ?? 7788)
@@ -820,6 +813,8 @@ export async function startServer(): Promise<void> {
         mappings: cronMappings,
         supervisor: storyServiceSupervisor,
         client: scheduledTasks,
+        // 恢复流程发现 owner 缺失时经 ACP 重建专属会话，不兜底主会话
+        api: codeBuddyApi,
         log: (message) => app.log.info({ code: 'CRON_OWNER_RECOVERY' }, message),
       })
       if (result.restored.length || result.failed.length) {

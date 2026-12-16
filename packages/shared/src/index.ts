@@ -459,6 +459,115 @@ export const resetPasswordResultSchema = z.object({
   reset: z.boolean(),
 })
 
+/**
+ * CodeBuddy 原生会话条目（对应 `GET /api/v1/sessions` 的 SessionList.sessions[]）。
+ */
+export const codeBuddySessionSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().default('未命名会话'),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  messageCount: z.number().int().nonnegative().default(0),
+  isCurrent: z.boolean().default(false),
+  projectId: z.string().optional(),
+  cwd: z.string().optional(),
+  status: z.string().optional(),
+  isPlayground: z.boolean().optional(),
+  isUserDefinedTitle: z.number().int().optional(),
+  /** 由控制台聚合 `sessions/pins` 后补充 */
+  pinned: z.boolean().optional(),
+  /** 由控制台按 Story 服务补充所属 Story */
+  storyId: z.string().optional(),
+})
+
+/** 会话列表响应（附带置顶 ID 集合） */
+export const codeBuddySessionListResponseSchema = z.object({
+  sessions: z.array(codeBuddySessionSchema),
+  pinned: z.array(z.string()).default([]),
+})
+
+/** 重命名 CodeBuddy 会话请求体 */
+export const codeBuddySessionRenameRequestSchema = z.object({
+  name: z.string().trim().min(1).max(200),
+})
+
+/** 置顶/取消置顶 CodeBuddy 会话请求体 */
+export const codeBuddySessionPinRequestSchema = z.object({
+  sessionId: z.string().min(1).max(200),
+  pinned: z.boolean(),
+})
+
+/** 向当前活会话投递轻量回复请求体 */
+export const codeBuddySessionReplyRequestSchema = z.object({
+  text: z.string().trim().min(1).max(40_000),
+})
+
+/** 当前活会话与 ACP writer 占用状态（对应 `GET /api/v1/sessions/live`） */
+export const codeBuddyLiveSessionSchema = z.object({
+  sessionId: z.string().nullable(),
+  writerOccupied: z.boolean(),
+})
+
+/** 会话历史回放事件序列（对应 `GET /api/v1/sessions/{id}/replay`） */
+export const codeBuddySessionReplaySchema = z.object({
+  sessionId: z.string().min(1),
+  cwd: z.string().optional(),
+  events: z.array(z.record(z.string(), z.unknown())),
+})
+
+/** 会话 token 用量统计（对应 `SessionCostTokenUsage`） */
+export const codeBuddySessionTokenUsageSchema = z
+  .object({
+    inputTokens: z.number().optional(),
+    outputTokens: z.number().optional(),
+    cacheReadTokens: z.number().optional(),
+    cacheCreationTokens: z.number().optional(),
+    totalTokens: z.number().optional(),
+    contextTokens: z.number().optional(),
+  })
+  .passthrough()
+
+/** 会话成本账本（对应 `GET /api/v1/sessions/{id}/cost`） */
+export const codeBuddySessionCostSchema = z
+  .object({
+    version: z.number().optional(),
+    scope: z.string().optional(),
+    sessionId: z.string(),
+    source: z.enum(['live', 'persisted']).optional(),
+    total: z
+      .object({
+        credits: z.number().default(0),
+        hasCredits: z.boolean().default(false),
+        usage: codeBuddySessionTokenUsageSchema.default({}),
+        modelCalls: z.number().int().default(0),
+      })
+      .passthrough(),
+    usageByModel: z.record(z.string(), codeBuddySessionTokenUsageSchema).default({}),
+  })
+  .passthrough()
+
+/** ACP 连接凭证响应（对应 `POST /api/v1/acp/connect`） */
+export const acpConnectResponseSchema = z.object({
+  connectionId: z.string().min(1),
+  sessionToken: z.string().optional(),
+})
+
+/** ACP JSON-RPC 2.0 请求体（对应 `POST /api/v1/acp`） */
+export const acpJsonRpcRequestSchema = z.object({
+  jsonrpc: z.literal('2.0'),
+  id: z.union([z.string(), z.number().int()]).optional(),
+  method: z.string().min(1).max(120),
+  params: z.record(z.string(), z.unknown()).optional(),
+})
+
+export type CodeBuddySession = z.infer<typeof codeBuddySessionSchema>
+export type CodeBuddySessionListResponse = z.infer<typeof codeBuddySessionListResponseSchema>
+export type CodeBuddyLiveSession = z.infer<typeof codeBuddyLiveSessionSchema>
+export type CodeBuddySessionReplay = z.infer<typeof codeBuddySessionReplaySchema>
+export type CodeBuddySessionCost = z.infer<typeof codeBuddySessionCostSchema>
+export type AcpConnectResponse = z.infer<typeof acpConnectResponseSchema>
+export type AcpJsonRpcRequest = z.infer<typeof acpJsonRpcRequestSchema>
+
 export const requirementSchema = z.object({
   storyId: z.string(),
   tapdStoryId: z.string().optional(),
@@ -475,7 +584,6 @@ export const requirementSchema = z.object({
   bugNew: z.number().int().nonnegative().optional(),
   bugReopened: z.number().int().nonnegative().optional(),
   workspacePath: z.string().optional(),
-  activeJobs: z.number().int().nonnegative().optional(),
   cronEnabled: z.boolean().optional(),
 })
 
@@ -550,96 +658,6 @@ export const inboxItemSchema = z.object({
   target: z.string().optional(),
 })
 
-export const jobSchema = z.object({
-  id: z.string(),
-  name: z.string(),
-  cwd: z.string(),
-  state: z.string(),
-  /** busy/idle/waiting/stopped；上游可能不输出，服务端会按 state/tempo/detail 补齐 */
-  status: z.string().optional(),
-  /** active/idle/blocked；上游 AgentJob 运行节拍 */
-  tempo: z.string().optional(),
-  storyId: z.string().optional(),
-  sessionId: z.string().optional(),
-})
-
-/**
- * 实例详情：在列表字段之外补充「当前在做什么、是否在等输入、建议怎么回」。
- * 字段与 CodeBuddy 的 AgentJob 对齐，全部可选以兼容旧版本实例。
- */
-export const jobDetailSchema = jobSchema.extend({
-  /** 当前活动描述或结果摘要 */
-  detail: z.string().optional(),
-  /** 等待用户输入时的说明 */
-  needs: z.string().optional(),
-  /** 等待对象（例如 confirmation） */
-  waitingFor: z.string().optional(),
-  /** 上游给出的建议回复文案 */
-  suggestedReply: z.string().optional(),
-  /** 开始时间（Unix 毫秒） */
-  startedAt: z.number().optional(),
-  /** 最近更新时间（Unix 毫秒） */
-  updatedAt: z.number().optional(),
-  /** 进程是否存活 */
-  alive: z.boolean().optional(),
-  /** 是否已进入终结态 */
-  settled: z.boolean().optional(),
-  /** 经安全过滤的本机 worker Web UI 入口 */
-  webUrl: z.string().nullable().optional(),
-})
-
-/** 智能体列表偏好：置顶 ID 与项目分组 */
-export const jobPrefsSchema = z.object({
-  pinned: z.array(z.string()).default([]),
-  groups: z.record(z.string(), z.string()).default({}),
-})
-
-/** 置顶/取消置顶请求体 */
-export const jobPinRequestSchema = z.object({
-  pinned: z.boolean(),
-})
-
-export const jobCreateRequestSchema = z.object({
-  prompt: z.string().min(1).max(40_000),
-  name: z.string().min(1).max(200),
-  agent: z.string().max(200).optional(),
-  model: z.string().max(200).optional(),
-  effort: z.string().max(40).optional(),
-  permissionMode: z.string().max(80).optional(),
-  bash: z.boolean().optional(),
-  bgIsolation: z.boolean().optional(),
-})
-
-export const jobReplyRequestSchema = z.object({
-  text: z.string().min(1).max(40_000),
-  bash: z.literal(false).default(false),
-})
-
-export const jobRenameRequestSchema = z.object({
-  name: z.string().min(1).max(200),
-})
-
-/**
- * 可恢复归档会话的候选条目。
- * 字段与 CodeBuddy `GET /api/v1/jobs/resumable` 的 AgentJobResumeCandidate 对齐；
- * label/updatedAt 为必填，firstUserMessage/lastUserMessage/pinned 为可选增强信息。
- */
-export const resumableSessionSchema = z.object({
-  sessionId: z.string().min(1),
-  /** CodeBuddy 原生标题；旧版本可能只返回 name，二者至少有一个 */
-  label: z.string().optional(),
-  /** 兼容旧上游字段名 */
-  name: z.string().optional(),
-  /** 最后更新时间，Unix 毫秒（上游可能带小数） */
-  updatedAt: z.number().optional(),
-  /** 首条用户提问，最长 200 字符 */
-  firstUserMessage: z.string().optional(),
-  /** 最末一条用户提问，最长 200 字符 */
-  lastUserMessage: z.string().optional(),
-  /** 是否被置顶 */
-  pinned: z.boolean().optional(),
-})
-
 /** 定时任务单次执行的状态，取值与 CodeBuddy scheduled-tasks API 一致 */
 export const cronExecutionStatusSchema = z.enum(['queued', 'running', 'succeeded', 'failed'])
 
@@ -682,6 +700,12 @@ export const cronExecutionPageSchema = z.object({
 /** 定时任务的归属模式：只查询，或查询并修复 */
 export const cronModeSchema = z.enum(['query_only', 'query_fix'])
 
+/** 定时巡检专属会话状态：ok=归属会话存在；owner_missing=归属会话已丢失（读路径只标记不重建） */
+export const cronOwnerStateSchema = z.enum(['ok', 'owner_missing'])
+
+/** 定时巡检专属会话来源：console=控制台通过 ACP 创建/重建；legacy=存量映射 */
+export const cronOwnerOriginSchema = z.enum(['console', 'legacy'])
+
 export const cronSchema = z.object({
   id: z.string(),
   storyId: z.string().optional(),
@@ -707,6 +731,11 @@ export const cronSchema = z.object({
   expiryDays: z.number().int().nullable().optional(),
   /** 最近一次执行记录；仅在读取执行记录后填充 */
   lastExecution: cronExecutionSchema.optional(),
+  /**
+   * 专属会话状态：读路径发现归属会话已不在该 Story 的会话列表时为 owner_missing（只标缺失、不重建），
+   * 正常绑定或缺省（存量/未探测）时为 ok/缺省。写路径发现缺失会自动重建并返回 rebuilt。
+   */
+  ownerState: cronOwnerStateSchema.optional(),
 })
 
 /**
@@ -749,8 +778,8 @@ export const cronOwnerRequestSchema = z.object({
 })
 
 /**
- * 派发请求：把定时任务派发到独立的 StoryRound Job。
- * 派发是实时动作，不产生站点私有轮次状态；同名任务的重复派发由实时 Job 列表体现。
+ * 派发请求：把定时任务派发到专属会话立即执行（后台 ACP session/resume + session/prompt）。
+ * 派发是实时动作，不创建 Job、不产生站点私有派发记录；HTTP 立即返回 202 + dispatchId。
  */
 export const cronDispatchRequestSchema = z.object({
   /**
@@ -970,8 +999,6 @@ export const workspacePipelineStorySchema = z.object({
   harnessActive: z.boolean(),
   /** 归属该 Story 的定时任务 */
   crons: z.array(cronSchema),
-  /** 归属该 Story 的 CodeBuddy 实例 */
-  jobs: z.array(jobSchema),
 })
 
 /**
@@ -1035,7 +1062,6 @@ export const snapshotSchema = z.object({
   openQuestions: z.array(openQuestionSchema),
   harnessActive: z.array(harnessActiveSchema),
   inbox: z.array(inboxItemSchema),
-  jobs: z.array(jobSchema),
   crons: z.array(cronSchema),
   /** 以工作区为根组织的流水线视图；工作区扫描失败时缺省 */
   workspacePipelines: z.array(workspacePipelineSchema).optional(),
@@ -1223,11 +1249,10 @@ export const storyContextCardStorySchema = z.object({
   harnessActive: z.boolean(),
 })
 
-/** 需求上下文卡维度 4：本地实例状态、端口与活跃 Job 数 */
+/** 需求上下文卡维度 4：本地实例状态与端口 */
 export const storyContextCardInstanceSchema = z.object({
   status: z.enum(['running', 'stopped', 'error']),
   port: z.number().int().positive().optional(),
-  activeJobs: z.number().int().nonnegative(),
 })
 
 /** 需求上下文卡维度 5：定时巡检摘要 */
@@ -1237,6 +1262,8 @@ export const storyContextCardCronSchema = z.object({
   schedule: z.string(),
   enabled: z.boolean(),
   mode: cronModeSchema,
+  /** 专属会话状态；owner_missing 表示归属会话已丢失（读路径只标记不重建） */
+  ownerState: cronOwnerStateSchema.optional(),
 })
 
 /**
@@ -1305,11 +1332,10 @@ export type HarnessBug = z.infer<typeof harnessBugSchema>
 export type OpenQuestion = z.infer<typeof openQuestionSchema>
 export type HarnessActive = z.infer<typeof harnessActiveSchema>
 export type InboxItem = z.infer<typeof inboxItemSchema>
-export type Job = z.infer<typeof jobSchema>
-export type JobDetail = z.infer<typeof jobDetailSchema>
-export type JobPrefs = z.infer<typeof jobPrefsSchema>
 export type Cron = z.infer<typeof cronSchema>
 export type CronMode = z.infer<typeof cronModeSchema>
+export type CronOwnerState = z.infer<typeof cronOwnerStateSchema>
+export type CronOwnerOrigin = z.infer<typeof cronOwnerOriginSchema>
 export type CronExecution = z.infer<typeof cronExecutionSchema>
 export type CronExecutionStatus = z.infer<typeof cronExecutionStatusSchema>
 export type CronExecutionPage = z.infer<typeof cronExecutionPageSchema>
@@ -1800,7 +1826,6 @@ export const agentCitedCardSchema = z
       .object({
         status: z.enum(['running', 'stopped', 'error']),
         port: z.number().int().positive().optional(),
-        activeJobs: z.number().int().nonnegative(),
       })
       .optional(),
     crons: z
@@ -1818,6 +1843,19 @@ export const agentCitedCardSchema = z
   })
   .passthrough()
 
+/** 小熊 Agent 内容块种类：markdown 叙述段 / openui-lang 结构化段 */
+export const agentContentBlockKindSchema = z.enum(['markdown', 'openui-lang'])
+
+/** 小熊 Agent 单条消息内的内容块（按 blockId 流式累积，可选以便兼容历史消息） */
+export const agentContentBlockSchema = z.object({
+  /** 同一消息内内容块的稳定标识，同块的分片按此合并 */
+  blockId: z.string().min(1),
+  /** 内容块种类：markdown 叙述段或 openui-lang 结构化段 */
+  kind: agentContentBlockKindSchema,
+  /** 内容块累积文本（流式分片按 blockId 追加） */
+  text: z.string(),
+})
+
 /** 小熊 Agent 单条持久化消息 */
 export const agentMessageSchema = z.object({
   id: z.string().min(1),
@@ -1828,6 +1866,11 @@ export const agentMessageSchema = z.object({
   toolCalls: z.array(agentToolCallSchema),
   status: agentMessageStatusSchema,
   createdAt: z.string().datetime(),
+  /**
+   * 混合流内容块：可选字段，缺省视为空数组，历史消息无此字段仍可解析。
+   * 当前为会话内流式 UI 增强，叙述正文仍由 `content` 持久化承载。
+   */
+  contentBlocks: z.array(agentContentBlockSchema).optional(),
 })
 
 /** 小熊 Agent 上下文 5 类目细拆（守恒：五项之和等于 contextUsed） */
@@ -1973,6 +2016,7 @@ export const agentSessionCompactRequestSchema = z.object({
 /** 小熊 Agent SSE 事件名枚举 */
 export const agentSseEventTypeSchema = z.enum([
   'text_delta',
+  'content_block',
   'tool_start',
   'tool_result',
   'approval_required',
@@ -1989,6 +2033,20 @@ export const agentSseTextDeltaEventSchema = z.object({
   sessionId: z.string().min(1),
   messageId: z.string().min(1),
   delta: z.string(),
+})
+
+/**
+ * SSE 事件：叙述段或展示/交互类工具产出的内容块。
+ * `blockId` 相同代表同一块，`text` 可按分片追加；
+ * `kind=markdown` 为叙述段，`kind=openui-lang` 为受白名单约束的结构化段。
+ */
+export const agentSseContentBlockEventSchema = z.object({
+  type: z.literal('content_block'),
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1).optional(),
+  blockId: z.string().min(1),
+  kind: agentContentBlockKindSchema,
+  text: z.string(),
 })
 
 /** SSE 事件：工具调用开始 */
@@ -2066,6 +2124,7 @@ export const agentSseTurnAbortedEventSchema = z.object({
 /** 小熊 Agent SSE 事件联合契约 */
 export const agentSseEventSchema = z.discriminatedUnion('type', [
   agentSseTextDeltaEventSchema,
+  agentSseContentBlockEventSchema,
   agentSseToolStartEventSchema,
   agentSseToolResultEventSchema,
   agentSseApprovalRequiredEventSchema,
@@ -2108,7 +2167,10 @@ export type AgentSessionAbortResponse = z.infer<typeof agentSessionAbortResponse
 export type AgentSessionClearResponse = z.infer<typeof agentSessionClearResponseSchema>
 export type AgentSessionCompactRequest = z.infer<typeof agentSessionCompactRequestSchema>
 export type AgentSseEventType = z.infer<typeof agentSseEventTypeSchema>
+export type AgentContentBlockKind = z.infer<typeof agentContentBlockKindSchema>
+export type AgentContentBlock = z.infer<typeof agentContentBlockSchema>
 export type AgentSseTextDeltaEvent = z.infer<typeof agentSseTextDeltaEventSchema>
+export type AgentSseContentBlockEvent = z.infer<typeof agentSseContentBlockEventSchema>
 export type AgentSseToolStartEvent = z.infer<typeof agentSseToolStartEventSchema>
 export type AgentSseToolResultEvent = z.infer<typeof agentSseToolResultEventSchema>
 export type AgentSseApprovalRequiredEvent = z.infer<typeof agentSseApprovalRequiredEventSchema>

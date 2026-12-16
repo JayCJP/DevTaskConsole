@@ -10,13 +10,11 @@ import {
   channelStateSchema,
   harnessActiveSchema,
   harnessBugSchema,
-  jobSchema,
   openQuestionSchema,
   requirementSchema,
   workspaceSummarySchema,
   type ChannelState,
   type InboxItem,
-  type Job,
   type OpenQuestion,
   type Requirement,
   type Snapshot,
@@ -35,9 +33,10 @@ import { mcpClientRegistry } from '../integrations/mcp-client.js'
 import { WorkspaceBindingStore } from '../workspaces/bindings.js'
 import { readLocalHarness, type StoryIndexWriter } from './local-harness.js'
 import { CodeBuddyApi } from '../services/codebuddy-api.js'
-import { ScheduledTaskClient } from '../services/scheduled-tasks.js'
+import { ScheduledTaskClient, type RemoteScheduledTask } from '../services/scheduled-tasks.js'
+import { ownerSessionIdOf } from '../services/cron/cron-owner.js'
 import { StoryServiceSupervisor } from '../services/story-service-supervisor.js'
-import { CronMappingStore, readLocalCrons } from './cron-data.js'
+import { CronMappingStore, readLocalCrons, type CronTaskMapping } from './cron-data.js'
 import { mergeCronFacts, type CronRealtimeSource } from './cron-merge.js'
 import { buildWorkspacePipelines } from './workspace-pipelines.js'
 import type { ChannelStatusDeps } from './channel-status.js'
@@ -94,7 +93,6 @@ const tapd = new TapdAdapter(mcpClientRegistry, {
 const gitLab = new GitLabAdapter()
 const devOps = new DevOpsAdapter()
 const storyServiceSupervisor = new StoryServiceSupervisor()
-const codeBuddyApi = new CodeBuddyApi()
 // 走 shell 执行以正确解析 PATH 中的 CLI（Windows 下 npm 全局命令多为无扩展名入口或 .cmd，
 // execFile 直接 spawn 会 ENOENT）；命令与参数均为硬编码，无命令注入风险。
 const execAsync = promisify(exec)
@@ -104,6 +102,45 @@ const CODEBUDDY_INSTALL_URL = 'https://www.codebuddy.cn/docs/cli/quickstart'
 const RUNTIME_TIMEOUT_MS = 3_000
 /** ScheduledTaskClient 内部调用不透传单次超时，用短超时实例保证 cron 链路同样封顶 */
 const runtimeCronClient = new ScheduledTaskClient(new CodeBuddyApi(RUNTIME_TIMEOUT_MS))
+
+/**
+ * 聚合层调用定时任务客户端的最小只读接口。
+ * - list：按会话（可选）拉取实时任务
+ * - listSessionIds：只读列会话，用于判定映射的 owner 是否仍存在，替代兜底式 resolveSessionId
+ */
+type CronTaskReadClient = Pick<ScheduledTaskClient, 'list'> & {
+  listSessionIds?: ScheduledTaskClient['listSessionIds']
+}
+
+/**
+ * 定时任务聚合依赖：客户端、归属映射存储与 Story 服务监督器均由服务构造处注入。
+ * 测试可注入替身，聚合层不再直接构造或持有模块级客户端。
+ */
+export interface SnapshotCronDeps {
+  /** 定时任务客户端（构造处注入的同一实例） */
+  scheduledTaskClient?: CronTaskReadClient
+  /** 定时任务归属映射存储（构造处注入的同一实例） */
+  cronMappingStore?: Pick<CronMappingStore, 'list'>
+  /** Story 服务监督器（构造处注入的同一实例） */
+  storyServiceSupervisor?: Pick<StoryServiceSupervisor, 'list' | 'inspect'>
+}
+
+/**
+ * 解析定时任务聚合依赖：调用方显式注入优先，缺省回退到模块默认实例。
+ * @param overrides 调用方注入的依赖
+ * @returns 可用的完整依赖集合
+ */
+function resolveSnapshotCronDeps(overrides: SnapshotCronDeps = {}): {
+  scheduledTaskClient: CronTaskReadClient
+  cronMappingStore: Pick<CronMappingStore, 'list'>
+  storyServiceSupervisor: Pick<StoryServiceSupervisor, 'list' | 'inspect'>
+} {
+  return {
+    scheduledTaskClient: overrides.scheduledTaskClient ?? runtimeCronClient,
+    cronMappingStore: overrides.cronMappingStore ?? new CronMappingStore(),
+    storyServiceSupervisor: overrides.storyServiceSupervisor ?? storyServiceSupervisor,
+  }
+}
 
 /** 连通性 / viewer 内存缓存有效期：冷启动必拉一次，8 小时内复用，手动刷新强制失效 */
 const CONNECTIVITY_TTL_MS = 8 * 60 * 60 * 1000
@@ -134,11 +171,10 @@ interface ConnectivitySegment {
   viewer?: ViewerIdentity
 }
 
-/** 不缓存的 runtime 段：来自运行中 Story 实例的 jobs 与定时任务 */
+/** 不缓存的 runtime 段：CodeBuddy CLI 通道状态与定时任务 */
 interface RuntimeSegment {
   codebuddyChannel: ChannelState
   cronsChannel: ChannelState
-  jobs: Job[]
   crons: Snapshot['crons']
 }
 
@@ -163,6 +199,12 @@ export interface SnapshotBuildOptions {
    * 缺省时从默认数据目录的 workspaces 表读；生产由 server 注入同一 store 实例。
    */
   workspaceSummaries?: () => Promise<WorkspaceSummary[]>
+  /** 定时任务客户端（构造处注入）；缺省回退模块默认实例 */
+  scheduledTaskClient?: SnapshotCronDeps['scheduledTaskClient']
+  /** 定时任务归属映射存储（构造处注入）；缺省回退默认数据目录实例 */
+  cronMappingStore?: SnapshotCronDeps['cronMappingStore']
+  /** Story 服务监督器（构造处注入）；缺省回退模块默认实例 */
+  storyServiceSupervisor?: SnapshotCronDeps['storyServiceSupervisor']
 }
 
 /** 快照构建结果：快照本体 + 本次实时组装使用的段 */
@@ -303,11 +345,12 @@ export async function loadTapdSegment(
 }
 
 /**
- * 加载 runtime 段：并发查询 jobs 与定时任务，不缓存、每次请求实时拉。
+ * 加载 runtime 段：并发检测 CodeBuddy CLI 通道与查询定时任务，不缓存、每次请求实时拉。
  * @param fetchedAt 快照时间
  * @param workspacesRoot 工作区根目录
  * @param requirements 本地需求
  * @param workspaces 工作区摘要
+ * @param deps 定时任务聚合依赖
  * @returns runtime 段
  */
 export async function loadRuntimeSegment(
@@ -315,15 +358,15 @@ export async function loadRuntimeSegment(
   workspacesRoot: string,
   requirements: Snapshot['requirements'],
   workspaces: WorkspaceSummary[],
+  deps: SnapshotCronDeps = {},
 ): Promise<RuntimeSegment> {
-  const [codeBuddyResult, cronResult] = await Promise.all([
-    loadCodeBuddySnapshot(fetchedAt, workspacesRoot, requirements),
-    loadCronSnapshot(fetchedAt, workspacesRoot, requirements, workspaces),
+  const [codebuddyChannel, cronResult] = await Promise.all([
+    detectCodeBuddyChannel(fetchedAt),
+    loadCronSnapshot(fetchedAt, workspacesRoot, requirements, workspaces, deps),
   ])
   return {
-    codebuddyChannel: codeBuddyResult.channel,
+    codebuddyChannel,
     cronsChannel: cronResult.channel,
-    jobs: codeBuddyResult.jobs,
     crons: cronResult.crons,
   }
 }
@@ -397,7 +440,6 @@ export function assembleSnapshot(params: {
     requirements: merged.requirements,
     harnessActive: local.harnessActive,
     crons: runtime.crons,
-    jobs: runtime.jobs,
   })
   const inbox = buildInbox(pipelines.workspacePipelines, {
     requirements: local.requirements,
@@ -414,7 +456,6 @@ export function assembleSnapshot(params: {
     openQuestions: local.openQuestions,
     harnessActive: local.harnessActive,
     inbox,
-    jobs: runtime.jobs,
     crons: runtime.crons,
     ...pipelines,
   }
@@ -455,9 +496,16 @@ export async function buildSnapshotResult(
     options.channels !== undefined,
   )
 
+  const cronDeps: SnapshotCronDeps = {
+    ...(options.scheduledTaskClient ? { scheduledTaskClient: options.scheduledTaskClient } : {}),
+    ...(options.cronMappingStore ? { cronMappingStore: options.cronMappingStore } : {}),
+    ...(options.storyServiceSupervisor
+      ? { storyServiceSupervisor: options.storyServiceSupervisor }
+      : {}),
+  }
   const [runtime, connectivity] = await Promise.all([
-    // runtime 段每次请求实时拉（不缓存），保证 pipeline/inbox 的 jobs/crons 计数新鲜
-    loadRuntimeSegment(snapshotAt, workspacesRoot, local.requirements, local.workspaces),
+    // runtime 段每次请求实时拉（不缓存），保证 pipeline/inbox 的 crons 事实新鲜
+    loadRuntimeSegment(snapshotAt, workspacesRoot, local.requirements, local.workspaces, cronDeps),
     // connectivity 仅在 force 时刷新内存缓存；按段刷新不触达远端连通性检查
     loadConnectivitySegment(snapshotAt, force),
   ])
@@ -489,7 +537,7 @@ export async function buildSnapshot(
 }
 
 /** 页面级构建器支持的页面类型 */
-export type PageKind = 'inbox' | 'instances' | 'crons' | 'release-gate' | 'detail'
+export type PageKind = 'inbox' | 'crons' | 'release-gate' | 'detail'
 
 /**
  * 页面级段构建函数集合。buildPageData 只调用当前页需要的那几个，
@@ -498,9 +546,20 @@ export type PageKind = 'inbox' | 'instances' | 'crons' | 'release-gate' | 'detai
 export interface PageSegmentLoaders {
   loadLocalSegment: typeof loadLocalSegment
   loadTapdSegment: typeof loadTapdSegment
-  loadRuntimeSegment: typeof loadRuntimeSegment
-  loadCodeBuddySnapshot: typeof loadCodeBuddySnapshot
-  loadCronSnapshot: typeof loadCronSnapshot
+  loadRuntimeSegment: (
+    fetchedAt: string,
+    workspacesRoot: string,
+    requirements: Snapshot['requirements'],
+    workspaces: WorkspaceSummary[],
+    deps?: SnapshotCronDeps,
+  ) => Promise<RuntimeSegment>
+  loadCronSnapshot: (
+    fetchedAt: string,
+    workspacesRoot: string,
+    requirements: Snapshot['requirements'],
+    workspaces: WorkspaceSummary[],
+    deps?: SnapshotCronDeps,
+  ) => Promise<{ channel: ChannelState; crons: Snapshot['crons'] }>
   loadConnectivitySegment: typeof loadConnectivitySegment
   assembleSnapshot: typeof assembleSnapshot
 }
@@ -510,7 +569,6 @@ const defaultPageLoaders: PageSegmentLoaders = {
   loadLocalSegment,
   loadTapdSegment,
   loadRuntimeSegment,
-  loadCodeBuddySnapshot,
   loadCronSnapshot,
   loadConnectivitySegment,
   assembleSnapshot,
@@ -541,7 +599,6 @@ function emptySnapshot(snapshotAt: string, channels: Record<string, ChannelState
     openQuestions: [],
     harnessActive: [],
     inbox: [],
-    jobs: [],
     crons: [],
     workspacePipelines: [],
   }
@@ -550,7 +607,6 @@ function emptySnapshot(snapshotAt: string, channels: Record<string, ChannelState
 /**
  * 页面级快照构建：按页面只执行必要的段，避免首屏为无关页面等待全部聚合。
  *
- * - instances：只拉 CodeBuddy jobs（跳过 local/tapd/runtime 其余部分/connectivity）
  * - release-gate：只构建 local 段取 harnessActive，devops 通道直接读缓存
  * - crons：local 段 + runtime 的 cron 部分，流水线由纯组装函数派生
  * - inbox：local 段 + runtime 段，流水线与收件箱由纯组装函数派生
@@ -574,15 +630,6 @@ export async function buildPageData(
   const readWorkspaces =
     options.workspaceSummaries ?? (() => new WorkspaceBindingStore().listWorkspaceSummaries())
   const workspaceTapdIds = await resolveWorkspaceTapdIds(options.workspaceTapdIds)
-
-  if (page === 'instances') {
-    // 只取 jobs：不做本地扫描（需求骨架不可得），跳过归属校验，直接读各 Story 服务
-    const codeBuddy = await loaders.loadCodeBuddySnapshot(snapshotAt, workspacesRoot, [], true)
-    return {
-      ...emptySnapshot(snapshotAt, { codebuddy: codeBuddy.channel }),
-      jobs: codeBuddy.jobs,
-    }
-  }
 
   const local = await loaders.loadLocalSegment(
     snapshotAt,
@@ -608,13 +655,22 @@ export async function buildPageData(
     devops: local.channel,
   }
 
+  const cronDeps: SnapshotCronDeps = {
+    ...(options.scheduledTaskClient ? { scheduledTaskClient: options.scheduledTaskClient } : {}),
+    ...(options.cronMappingStore ? { cronMappingStore: options.cronMappingStore } : {}),
+    ...(options.storyServiceSupervisor
+      ? { storyServiceSupervisor: options.storyServiceSupervisor }
+      : {}),
+  }
+
   if (page === 'crons') {
-    // runtime 只取 cron 部分；jobs 不拉，流水线仍由 assembleSnapshot 派生
+    // runtime 只取 cron 部分，流水线仍由 assembleSnapshot 派生
     const cron = await loaders.loadCronSnapshot(
       snapshotAt,
       workspacesRoot,
       local.requirements,
       local.workspaces,
+      cronDeps,
     )
     const assembled = loaders.assembleSnapshot({
       workspacesRoot,
@@ -624,7 +680,6 @@ export async function buildPageData(
       runtime: {
         codebuddyChannel: local.channel,
         cronsChannel: cron.channel,
-        jobs: [],
         crons: cron.crons,
       },
       connectivity: emptyConnectivity,
@@ -643,6 +698,7 @@ export async function buildPageData(
       workspacesRoot,
       local.requirements,
       local.workspaces,
+      cronDeps,
     )
     const assembled = loaders.assembleSnapshot({
       workspacesRoot,
@@ -724,6 +780,7 @@ export async function buildCronFacts(
   workspaceTapdIds?: Map<string, string>,
   storyIndex?: StoryIndexWriter,
   workspaceSummaries?: () => Promise<WorkspaceSummary[]>,
+  deps: SnapshotCronDeps = {},
 ): Promise<CronFacts> {
   const fetchedAt = new Date().toISOString()
   const [localResult, workspaceScan] = await Promise.all([
@@ -737,6 +794,7 @@ export async function buildCronFacts(
     workspacesRoot,
     localResult.requirements,
     workspaceScan.workspaces,
+    deps,
   )
   return {
     fetchedAt,
@@ -845,14 +903,28 @@ export async function loadCronSnapshot(
   workspacesRoot: string,
   requirements: Snapshot['requirements'],
   workspaces: WorkspaceSummary[],
+  deps: SnapshotCronDeps = {},
 ): Promise<{ channel: ChannelState; crons: Snapshot['crons'] }> {
+  const resolved = resolveSnapshotCronDeps(deps)
   try {
-    const mappings = await new CronMappingStore().list()
+    const mappings = await resolved.cronMappingStore.list()
     // 定时任务以工作区为根：先扫工作区项目目录，再补上 Story 目录，避免数据源与页面结构不一致
     const result = await readLocalCrons(workspacesRoot, requirements, mappings, workspaces)
     // 本地文件可能落后于实例（例如刚创建/刚启停），用实时数据覆盖运行期字段
-    const realtime = await loadRealtimeCrons(requirements, workspacesRoot, result.crons)
+    const realtime = await loadRealtimeCrons(
+      requirements,
+      workspacesRoot,
+      result.crons,
+      resolved,
+      mappings,
+    )
     const errors = [...result.errors, ...realtime.errors]
+    // 读路径只标缺失不重建：归属会话已不在会话列表的任务标 ownerState=owner_missing
+    const crons = mergeCronFacts(result.crons, realtime.sources, mappings).map((cron) =>
+      realtime.ownerMissingTaskIds.has(cron.id)
+        ? { ...cron, ownerState: 'owner_missing' as const }
+        : cron,
+    )
     return {
       channel: {
         fetchedAt,
@@ -860,7 +932,7 @@ export async function loadCronSnapshot(
         stale: false,
         ...(errors.length ? { error: errors.join(' ') } : {}),
       },
-      crons: mergeCronFacts(result.crons, realtime.sources, mappings),
+      crons,
     }
   } catch (error) {
     return {
@@ -887,24 +959,31 @@ async function loadRealtimeCrons(
   requirements: Snapshot['requirements'],
   workspacesRoot: string,
   localCrons: Snapshot['crons'],
-): Promise<{ sources: CronRealtimeSource[]; errors: string[] }> {
+  deps: {
+    scheduledTaskClient: CronTaskReadClient
+    storyServiceSupervisor: Pick<StoryServiceSupervisor, 'list' | 'inspect'>
+  },
+  mappings: readonly CronTaskMapping[] = [],
+): Promise<{ sources: CronRealtimeSource[]; errors: string[]; ownerMissingTaskIds: Set<string> }> {
   const sources: CronRealtimeSource[] = []
   const errors: string[] = []
+  const ownerMissingTaskIds = new Set<string>()
   let services
   try {
-    services = await storyServiceSupervisor.list()
+    services = await deps.storyServiceSupervisor.list()
   } catch (error) {
     return {
       sources,
       errors: [
         error instanceof Error ? error.message : 'Story service registry could not be read.',
       ],
+      ownerMissingTaskIds,
     }
   }
   await Promise.all(
     services.map(async (service) => {
       if (service.status !== 'running') return
-      const inspected = await storyServiceSupervisor.inspect(service.storyId)
+      const inspected = await deps.storyServiceSupervisor.inspect(service.storyId)
       if (!inspected || inspected.status !== 'running') {
         errors.push(inspected?.error ?? `Story service ${service.storyId} is unavailable.`)
         return
@@ -918,31 +997,98 @@ async function loadRealtimeCrons(
         )
         return
       }
+      // 只读路径：按该 Story 每个任务各自的归属会话查实时运行态，不取「第一个任务的 owner」串号，
+      // 也不调用 resolveSessionId 兜底主会话；归属会话缺失的任务标 owner_missing 并返回空列表。
+      const storyCrons = localCrons.filter((cron) => cron.storyId === service.storyId)
+      const mappingByTask = new Map(
+        mappings
+          .filter((mapping) => mapping.storyId === service.storyId)
+          .map((mapping) => [mapping.taskId, mapping]),
+      )
+      let sessionIds: string[] = []
       try {
-        const bound = localCrons.find(
-          (cron) => cron.storyId === service.storyId && (cron.ownerSessionId || cron.sessionId),
-        )
-        const sessionId = await runtimeCronClient.resolveSessionId(
-          inspected.port,
-          inspected.cwd,
-          bound?.ownerSessionId ?? bound?.sessionId,
-        )
-        const tasks = await runtimeCronClient.list(inspected.port, { sessionId })
-        sources.push({
-          storyId: service.storyId,
-          ...(workspacePath ? { workspacePath } : {}),
-          tasks,
-        })
+        if (deps.scheduledTaskClient.listSessionIds) {
+          sessionIds = await deps.scheduledTaskClient.listSessionIds(inspected.port, inspected.cwd)
+        } else {
+          // 注入替身未提供列会话能力时视作无法判定缺失：所有映射 owner 均按存在处理（只读回退）
+          sessionIds = [...mappingByTask.values()].map((mapping) => mapping.ownerSessionId)
+        }
       } catch (error) {
         errors.push(
           error instanceof Error
             ? `${service.storyId}: ${error.message}`
-            : `${service.storyId}: task listing failed.`,
+            : `${service.storyId}: session listing failed.`,
         )
+        return
+      }
+      const realtimeTasks: RemoteScheduledTask[] = []
+      if (storyCrons.length === 0) {
+        // 本地事实里没有该 Story 的任务：读路径按映射取 owner（只读不重建），
+        // 工作区里存在的映射 owner 逐一查询，缺失的映射不查询（不调用兜底式 resolveSessionId）、
+        // 没有任何映射时按工作区查一次（上游返回的任务再由映射补归属）
+        const storyMappings = mappings.filter((mapping) => mapping.storyId === service.storyId)
+        if (storyMappings.length === 0) {
+          try {
+            const tasks = await deps.scheduledTaskClient.list(inspected.port, {})
+            realtimeTasks.push(...tasks)
+          } catch (error) {
+            errors.push(
+              error instanceof Error
+                ? `${service.storyId}: ${error.message}`
+                : `${service.storyId}: task listing failed.`,
+            )
+          }
+        } else {
+          for (const mapping of storyMappings) {
+            if (!sessionIds.includes(mapping.ownerSessionId)) {
+              ownerMissingTaskIds.add(mapping.taskId)
+              continue
+            }
+            try {
+              const tasks = await deps.scheduledTaskClient.list(inspected.port, {
+                sessionId: mapping.ownerSessionId,
+              })
+              realtimeTasks.push(...tasks)
+            } catch (error) {
+              errors.push(
+                error instanceof Error
+                  ? `${service.storyId}: ${error.message}`
+                  : `${service.storyId}: task listing failed.`,
+              )
+            }
+          }
+        }
+      } else {
+        for (const cron of storyCrons) {
+          const ownerSessionId = ownerSessionIdOf(cron, mappingByTask.get(cron.id))
+          if (!ownerSessionId || !sessionIds.includes(ownerSessionId)) {
+            ownerMissingTaskIds.add(cron.id)
+            continue
+          }
+          try {
+            const tasks = await deps.scheduledTaskClient.list(inspected.port, {
+              sessionId: ownerSessionId,
+            })
+            realtimeTasks.push(...tasks)
+          } catch (error) {
+            errors.push(
+              error instanceof Error
+                ? `${service.storyId}: ${error.message}`
+                : `${service.storyId}: task listing failed.`,
+            )
+          }
+        }
+      }
+      if (realtimeTasks.length > 0) {
+        sources.push({
+          storyId: service.storyId,
+          ...(workspacePath ? { workspacePath } : {}),
+          tasks: realtimeTasks,
+        })
       }
     }),
   )
-  return { sources, errors }
+  return { sources, errors, ownerMissingTaskIds }
 }
 
 /**
@@ -963,7 +1109,7 @@ function sameWorkspace(left: string, right: string): boolean {
  * 检测本机 CodeBuddy CLI 是否已安装，并用 `codebuddy --version` 取版本号。
  *
  * 通道健康只取决于 CLI 是否安装：能取到版本即视为已安装（ok=true），
- * 取不到则视为未安装（ok=false），与 Story 服务/jobs 是否可用无关。
+ * 取不到则视为未安装（ok=false），与 Story 服务是否可用无关。
  * 版本或安装提示统一放在 `error` 字段中承载，避免扩展 ChannelState 结构。
  *
  * @param fetchedAt 快照时间
@@ -984,101 +1130,6 @@ export async function detectCodeBuddyChannel(fetchedAt: string): Promise<Channel
     ok: false,
     stale: false,
     error: `未安装 CodeBuddy CLI，请访问 ${CODEBUDDY_INSTALL_URL} 安装`,
-  }
-}
-
-/**
- * 从运行中的 Story 服务并发拉取 jobs；单服务失败只记原因，不影响其它服务。
- * 通道状态由本机 CodeBuddy CLI 是否安装决定，与 jobs 拉取结果解耦。
- * @param fetchedAt 快照时间
- * @param workspacesRoot 工作区根目录
- * @param requirements 本地需求（skipWorkspaceValidation 为 true 时忽略）
- * @param skipWorkspaceValidation 轻量页专用：跳过「需求骨架 + cwd 归属」校验，只按服务自身端口取 jobs。
- * 实例页不构建 local 段，拿不到需求骨架，但 jobs 本身就来自对应 Story 的服务，校验非必需。
- * 该参数仅为 instances 轻量页新增，默认值为 false，保持既有调用行为完全不变（仅传 true 时跳过校验）。
- * @returns 通道状态与 jobs
- */
-export async function loadCodeBuddySnapshot(
-  fetchedAt: string,
-  workspacesRoot: string,
-  requirements: Snapshot['requirements'],
-  skipWorkspaceValidation = false,
-): Promise<{ channel: ChannelState; jobs: Job[] }> {
-  // 通道状态只看 CLI 是否安装，与后续 jobs 拉取是否成功无关
-  const channel = await detectCodeBuddyChannel(fetchedAt)
-  try {
-    const services = await storyServiceSupervisor.list()
-    if (!services.length) {
-      return { channel, jobs: [] }
-    }
-    // 并发拉取所有服务，单服务耗时不再累加；短超时实例把最坏等待封顶在 3s
-    const results = await Promise.all(
-      services.map(async (service) => {
-        if (!skipWorkspaceValidation) {
-          const requirement = requirements.find((item) => item.storyId === service.storyId)
-          if (!requirement?.workspacePath) {
-            return {
-              jobs: [] as Job[],
-              error: `Story service ${service.storyId} has no associated workspace in the current snapshot.`,
-            }
-          }
-          const expectedCwd = resolve(workspacesRoot, requirement.workspacePath)
-          const isSameWorkspace =
-            process.platform === 'win32'
-              ? resolve(service.cwd).toLowerCase() === expectedCwd.toLowerCase()
-              : resolve(service.cwd) === expectedCwd
-          if (!isSameWorkspace) {
-            return {
-              jobs: [] as Job[],
-              error: `Story service ${service.storyId} workspace mapping no longer matches the snapshot.`,
-            }
-          }
-        }
-        const inspected = await storyServiceSupervisor.inspect(service.storyId)
-        if (!inspected || inspected.status !== 'running') {
-          return {
-            jobs: [] as Job[],
-            error: inspected?.error ?? `Story service ${service.storyId} is unavailable.`,
-          }
-        }
-        try {
-          const query = new URLSearchParams({ all: '1', cwd: inspected.cwd })
-          // 显式传单次超时（方案 §3.8）：runtime 链路封顶 3s，不影响其它 30s 调用方
-          const result = await codeBuddyApi.request(
-            inspected.port,
-            `/api/v1/jobs?${query}`,
-            'GET',
-            undefined,
-            RUNTIME_TIMEOUT_MS,
-          )
-          const parsed = jobSchema.array().safeParse(result)
-          if (!parsed.success) throw new Error('CodeBuddy returned an invalid jobs response.')
-          return {
-            jobs: parsed.data.map((job) => ({ ...job, storyId: service.storyId })) as Job[],
-            error: undefined,
-          }
-        } catch (error) {
-          return {
-            jobs: [] as Job[],
-            error:
-              error instanceof Error
-                ? `${service.storyId}: ${error.message}`
-                : `${service.storyId}: job listing failed.`,
-          }
-        }
-      }),
-    )
-    const jobs = results.flatMap((result) => result.jobs)
-    // jobs 拉取的失败原因仅记录日志，不再作为「CLI 是否安装」的判定依据
-    const errors = results.flatMap((result) => (result.error ? [result.error] : []))
-    if (errors.length) {
-      console.error(`[snapshot] CodeBuddy jobs listing partial failures: ${errors.join(' ')}`)
-    }
-    return { channel, jobs }
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error)
-    console.error(`[snapshot] CodeBuddy jobs listing failed: ${reason}`)
-    return { channel, jobs: [] }
   }
 }
 
@@ -1272,50 +1323,4 @@ export function createChannelStatusDeps(
     agent: (fetchedAt) => checkAgentChannel(fetchedAt, appSettings),
     viewer: () => loadViewerIdentity(),
   }
-}
-
-/** instances 页内存缓存有效期：5s；写操作会主动失效，TTL 仅作兜底 */
-export const INSTANCES_CACHE_TTL_MS = 5 * 1000
-
-/** instances 页缓存值：只缓存 jobs 与快照时间，避免重复读各 Story 服务 */
-interface InstancesCache {
-  /** 写入时间（毫秒） */
-  at: number
-  /** 实例列表 */
-  jobs: Snapshot['jobs']
-  /** 快照时间 */
-  snapshotAt: string
-}
-
-/** 模块级 instances 缓存单例；服务重启自然清空 */
-let instancesCache: InstancesCache | undefined
-
-/**
- * 清空 instances 页内存缓存：写操作（reply/respawn/stop/delete 等）后调用，
- * 保证下次读取立即重建，不等待 TTL 到期。
- * @returns 无返回值
- */
-export function invalidateInstancesCache(): void {
-  instancesCache = undefined
-}
-
-/**
- * 读取 instances 页数据：缓存有效且未强制刷新时直接返回缓存，否则调用重建函数并刷新缓存。
- * 与 single-flight 叠加使用时放在 provider 内部，force 请求结果始终刷新缓存，
- * 非 force 命中缓存时只读不写，避免旧值覆盖新值。
- * @param rebuild 缓存未命中时的实际构建函数
- * @param force 是否强制重建（手动刷新）
- * @returns instances 页快照
- */
-export async function loadInstancesPage(
-  rebuild: () => Promise<Pick<Snapshot, 'jobs' | 'snapshotAt'>>,
-  force = false,
-): Promise<Pick<Snapshot, 'jobs' | 'snapshotAt'>> {
-  const now = Date.now()
-  if (!force && instancesCache && now - instancesCache.at < INSTANCES_CACHE_TTL_MS) {
-    return { jobs: instancesCache.jobs, snapshotAt: instancesCache.snapshotAt }
-  }
-  const fresh = await rebuild()
-  instancesCache = { at: Date.now(), jobs: fresh.jobs, snapshotAt: fresh.snapshotAt }
-  return fresh
 }

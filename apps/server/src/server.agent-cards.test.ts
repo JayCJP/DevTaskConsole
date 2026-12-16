@@ -4,14 +4,16 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { storyContextCardListResponseSchema } from '@devtask/shared'
 import { buildServer } from './server.js'
-import { loadStoryContextCardsByIds } from './aggregator/story-context-cards.js'
+import {
+  buildStoryContextCards,
+  loadStoryContextCardsByIds,
+} from './aggregator/story-context-cards.js'
 import { resetDatabaseForTests } from './storage/database.js'
 import { StoryStore } from './storage/stories-store.js'
 import { TapdSourceStore } from './storage/tapd-source-store.js'
 import { WorkspaceBindingStore } from './workspaces/bindings.js'
 import { CronMappingStore } from './aggregator/cron-data.js'
 import { StoryServiceSupervisor } from './services/story-service-supervisor.js'
-import type { CodeBuddyApi } from './services/codebuddy-api.js'
 import type { ScheduledTaskClient } from './services/scheduled-tasks.js'
 
 const token = 'a'.repeat(64)
@@ -514,37 +516,9 @@ describe('GET /api/v1/agent/cards', () => {
     // Simulate child instance becoming unhealthy
     childHealthy = false
 
-    const codeBuddyApi = {
-      request: vi.fn(async (port: number) => {
-        if (port === 60214) {
-          return {
-            data: {
-              jobs: [
-                {
-                  id: 'job-1',
-                  name: 'fix-1',
-                  cwd: parentProjPath,
-                  state: 'working',
-                  status: 'busy',
-                },
-                { id: 'job-2', name: 'old-1', cwd: parentProjPath, state: 'done', status: 'idle' },
-                {
-                  id: 'job-3',
-                  name: 'q-1',
-                  cwd: parentProjPath,
-                  state: 'queued',
-                  status: 'waiting',
-                },
-              ],
-            },
-          }
-        }
-        return { data: { jobs: [] } }
-      }),
-    } as unknown as CodeBuddyApi
-
     const scheduledTaskClient = {
       resolveSessionId: vi.fn(async () => 'sess-5001'),
+      listSessionIds: vi.fn(async () => ['sess-5001']),
       list: vi.fn(async (port: number) => {
         if (port === 60214) {
           return [
@@ -562,7 +536,6 @@ describe('GET /api/v1/agent/cards', () => {
       dataDirectory,
       workspacesRoot,
       storyServiceSupervisor: supervisor,
-      codeBuddyApi,
       scheduledTaskClient,
     })
     try {
@@ -608,7 +581,6 @@ describe('GET /api/v1/agent/cards', () => {
         instance: {
           status: 'running',
           port: 60214,
-          activeJobs: 2,
         },
         crons: [
           {
@@ -627,6 +599,7 @@ describe('GET /api/v1/agent/cards', () => {
           },
         ],
       })
+      expect(Object.keys(byId.get('tapd:5001')?.instance ?? {}).sort()).toEqual(['port', 'status'])
 
       expect(byId.get('tapd:5002')).toMatchObject({
         cardId: 'tapd:5002',
@@ -645,7 +618,6 @@ describe('GET /api/v1/agent/cards', () => {
         instance: {
           status: 'error',
           port: 60215,
-          activeJobs: 0,
         },
         crons: [],
       })
@@ -732,9 +704,9 @@ describe('GET /api/v1/agent/cards', () => {
     await supervisor.ensureRunning('solo-story-1', workspacesRoot, workspacesRoot)
     await supervisor.stop('solo-story-1')
 
-    const codeBuddyApi = { request: vi.fn(async () => []) } as unknown as CodeBuddyApi
     const scheduledTaskClient = {
       resolveSessionId: vi.fn(async () => undefined),
+      listSessionIds: vi.fn(async () => []),
       list: vi.fn(async () => []),
     } as unknown as ScheduledTaskClient
 
@@ -745,7 +717,6 @@ describe('GET /api/v1/agent/cards', () => {
       storyStore,
       cronMappingStore: cronMappings,
       storyServiceSupervisor: supervisor,
-      codeBuddyApi,
       scheduledTaskClient,
     }
 
@@ -764,8 +735,9 @@ describe('GET /api/v1/agent/cards', () => {
     expect(batch[2]?.instance).toEqual({
       status: 'stopped',
       port: 60300,
-      activeJobs: 0,
     })
+    // 实例维度只保留状态与端口，不再携带活跃 Job 数
+    expect(batch[2]?.instance).not.toHaveProperty('activeJobs')
 
     // Live refresh verification
     await tapdSource.upsert({
@@ -780,5 +752,189 @@ describe('GET /api/v1/agent/cards', () => {
     expect(refreshed).toHaveLength(1)
     expect(refreshed[0]?.tapd?.title).toBe('批量拉取需求 A（已更新）')
     expect(refreshed[0]?.tapd?.status).toBe('已提测')
+  })
+})
+describe('story context cards cron dependency injection', () => {
+  it('reads cron list through the injected client and mapping store', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'devtask-agent-cards-inject-'))
+    const dataDirectory = join(root, 'data')
+    const workspacesRoot = join(root, 'workspaces')
+    const workspaceDir = join(workspacesRoot, 'feature-inject')
+    const projectDir = join(workspaceDir, 'repo-a')
+    await mkdir(join(projectDir, '.codebuddy', 'plans', 'STORY-INJECT'), { recursive: true })
+    await writeFile(
+      join(projectDir, '.codebuddy', 'plans', 'STORY-INJECT', 'e2e-state.json'),
+      JSON.stringify({
+        storyId: 'STORY-INJECT',
+        title: '注入测试需求',
+        phase: 1,
+        status: 'running',
+      }),
+    )
+    const tapdSource = new TapdSourceStore(dataDirectory)
+    await tapdSource.upsert({
+      tapdStoryId: '9001',
+      title: '注入测试需求',
+      status: '开发中',
+      bugNew: 0,
+      bugReopened: 0,
+      fetchedAt: '2026-12-16T00:00:00.000Z',
+    })
+    const bindings = new WorkspaceBindingStore(dataDirectory)
+    await bindings.upsertScan({
+      name: 'feature-inject',
+      path: workspaceDir,
+      projectsJson: JSON.stringify([{ name: 'repo-a', path: projectDir, branch: 'feat/inject' }]),
+      missingProjectsJson: JSON.stringify([]),
+    })
+    await bindings.upsert({ tapdStoryId: '9001', workspaceName: 'feature-inject' })
+    const storyStore = new StoryStore(dataDirectory)
+    const service = {
+      storyId: 'STORY-INJECT',
+      port: 60288,
+      cwd: projectDir,
+      status: 'running',
+      updatedAt: '2026-12-16T00:00:00.000Z',
+    }
+    const supervisor = {
+      list: vi.fn(async () => [service]),
+      inspect: vi.fn(async () => service),
+    } as unknown as Pick<StoryServiceSupervisor, 'list' | 'inspect'>
+    const list = vi.fn(async () => [
+      { id: 'cron-injected', cron: '13 * * * *', prompt: '注入的巡检', enabled: true },
+    ])
+    const resolveSessionId = vi.fn(async () => 'injected-session')
+    // 工作区会话列表只读校验：注入的归属会话仍在列表中，走只读路径不重建
+    const listSessionIds = vi.fn(async () => ['injected-session'])
+    const cronMappingStore = {
+      list: vi.fn(async () => [
+        {
+          taskId: 'cron-injected',
+          storyId: 'STORY-INJECT',
+          ownerSessionId: 'injected-session',
+          mode: 'query_fix' as const,
+        },
+      ]),
+    }
+    try {
+      const cards = await buildStoryContextCards({
+        workspacesRoot,
+        tapdSourceStore: tapdSource,
+        workspaceBindingStore: bindings,
+        storyStore,
+        cronMappingStore,
+        storyServiceSupervisor: supervisor,
+        scheduledTaskClient: { list, resolveSessionId, listSessionIds } as unknown as Pick<
+          ScheduledTaskClient,
+          'list' | 'resolveSessionId' | 'listSessionIds'
+        >,
+      })
+
+      expect(list).toHaveBeenCalledWith(60288, expect.anything())
+      // 只读路径按映射 owner 查询，不再调用兜底式 resolveSessionId（不落主会话）
+      expect(resolveSessionId).not.toHaveBeenCalled()
+      expect(listSessionIds).toHaveBeenCalledWith(60288, projectDir)
+
+      expect(cronMappingStore.list).toHaveBeenCalled()
+      const card = cards.cards.find((item) => item.tapd?.tapdStoryId === '9001')
+      expect(list).toHaveBeenCalledWith(60288, { sessionId: 'injected-session' })
+      expect(card?.crons).toEqual([
+        expect.objectContaining({ taskId: 'cron-injected', enabled: true, mode: 'query_fix' }),
+      ])
+    } finally {
+      // 先关闭 SQLite 单例再删除临时目录，避免 Windows 上 WAL 文件仍被占用导致 EBUSY
+      resetDatabaseForTests()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('读路径上下文卡发现专属会话缺失时只标 ownerState=owner_missing 不重建', async () => {
+    const dataDirectory = await mkdtemp(join(tmpdir(), 'devtask-agent-cards-missing-owner-'))
+    const workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-agent-cards-missing-owner-ws-'))
+    try {
+      const workspaceDir = join(workspacesRoot, 'feature-missing')
+      const projectDir = join(workspaceDir, 'repo-a')
+      await mkdir(join(projectDir, '.codebuddy', 'plans', 'STORY-MISSING'), { recursive: true })
+      await writeFile(
+        join(projectDir, '.codebuddy', 'plans', 'STORY-MISSING', 'e2e-state.json'),
+        JSON.stringify({
+          storyId: 'STORY-MISSING',
+          title: '缺失 owner 需求',
+          phase: 1,
+          status: 'running',
+        }),
+      )
+      const tapdSource = new TapdSourceStore(dataDirectory)
+      await tapdSource.upsert({
+        tapdStoryId: '9100',
+        title: '缺失 owner 需求',
+        status: '开发中',
+        bugNew: 0,
+        bugReopened: 0,
+        fetchedAt: '2026-12-16T00:00:00.000Z',
+      })
+      const bindings = new WorkspaceBindingStore(dataDirectory)
+      await bindings.upsertScan({
+        name: 'feature-missing',
+        path: workspaceDir,
+        projectsJson: JSON.stringify([
+          { name: 'repo-a', path: projectDir, branch: 'feat/missing' },
+        ]),
+        missingProjectsJson: JSON.stringify([]),
+      })
+      await bindings.upsert({ tapdStoryId: '9100', workspaceName: 'feature-missing' })
+      const storyStore = new StoryStore(dataDirectory)
+      const service = {
+        storyId: 'STORY-MISSING',
+        port: 60289,
+        cwd: projectDir,
+        status: 'running',
+        updatedAt: '2026-12-16T00:00:00.000Z',
+      }
+      const supervisor = {
+        list: vi.fn(async () => [service]),
+        inspect: vi.fn(async () => service),
+      } as unknown as Pick<StoryServiceSupervisor, 'list' | 'inspect'>
+      // 工作区只有主会话 main-session；映射绑定的专属会话已删除
+      const list = vi.fn(async () => [
+        { id: 'cron-missing', cron: '13 * * * *', prompt: '缺失 owner 的巡检', enabled: true },
+      ])
+      const resolveSessionId = vi.fn(async () => 'main-session')
+      const listSessionIds = vi.fn(async () => ['main-session'])
+      const cards = await buildStoryContextCards({
+        workspacesRoot,
+        tapdSourceStore: tapdSource,
+        workspaceBindingStore: bindings,
+        storyStore,
+        cronMappingStore: {
+          list: vi.fn(async () => [
+            {
+              taskId: 'cron-missing',
+              storyId: 'STORY-MISSING',
+              ownerSessionId: 'deleted-owner',
+              mode: 'query_only' as const,
+            },
+          ]),
+        },
+        storyServiceSupervisor: supervisor,
+        scheduledTaskClient: { list, resolveSessionId, listSessionIds } as unknown as Pick<
+          ScheduledTaskClient,
+          'list' | 'resolveSessionId' | 'listSessionIds'
+        >,
+      })
+      // 不兜底主会话：不按主会话查、不调用 resolveSessionId；也不触发 ACP 重建
+      expect(resolveSessionId).not.toHaveBeenCalled()
+      expect(list).not.toHaveBeenCalled()
+      const card = cards.cards.find((item) => item.tapd?.tapdStoryId === '9100')
+      expect(card?.crons).toEqual([
+        expect.objectContaining({ taskId: 'cron-missing', ownerState: 'owner_missing' }),
+      ])
+      // 实例维度仍可用，但不含活跃 Job 数（不再请求上游 /api/v1/jobs）
+      expect(card?.instance).toEqual({ status: 'running', port: 60289 })
+    } finally {
+      resetDatabaseForTests()
+      await rm(workspacesRoot, { recursive: true, force: true })
+      await rm(dataDirectory, { recursive: true, force: true })
+    }
   })
 })

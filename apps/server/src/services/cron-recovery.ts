@@ -1,6 +1,12 @@
 import type { CronMappingStore } from '../aggregator/cron-data.js'
+import type { CodeBuddyApi } from './codebuddy-api.js'
 import type { ScheduledTaskClient } from './scheduled-tasks.js'
 import type { StoryServiceSupervisor } from './story-service-supervisor.js'
+import {
+  cronOwnerSessionName,
+  ensureCronOwnerSession,
+  renameCronOwnerSession,
+} from './cron/cron-owner.js'
 
 /** 恢复流程依赖 */
 export interface CronRecoveryDeps {
@@ -10,6 +16,8 @@ export interface CronRecoveryDeps {
   supervisor: StoryServiceSupervisor
   /** 定时任务客户端 */
   client: ScheduledTaskClient
+  /** CodeBuddy 原始 API，用于 owner 缺失时经 ACP 重建专属会话 */
+  api?: Pick<CodeBuddyApi, 'request'>
   /** 可注入的日志回调，默认静默 */
   log?: (message: string) => void
 }
@@ -20,16 +28,15 @@ export interface CronRecoveryResult {
   restored: string[]
   /** 因服务不可用而跳过的任务 */
   skipped: string[]
-  /** 因 owner 校验失败或上游失败而未恢复的任务 */
+  /** 因 owner 校验失败、重建失败或上游失败而未恢复的任务（保持暂停） */
   failed: string[]
 }
 
 /**
  * 服务恢复后恢复 cron owner 并重新启用被停服暂停的任务。
- * 顺序严格为「先校验 owner 属于该工作区，再启用任务」：
- * owner 校验失败时保持暂停，避免任务绑定到错误的会话。
- * 只有由站点因停服暂停（pausedByServiceStop）的任务会被自动启用，
- * 用户手动暂停的任务不受影响。
+ * 顺序严格为「先确认专属会话仍属于该工作区（缺失则先经 ACP 重建并改绑），再启用任务」：
+ * owner 缺失且重建失败（或缺少 ACP API 无法重建）时保持暂停并记入 failed，绝不兜底主会话。
+ * 只有由站点因停服暂停（pausedByServiceStop）的任务会被自动启用，用户手动暂停的任务不受影响。
  * @param deps 恢复依赖
  * @returns 恢复结果分类
  */
@@ -38,7 +45,6 @@ export async function restoreCronOwners(deps: CronRecoveryDeps): Promise<CronRec
   const mappings = (await deps.mappings.list()).filter(
     (mapping) => mapping.pausedByServiceStop === true,
   )
-
   for (const mapping of mappings) {
     const service = await deps.supervisor.inspect(mapping.storyId)
     if (!service || service.status !== 'running') {
@@ -48,16 +54,40 @@ export async function restoreCronOwners(deps: CronRecoveryDeps): Promise<CronRec
     }
     try {
       const sessionIds = await deps.client.listSessionIds(service.port, service.cwd)
-      if (!sessionIds.includes(mapping.ownerSessionId)) {
-        result.failed.push(mapping.taskId)
-        deps.log?.(`未恢复 ${mapping.taskId}：owner 会话已不属于该工作区，任务保持暂停。`)
-        continue
+      let ownerSessionId = mapping.ownerSessionId
+      let rebuilt = false
+      if (!sessionIds.includes(ownerSessionId)) {
+        // owner 缺失：先尝试重建全新专属会话（不兜底主会话）
+        if (!deps.api) {
+          result.failed.push(mapping.taskId)
+          deps.log?.(
+            `未恢复 ${mapping.taskId}：owner 会话已不属于该工作区且缺少 ACP API 无法重建，任务保持暂停。`,
+          )
+          continue
+        }
+        ownerSessionId = (await ensureCronOwnerSession(deps.api, service, deps.client))
+          .ownerSessionId
+        rebuilt = true
+        // 先改绑上游任务与映射，再启用（确保启用后调度落在新专属会话上）
+        await deps.client.update(service.port, mapping.taskId, {
+          enabled: false,
+          ownerSessionId,
+        })
+        await deps.mappings.update(mapping.taskId, {
+          ownerSessionId,
+          ownerOrigin: 'console',
+          ownerSessionName: cronOwnerSessionName(mapping.taskId),
+        })
       }
       await deps.client.update(service.port, mapping.taskId, {
         enabled: true,
-        ownerSessionId: mapping.ownerSessionId,
+        ownerSessionId,
       })
       await deps.mappings.update(mapping.taskId, { pausedByServiceStop: false })
+      if (rebuilt) {
+        // 重命名失败不视为恢复失败
+        await renameCronOwnerSession(deps.client, service, ownerSessionId, mapping.taskId)
+      }
       result.restored.push(mapping.taskId)
     } catch (error) {
       result.failed.push(mapping.taskId)

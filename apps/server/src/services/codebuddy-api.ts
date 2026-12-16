@@ -9,89 +9,81 @@ export class CodeBuddyApiError extends Error {
 }
 
 /**
- * 解包 CodeBuddy 实例列表响应。
- * 官方 `GET /api/v1/jobs` 返回 `{ data: { jobs: [...] } }`（AgentJobList），
- * 而不是裸数组；直接按数组校验会把正常响应当成「响应非法」，
- * 表现为创建实例成功后列表始终为空。这里同时兼容裸数组与 `{ jobs }` 两种形态。
+ * 解包 CodeBuddy `{ data: ... }` 通用响应外壳；无外壳时返回原对象。
  * @param payload 上游原始响应
- * @returns 实例数组；无法识别包装结构时返回 undefined
+ * @returns 拆包后的对象或原始值
  */
-export function extractJobList(payload: unknown): unknown[] | undefined {
+export function unwrapCodeBuddyData(payload: unknown): unknown {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return payload
+  const record = payload as Record<string, unknown>
+  return 'data' in record && record.data !== undefined ? record.data : payload
+}
+
+/**
+ * 解包会话列表响应（`GET /api/v1/sessions`）。
+ * 兼容 `{ data: { sessions: [...] } }`、`{ sessions: [...] }` 与裸数组。
+ * @param payload 上游原始响应
+ * @returns 会话数组；无法识别时返回 undefined
+ */
+export function extractSessionList(payload: unknown): unknown[] | undefined {
   if (Array.isArray(payload)) return payload
   if (typeof payload !== 'object' || payload === null) return undefined
-  const record = payload as Record<string, unknown>
-  const data = record.data
-  if (Array.isArray(data)) return data
-  if (typeof data === 'object' && data !== null) {
-    const jobs = (data as Record<string, unknown>).jobs
-    if (Array.isArray(jobs)) return jobs
-  }
-  if (Array.isArray(record.jobs)) return record.jobs
-  return undefined
+  const unwrapped = unwrapCodeBuddyData(payload)
+  if (Array.isArray(unwrapped)) return unwrapped
+  if (typeof unwrapped !== 'object' || unwrapped === null) return undefined
+  const sessions = (unwrapped as Record<string, unknown>).sessions
+  return Array.isArray(sessions) ? sessions : undefined
 }
 
 /**
- * 解包 CodeBuddy 单实例响应。
- * `POST /api/v1/jobs` 返回 `{ data: AgentJob }`，
- * `GET /api/v1/jobs/{id}` 返回 `{ data: { job: AgentJob } }`，两种包装都要支持。
+ * 解包会话置顶 ID 列表（`GET/PUT /api/v1/sessions/pins`）。
  * @param payload 上游原始响应
- * @returns 实例对象；无法识别时返回 undefined
+ * @returns 置顶会话 ID 字符串数组；缺省时返回空数组
  */
-export function extractJob(payload: unknown): Record<string, unknown> | undefined {
-  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return undefined
-  const record = payload as Record<string, unknown>
-  const data = record.data
-  if (typeof data === 'object' && data !== null && !Array.isArray(data)) {
-    const inner = data as Record<string, unknown>
-    const job = inner.job
-    if (typeof job === 'object' && job !== null && !Array.isArray(job))
-      return job as Record<string, unknown>
-    return inner
+export function extractSessionPins(payload: unknown): string[] {
+  const unwrapped = unwrapCodeBuddyData(payload)
+  if (Array.isArray(unwrapped)) {
+    return unwrapped.filter((item): item is string => typeof item === 'string')
   }
-  const job = record.job
-  if (typeof job === 'object' && job !== null && !Array.isArray(job))
-    return job as Record<string, unknown>
-  return record
+  if (typeof unwrapped !== 'object' || unwrapped === null) return []
+  const pinned = (unwrapped as Record<string, unknown>).pinned
+  if (!Array.isArray(pinned)) return []
+  return pinned.filter((item): item is string => typeof item === 'string')
 }
 
 /**
- * 解包实例偏好响应。
- * `GET/PUT /api/v1/jobs/prefs` 返回 `{ data: { prefs: AgentJobPrefs } }`。
- * @param payload 上游原始响应
- * @returns 偏好对象；缺省时返回空对象，由 schema 提供默认值
+ * 比较两个工作目录是否指向同一项目（Windows 大小写不敏感、分隔符统一为正斜杠）。
+ * 上游会话列表按 cwd 精确匹配，而 ACP session/new 写入的 cwd 在 Windows 上可能为小写盘符，
+ * 导致按 cwd 查询漏掉新建会话；用本比较兼容大小写与分隔符差异。
+ * @param left 左侧路径
+ * @param right 右侧路径
+ * @returns 指向同一项目时返回 true
  */
-export function extractJobPrefs(payload: unknown): unknown {
-  if (typeof payload !== 'object' || payload === null) return {}
-  const record = payload as Record<string, unknown>
-  const data = record.data
-  if (typeof data === 'object' && data !== null) {
-    const prefs = (data as Record<string, unknown>).prefs
-    if (prefs) return prefs
+export function sameWorkspacePath(left: string | undefined, right: string | undefined): boolean {
+  if (!left || !right) return false
+  const normalize = (value: string): string => {
+    const replaced = value.replace(/\\/g, '/').replace(/\/+$/, '')
+    return replaced.toLowerCase()
   }
-  if (record.prefs) return record.prefs
-  return payload
+  return normalize(left) === normalize(right)
 }
 
-/**
- * 解包可恢复会话列表响应。
- * CodeBuddy `GET /api/v1/jobs/resumable` 实测返回 `{ data: { candidates: [...] } }`，
- * 直接按裸数组校验会把正常响应当成「响应非法」，导致可恢复会话列表始终为空、
- * 恢复会话接口误报 409。这里同时兼容 `{ data: [...] }` 与裸数组两种形态。
- * @param payload 上游原始响应
- * @returns 可恢复会话数组；无法识别包装结构时返回 undefined
- */
-export function extractResumableSessions(payload: unknown): unknown[] | undefined {
-  if (Array.isArray(payload)) return payload
-  if (typeof payload !== 'object' || payload === null) return undefined
-  const record = payload as Record<string, unknown>
-  const data = record.data
-  if (Array.isArray(data)) return data
-  if (typeof data === 'object' && data !== null) {
-    const candidates = (data as Record<string, unknown>).candidates
-    if (Array.isArray(candidates)) return candidates
-  }
-  if (Array.isArray(record.candidates)) return record.candidates
-  return undefined
+export interface CodeBuddyRequestOptions {
+  /** 单次超时（毫秒）；缺省用实例默认值 */
+  timeoutMs?: number
+  /** 附加请求头（如 `acp-connection-id`） */
+  headers?: Record<string, string>
+}
+
+export interface CodeBuddyStreamOptions {
+  /** HTTP 方法；默认 GET，ACP 请求需传 POST */
+  method?: 'GET' | 'POST'
+  /** 可选 JSON 请求体（用于 `POST /api/v1/acp`） */
+  body?: unknown
+  /** 断线重连游标 */
+  lastEventId?: string
+  /** 附加请求头（如 `acp-connection-id`） */
+  headers?: Record<string, string>
 }
 
 export class CodeBuddyApi {
@@ -115,24 +107,34 @@ export class CodeBuddyApi {
     path: string,
     method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     body?: unknown,
-    timeoutMs = this.defaultTimeoutMs,
+    timeoutMsOrOptions: number | CodeBuddyRequestOptions = this.defaultTimeoutMs,
   ): Promise<unknown> {
+    const options: CodeBuddyRequestOptions =
+      typeof timeoutMsOrOptions === 'number'
+        ? { timeoutMs: timeoutMsOrOptions }
+        : timeoutMsOrOptions
+    const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs
     const response = await fetch(this.url(port, path), {
       method,
       headers: {
         accept: 'application/json',
         'X-CodeBuddy-Request': '1',
         ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+        ...(options.headers ?? {}),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     })
-    if (!response.ok)
+    if (!response.ok) {
+      const upstreamDetail = await readErrorMessage(response)
       throw new CodeBuddyApiError(
         response.status,
-        `CodeBuddy request failed with HTTP ${response.status}.`,
+        upstreamDetail
+          ? `CodeBuddy request failed with HTTP ${response.status}: ${upstreamDetail}`
+          : `CodeBuddy request failed with HTTP ${response.status}.`,
       )
+    }
     // 删除类接口（如 DELETE /scheduled-tasks/{id}）返回 204 且没有响应体
     if (response.status === 204) return undefined
     const contentType = response.headers.get('content-type') ?? ''
@@ -151,22 +153,35 @@ export class CodeBuddyApi {
     port: number,
     path: string,
     signal: AbortSignal,
-    lastEventId?: string,
+    lastEventIdOrOptions?: string | CodeBuddyStreamOptions,
   ): Promise<Response> {
+    const options: CodeBuddyStreamOptions =
+      typeof lastEventIdOrOptions === 'string'
+        ? { lastEventId: lastEventIdOrOptions }
+        : (lastEventIdOrOptions ?? {})
+    const method = options.method ?? 'GET'
     const response = await fetch(this.url(port, path), {
+      method,
       headers: {
         accept: 'text/event-stream',
         'X-CodeBuddy-Request': '1',
-        ...(lastEventId ? { 'Last-Event-ID': lastEventId } : {}),
+        ...(options.lastEventId ? { 'Last-Event-ID': options.lastEventId } : {}),
+        ...(options.body === undefined ? {} : { 'content-type': 'application/json' }),
+        ...(options.headers ?? {}),
       },
+      ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
       redirect: 'error',
       signal,
     })
-    if (!response.ok)
+    if (!response.ok) {
+      const upstreamDetail = await readErrorMessage(response)
       throw new CodeBuddyApiError(
         response.status,
-        `CodeBuddy stream failed with HTTP ${response.status}.`,
+        upstreamDetail
+          ? `CodeBuddy stream failed with HTTP ${response.status}: ${upstreamDetail}`
+          : `CodeBuddy stream failed with HTTP ${response.status}.`,
       )
+    }
     return response
   }
 
@@ -175,5 +190,28 @@ export class CodeBuddyApi {
       throw new Error('Invalid CodeBuddy proxy target.')
     }
     return `http://127.0.0.1:${port}${path}`
+  }
+}
+
+async function readErrorMessage(response: Response): Promise<string | undefined> {
+  try {
+    const text = (await response.text()).trim()
+    if (!text) return undefined
+    try {
+      const parsed = JSON.parse(text) as Record<string, unknown>
+      const errorObj = parsed.error
+      if (typeof errorObj === 'object' && errorObj !== null && 'message' in errorObj) {
+        const msg = (errorObj as Record<string, unknown>).message
+        if (typeof msg === 'string' && msg.trim()) return msg.trim()
+      }
+      if (typeof parsed.message === 'string' && parsed.message.trim()) {
+        return parsed.message.trim()
+      }
+    } catch {
+      // 非 JSON 响应则退回纯文本片段
+    }
+    return text.slice(0, 200)
+  } catch {
+    return undefined
   }
 }
