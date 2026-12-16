@@ -54,6 +54,7 @@ import { CHANNELS_UPDATED_EVENT, useChannelStatus } from '../composables/useChan
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { formatAgentChannelSummary } from '../utils/channels'
 import { resolveOpenUiApprovalDecision } from '../utils/openui-actions'
+import { looksLikeOpenUiLangProgram } from '../utils/openui-result'
 import {
   findFirstPlaceholderRange,
   formatMcpToolReference,
@@ -703,14 +704,34 @@ async function submitApprovalDecision(
 }
 
 /**
- * 取消息的结构化内容块；无内容块时返回空数组。
- * 供模板按块分流渲染 Markdown 叙述段与 OpenUI Lang 结构化段。
+ * 取消息的结构化内容块，并对被误标为 markdown 的完整 OpenUI Lang 正文做兜底纠正。
+ *
+ * 后端只对展示类只读工具结果发射 `content_block(openui-lang)`；若模型自行输出了
+ * OpenUI Lang 叙述文本，它可能作为 `kind:'markdown'` 块下发。这里在前端渲染前把它改判为
+ * `openui-lang`，让模板走 Renderer 而非 Markdown，避免语法原文泄漏。
  *
  * @param message 助手消息
- * @returns 内容块数组（可能为空）
+ * @returns 供模板分流渲染的内容块数组（可能为空）
  */
 function resultBlocksOf(message: AgentMessage): AgentContentBlock[] {
-  return message.contentBlocks ?? []
+  const blocks = message.contentBlocks ?? []
+  return blocks.map((block) => {
+    if (block.kind === 'markdown' && looksLikeOpenUiLangProgram(block.text)) {
+      return { ...block, kind: 'openui-lang' as const }
+    }
+    return block
+  })
+}
+
+/**
+ * 判定消息兜底正文（无内容块时）是否为完整 OpenUI Lang 程序。
+ * 把多条件判断收敛到 helper，供模板以单一布尔分流，避免 template 内超过 2 个条件。
+ *
+ * @param message 助手消息
+ * @returns 正文是完整 OpenUI Lang 程序返回 true，否则 false
+ */
+function isFallbackContentOpenUi(message: AgentMessage): boolean {
+  return looksLikeOpenUiLangProgram(message.content)
 }
 
 /**
@@ -2014,6 +2035,12 @@ onBeforeUnmount(() => {
                         />
                       </template>
                     </template>
+                    <AgentOpenUiBlock
+                      v-else-if="isFallbackContentOpenUi(entry.message)"
+                      :text="entry.message.content"
+                      :is-streaming="entry.message.status === 'streaming'"
+                      @action="handleOpenUiAction($event, entry.message)"
+                    />
                     <AgentResultBlock
                       v-else-if="entry.message.content"
                       :content="entry.message.content"
