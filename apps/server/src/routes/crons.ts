@@ -37,6 +37,31 @@ const deleteExecutionsSchema = z.object({
   sessionId: z.string().max(200).optional(),
 })
 
+/** 派发回执等待后台 resume 冲突判定的最长时间（毫秒）；无冲突时 resume 通常几毫秒完成，超时即按已受理返回 */
+const DISPATCH_CONFLICT_WAIT_MS = 120
+
+/**
+ * 短暂等待后台直发的 resume 阶段完成，以便并发占用窗口返回 409 而非 202。
+ *
+ * 后台 dispatch 会异步执行 connect → initialize → session/resume → session/prompt；
+ * 这里只等待 resume 冲突出现的最短窗口（通常几毫秒，无冲突时尽快返回），不等待整次生成。
+ * @param service 定时巡检用例服务
+ * @param dispatchId 派发回执里的派生标识
+ * @returns 无返回值
+ */
+async function waitForDispatchConflict(
+  service: CronService,
+  dispatchId: string,
+): Promise<CronError | undefined> {
+  const deadline = Date.now() + DISPATCH_CONFLICT_WAIT_MS
+  while (Date.now() < deadline) {
+    const conflict = service.consumeDispatchConflict(dispatchId)
+    if (conflict) return conflict
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  return undefined
+}
+
 /**
  * 将用例服务领域错误映射为路由错误（保留 HTTP 状态与错误码）。
  * @param error 捕获到的异常
@@ -159,8 +184,12 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
     const body = cronDispatchRequestSchema.safeParse(request.body ?? {})
     if (!params.success || !body.success) return invalidParameters(reply)
     try {
+      // 派发是异步 ACP 直发：立即返回 202 + dispatchId，后台执行进度通过会话回看查看
       const result = await service.dispatchTask(params.data.taskId, body.data.prompt)
-      return reply.code(201).send(result)
+      // 并发窗口兜底：后台 resume 若判定专属会话被占用（409），把本次回执改写为 409 CRON_OWNER_BUSY
+      const conflict = await waitForDispatchConflict(service, result.dispatchId)
+      if (conflict) throw conflict
+      return reply.code(202).send(result)
     } catch (error) {
       return controlError(request, reply, mapCronError(error))
     }

@@ -760,8 +760,8 @@ export const cronOwnerRequestSchema = z.object({
 })
 
 /**
- * 派发请求：把定时任务派发到独立的 StoryRound Job。
- * 派发是实时动作，不产生站点私有轮次状态；同名任务的重复派发由实时 Job 列表体现。
+ * 派发请求：把定时任务派发到专属会话立即执行（后台 ACP session/resume + session/prompt）。
+ * 派发是实时动作，不创建 Job、不产生站点私有派发记录；HTTP 立即返回 202 + dispatchId。
  */
 export const cronDispatchRequestSchema = z.object({
   /**
