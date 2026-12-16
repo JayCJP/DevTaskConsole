@@ -261,5 +261,6 @@ export function useCronActions(options: CronActionsOptions) {
     dispatch,
     saveOwner,
     dismiss,
+    notify,
   }
 }

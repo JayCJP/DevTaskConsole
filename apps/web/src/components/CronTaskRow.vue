@@ -2,6 +2,11 @@
 import { computed } from 'vue'
 import { ArrowDown } from '@element-plus/icons-vue'
 import { describeCron, nextCronRunAfterLast, type Cron } from '@devtask/shared'
+import {
+  cronOwnerSessionId,
+  isCronOwnerMissing,
+  CRON_OWNER_MISSING_HINT,
+} from '../utils/cron-owner'
 
 const props = defineProps<{
   /** 单条定时任务事实（快照 + 服务端实时字段的合并结果） */
@@ -27,6 +32,8 @@ const emit = defineEmits<{
   dispatch: []
   /** 删除任务 */
   remove: []
+  /** 跳转到实例页该专属会话 */
+  'open-session': [sessionId: string, storyId: string | undefined]
 }>()
 
 /** 任务模式的中文文案 */
@@ -61,11 +68,14 @@ const statusDotClass = computed(() => {
 const isFixMode = computed(() => props.cron.mode === 'query_fix')
 
 /** 当前定时任务自动绑定的 session，只读展示，不需要人工维护 */
-const boundSessionId = computed(() => props.cron.sessionId ?? props.cron.ownerSessionId ?? '')
+const boundSessionId = computed(() => cronOwnerSessionId(props.cron))
+/** 专属会话是否已丢失（读路径只标缺失，下次写操作自动重建） */
+const ownerMissing = computed(() => isCronOwnerMissing(props.cron))
 
 /** 执行归属的补充说明 */
 const bindingLabel = computed(() => {
-  const binding = boundSessionId.value ? '自动绑定实例' : '未绑定'
+  if (ownerMissing.value) return CRON_OWNER_MISSING_HINT
+  const binding = boundSessionId.value ? '专属会话' : '未绑定'
   return `${binding} · ${props.cron.durable ? '持久化任务' : '临时任务'}`
 })
 
@@ -169,11 +179,19 @@ function confirmRemove(): void {
         <small v-else>未设置到期时间</small>
       </div>
       <div class="cron-fact cron-owner-fact">
-        <span>执行归属</span>
-        <strong :title="boundSessionId || '未关联实例'">{{
-          boundSessionId || '未关联实例'
-        }}</strong>
-        <small>{{ bindingLabel }}</small>
+        <span>执行归属<small v-if="boundSessionId" class="cron-owner-badge">专属</small></span>
+        <strong
+          v-if="boundSessionId"
+          :title="boundSessionId"
+          class="cron-owner-link"
+          role="button"
+          tabindex="0"
+          @click="emit('open-session', boundSessionId, props.cron.storyId)"
+          @keydown.enter="emit('open-session', boundSessionId, props.cron.storyId)"
+          >{{ boundSessionId }}</strong
+        >
+        <strong v-else>未关联实例</strong>
+        <small :class="{ 'cron-owner-missing': ownerMissing }">{{ bindingLabel }}</small>
       </div>
     </div>
 
@@ -379,6 +397,23 @@ function confirmRemove(): void {
 @media (max-width: 1050px) {
   .cron-facts {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .cron-owner-badge {
+    margin-left: 6px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--el-color-primary-light-8, #e8f1ff);
+    color: var(--el-color-primary, #409eff);
+    font-size: 11px;
+  }
+  .cron-owner-link {
+    cursor: pointer;
+  }
+  .cron-owner-link:hover {
+    text-decoration: underline;
+  }
+  .cron-owner-missing {
+    color: var(--el-color-warning, #e6a23c);
   }
   .cron-owner-fact {
     grid-column: 1 / -1;

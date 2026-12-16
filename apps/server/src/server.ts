@@ -59,9 +59,10 @@ import { CronExecutionReader } from './services/cron-executions.js'
 import { CronService } from './services/cron/cron-service.js'
 import { ServiceMonitor } from './services/service-monitor.js'
 import { registerCronRoutes } from './routes/crons.js'
-import { registerSessionDeleteGuardRoutes } from './routes/session-delete-guard.js'
 import { registerStoryServiceRoutes } from './routes/story-services.js'
 import { registerUploadRoutes } from './routes/uploads.js'
+import { registerCodeBuddySessionRoutes } from './routes/codebuddy-sessions.js'
+import { registerAcpRoutes } from './routes/acp.js'
 import { registerDevOpsRoutes } from './routes/devops.js'
 import { registerGitLabRoutes } from './routes/gitlab.js'
 import { registerWorkspaceRoutes } from './routes/workspaces.js'
@@ -588,12 +589,6 @@ export function buildServer(options: ServerOptions): FastifyInstance {
 
   // 定时巡检路由与 MCP 工具共用同一用例服务
   registerCronRoutes(app, { cronService })
-  // 删除 CodeBuddy 会话前反查定时巡检专属会话归属（命中需显式确认）
-  registerSessionDeleteGuardRoutes(app, {
-    supervisor: storyServiceSupervisor,
-    client: scheduledTasks,
-    mappings: cronMappings,
-  })
   registerStoryServiceRoutes(app, {
     supervisor: storyServiceSupervisor,
     ...(options.serviceMonitor ? { monitor: options.serviceMonitor } : {}),
@@ -603,6 +598,14 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     snapshotProvider,
   })
   registerUploadRoutes(app, { ensureStoryService })
+  registerCodeBuddySessionRoutes(app, {
+    supervisor: storyServiceSupervisor,
+    ensureStoryService,
+    api: codeBuddyApi,
+    mappings: cronMappings,
+    deleteSession: (port, sessionId, cwd) => scheduledTasks.deleteSession(port, sessionId, cwd),
+  })
+  registerAcpRoutes(app, { ensureStoryService, api: codeBuddyApi })
   registerDevOpsRoutes(app, { devOps, snapshotProvider })
   registerGitLabRoutes(app, { gitLab })
   registerWorkspaceRoutes(app, {

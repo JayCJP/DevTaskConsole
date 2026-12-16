@@ -4,10 +4,18 @@
 
 **Blocked by:** 07
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] 前端不再请求 Jobs 相关接口，无 job 相关组件状态残留
-- [ ] 定时页不再选会话、展示专属会话与缺失提示
-- [ ] 实例页会话徽标与删除提醒实现
-- [ ] web 测试全部通过（删除或改写 job 用例，新增徽标/缺失文案/删除提醒单测）
-- [ ] `pnpm typecheck`、`pnpm lint` 通过
+- [x] 前端不再请求 Jobs 相关接口，无 job 相关组件状态残留
+- [x] 定时页不再选会话、展示专属会话与缺失提示
+- [x] 实例页会话徽标与删除提醒实现
+- [x] web 测试全部通过（删除或改写 job 用例，新增徽标/缺失文案/删除提醒单测）
+- [x] `pnpm typecheck`、`pnpm lint` 通过
+
+## Comments
+
+- 前端去 Job：删除 JobDetailPanel.vue、useJobExtras(.test).ts、utils job-output-elx/job-output/job-respawn(.test).ts；usePageData 去 instancesJobs/instancesPageSchema；useConsole 去 storyJobs/jobs/jobsByStory/jobDetail/createJob 等（换为 promptTemplateOf 快捷模板与 cronsPage）；InstancesView 去后台 Job 折叠区；InboxView 去运行中实例统计卡；agent-cards/AgentView 去 activeJobs；instance-groups 测试去 jobs 字段。
+- 定时页：CronEditorDialog 去会话选择；CronTaskRow 改用 utils/cron-owner.ts（ownerSessionId 唯一真源）展示「专属」徽标/跳转实例页/owner_missing 提示；CronsView 接 @open-session 跳 /instances?storyId&sessionId；useCronsPage 承接筛选/分组/计数/编辑（useCronActions 补导出 notify）。
+- 实例页：会话列表按 cron- 前缀/映射给专属会话加「定时任务」徽标；删除专属会话前显示受影响任务数量提醒；支持 route.query storyId/sessionId 自动打开会话。
+- WIP 实例页工作台接线：为让 InstancesView 可编译/运行，从主工作树 stash 恢复 useStoryAgentSession/acp-events/session-display/instance-groups 与 routes/acp、routes/codebuddy-sessions 及 shared 的会话/ACP schema 与 codebuddy-api 扩展；删除 session-delete-guard.ts，将其 GET/DELETE 守卫并入 codebuddy-sessions（DELETE 命中专属会话未 confirm 返回 409 CRON_OWNER_SESSION_DELETE_CONFIRM_REQUIRED，confirm 后调 deleteSession 返回 {deleted,sessionId,affectedTasks}），server.ts 注册 codebuddy-sessions + acp 路由；server.sessions-acp.test.ts 更新 DELETE 期望为 200。
+- 结果：web typecheck 通过；web 22 文件 126 用例通过；server typecheck 通过；server 72 文件 578 passed/1 skipped；lint 通过。

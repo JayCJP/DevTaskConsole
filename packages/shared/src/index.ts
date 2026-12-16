@@ -459,6 +459,115 @@ export const resetPasswordResultSchema = z.object({
   reset: z.boolean(),
 })
 
+/**
+ * CodeBuddy 原生会话条目（对应 `GET /api/v1/sessions` 的 SessionList.sessions[]）。
+ */
+export const codeBuddySessionSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().default('未命名会话'),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  messageCount: z.number().int().nonnegative().default(0),
+  isCurrent: z.boolean().default(false),
+  projectId: z.string().optional(),
+  cwd: z.string().optional(),
+  status: z.string().optional(),
+  isPlayground: z.boolean().optional(),
+  isUserDefinedTitle: z.number().int().optional(),
+  /** 由控制台聚合 `sessions/pins` 后补充 */
+  pinned: z.boolean().optional(),
+  /** 由控制台按 Story 服务补充所属 Story */
+  storyId: z.string().optional(),
+})
+
+/** 会话列表响应（附带置顶 ID 集合） */
+export const codeBuddySessionListResponseSchema = z.object({
+  sessions: z.array(codeBuddySessionSchema),
+  pinned: z.array(z.string()).default([]),
+})
+
+/** 重命名 CodeBuddy 会话请求体 */
+export const codeBuddySessionRenameRequestSchema = z.object({
+  name: z.string().trim().min(1).max(200),
+})
+
+/** 置顶/取消置顶 CodeBuddy 会话请求体 */
+export const codeBuddySessionPinRequestSchema = z.object({
+  sessionId: z.string().min(1).max(200),
+  pinned: z.boolean(),
+})
+
+/** 向当前活会话投递轻量回复请求体 */
+export const codeBuddySessionReplyRequestSchema = z.object({
+  text: z.string().trim().min(1).max(40_000),
+})
+
+/** 当前活会话与 ACP writer 占用状态（对应 `GET /api/v1/sessions/live`） */
+export const codeBuddyLiveSessionSchema = z.object({
+  sessionId: z.string().nullable(),
+  writerOccupied: z.boolean(),
+})
+
+/** 会话历史回放事件序列（对应 `GET /api/v1/sessions/{id}/replay`） */
+export const codeBuddySessionReplaySchema = z.object({
+  sessionId: z.string().min(1),
+  cwd: z.string().optional(),
+  events: z.array(z.record(z.string(), z.unknown())),
+})
+
+/** 会话 token 用量统计（对应 `SessionCostTokenUsage`） */
+export const codeBuddySessionTokenUsageSchema = z
+  .object({
+    inputTokens: z.number().optional(),
+    outputTokens: z.number().optional(),
+    cacheReadTokens: z.number().optional(),
+    cacheCreationTokens: z.number().optional(),
+    totalTokens: z.number().optional(),
+    contextTokens: z.number().optional(),
+  })
+  .passthrough()
+
+/** 会话成本账本（对应 `GET /api/v1/sessions/{id}/cost`） */
+export const codeBuddySessionCostSchema = z
+  .object({
+    version: z.number().optional(),
+    scope: z.string().optional(),
+    sessionId: z.string(),
+    source: z.enum(['live', 'persisted']).optional(),
+    total: z
+      .object({
+        credits: z.number().default(0),
+        hasCredits: z.boolean().default(false),
+        usage: codeBuddySessionTokenUsageSchema.default({}),
+        modelCalls: z.number().int().default(0),
+      })
+      .passthrough(),
+    usageByModel: z.record(z.string(), codeBuddySessionTokenUsageSchema).default({}),
+  })
+  .passthrough()
+
+/** ACP 连接凭证响应（对应 `POST /api/v1/acp/connect`） */
+export const acpConnectResponseSchema = z.object({
+  connectionId: z.string().min(1),
+  sessionToken: z.string().optional(),
+})
+
+/** ACP JSON-RPC 2.0 请求体（对应 `POST /api/v1/acp`） */
+export const acpJsonRpcRequestSchema = z.object({
+  jsonrpc: z.literal('2.0'),
+  id: z.union([z.string(), z.number().int()]).optional(),
+  method: z.string().min(1).max(120),
+  params: z.record(z.string(), z.unknown()).optional(),
+})
+
+export type CodeBuddySession = z.infer<typeof codeBuddySessionSchema>
+export type CodeBuddySessionListResponse = z.infer<typeof codeBuddySessionListResponseSchema>
+export type CodeBuddyLiveSession = z.infer<typeof codeBuddyLiveSessionSchema>
+export type CodeBuddySessionReplay = z.infer<typeof codeBuddySessionReplaySchema>
+export type CodeBuddySessionCost = z.infer<typeof codeBuddySessionCostSchema>
+export type AcpConnectResponse = z.infer<typeof acpConnectResponseSchema>
+export type AcpJsonRpcRequest = z.infer<typeof acpJsonRpcRequestSchema>
+
 export const requirementSchema = z.object({
   storyId: z.string(),
   tapdStoryId: z.string().optional(),

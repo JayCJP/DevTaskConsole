@@ -16,3 +16,31 @@ export const uploadStoryIdSchema = z
 
 /** 仅含 storyId 的路由参数 */
 export const storyParamsSchema = z.object({ storyId: storyIdSchema })
+
+/** CodeBuddy 会话 ID：非空，1~200 字符，禁止空白、控制字符或路径分隔符 */
+export const codeBuddySessionIdSchema = z
+  .string()
+  .min(1)
+  .max(200)
+  .refine(
+    (value) =>
+      !/[\s/\\]/.test(value) &&
+      !Array.from(value).some((ch) => {
+        const code = ch.codePointAt(0) ?? 0
+        return code < 0x20 || code === 0x7f
+      }),
+    'Invalid sessionId.',
+  )
+
+/** 同时含 storyId 与 CodeBuddy sessionId 的路由参数 */
+export const codeBuddySessionParamsSchema = z.object({
+  storyId: storyIdSchema,
+  sessionId: codeBuddySessionIdSchema,
+})
+
+/** ACP 连接 ID Header 校验：非空、无换行或控制字符 */
+export const acpConnectionIdSchema = z
+  .string()
+  .min(1)
+  .max(200)
+  .refine((value) => !/[\r\n]/.test(value), 'Invalid acp-connection-id.')
