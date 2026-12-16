@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseJobOutput } from './job-output'
+import { createSseAccumulator, parseJobOutput, type JobOutputMessage } from './job-output'
 
 /** 构造一条 SSE 事件块 */
 function sse(data: object): string {
@@ -134,5 +134,69 @@ describe('parseJobOutput', () => {
 
   it('空输入返回空数组', () => {
     expect(parseJobOutput('')).toEqual([])
+  })
+})
+
+/** 构造带事件 id 的 SSE 事件块（以空行结尾） */
+function sseWithId(id: string, data: object): string {
+  return `id: ${id}\nevent: message\ndata: ${JSON.stringify(data)}\n\n`
+}
+
+/** 把若干 chunk 依次喂入累加器，汇总所有新增消息 */
+function drain(acc: ReturnType<typeof createSseAccumulator>, chunks: string[]): JobOutputMessage[] {
+  return chunks.flatMap((chunk) => acc.push(chunk))
+}
+
+describe('createSseAccumulator', () => {
+  const userMsg = { type: 'message', role: 'user', content: [{ type: 'text', text: '你好' }] }
+  const assistantMsg = {
+    type: 'message',
+    role: 'assistant',
+    content: [{ type: 'output_text', text: '在的' }],
+  }
+
+  it('逐 chunk 喂入的结果与 parseJobOutput 全量解析一致', () => {
+    const raw = sseWithId('1', userMsg) + sseWithId('2', assistantMsg)
+    // 故意切成若干不均匀的片段，其中包含落在 JSON 中间的切点
+    const chunks = [raw.slice(0, 12), raw.slice(12, 40), raw.slice(40, 70), raw.slice(70)]
+    const fromAccumulator = drain(createSseAccumulator(), chunks)
+    expect(fromAccumulator).toEqual(parseJobOutput(raw))
+  })
+
+  it('跨 chunk 的半块 JSON 留在缓冲，凑齐后一次性产出', () => {
+    const acc = createSseAccumulator()
+    const raw = sseWithId('1', userMsg)
+    expect(acc.push(raw.slice(0, 30))).toEqual([])
+    expect(acc.push(raw.slice(30))).toEqual([{ role: 'user', text: '你好', timestamp: null }])
+  })
+
+  it('重复事件 id 不产生重复消息（重连去重）', () => {
+    const acc = createSseAccumulator()
+    const first = acc.push(sseWithId('1', userMsg))
+    const duplicate = acc.push(sseWithId('1', userMsg))
+    expect(first).toEqual([{ role: 'user', text: '你好', timestamp: null }])
+    expect(duplicate).toEqual([])
+  })
+
+  it('getLastEventId 返回最近解析到的事件 id', () => {
+    const acc = createSseAccumulator()
+    acc.push(sseWithId('10', userMsg))
+    expect(acc.getLastEventId()).toBe('10')
+    acc.push(sseWithId('11', assistantMsg))
+    expect(acc.getLastEventId()).toBe('11')
+  })
+
+  it('flush 冲刷末尾缺少空行的残留块', () => {
+    const acc = createSseAccumulator()
+    const withoutTrailingBlank = `id: 1\nevent: message\ndata: ${JSON.stringify(userMsg)}\n`
+    expect(acc.push(withoutTrailingBlank)).toEqual([])
+    expect(acc.flush()).toEqual([{ role: 'user', text: '你好', timestamp: null }])
+  })
+
+  it('无 id 的噪音事件不参与去重且正常过滤', () => {
+    const acc = createSseAccumulator()
+    const result = acc.push('event: keepalive\ndata: {}\n\n')
+    expect(result).toEqual([])
+    expect(acc.getLastEventId()).toBe('')
   })
 })

@@ -1645,6 +1645,35 @@
   color: var(--text-faint);
   font-size: var(--text-xs);
 }
+/* 消息滚动区：承载顶部「加载更早消息」按钮与 BubbleList，保持 flex 高度约束 */
+.job-output-scroll-wrap {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  width: 100%;
+}
+.job-output-load-older {
+  display: flex;
+  flex: 0 0 auto;
+  justify-content: center;
+  padding: 6px 0 0;
+}
+.job-output-load-older-btn {
+  padding: 2px 10px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text-faint);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  cursor: pointer;
+}
+.job-output-load-older-btn:hover {
+  color: var(--brand);
+  border-color: var(--brand-soft);
+}
 .job-output-bubble-list {
   flex: 1 1 auto;
   min-height: 0;

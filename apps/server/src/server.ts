@@ -18,6 +18,8 @@ import {
   buildSnapshot,
   createChannelStatusDeps,
   getWorkspacesRoot,
+  invalidateInstancesCache,
+  loadInstancesPage,
   type CronFacts,
   type PageKind,
 } from './aggregator/snapshot.js'
@@ -399,6 +401,34 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   const pageDataProvider = createSingleFlight(
     options.pageDataProvider ??
       (async (page: PageKind, force?: boolean): Promise<Snapshot> => {
+        // instances 页对 jobs 做内存 TTL 缓存：缓存命中时跳过通道探测与各 Story 服务读取。
+        if (page === 'instances') {
+          const cached = await loadInstancesPage(async () => {
+            const channels = (await channelStatusProvider(force)).channels
+            const built = await buildPageData(workspacesRoot, page, {
+              force,
+              channels,
+              workspaceTapdIds: () =>
+                readWorkspaceTapdIds(workspaceBindings, (message) => app.log.warn(message)),
+              storyIndex,
+              workspaceSummaries: () => workspaceBindings.listWorkspaceSummaries(),
+            })
+            return { jobs: built.jobs, snapshotAt: built.snapshotAt }
+          }, force)
+          return {
+            snapshotAt: cached.snapshotAt,
+            channels: {},
+            requirements: [],
+            bugs: [],
+            harnessBugs: [],
+            openQuestions: [],
+            harnessActive: [],
+            inbox: [],
+            jobs: cached.jobs,
+            crons: [],
+            workspacePipelines: [],
+          }
+        }
         const channels = (await channelStatusProvider(force)).channels
         return buildPageData(workspacesRoot, page, {
           force,
@@ -554,6 +584,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       : {}),
   })
   app.addHook('onClose', async () => {
+    invalidateInstancesCache()
     await agentOrchestrator.shutdown()
   })
 
@@ -584,6 +615,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     supervisor: storyServiceSupervisor,
     ensureStoryService,
     api: codeBuddyApi,
+    invalidateInstancesCache,
   })
   registerUploadRoutes(app, { ensureStoryService })
   registerDevOpsRoutes(app, { devOps, snapshotProvider })

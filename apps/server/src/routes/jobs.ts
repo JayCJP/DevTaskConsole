@@ -36,6 +36,8 @@ export interface JobRouteDeps {
   ) => Promise<StoryService>
   /** CodeBuddy 原始 API 客户端 */
   api: CodeBuddyApi
+  /** 实例页内存缓存失效回调：写操作成功后调用，保证列表状态及时更新 */
+  invalidateInstancesCache?: () => void
 }
 
 /** 纯透传类路由允许的 HTTP 方法 */
@@ -95,6 +97,7 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobRouteDeps): voi
         ...body.data,
         cwd: service.cwd,
       })
+      deps.invalidateInstancesCache?.()
       return reply.code(201).send(result)
     } catch (error) {
       return codeBuddyError(request, reply, error)
@@ -276,9 +279,9 @@ export function registerJobRoutes(app: FastifyInstance, deps: JobRouteDeps): voi
           },
         })
       }
-      return reply
-        .code(201)
-        .send(await deps.api.request(service.port, '/api/v1/jobs/resume', 'POST', body.data))
+      const resumed = await deps.api.request(service.port, '/api/v1/jobs/resume', 'POST', body.data)
+      deps.invalidateInstancesCache?.()
+      return reply.code(201).send(resumed)
     } catch (error) {
       return codeBuddyError(request, reply, error)
     }
@@ -325,7 +328,16 @@ async function relayJob(
       spec.method === 'GET'
         ? await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
         : await deps.ensureStoryService(params.data.storyId)
-    return await deps.api.request(service.port, spec.buildPath(params.data), spec.method, body)
+    const result = await deps.api.request(
+      service.port,
+      spec.buildPath(params.data),
+      spec.method,
+      body,
+    )
+    // 写操作（POST/DELETE/PATCH）成功后让 instances 页缓存失效，避免列表状态陈旧；
+    // 只读 GET（如 transcript）不影响列表，无需失效。
+    if (spec.method !== 'GET') deps.invalidateInstancesCache?.()
+    return result
   } catch (error) {
     // 显式 await：若未来在转发外层再包一层异步，漏 await 会让 reject 逃逸出本函数的错误处理
     return await codeBuddyError(request, reply, error)

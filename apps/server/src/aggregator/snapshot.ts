@@ -1273,3 +1273,49 @@ export function createChannelStatusDeps(
     viewer: () => loadViewerIdentity(),
   }
 }
+
+/** instances 页内存缓存有效期：5s；写操作会主动失效，TTL 仅作兜底 */
+export const INSTANCES_CACHE_TTL_MS = 5 * 1000
+
+/** instances 页缓存值：只缓存 jobs 与快照时间，避免重复读各 Story 服务 */
+interface InstancesCache {
+  /** 写入时间（毫秒） */
+  at: number
+  /** 实例列表 */
+  jobs: Snapshot['jobs']
+  /** 快照时间 */
+  snapshotAt: string
+}
+
+/** 模块级 instances 缓存单例；服务重启自然清空 */
+let instancesCache: InstancesCache | undefined
+
+/**
+ * 清空 instances 页内存缓存：写操作（reply/respawn/stop/delete 等）后调用，
+ * 保证下次读取立即重建，不等待 TTL 到期。
+ * @returns 无返回值
+ */
+export function invalidateInstancesCache(): void {
+  instancesCache = undefined
+}
+
+/**
+ * 读取 instances 页数据：缓存有效且未强制刷新时直接返回缓存，否则调用重建函数并刷新缓存。
+ * 与 single-flight 叠加使用时放在 provider 内部，force 请求结果始终刷新缓存，
+ * 非 force 命中缓存时只读不写，避免旧值覆盖新值。
+ * @param rebuild 缓存未命中时的实际构建函数
+ * @param force 是否强制重建（手动刷新）
+ * @returns instances 页快照
+ */
+export async function loadInstancesPage(
+  rebuild: () => Promise<Pick<Snapshot, 'jobs' | 'snapshotAt'>>,
+  force = false,
+): Promise<Pick<Snapshot, 'jobs' | 'snapshotAt'>> {
+  const now = Date.now()
+  if (!force && instancesCache && now - instancesCache.at < INSTANCES_CACHE_TTL_MS) {
+    return { jobs: instancesCache.jobs, snapshotAt: instancesCache.snapshotAt }
+  }
+  const fresh = await rebuild()
+  instancesCache = { at: Date.now(), jobs: fresh.jobs, snapshotAt: fresh.snapshotAt }
+  return fresh
+}

@@ -120,3 +120,84 @@ export function parseJobOutput(raw: string): JobOutputMessage[] {
   }
   return messages
 }
+
+/** 增量 SSE 累加器：逐 chunk 喂入，解析出新增消息并按 event id 去重 */
+export interface SseAccumulator {
+  /**
+   * 喂入一个文本 chunk，返回本次新增的可展示消息。
+   * @param chunk 解码后的 SSE 文本片段
+   * @returns 本次新增的用户/助手消息数组
+   */
+  push(chunk: string): JobOutputMessage[]
+  /**
+   * 结束流时冲刷残留缓冲：若末尾尚缺空行则按完整块处理一次。
+   * @returns 最后一批新增消息数组
+   */
+  flush(): JobOutputMessage[]
+  /**
+   * 获取最近一次从 `id:` 行解析出的事件 id，供重连的 last-event-id 请求头使用。
+   * @returns 最近事件 id；未解析到时为空字符串
+   */
+  getLastEventId(): string
+}
+
+/**
+ * 创建增量 SSE 累加器。
+ *
+ * 与 `parseJobOutput` 保持同一解析口径：事件以 `/\r?\n\r?\n/` 分隔、
+ * data 行以 `data: ` 开头；跨 chunk 的半块留在内部缓冲等待下一批。
+ * 同时记录 `id:` 行的事件 id，重连后重复 id 直接跳过，避免重复消息。
+ *
+ * @returns 累加器实例
+ */
+export function createSseAccumulator(): SseAccumulator {
+  /** 尚未凑齐空行边界的残留文本 */
+  let pending = ''
+  /** 已处理过的事件 id 集合，用于重连去重 */
+  const seenEventIds = new Set<string>()
+  /** 最近一次解析到的事件 id */
+  let lastEventId = ''
+
+  /**
+   * 处理单个完整事件块：提取 id 去重、解析 data 行，返回新增消息。
+   * @param block 以空行边界切出的单个事件块
+   * @returns 该事件解析出的消息数组（重复 id 或噪音事件返回空数组）
+   */
+  function consumeBlock(block: string): JobOutputMessage[] {
+    const lines = block.split(/\r?\n/)
+    const idLine = lines.find((line) => line.startsWith('id:'))
+    if (idLine) {
+      const id = idLine.slice(3).trim()
+      if (id) {
+        lastEventId = id
+        if (seenEventIds.has(id)) return []
+        seenEventIds.add(id)
+      }
+    }
+    const dataLine = lines.find((line) => line.startsWith('data: '))
+    if (!dataLine) return []
+    return parseEvent(dataLine.slice('data: '.length))
+  }
+
+  return {
+    push(chunk: string): JobOutputMessage[] {
+      if (!chunk) return []
+      const messages: JobOutputMessage[] = []
+      const blocks = `${pending}${chunk}`.split(/\r?\n\r?\n/)
+      pending = blocks.pop() ?? ''
+      for (const block of blocks) {
+        messages.push(...consumeBlock(block))
+      }
+      return messages
+    },
+    flush(): JobOutputMessage[] {
+      if (!pending) return []
+      const block = pending
+      pending = ''
+      return consumeBlock(block)
+    },
+    getLastEventId(): string {
+      return lastEventId
+    },
+  }
+}

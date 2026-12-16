@@ -8,7 +8,6 @@ import type { InputInstance } from 'element-plus'
 import { ArrowDown, Check, CopyDocument } from '@element-plus/icons-vue'
 import { BubbleList, Thinking } from 'vue-element-plus-x'
 import { useConsoleContext } from '../composables/useConsoleContext'
-import { parseJobOutput } from '../utils/job-output'
 import {
   buildJobThinkingLabel,
   isJobOutputActive,
@@ -32,7 +31,10 @@ const {
   currentJobLabel,
   currentJobSession,
   jobPrefsError,
-  jobOutput,
+  jobMessages,
+  jobVisibleFrom,
+  JOB_MESSAGE_PAGE_SIZE,
+  loadOlderMessages,
   storyTargetWorkspace,
   storyDraft,
   storyTapdBinding,
@@ -116,8 +118,19 @@ onMounted(() => {
   void loadInstances()
 })
 
-/** 从原始 SSE 输出中解析出用户/助手消息列表 */
-const parsedOutput = computed(() => parseJobOutput(jobOutput.value))
+/** 当前可见消息：对全量消息数组按游标做尾部切片，首屏只渲染最新一页 */
+const parsedOutput = computed(() => jobMessages.value.slice(jobVisibleFrom.value))
+
+/** 是否还有更早的消息可以加载（游标未回到开头） */
+const hasOlderMessages = computed(() => jobVisibleFrom.value > 0)
+
+/** 用户当前是否停留在最新一页（决定新消息到达时是否自动跟随） */
+const isAtLatestPage = computed(
+  () => jobVisibleFrom.value >= jobMessages.value.length - JOB_MESSAGE_PAGE_SIZE,
+)
+
+/** 回看历史时关闭自动滚动，避免新消息把视图强制拉到底部 */
+const autoScrollEnabled = computed(() => isAtLatestPage.value)
 
 /** 当前选中实例是否处于活跃执行/排队状态 */
 const jobOutputActive = computed(() => isJobOutputActive(selectedJob.value, jobDetail.value))
@@ -127,12 +140,19 @@ const jobOutputTerminal = computed(() => isJobOutputTerminal(selectedJob.value, 
 
 /** Element-Plus-X `Thinking` 指示器展示文案 */
 const jobThinkingLabel = computed(() =>
-  buildJobThinkingLabel(selectedJob.value, jobDetail.value, parsedOutput.value.length > 0),
+  buildJobThinkingLabel(selectedJob.value, jobDetail.value, jobMessages.value.length > 0),
 )
 
 /** 映射到 Element-Plus-X `BubbleList` 的双侧气泡消息列表 */
 const jobBubbleItems = computed(() =>
   mapJobOutputToBubbleItems(parsedOutput.value, { isActive: jobOutputActive.value }),
+)
+
+/** BubbleList 顶部边界状态：无更早消息时展示「没有更多」，否则空闲可触发上滚加载 */
+const topStatus = computed(() =>
+  hasOlderMessages.value
+    ? { type: 'idle' as const }
+    : { type: 'no-more' as const, text: '没有更早的消息' },
 )
 
 /**
@@ -670,90 +690,101 @@ watch(
               {{ jobOutputTerminal ? '实例已结束，暂无对话输出' : '等待实时输出…' }}
             </p>
           </div>
-          <BubbleList
-            v-else
-            ref="outputBubbleListRef"
-            class="job-output-bubble-list"
-            :list="jobBubbleItems"
-            :auto-scroll="true"
-            :show-back-button="true"
-            :back-button-threshold="64"
-            :back-button-position="{ right: '14px', bottom: '12px' }"
-            max-height="100%"
-          >
-            <template #avatar="{ item }">
-              <span
-                class="job-output-avatar"
-                :class="item.message ? jobOutputRoleClass(item.message.role) : 'is-assistant'"
-                aria-hidden="true"
-              >
-                {{ item.message?.role === 'user' ? '你' : '助' }}
-              </span>
-            </template>
-
-            <template #header="{ item }">
-              <div
-                v-if="item.message"
-                class="job-output-msg-head"
-                :class="jobOutputRoleClass(item.message.role)"
-              >
-                <span class="job-output-role">{{ jobOutputRoleLabel(item.message.role) }}</span>
-                <span v-if="item.message.summary" class="job-output-summary">{{
-                  item.message.summary
-                }}</span>
-                <button
-                  v-if="item.message.text"
-                  type="button"
-                  class="job-output-copy-btn"
-                  :title="copiedMsgKey === item.key ? '已复制消息内容' : '复制消息内容'"
-                  @click="copyJobMessageText(item.key, item.message.text)"
-                >
-                  <el-icon>
-                    <Check v-if="copiedMsgKey === item.key" />
-                    <CopyDocument v-else />
-                  </el-icon>
-                  <span>{{ copiedMsgKey === item.key ? '已复制' : '复制' }}</span>
-                </button>
-                <span class="job-output-time">{{ formatMessageTime(item.message.timestamp) }}</span>
-              </div>
-            </template>
-
-            <template #loading>
-              <Thinking
-                status="thinking"
-                :disabled="true"
-                :model-value="false"
-                button-width="fit-content"
-                max-width="100%"
-                class="job-output-thinking"
-              >
-                <template #label>
-                  <span>{{ jobThinkingLabel }}</span>
-                </template>
-              </Thinking>
-            </template>
-
-            <template #content="{ item }">
-              <!-- eslint-disable vue/no-v-html -->
-              <div
-                v-if="item.message"
-                class="job-output-text"
-                v-html="renderMarkdown(item.message.text)"
-              />
-              <!-- eslint-enable vue/no-v-html -->
-            </template>
-
-            <template #backToBottom="{ scrollToBottom }">
-              <button
-                type="button"
-                class="job-output-scroll-bottom-btn"
-                @click="scrollToBottom(true)"
-              >
-                <el-icon><ArrowDown /></el-icon>
-                <span>回到底部</span>
+          <div v-else class="job-output-scroll-wrap">
+            <div v-if="hasOlderMessages" class="job-output-load-older">
+              <button type="button" class="job-output-load-older-btn" @click="loadOlderMessages">
+                加载更早消息
               </button>
-            </template>
-          </BubbleList>
+            </div>
+            <BubbleList
+              ref="outputBubbleListRef"
+              class="job-output-bubble-list"
+              :list="jobBubbleItems"
+              :auto-scroll="autoScrollEnabled"
+              :show-back-button="true"
+              :back-button-threshold="64"
+              :back-button-position="{ right: '14px', bottom: '12px' }"
+              :load-more-top-threshold="40"
+              :top-status="topStatus"
+              max-height="100%"
+              @load-more-top="loadOlderMessages"
+            >
+              <template #avatar="{ item }">
+                <span
+                  class="job-output-avatar"
+                  :class="item.message ? jobOutputRoleClass(item.message.role) : 'is-assistant'"
+                  aria-hidden="true"
+                >
+                  {{ item.message?.role === 'user' ? '你' : '助' }}
+                </span>
+              </template>
+
+              <template #header="{ item }">
+                <div
+                  v-if="item.message"
+                  class="job-output-msg-head"
+                  :class="jobOutputRoleClass(item.message.role)"
+                >
+                  <span class="job-output-role">{{ jobOutputRoleLabel(item.message.role) }}</span>
+                  <span v-if="item.message.summary" class="job-output-summary">{{
+                    item.message.summary
+                  }}</span>
+                  <button
+                    v-if="item.message.text"
+                    type="button"
+                    class="job-output-copy-btn"
+                    :title="copiedMsgKey === item.key ? '已复制消息内容' : '复制消息内容'"
+                    @click="copyJobMessageText(item.key, item.message.text)"
+                  >
+                    <el-icon>
+                      <Check v-if="copiedMsgKey === item.key" />
+                      <CopyDocument v-else />
+                    </el-icon>
+                    <span>{{ copiedMsgKey === item.key ? '已复制' : '复制' }}</span>
+                  </button>
+                  <span class="job-output-time">{{
+                    formatMessageTime(item.message.timestamp)
+                  }}</span>
+                </div>
+              </template>
+
+              <template #loading>
+                <Thinking
+                  status="thinking"
+                  :disabled="true"
+                  :model-value="false"
+                  button-width="fit-content"
+                  max-width="100%"
+                  class="job-output-thinking"
+                >
+                  <template #label>
+                    <span>{{ jobThinkingLabel }}</span>
+                  </template>
+                </Thinking>
+              </template>
+
+              <template #content="{ item }">
+                <!-- eslint-disable vue/no-v-html -->
+                <div
+                  v-if="item.message"
+                  class="job-output-text"
+                  v-html="renderMarkdown(item.message.text)"
+                />
+                <!-- eslint-enable vue/no-v-html -->
+              </template>
+
+              <template #backToBottom="{ scrollToBottom }">
+                <button
+                  type="button"
+                  class="job-output-scroll-bottom-btn"
+                  @click="scrollToBottom(true)"
+                >
+                  <el-icon><ArrowDown /></el-icon>
+                  <span>回到底部</span>
+                </button>
+              </template>
+            </BubbleList>
+          </div>
         </div>
         <div class="instance-reply">
           <el-input

@@ -65,6 +65,7 @@ import { useConsoleStore } from '../stores/console'
 import { buildMappingRows } from '../utils/application-mapping'
 import { copyToClipboard } from '../utils/clipboard'
 import { formatRelativeTime, formatTime } from '../utils/format-time'
+import { createSseAccumulator, type JobOutputMessage } from '../utils/job-output'
 import { isJobOutputActive } from '../utils/job-output-elx'
 import { isJobReadyForReply, needsRespawnBeforeReply } from '../utils/job-respawn'
 import { mrStatusClass, mrStatusLabel } from '../utils/mr-status'
@@ -430,6 +431,21 @@ export function useConsole() {
   /** 文件上传：供新建轮次与回复实例两个输入框共用 */
   const { uploading: imageUploading, error: uploadError, uploadImage } = useStoryUpload()
   const jobOutput = ref('')
+  /** 实例消息的唯一真相源：由 SSE 增量累加器解析出的用户/助手消息数组 */
+  const jobMessages = ref<JobOutputMessage[]>([])
+  /** 前端分页：每页展示的消息条数 */
+  const JOB_MESSAGE_PAGE_SIZE = 30
+  /** 前端分页：当前可见消息的起始游标；新会话/切实例时指向末尾一页 */
+  const jobVisibleFrom = ref(0)
+  /**
+   * 统一清空实例的输出相关状态，避免切实例/关详情时残留消息串到下一会话。
+   * @returns 无返回值
+   */
+  function resetJobOutput(): void {
+    jobOutput.value = ''
+    jobMessages.value = []
+    jobVisibleFrom.value = 0
+  }
   const jobError = ref('')
   const jobActionLoading = ref(false)
   /** 定时任务写操作错误 */
@@ -1649,7 +1665,7 @@ export function useConsole() {
     jobStreamController?.abort()
     selectedJob.value = null
     jobExtras.clearDetail()
-    jobOutput.value = ''
+    resetJobOutput()
   }
 
   /**
@@ -2050,7 +2066,7 @@ export function useConsole() {
     jobStreamController?.abort()
     const controller = new AbortController()
     jobStreamController = controller
-    jobOutput.value = ''
+    resetJobOutput()
     void streamJobOutput(targetJob, controller).catch((cause) => {
       if (!controller.signal.aborted) {
         jobError.value = cause instanceof Error ? cause.message : 'Unable to open Job stream.'
@@ -2069,7 +2085,7 @@ export function useConsole() {
       void jobExtras.loadPrefs(job.storyId)
     }
     renameDraft.value = job.name
-    jobOutput.value = ''
+    resetJobOutput()
     jobError.value = ''
     const controller = new AbortController()
     jobStreamController = controller
@@ -2083,11 +2099,28 @@ export function useConsole() {
     }
   }
 
+  /**
+   * 追加本次解析出的新消息，并根据用户是否停留在最新页决定是否自动跟随。
+   * 用户上滚回看历史时不强制跳转，避免新消息把视图拉到底部。
+   * @param added 本次新增的可展示消息数组
+   * @returns 无返回值
+   */
+  function appendJobMessages(added: JobOutputMessage[]): void {
+    if (added.length === 0) return
+    const previousLength = jobMessages.value.length
+    const wasAtLatestPage = jobVisibleFrom.value >= previousLength - JOB_MESSAGE_PAGE_SIZE
+    jobMessages.value.push(...added)
+    if (wasAtLatestPage) {
+      jobVisibleFrom.value = Math.max(0, jobMessages.value.length - JOB_MESSAGE_PAGE_SIZE)
+    }
+  }
+
   async function streamJobOutput(job: Job, controller: AbortController): Promise<void> {
     // 复用统一的令牌读取（localStorage 优先、兼容 sessionStorage），与 apiRequest 保持一致；
     // 之前只读 sessionStorage 会在 token 存于 localStorage 时漏带请求头，导致 stream 返回 401。
     const token = readConsoleToken()
-    let lastEventId = ''
+    // 累加器跨重连复用：按 event id 去重，避免 last-event-id 续传的重叠事件产生重复消息。
+    const accumulator = createSseAccumulator()
     for (let attempt = 0; attempt < 5 && !controller.signal.aborted; attempt += 1) {
       try {
         const response = await fetch(
@@ -2095,7 +2128,9 @@ export function useConsole() {
           {
             headers: {
               ...(token ? { 'x-devtask-token': token } : {}),
-              ...(lastEventId ? { 'last-event-id': lastEventId } : {}),
+              ...(accumulator.getLastEventId()
+                ? { 'last-event-id': accumulator.getLastEventId() }
+                : {}),
             },
             signal: controller.signal,
           },
@@ -2109,21 +2144,16 @@ export function useConsole() {
         if (!response.body) throw new ApiError('Job stream has no response body.', 502)
         const reader = response.body.getReader()
         const decoder = new TextDecoder()
-        let pending = ''
         try {
           while (!controller.signal.aborted) {
             const { done, value } = await reader.read()
             if (done) break
-            const chunk = decoder.decode(value, { stream: true })
-            jobOutput.value = `${jobOutput.value}${chunk}`.slice(-200_000)
-            const lines = `${pending}${chunk}`.split(/\r?\n/)
-            pending = lines.pop() ?? ''
-            for (const line of lines) {
-              if (line.startsWith('id:')) lastEventId = line.slice(3).trim()
-            }
+            appendJobMessages(accumulator.push(decoder.decode(value, { stream: true })))
           }
+          // 冲刷解码器尾字节与累加器残留缓冲，避免末尾最后一个事件丢失。
           const tail = decoder.decode()
-          if (tail) jobOutput.value = `${jobOutput.value}${tail}`.slice(-200_000)
+          if (tail) appendJobMessages(accumulator.push(tail))
+          appendJobMessages(accumulator.flush())
         } finally {
           reader.releaseLock()
         }
@@ -2139,6 +2169,14 @@ export function useConsole() {
         controller.signal,
       )
     }
+  }
+
+  /**
+   * 上滚加载更早的一页消息：把可见起始游标前移一页（不小于 0）。
+   * @returns 无返回值
+   */
+  function loadOlderMessages(): void {
+    jobVisibleFrom.value = Math.max(0, jobVisibleFrom.value - JOB_MESSAGE_PAGE_SIZE)
   }
 
   function isTerminalJob(job: Job): boolean {
@@ -3654,6 +3692,10 @@ export function useConsole() {
     jobPrompt,
     jobReply,
     jobOutput,
+    jobMessages,
+    jobVisibleFrom,
+    JOB_MESSAGE_PAGE_SIZE,
+    loadOlderMessages,
     jobError,
     jobActionLoading,
     cronError,
