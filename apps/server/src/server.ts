@@ -147,6 +147,8 @@ export interface ServerOptions {
   cronExecutionReader?: CronExecutionReader
   /** CodeBuddy 原始 API；测试可注入桩，用于派发轮次等直连调用 */
   codeBuddyApi?: CodeBuddyApi
+  /** 定时巡检错误/补偿日志回调；测试可注入桩 */
+  cronLog?: (message: string) => void
   /** 控制台可编辑配置存储；测试可注入临时目录 */
   settingsStore?: SettingsStore
   /** 全局配置表存储；测试可注入隔离实例以控制 initialized/password */
@@ -509,6 +511,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     api: codeBuddyApi,
     executions: cronExecutions,
     mappings: cronMappings,
+    log: options.cronLog ?? ((message) => app.log.warn(message)),
   })
   // 需求上下文卡 provider：每次请求实时组装，不设派生缓存（ADR-0006）；单飞仅做并发去重
   const storyContextCardsProvider = createSingleFlight(

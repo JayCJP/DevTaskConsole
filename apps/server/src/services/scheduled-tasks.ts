@@ -273,6 +273,36 @@ export class ScheduledTaskClient {
   }
 
   /**
+   * 重命名会话。
+   * @param port CodeBuddy 实例端口
+   * @param sessionId 会话 ID
+   * @param name 新的会话展示名
+   * @returns 无返回值；上游失败时抛错
+   */
+  async renameSession(port: number, sessionId: string, name: string): Promise<void> {
+    await this.api.request(
+      port,
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/rename`,
+      'POST',
+      { name },
+    )
+  }
+
+  /**
+   * 删除会话。
+   * @param port CodeBuddy 实例端口
+   * @param sessionId 会话 ID
+   * @param cwd 会话所属项目工作目录（可选；传入时一并清理置顶记录）
+   * @returns 无返回值；上游失败时抛错
+   */
+  async deleteSession(port: number, sessionId: string, cwd?: string): Promise<void> {
+    const search = new URLSearchParams()
+    if (cwd) search.set('cwd', cwd)
+    const path = `/api/v1/sessions/${encodeURIComponent(sessionId)}${search.size ? `?${search}` : ''}`
+    await this.api.request(port, path, 'DELETE')
+  }
+
+  /**
    * 列出实例上的会话，用于校验 owner session 是否属于该 Story 工作区。
    * @param port CodeBuddy 实例端口
    * @param cwd 该 Story 的工作目录

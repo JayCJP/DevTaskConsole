@@ -1,0 +1,211 @@
+import { describe, expect, it, vi } from 'vitest'
+import { CodeBuddyApiError, type CodeBuddyApi } from '../codebuddy-api.js'
+import type { ScheduledTaskClient } from '../scheduled-tasks.js'
+import {
+  createSessionViaAcp,
+  creatingOwnerSessionName,
+  cronOwnerSessionName,
+  deleteCronOwnerSession,
+  ensureCronOwnerSession,
+  renameCronOwnerSession,
+} from './cron-owner.js'
+
+/** 运行中的 Story 服务（端口与 cwd） */
+const runningService = { port: 60299, cwd: 'C:/workspaces/work-one/repo-a' }
+
+/**
+ * 构造支持 ACP 分发的假 API：connect 返回连接凭证，POST /api/v1/acp 根据 JSON-RPC method 回放结果，
+ * DELETE /api/v1/acp 断开。可覆盖 acpRespond 自定义 session/new 结果或抛错。
+ * @param options 覆盖项：acpRespond 处理单次 JSON-RPC POST 请求；sessionId session/new 返回的会话 ID
+ * @returns 假 API 与调用记录
+ */
+function stubApi(
+  options: {
+    sessionId?: string
+    acpRespond?: (record: Record<string, unknown>) => unknown
+  } = {},
+): { api: CodeBuddyApi; request: ReturnType<typeof vi.fn>; calls: unknown[][] } {
+  const calls: unknown[][] = []
+  const request = vi.fn(
+    async (port: number, path: string, method: string, body?: unknown): Promise<unknown> => {
+      calls.push([port, path, method, body])
+      if (path === '/api/v1/acp/connect' && method === 'POST') {
+        return { connectionId: 'conn-1', sessionToken: 'token-1' }
+      }
+      if (path === '/api/v1/acp' && method === 'POST') {
+        const record = body as Record<string, unknown>
+        if (options.acpRespond) return options.acpRespond(record)
+        return {
+          jsonrpc: '2.0',
+          id: record.id,
+          result:
+            record.method === 'session/new'
+              ? { sessionId: options.sessionId ?? 'owner-session-new' }
+              : { protocolVersion: 1 },
+        }
+      }
+      if (method === 'DELETE') return undefined
+      return {}
+    },
+  )
+  return { api: { request } as unknown as CodeBuddyApi, request, calls }
+}
+
+/**
+ * 构造定时任务客户端桩（只含会话重命名/删除）。
+ * @returns 桩与各方法引用
+ */
+function stubClient(): {
+  client: Pick<ScheduledTaskClient, 'renameSession' | 'deleteSession'>
+  renameSession: ReturnType<typeof vi.fn>
+  deleteSession: ReturnType<typeof vi.fn>
+} {
+  const renameSession = vi.fn().mockResolvedValue(undefined)
+  const deleteSession = vi.fn().mockResolvedValue(undefined)
+  return {
+    client: { renameSession, deleteSession } as unknown as Pick<
+      ScheduledTaskClient,
+      'renameSession' | 'deleteSession'
+    >,
+    renameSession,
+    deleteSession,
+  }
+}
+
+describe('cron-owner naming', () => {
+  it('临时名为 _creating-{uuid}，最终名为 cron-{taskId}', () => {
+    const name = creatingOwnerSessionName('11111111-2222-3333-4444-555555555555')
+    expect(name).toBe('_creating-11111111-2222-3333-4444-555555555555')
+    expect(creatingOwnerSessionName()).toMatch(/^_creating-[0-9a-f-]+$/)
+    expect(cronOwnerSessionName('task-42')).toBe('cron-task-42')
+  })
+})
+
+describe('createSessionViaAcp', () => {
+  it('按 connect → initialize → session/new → DELETE 顺序执行，session/new 必须带 cwd 与 mcpServers: []', async () => {
+    const { api, calls } = stubApi({ sessionId: 'session-from-acp' })
+    const sessionId = await createSessionViaAcp(api, runningService)
+    expect(sessionId).toBe('session-from-acp')
+
+    // 1) connect
+    expect(calls[0]).toEqual([runningService.port, '/api/v1/acp/connect', 'POST', {}])
+    // 2) initialize
+    expect(calls[1]?.[1]).toBe('/api/v1/acp')
+    expect(calls[1]?.[3]).toMatchObject({ method: 'initialize' })
+    // 3) session/new：cwd 与 mcpServers: [] 为硬性要求
+    expect(calls[2]?.[3]).toMatchObject({
+      method: 'session/new',
+      params: { cwd: runningService.cwd, mcpServers: [] },
+    })
+    // 4) DELETE /api/v1/acp 断开临时连接，释放 writer
+    expect(calls[3]?.slice(0, 3)).toEqual([runningService.port, '/api/v1/acp', 'DELETE'])
+  })
+
+  it('session/new 失败时仍会断开临时连接', async () => {
+    const { api, calls } = stubApi({
+      acpRespond: (record) => {
+        if (record.method === 'session/new') {
+          throw new CodeBuddyApiError(500, 'session/new failed')
+        }
+        return { jsonrpc: '2.0', id: record.id, result: { protocolVersion: 1 } }
+      },
+    })
+    await expect(createSessionViaAcp(api, runningService)).rejects.toThrow('session/new failed')
+    // 仍尝试了 DELETE /api/v1/acp
+    const deleteCall = calls.find((call) => call[1] === '/api/v1/acp' && call[2] === 'DELETE')
+    expect(deleteCall).toBeDefined()
+  })
+
+  it('connect 未返回 connectionId 时直接失败', async () => {
+    const api = {
+      request: vi.fn().mockResolvedValue({}),
+    } as unknown as CodeBuddyApi
+    await expect(createSessionViaAcp(api, runningService)).rejects.toThrow('connectionId')
+  })
+
+  it('JSON-RPC error 时抛出明确错误', async () => {
+    const { api } = stubApi({
+      acpRespond: (record) =>
+        record.method === 'session/new'
+          ? { jsonrpc: '2.0', id: record.id, error: { code: -32603, message: 'cwd required' } }
+          : { jsonrpc: '2.0', id: record.id, result: { protocolVersion: 1 } },
+    })
+    await expect(createSessionViaAcp(api, runningService)).rejects.toThrow('cwd required')
+  })
+
+  it('SSE/NDJSON 文本响应中先到的 notification 被跳过，命中匹配 id 的 response', async () => {
+    const { api } = stubApi({
+      acpRespond: (record) => {
+        const noise = JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: {} })
+        const response = JSON.stringify({
+          jsonrpc: '2.0',
+          id: record.id,
+          result:
+            record.method === 'session/new'
+              ? { sessionId: 'session-from-sse' }
+              : { protocolVersion: 1 },
+        })
+        return `${noise}\n${response}\n`
+      },
+    })
+    await expect(createSessionViaAcp(api, runningService)).resolves.toBe('session-from-sse')
+  })
+
+  it('response 被 data: 前缀包装（标准 SSE）时也能解析', async () => {
+    const { api } = stubApi({
+      acpRespond: (record) =>
+        `data: ${JSON.stringify({
+          jsonrpc: '2.0',
+          id: record.id,
+          result: record.method === 'session/new' ? { sessionId: 'session-from-data' } : {},
+        })}\n\n`,
+    })
+    await expect(createSessionViaAcp(api, runningService)).resolves.toBe('session-from-data')
+  })
+})
+
+describe('ensureCronOwnerSession', () => {
+  it('新建专属会话后立即设置为 _creating-{uuid} 临时名', async () => {
+    const { api } = stubApi({ sessionId: 'owner-1' })
+    const { client, renameSession } = stubClient()
+    const result = await ensureCronOwnerSession(api, runningService, client)
+    expect(result.ownerSessionId).toBe('owner-1')
+    expect(result.tempName).toMatch(/^_creating-/)
+    expect(renameSession).toHaveBeenCalledWith(runningService.port, 'owner-1', result.tempName)
+  })
+
+  it('临时名设置失败不影响会话创建结果（仍返回会话 ID）', async () => {
+    const { api } = stubApi({ sessionId: 'owner-2' })
+    const { client, renameSession } = stubClient()
+    renameSession.mockRejectedValueOnce(new Error('rename failed'))
+    const result = await ensureCronOwnerSession(api, runningService, client)
+    expect(result.ownerSessionId).toBe('owner-2')
+  })
+})
+
+describe('renameCronOwnerSession / deleteCronOwnerSession', () => {
+  it('重命名失败返回 false，成功返回 true', async () => {
+    const { client, renameSession } = stubClient()
+    await expect(renameCronOwnerSession(client, runningService, 'owner-1', 'task-1')).resolves.toBe(
+      true,
+    )
+    expect(renameSession).toHaveBeenCalledWith(runningService.port, 'owner-1', 'cron-task-1')
+    renameSession.mockRejectedValueOnce(new Error('rename failed'))
+    await expect(renameCronOwnerSession(client, runningService, 'owner-1', 'task-1')).resolves.toBe(
+      false,
+    )
+  })
+
+  it('回滚删除会话按端口 + cwd 调用，失败时回调日志且返回 false', async () => {
+    const { client, deleteSession } = stubClient()
+    await expect(deleteCronOwnerSession(client, runningService, 'owner-1')).resolves.toBe(true)
+    expect(deleteSession).toHaveBeenCalledWith(runningService.port, 'owner-1', runningService.cwd)
+
+    deleteSession.mockRejectedValueOnce(new Error('delete failed'))
+    const log = vi.fn()
+    await expect(deleteCronOwnerSession(client, runningService, 'owner-1', log)).resolves.toBe(
+      false,
+    )
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('delete failed'))
+  })
+})

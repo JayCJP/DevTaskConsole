@@ -12,7 +12,8 @@ import {
   type Snapshot,
   type StoryContextCard,
 } from '@devtask/shared'
-import { DEVTASK_MCP_TOOL_RISKS } from './agent/devtask-mcp.js'
+import { DEVTASK_MCP_TOOL_RISKS, createDevtaskMcpServer } from './agent/devtask-mcp.js'
+import type { DevtaskMcpDeps } from './agent/devtask-mcp.js'
 import type { AgentSdkQueryHandle, AgentSdkQueryRequest, AgentSdkRuntime } from './agent/runtime.js'
 import { classifyAgentTool } from './agent/tool-policy.js'
 import type { DevOpsAdapter } from './integrations/devops.js'
@@ -21,6 +22,7 @@ import type { TapdAdapter } from './integrations/tapd.js'
 import { buildServer } from './server.js'
 import { AppSettingsStore } from './settings/app-settings-store.js'
 import type { CodeBuddyApi } from './services/codebuddy-api.js'
+import { CronService } from './services/cron/cron-service.js'
 import type { CronExecutionReader } from './services/cron-executions.js'
 import type { ScheduledTaskClient } from './services/scheduled-tasks.js'
 import type { StoryService, StoryServiceSupervisor } from './services/story-service-supervisor.js'
@@ -977,6 +979,9 @@ describe('Bear Agent in-process devtask MCP server & safety gates', () => {
       update: vi.fn().mockResolvedValue({ updated: true }),
       remove: vi.fn().mockResolvedValue(undefined),
       renew: vi.fn().mockResolvedValue({ renewed: true }),
+      renameSession: vi.fn().mockResolvedValue(undefined),
+      deleteSession: vi.fn().mockResolvedValue(undefined),
+      listSessionIds: vi.fn().mockResolvedValue(['sess-cron-1']),
     } as unknown as ScheduledTaskClient
 
     const fakeCronExecutions = {
@@ -996,7 +1001,26 @@ describe('Bear Agent in-process devtask MCP server & safety gates', () => {
     } as unknown as CronExecutionReader
 
     const fakeCodeBuddyApi = {
-      request: vi.fn().mockResolvedValue({ data: { id: 'job-dispatch-1', sessionId: 'sess-d1' } }),
+      request: vi.fn(
+        async (_port: number, path: string, method: string, body?: unknown): Promise<unknown> => {
+          if (path === '/api/v1/acp/connect' && method === 'POST') {
+            return { connectionId: 'conn-mcp-1', sessionToken: 'tok-mcp-1' }
+          }
+          if (path === '/api/v1/acp' && method === 'POST') {
+            const record = body as Record<string, unknown>
+            return {
+              jsonrpc: '2.0',
+              id: record.id,
+              result:
+                record.method === 'session/new'
+                  ? { sessionId: 'sess-cron-owner-new' }
+                  : { protocolVersion: 1 },
+            }
+          }
+          if (method === 'DELETE') return undefined
+          return { data: { id: 'job-dispatch-1', sessionId: 'sess-d1' } }
+        },
+      ),
     } as unknown as CodeBuddyApi
 
     const fakeGitLab = {
@@ -1485,7 +1509,10 @@ describe('Bear Agent in-process devtask MCP server & safety gates', () => {
         isError: true,
         body: { ok: false, error: { code: 'CRON_EXPRESSION_INVALID' } },
       })
-      expect(observations.cronCreated).toMatchObject({ taskId: 'cron-new-1' })
+      expect(observations.cronCreated).toMatchObject({
+        taskId: 'cron-new-1',
+        ownerSessionId: 'sess-cron-owner-new',
+      })
       expect(observations.cronUpdated).toEqual({ taskId: 'cron-1', updated: true })
       expect(observations.cronRenewed).toEqual({ renewed: true })
       expect(observations.cronDispatched).toEqual({
@@ -1652,6 +1679,129 @@ describe('Bear Agent in-process devtask MCP server & safety gates', () => {
       expect(capturedInstances[0]).not.toBe(capturedInstances[1])
     } finally {
       await concurrentApp.close()
+    }
+  })
+
+  it('create_cron 通过 ACP 新建专属会话；传入 ownerSessionId 时忽略并回 warning', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const workspacesRoot = join(dataDirectory, 'workspaces')
+    const supervisor = {
+      inspect: vi.fn().mockResolvedValue({
+        storyId: 'live-reconnect',
+        port: 4555,
+        cwd: join(workspacesRoot, 'ws-demo'),
+        status: 'running',
+        updatedAt: '2026-12-10T09:00:00.000Z',
+      }),
+    } as unknown as StoryServiceSupervisor
+    const acpPosts: Array<Record<string, unknown>> = []
+    const apiRequest = vi.fn(
+      async (_port: number, path: string, method: string, body?: unknown): Promise<unknown> => {
+        if (path === '/api/v1/acp/connect' && method === 'POST') {
+          return { connectionId: 'conn-1', sessionToken: 'tok-1' }
+        }
+        if (path === '/api/v1/acp' && method === 'POST') {
+          const record = body as Record<string, unknown>
+          acpPosts.push(record)
+          return {
+            jsonrpc: '2.0',
+            id: record.id,
+            result:
+              record.method === 'session/new'
+                ? { sessionId: 'cron-owner-from-mcp' }
+                : { protocolVersion: 1 },
+          }
+        }
+        if (method === 'DELETE') return undefined
+        return {}
+      },
+    )
+    const scheduledTasks = {
+      create: vi.fn().mockResolvedValue({ id: 'cron-new-1' }),
+      update: vi.fn().mockResolvedValue({ updated: true }),
+      renameSession: vi.fn().mockResolvedValue(undefined),
+      deleteSession: vi.fn().mockResolvedValue(undefined),
+      list: vi.fn().mockResolvedValue([]),
+      listSessionIds: vi.fn().mockResolvedValue([]),
+      resolveSessionId: vi.fn().mockResolvedValue('sess-should-not-use'),
+      remove: vi.fn().mockResolvedValue(undefined),
+    } as unknown as ScheduledTaskClient
+    const cronService = new CronService({
+      cronFacts: async () => ({
+        fetchedAt: '2026-12-10T09:00:00.000Z',
+        channel: { fetchedAt: '2026-12-10T09:00:00.000Z', ok: true, stale: false },
+        crons: [],
+        requirements: [],
+        workspaces: [],
+      }),
+      workspacesRoot,
+      supervisor,
+      client: scheduledTasks,
+      api: { request: apiRequest } as unknown as CodeBuddyApi,
+      executions: { read: vi.fn() } as unknown as CronExecutionReader,
+      mappings: {
+        list: vi.fn().mockResolvedValue([]),
+        find: vi.fn().mockResolvedValue(undefined),
+        save: vi.fn().mockResolvedValue(undefined),
+        update: vi.fn().mockResolvedValue(undefined),
+        remove: vi.fn().mockResolvedValue(undefined),
+      } as unknown as DevtaskMcpDeps['cronMappings'],
+    })
+    const deps = {
+      cronService,
+      storyServiceSupervisor: supervisor,
+      scheduledTasks,
+      codeBuddyApi: { request: apiRequest } as unknown as CodeBuddyApi,
+      cronExecutions: { read: vi.fn() } as unknown as CronExecutionReader,
+      cronMappings: {
+        list: vi.fn().mockResolvedValue([]),
+      } as unknown as DevtaskMcpDeps['cronMappings'],
+      logWarn: vi.fn(),
+    } as unknown as DevtaskMcpDeps
+    const serverConfig = createDevtaskMcpServer(deps)
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    await serverConfig.instance.connect(serverTransport)
+    const client = new Client({ name: 'test-mcp-cron-owner', version: '1.0.0' })
+    try {
+      await client.connect(clientTransport)
+      const result = parseMcpJson(
+        await client.callTool({
+          name: 'create_cron',
+          arguments: {
+            storyId: 'live-reconnect',
+            cron: '15 * * * *',
+            prompt: 'check bugs',
+            mode: 'query_only',
+            ownerSessionId: 'caller-session-forged',
+          },
+        }),
+      ) as {
+        taskId: string
+        ownerSessionId: string
+        warnings: string[]
+      }
+      expect(result.taskId).toBe('cron-new-1')
+      // 控制台看门：忽略调用方 owner，改用 ACP 新建的专属会话
+      expect(result.ownerSessionId).toBe('cron-owner-from-mcp')
+      expect(result.warnings.join('')).toContain('ownerSessionId')
+      expect(result.warnings.join('')).toContain('已忽略')
+      expect(acpPosts.map((post) => post.method)).toEqual(['initialize', 'session/new'])
+      expect(acpPosts[1]).toMatchObject({
+        method: 'session/new',
+        params: { cwd: join(workspacesRoot, 'ws-demo'), mcpServers: [] },
+      })
+      expect(scheduledTasks.create).toHaveBeenCalledWith(
+        4555,
+        expect.objectContaining({ ownerSessionId: 'cron-owner-from-mcp' }),
+      )
+      expect(scheduledTasks.renameSession).toHaveBeenLastCalledWith(
+        4555,
+        'cron-owner-from-mcp',
+        'cron-cron-new-1',
+      )
+    } finally {
+      await client.close()
+      await serverConfig.instance.close()
     }
   })
 })

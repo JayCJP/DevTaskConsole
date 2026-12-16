@@ -134,6 +134,8 @@ function stubClient(overrides: Partial<Record<string, unknown>> = {}): {
   listSessionIds: ReturnType<typeof vi.fn>
   resolveSessionId: ReturnType<typeof vi.fn>
   deleteExecutions: ReturnType<typeof vi.fn>
+  renameSession: ReturnType<typeof vi.fn> | undefined
+  deleteSession: ReturnType<typeof vi.fn> | undefined
 } {
   const list = vi.fn().mockResolvedValue([{ id: 'task-1', cron: '5,25,45 * * * *', enabled: true }])
   const create = vi.fn().mockResolvedValue({ id: 'task-new' })
@@ -184,6 +186,10 @@ function stubClient(overrides: Partial<Record<string, unknown>> = {}): {
       .resolveSessionId as ReturnType<typeof vi.fn>,
     deleteExecutions: (client as unknown as Record<string, ReturnType<typeof vi.fn>>)
       .deleteExecutions as ReturnType<typeof vi.fn>,
+    renameSession: (client as unknown as Record<string, ReturnType<typeof vi.fn>>).renameSession as
+      ReturnType<typeof vi.fn> | undefined,
+    deleteSession: (client as unknown as Record<string, ReturnType<typeof vi.fn>>).deleteSession as
+      ReturnType<typeof vi.fn> | undefined,
   }
 }
 
@@ -203,6 +209,65 @@ function toCronFacts(value: Snapshot): CronFacts {
 }
 
 /**
+ * 构造 ACP JSON-RPC 请求对应的 SSE/NDJSON 响应文本。
+ * 先输出一条无关 notification 帧（无 id）模拟真实流，再输出匹配 requestId 的 response 帧。
+ * @param method JSON-RPC 方法名
+ * @param requestId 请求 id
+ * @param sessionId session/new 时返回的新会话 ID
+ * @returns 可直接作为 Response body 的文本
+ */
+function acpStreamBody(method: string, requestId: string, sessionId: string): string {
+  const notification = JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: { sessionId: 'noise', update: { sessionUpdate: 'agent_message_chunk' } },
+  })
+  const result =
+    method === 'session/new'
+      ? { sessionId, models: { availableModels: [] } }
+      : { protocolVersion: 1, serverInfo: { name: 'fake-acp', version: '1' } }
+  const response = JSON.stringify({ jsonrpc: '2.0', id: requestId, result })
+  return `${notification}\n${response}\n`
+}
+
+/**
+ * 构造假的 CodeBuddy 原始 API 桩，供 ACP 创建专属会话与控制台会话删除使用。
+ * request 按路径/方法分发：acp/connect 返回连接 ID；acp POST 依据 JSON-RPC method 回放 SSE；
+ * DELETE /acp 记录断开；其余（如 sessions 重命名/删除由 ScheduledTaskClient 处理）原样回 {}。
+ * @param overrides 覆盖项：acpSessionId 自定义 session/new 返回的会话 ID；onRequest 记录/改写单次请求
+ * @returns 假 API 与 request 引用
+ */
+function stubCodeBuddyApi(
+  overrides: {
+    acpSessionId?: string
+    onAcpPost?: (body: Record<string, unknown>) => void
+    onRequest?: (port: number, path: string, method: string, body: unknown) => void
+  } = {},
+): {
+  api: CodeBuddyApi
+  request: ReturnType<typeof vi.fn>
+} {
+  const sessionId = overrides.acpSessionId ?? 'owner-session-new'
+  const request = vi.fn(
+    async (port: number, path: string, method: string, body?: unknown): Promise<unknown> => {
+      overrides.onRequest?.(port, path, method, body)
+      if (path === '/api/v1/acp/connect' && method === 'POST') {
+        return { connectionId: 'conn-1', sessionToken: 'token-1' }
+      }
+      if (path === '/api/v1/acp' && method === 'POST') {
+        const record = body as Record<string, unknown>
+        overrides.onAcpPost?.(record)
+        return acpStreamBody(String(record.method), String(record.id), sessionId)
+      }
+      if (method === 'DELETE') return undefined
+      return {}
+    },
+  )
+  const api = { request } as unknown as CodeBuddyApi
+  return { api, request }
+}
+
+/**
  * 构造可用的 app，注入桩依赖。
  * @param options 覆盖项
  * @returns app 与桩引用
@@ -213,6 +278,7 @@ async function buildApp(
     client?: ReturnType<typeof stubClient>
     executions?: CronExecutionReader
     api?: CodeBuddyApi
+    cronLog?: (message: string) => void
     snapshotProvider?: () => Promise<Snapshot>
     /** 快照兜底读取失败时的日志桩 */
     logSnapshotError?: (message: string) => void
@@ -255,6 +321,7 @@ async function buildApp(
     cronMappingStore: mappings,
     ...(options.executions ? { cronExecutionReader: options.executions } : {}),
     ...(options.api ? { codeBuddyApi: options.api } : {}),
+    ...(options.cronLog ? { cronLog: options.cronLog } : {}),
   })
   server = app
   return { app, supervisor, client, mappings }
@@ -277,8 +344,22 @@ describe('cron control API', () => {
     expect(client.create).not.toHaveBeenCalled()
   })
 
-  it('创建任务时把端口取自 Story 服务', async () => {
-    const { app, client } = await buildApp()
+  it('创建任务时通过 ACP 新建专属会话并忽略调用方传入的 owner', async () => {
+    const acpPosts: Array<Record<string, unknown>> = []
+    const disconnects: Array<{ path: string; method: string }> = []
+    const api = stubCodeBuddyApi({
+      acpSessionId: 'owner-session-new',
+      onAcpPost: (body) => acpPosts.push(body),
+      onRequest: (_port, path, method) => {
+        if (path === '/api/v1/acp' && method === 'DELETE') disconnects.push({ path, method })
+      },
+    })
+    const client = stubClient({
+      create: vi.fn().mockResolvedValue({ id: 'task-new' }),
+      renameSession: vi.fn().mockResolvedValue(undefined),
+      deleteSession: vi.fn().mockResolvedValue(undefined),
+    })
+    const { app, mappings } = await buildApp({ client, api: api.api })
     const response = await app.inject({
       method: 'POST',
       url: '/api/v1/crons',
@@ -292,19 +373,217 @@ describe('cron control API', () => {
       },
     })
     expect(response.statusCode).toBe(201)
-    expect(response.json()).toMatchObject({ taskId: 'task-new' })
-    expect(client.resolveSessionId).toHaveBeenCalledWith(
-      servicePort,
-      'C:/workspaces/work-one/repo-a',
-      'session-a',
-    )
+    const body = response.json<{
+      taskId: string
+      ownerSessionId: string
+      warnings: string[]
+    }>()
+    expect(body.taskId).toBe('task-new')
+    // 调用方传入的 owner 被忽略，改用 ACP 新建的专属会话
+    expect(body.ownerSessionId).toBe('owner-session-new')
+    expect(body.warnings.join('')).toContain('ownerSessionId')
+    expect(body.warnings.join('')).toContain('已忽略')
+    // 不再解析当前活会话/最近会话
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+    // ACP 通道：connect → initialize → session/new（带 cwd 与 mcpServers: []）→ DELETE 断开
+    expect(api.request).toHaveBeenCalledWith(servicePort, '/api/v1/acp/connect', 'POST', {})
+    expect(acpPosts.map((post) => post.method)).toEqual(['initialize', 'session/new'])
+    expect(acpPosts[1]).toMatchObject({
+      method: 'session/new',
+      params: { cwd: 'C:/workspaces/work-one/repo-a', mcpServers: [] },
+    })
+    expect(disconnects).toEqual([{ path: '/api/v1/acp', method: 'DELETE' }])
+    // 上游创建任务用专属会话作为 owner
     expect(client.create).toHaveBeenCalledWith(
       servicePort,
       expect.objectContaining({
         cron: '15,45 * * * *',
-        ownerSessionId: 'session-a',
+        ownerSessionId: 'owner-session-new',
       }),
     )
+    // 临时名 _creating-{uuid} → 最终名 cron-{taskId}
+    expect(client.renameSession).toHaveBeenCalledTimes(2)
+    const firstRename = client.renameSession!.mock.calls[0]!
+    expect(firstRename[1]).toBe('owner-session-new')
+    expect(firstRename[2]).toMatch(/^_creating-/)
+    expect(client.renameSession).toHaveBeenLastCalledWith(
+      servicePort,
+      'owner-session-new',
+      'cron-task-new',
+    )
+    // 映射落库：owner 为专属会话，来源为 console
+    expect(await mappings.find('task-new')).toMatchObject({
+      taskId: 'task-new',
+      storyId: 'STORY-1',
+      ownerSessionId: 'owner-session-new',
+      mode: 'query_only',
+      ownerOrigin: 'console',
+    })
+  })
+
+  it('ACP session/new 失败时不留下孤儿会话且不调用上游创建任务', async () => {
+    const api = stubCodeBuddyApi()
+    api.request.mockImplementation(
+      async (_port: number, path: string, method: string, body?: unknown) => {
+        if (path === '/api/v1/acp/connect' && method === 'POST') {
+          return { connectionId: 'conn-1', sessionToken: 'token-1' }
+        }
+        if (path === '/api/v1/acp' && method === 'POST') {
+          const record = body as Record<string, unknown>
+          if (record.method === 'session/new') {
+            // session/new 返回 JSON-RPC error
+            return JSON.stringify({
+              jsonrpc: '2.0',
+              id: record.id,
+              error: { code: -32603, message: 'session/new failed' },
+            })
+          }
+          return acpStreamBody(String(record.method), String(record.id), 'unused')
+        }
+        return undefined
+      },
+    )
+    const client = stubClient({
+      renameSession: vi.fn().mockResolvedValue(undefined),
+      deleteSession: vi.fn().mockResolvedValue(undefined),
+    })
+    const { app } = await buildApp({ client, api: api.api })
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crons',
+      headers,
+      payload: {
+        storyId: 'STORY-1',
+        cron: '15,45 * * * *',
+        prompt: '检查缺陷',
+        mode: 'query_only',
+      },
+    })
+    expect(response.statusCode).toBeGreaterThanOrEqual(500)
+    expect(client.create).not.toHaveBeenCalled()
+    expect(client.renameSession).not.toHaveBeenCalled()
+  })
+
+  it('任务创建失败时回滚删除刚建的专属会话', async () => {
+    const api = stubCodeBuddyApi({ acpSessionId: 'owner-session-orphan' })
+    const client = stubClient({
+      create: vi.fn().mockRejectedValue(new Error('upstream create failed')),
+      renameSession: vi.fn().mockResolvedValue(undefined),
+      deleteSession: vi.fn().mockResolvedValue(undefined),
+    })
+    const { app, mappings } = await buildApp({ client, api: api.api })
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crons',
+      headers,
+      payload: {
+        storyId: 'STORY-1',
+        cron: '15,45 * * * *',
+        prompt: '检查缺陷',
+        mode: 'query_only',
+      },
+    })
+    expect(response.statusCode).toBeGreaterThanOrEqual(500)
+    expect(client.create).toHaveBeenCalled()
+    expect(client.deleteSession).toHaveBeenCalledWith(
+      servicePort,
+      'owner-session-orphan',
+      'C:/workspaces/work-one/repo-a',
+    )
+    expect(await mappings.list()).toEqual([])
+  })
+
+  it('映射保存失败时补偿删除任务与专属会话', async () => {
+    const api = stubCodeBuddyApi({ acpSessionId: 'owner-session-2' })
+    const client = stubClient({
+      create: vi.fn().mockResolvedValue({ id: 'task-new' }),
+      renameSession: vi.fn().mockResolvedValue(undefined),
+      deleteSession: vi.fn().mockResolvedValue(undefined),
+    })
+    // 映射保存失败：故障注入 store.save
+    const { app, mappings } = await buildApp({ client, api: api.api })
+    const saveSpy = vi
+      .spyOn(mappings, 'save')
+      .mockRejectedValueOnce(new Error('database is locked'))
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crons',
+      headers,
+      payload: {
+        storyId: 'STORY-1',
+        cron: '15,45 * * * *',
+        prompt: '检查缺陷',
+        mode: 'query_only',
+      },
+    })
+    saveSpy.mockRestore()
+    expect(response.statusCode).toBeGreaterThanOrEqual(500)
+    expect(client.remove).toHaveBeenCalledWith(servicePort, 'task-new', 'owner-session-2')
+    expect(client.deleteSession).toHaveBeenCalledWith(
+      servicePort,
+      'owner-session-2',
+      'C:/workspaces/work-one/repo-a',
+    )
+    expect(client.renameSession).toHaveBeenCalledTimes(1)
+    expect(await mappings.list()).toEqual([])
+  })
+
+  it('映射保存失败且补偿也失败时返回明确错误码并记日志', async () => {
+    const api = stubCodeBuddyApi({ acpSessionId: 'owner-session-3' })
+    const client = stubClient({
+      create: vi.fn().mockResolvedValue({ id: 'task-new' }),
+      remove: vi.fn().mockRejectedValue(new Error('remove failed')),
+      renameSession: vi.fn().mockResolvedValue(undefined),
+      deleteSession: vi.fn().mockRejectedValue(new Error('delete failed')),
+    })
+    const cronLog = vi.fn()
+    const { app, mappings } = await buildApp({ client, api: api.api, cronLog })
+    const saveSpy = vi
+      .spyOn(mappings, 'save')
+      .mockRejectedValueOnce(new Error('database is locked'))
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crons',
+      headers,
+      payload: {
+        storyId: 'STORY-1',
+        cron: '15,45 * * * *',
+        prompt: '检查缺陷',
+        mode: 'query_only',
+      },
+    })
+    saveSpy.mockRestore()
+    expect(response.statusCode).toBe(500)
+    expect(response.json()).toMatchObject({ error: { code: 'CRON_CREATE_ROLLBACK_FAILED' } })
+    const logged = cronLog.mock.calls.map((call) => String(call[0])).join('\n')
+    expect(logged).toContain('CRON_CREATE_ROLLBACK_FAILED')
+  })
+
+  it('任务与映射写入成功后重命名失败不视为创建失败，仅回告 warning', async () => {
+    const api = stubCodeBuddyApi({ acpSessionId: 'owner-session-4' })
+    const client = stubClient({
+      create: vi.fn().mockResolvedValue({ id: 'task-new' }),
+      renameSession: vi.fn().mockResolvedValue(undefined),
+      deleteSession: vi.fn().mockResolvedValue(undefined),
+    })
+    // 第一次（临时名）成功，第二次（最终名）失败
+    client
+      .renameSession!.mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('rename failed'))
+    const { app } = await buildApp({ client, api: api.api })
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crons',
+      headers,
+      payload: {
+        storyId: 'STORY-1',
+        cron: '15,45 * * * *',
+        prompt: '检查缺陷',
+        mode: 'query_only',
+      },
+    })
+    expect(response.statusCode).toBe(201)
+    expect(response.json<{ warnings: string[] }>().warnings.join('')).toContain('cron-task-new')
   })
 
   it('未绑定任务启用和编辑时自动绑定 Story 实例 session', async () => {

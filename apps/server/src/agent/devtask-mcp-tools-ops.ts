@@ -263,13 +263,18 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
       try {
         const result = await deps.cronService.createTask(args)
         // MCP 与 HTTP 共用用例层，仅历史文案差异在适配层做替换
-        const warnings = result.warnings.map((warning) =>
-          warning.startsWith('任务已绑定 Story 实例')
-            ? warning
-                .replace('任务已绑定 Story 实例', '任务已绑定需求实例')
-                .replace('任务模式', '巡检模式')
-            : warning,
-        )
+        const warnings = result.warnings.map((warning) => {
+          if (warning.startsWith('任务已绑定 Story 实例')) {
+            return warning
+              .replace('任务已绑定 Story 实例', '任务已绑定需求实例')
+              .replace('任务模式', '巡检模式')
+          }
+          if (warning.includes('ownerSessionId')) {
+            // 调用方传入的 owner 一律忽略：统一口径提示专属会话由控制台自动创建
+            return '调用方传入的 ownerSessionId 已忽略，专属会话由控制台自动创建。'
+          }
+          return warning
+        })
         return mcpOk({
           taskId: result.taskId,
           ownerSessionId: result.ownerSessionId,

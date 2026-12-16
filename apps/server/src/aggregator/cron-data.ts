@@ -7,6 +7,11 @@ import { getDatabase } from '../storage/database.js'
 
 const dateTimeSchema = z.string().datetime()
 
+/**
+ * 专属会话来源：console=控制台通过 ACP 创建的专属会话；legacy=存量映射（含历史人工绑定）。
+ */
+export type CronOwnerOrigin = 'console' | 'legacy'
+
 export interface CronTaskMapping {
   taskId: string
   storyId: string
@@ -17,6 +22,13 @@ export interface CronTaskMapping {
    * 数据库列为 NOT NULL DEFAULT 0，读出始终是布尔；此处保留可选以兼容仅填四个必填字段的调用方。
    */
   pausedByServiceStop?: boolean
+  /**
+   * 专属会话来源；数据库列为 NOT NULL DEFAULT 'legacy'，读出始终有值。
+   * 此处保留可选以兼容仅填四个必填字段的调用方，未传时落库为 'legacy'。
+   */
+  ownerOrigin?: CronOwnerOrigin
+  /** 控制台创建专属会话时缓存的展示名（如 cron-{taskId}），可选 */
+  ownerSessionName?: string
 }
 
 /** cron_mappings 表的一行（列名 snake_case，读出时还原为应用领域字段） */
@@ -27,6 +39,10 @@ interface CronMappingRow {
   mode: 'query_only' | 'query_fix'
   /** 0=未因停服暂停；1=因停服暂停（NOT NULL DEFAULT 0） */
   paused_by_service_stop: number
+  /** 专属会话来源（NOT NULL DEFAULT 'legacy'） */
+  owner_origin: CronOwnerOrigin
+  /** 专属会话展示名缓存，可空 */
+  owner_session_name: string | null
 }
 
 /**
@@ -41,8 +57,14 @@ function rowToMapping(row: CronMappingRow): CronTaskMapping {
     ownerSessionId: row.owner_session_id,
     mode: row.mode,
     pausedByServiceStop: row.paused_by_service_stop === 1,
+    ownerOrigin: row.owner_origin === 'console' ? 'console' : 'legacy',
+    ...(row.owner_session_name ? { ownerSessionName: row.owner_session_name } : {}),
   }
 }
+
+/** SELECT 语句共用的列清单 */
+const MAPPING_COLUMNS =
+  'task_id, story_id, owner_session_id, mode, paused_by_service_stop, owner_origin, owner_session_name'
 
 /**
  * 定时任务 ↔ Story / owner session 映射的本地持久化，记录落在共享 SQLite 的 cron_mappings 表。
@@ -65,10 +87,7 @@ export class CronMappingStore {
    */
   async list(): Promise<CronTaskMapping[]> {
     const rows = getDatabase(this.dataDirectory)
-      .prepare(
-        `SELECT task_id, story_id, owner_session_id, mode, paused_by_service_stop
-         FROM cron_mappings ORDER BY task_id`,
-      )
+      .prepare(`SELECT ${MAPPING_COLUMNS} FROM cron_mappings ORDER BY task_id`)
       .all() as unknown as CronMappingRow[]
     const mappings = rows.map(rowToMapping)
     if (!mappings.every(isCronTaskMapping))
@@ -84,13 +103,15 @@ export class CronMappingStore {
   async save(mapping: CronTaskMapping): Promise<void> {
     getDatabase(this.dataDirectory)
       .prepare(
-        `INSERT INTO cron_mappings (task_id, story_id, owner_session_id, mode, paused_by_service_stop)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO cron_mappings (task_id, story_id, owner_session_id, mode, paused_by_service_stop, owner_origin, owner_session_name)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(task_id) DO UPDATE SET
            story_id = excluded.story_id,
            owner_session_id = excluded.owner_session_id,
            mode = excluded.mode,
-           paused_by_service_stop = excluded.paused_by_service_stop`,
+           paused_by_service_stop = excluded.paused_by_service_stop,
+           owner_origin = excluded.owner_origin,
+           owner_session_name = excluded.owner_session_name`,
       )
       .run(
         mapping.taskId,
@@ -98,6 +119,8 @@ export class CronMappingStore {
         mapping.ownerSessionId,
         mapping.mode,
         mapping.pausedByServiceStop ? 1 : 0,
+        mapping.ownerOrigin ?? 'legacy',
+        mapping.ownerSessionName ?? null,
       )
   }
 
@@ -108,10 +131,7 @@ export class CronMappingStore {
    */
   async find(taskId: string): Promise<CronTaskMapping | undefined> {
     const row = getDatabase(this.dataDirectory)
-      .prepare(
-        `SELECT task_id, story_id, owner_session_id, mode, paused_by_service_stop
-         FROM cron_mappings WHERE task_id = ?`,
-      )
+      .prepare(`SELECT ${MAPPING_COLUMNS} FROM cron_mappings WHERE task_id = ?`)
       .get(taskId) as unknown as CronMappingRow | undefined
     if (!row) return undefined
     const mapping = rowToMapping(row)
@@ -121,7 +141,7 @@ export class CronMappingStore {
 
   /**
    * 局部更新映射（例如标记/解除因停服而暂停）。
-   * 仅允许白名单字段（ownerSessionId/mode/pausedByServiceStop），
+   * 仅允许白名单字段（ownerSessionId/mode/pausedByServiceStop/ownerOrigin/ownerSessionName），
    * 其余字段（含 taskId/storyId）即使传入也忽略，防止身份字段被意外改写。
    * @param taskId 定时任务 ID
    * @param patch 待合并字段
@@ -142,6 +162,8 @@ export class CronMappingStore {
       ...(patch.pausedByServiceStop !== undefined
         ? { pausedByServiceStop: patch.pausedByServiceStop }
         : {}),
+      ...(patch.ownerOrigin !== undefined ? { ownerOrigin: patch.ownerOrigin } : {}),
+      ...(patch.ownerSessionName !== undefined ? { ownerSessionName: patch.ownerSessionName } : {}),
     }
     await this.save(updated)
     return updated
@@ -399,6 +421,14 @@ function isCronTaskMapping(value: unknown): value is CronTaskMapping {
   if (!baseValid) return false
   // pausedByServiceStop 可选仅为兼容调用方省略；数据库读出时始终为布尔
   if (value.pausedByServiceStop !== undefined && typeof value.pausedByServiceStop !== 'boolean')
+    return false
+  if (
+    value.ownerOrigin !== undefined &&
+    value.ownerOrigin !== 'console' &&
+    value.ownerOrigin !== 'legacy'
+  )
+    return false
+  if (value.ownerSessionName !== undefined && typeof value.ownerSessionName !== 'string')
     return false
   return true
 }

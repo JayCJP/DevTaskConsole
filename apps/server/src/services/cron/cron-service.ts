@@ -13,6 +13,11 @@ import { extractJob, type CodeBuddyApi } from '../codebuddy-api.js'
 import type { CronExecutionReader, ExecutionReadOptions } from '../cron-executions.js'
 import type { ScheduledTaskClient } from '../scheduled-tasks.js'
 import type { StoryService, StoryServiceSupervisor } from '../story-service-supervisor.js'
+import {
+  deleteCronOwnerSession,
+  ensureCronOwnerSession,
+  renameCronOwnerSession,
+} from './cron-owner.js'
 
 /**
  * 定时巡检领域错误。
@@ -98,6 +103,8 @@ export interface CronServiceDeps {
   executions: CronExecutionReader
   /** 本地 owner/模式映射 */
   mappings: CronMappingStore
+  /** 错误与补偿日志回调（缺省静默） */
+  log?: (message: string) => void
 }
 
 /**
@@ -154,32 +161,114 @@ export class CronService {
 
   /**
    * 创建定时巡检任务并登记 owner 映射（未指定 mode 时仅返回告警）。
+   *
+   * 控制台看门：owner 一律由 `ensureCronOwnerSession` 通过 ACP 新建专属会话产生，
+   * 调用方传入的 `ownerSessionId` 被忽略并回告 warning，不再兜底当前活会话/最近会话。
+   * 补偿规则：`client.create` 失败 → 删除刚建的专属会话；映射保存失败 → 删除刚建的任务与会话，
+   * 若补偿本身也失败则抛出 `CRON_CREATE_ROLLBACK_FAILED` 并记录日志。
+   * 任务与映射写入成功后把临时名 `_creating-{uuid}` 重命名为 `cron-{taskId}`，重命名失败不视为创建失败。
    * @param body 创建参数
    * @returns 任务 ID、owner、上游原始响应与告警
    */
   async createTask(body: CronCreateRequest): Promise<CronCreateResult> {
     const service = await this.requireService(body.storyId)
-    const ownerSessionId = await this.deps.client.resolveSessionId(
-      service.port,
-      service.cwd,
-      body.ownerSessionId,
-    )
-    const result = await this.deps.client.create(service.port, { ...body, ownerSessionId })
-    const taskId = extractTaskId(result)
     const warnings: string[] = []
+    if (body.ownerSessionId) {
+      warnings.push(
+        `调用方传入的 ownerSessionId（${body.ownerSessionId}）已忽略，专属会话由控制台自动创建。`,
+      )
+    }
+    const { ownerSessionId } = await ensureCronOwnerSession(
+      this.deps.api,
+      service,
+      this.deps.client,
+    )
+    let result: unknown
+    try {
+      // 上游创建任务（owner 使用控制台新建的专属会话）
+      const payload: CronCreateRequest = { ...body, ownerSessionId }
+      result = await this.deps.client.create(service.port, payload)
+    } catch (error) {
+      // 任务创建失败：回滚删除刚建的专属会话，避免留下孤儿会话
+      await deleteCronOwnerSession(this.deps.client, service, ownerSessionId, this.deps.log)
+      throw error
+    }
+    const taskId = extractTaskId(result)
     if (!taskId) {
+      // 无法确认任务归属：同样回滚删除专属会话
+      await deleteCronOwnerSession(this.deps.client, service, ownerSessionId, this.deps.log)
       warnings.push('上游未返回任务 ID，无法登记 owner 映射。')
-    } else if (body.mode) {
-      await this.deps.mappings.save({
-        taskId,
-        storyId: body.storyId,
+      return { taskId: null, ownerSessionId, result, warnings }
+    }
+    if (body.mode) {
+      try {
+        await this.deps.mappings.save({
+          taskId,
+          storyId: body.storyId,
+          ownerSessionId,
+          mode: body.mode,
+          ownerOrigin: 'console',
+        })
+      } catch (saveError) {
+        // 映射保存失败：补偿删除刚建的任务与专属会话；补偿失败给出明确错误码并记日志
+        const rollbackErrors = await this.rollbackCreatedTask(
+          service,
+          taskId,
+          ownerSessionId,
+          body.ownerSessionId,
+        )
+        if (rollbackErrors.length > 0) {
+          const message = `定时任务 ${taskId} 创建后映射保存失败，且补偿未完全成功：${rollbackErrors.join('；')}`
+          this.deps.log?.(`CRON_CREATE_ROLLBACK_FAILED ${message}`)
+          throw new CronError('CRON_CREATE_ROLLBACK_FAILED', message, 500)
+        }
+        throw saveError
+      }
+      // 任务与映射写入成功：把临时名重命名为 cron-{taskId}（失败不视为创建失败）
+      const renamed = await renameCronOwnerSession(
+        this.deps.client,
+        service,
         ownerSessionId,
-        mode: body.mode,
-      })
+        taskId,
+      )
+      if (!renamed) {
+        warnings.push(`专属会话重命名为 cron-${taskId} 失败，当前保留临时名，后续可重试。`)
+      }
     } else {
       warnings.push('任务已绑定 Story 实例；任务模式尚未设置，不影响启用与调度编辑。')
     }
-    return { taskId: taskId ?? null, ownerSessionId, result, warnings }
+    return { taskId, ownerSessionId, result, warnings }
+  }
+
+  /**
+   * 映射保存失败后的补偿：删除刚建的任务与专属会话。
+   * 返回补偿过程中的失败原因列表；空数组表示补偿全部成功。
+   * @param service 运行中的 Story 服务
+   * @param taskId 刚创建的任务 ID
+   * @param ownerSessionId 刚创建的专属会话 ID
+   * @param ownerSessionIdHint 调用方可能传入的 owner（用于删除任务时的 session 限定）
+   * @returns 失败原因列表
+   */
+  private async rollbackCreatedTask(
+    service: StoryService,
+    taskId: string,
+    ownerSessionId: string,
+    ownerSessionIdHint: string | undefined,
+  ): Promise<string[]> {
+    const errors: string[] = []
+    try {
+      await this.deps.client.remove(service.port, taskId, ownerSessionIdHint ?? ownerSessionId)
+    } catch (error) {
+      errors.push(`删除任务失败：${messageOf(error)}`)
+    }
+    const deletedSession = await deleteCronOwnerSession(
+      this.deps.client,
+      service,
+      ownerSessionId,
+      this.deps.log,
+    )
+    if (!deletedSession) errors.push(`删除专属会话 ${ownerSessionId} 失败`)
+    return errors
   }
 
   /**
