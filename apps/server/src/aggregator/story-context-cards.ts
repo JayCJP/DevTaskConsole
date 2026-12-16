@@ -38,7 +38,7 @@ export interface StoryContextCardDeps {
   cronMappingStore: Pick<CronMappingStore, 'list'>
   storyServiceSupervisor: Pick<StoryServiceSupervisor, 'list' | 'inspect'>
   codeBuddyApi: Pick<CodeBuddyApi, 'request'>
-  scheduledTaskClient: Pick<ScheduledTaskClient, 'resolveSessionId' | 'list' | 'listSessionIds'>
+  scheduledTaskClient: Pick<ScheduledTaskClient, 'list' | 'listSessionIds'>
 }
 
 /** 工作区内部聚合节点：原始记录 + 解析后的摘要 */
@@ -379,14 +379,15 @@ function selectCardCrons(
  * 单实例异常仅降级该实例的运行期计数，不阻断整体卡片聚合。
  * @param deps 聚合依赖
  * @param localCrons 本地定时巡检（用于复用已绑定的 sessionId）
- * @param storyById Story 事实索引（用于补齐实时巡检的 workspacePath）
+ *   @param storyById Story 事实索引（用于补齐实时巡检的 workspacePath）
+ * @param cronMappings 本地归属映射（用于按每个任务各自的 owner 只读查询）
  * @returns storyId → 实例维度映射与实时巡检来源列表
  */
 async function probeRuntimeFacts(
   deps: StoryContextCardDeps,
   localCrons: Cron[],
   storyById: Map<string, StoryFact>,
-  mappings: readonly CronTaskMapping[],
+  mappings: readonly CronTaskMapping[] = [],
 ): Promise<{
   instanceByStoryId: Map<string, StoryContextCardInstance>
   realtimeCrons: CronRealtimeSource[]
@@ -419,6 +420,7 @@ async function probeRuntimeFacts(
       }
 
       const query = new URLSearchParams({ all: '1', cwd: inspected.cwd })
+
       // 只读路径：按该 Story 每个任务各自的映射 owner 查询实时运行态，不取「第一个任务的 owner」串号，
       // 也不调用 resolveSessionId 兜底主会话；归属会话缺失的任务只标 owner_missing（不重建）。
       const mappingByTask = new Map(

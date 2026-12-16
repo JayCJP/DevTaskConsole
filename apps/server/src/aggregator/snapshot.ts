@@ -107,12 +107,21 @@ const RUNTIME_TIMEOUT_MS = 3_000
 const runtimeCronClient = new ScheduledTaskClient(new CodeBuddyApi(RUNTIME_TIMEOUT_MS))
 
 /**
+ * 聚合层调用定时任务客户端的最小只读接口。
+ * - list：按会话（可选）拉取实时任务
+ * - listSessionIds：只读列会话，用于判定映射的 owner 是否仍存在，替代兜底式 resolveSessionId
+ */
+type CronTaskReadClient = Pick<ScheduledTaskClient, 'list'> & {
+  listSessionIds?: ScheduledTaskClient['listSessionIds']
+}
+
+/**
  * 定时任务聚合依赖：客户端、归属映射存储与 Story 服务监督器均由服务构造处注入。
  * 测试可注入替身，聚合层不再直接构造或持有模块级客户端。
  */
 export interface SnapshotCronDeps {
   /** 定时任务客户端（构造处注入的同一实例） */
-  scheduledTaskClient?: Pick<ScheduledTaskClient, 'list' | 'resolveSessionId' | 'listSessionIds'>
+  scheduledTaskClient?: CronTaskReadClient
   /** 定时任务归属映射存储（构造处注入的同一实例） */
   cronMappingStore?: Pick<CronMappingStore, 'list'>
   /** Story 服务监督器（构造处注入的同一实例） */
@@ -125,7 +134,7 @@ export interface SnapshotCronDeps {
  * @returns 可用的完整依赖集合
  */
 function resolveSnapshotCronDeps(overrides: SnapshotCronDeps = {}): {
-  scheduledTaskClient: Pick<ScheduledTaskClient, 'list' | 'resolveSessionId' | 'listSessionIds'>
+  scheduledTaskClient: CronTaskReadClient
   cronMappingStore: Pick<CronMappingStore, 'list'>
   storyServiceSupervisor: Pick<StoryServiceSupervisor, 'list' | 'inspect'>
 } {
@@ -971,7 +980,7 @@ async function loadRealtimeCrons(
   workspacesRoot: string,
   localCrons: Snapshot['crons'],
   deps: {
-    scheduledTaskClient: Pick<ScheduledTaskClient, 'list' | 'resolveSessionId' | 'listSessionIds'>
+    scheduledTaskClient: CronTaskReadClient
     storyServiceSupervisor: Pick<StoryServiceSupervisor, 'list' | 'inspect'>
   },
   mappings: readonly CronTaskMapping[] = [],
@@ -1016,9 +1025,14 @@ async function loadRealtimeCrons(
           .filter((mapping) => mapping.storyId === service.storyId)
           .map((mapping) => [mapping.taskId, mapping]),
       )
-      let sessionIds: string[]
+      let sessionIds: string[] = []
       try {
-        sessionIds = await deps.scheduledTaskClient.listSessionIds(inspected.port, inspected.cwd)
+        if (deps.scheduledTaskClient.listSessionIds) {
+          sessionIds = await deps.scheduledTaskClient.listSessionIds(inspected.port, inspected.cwd)
+        } else {
+          // 注入替身未提供列会话能力时视作无法判定缺失：所有映射 owner 均按存在处理（只读回退）
+          sessionIds = [...mappingByTask.values()].map((mapping) => mapping.ownerSessionId)
+        }
       } catch (error) {
         errors.push(
           error instanceof Error

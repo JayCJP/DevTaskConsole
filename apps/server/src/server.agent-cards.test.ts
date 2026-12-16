@@ -859,6 +859,7 @@ describe('story context cards cron dependency injection', () => {
         cronMappingStore,
         storyServiceSupervisor: supervisor,
         codeBuddyApi: codeBuddyApi as unknown as Pick<CodeBuddyApi, 'request'>,
+
         scheduledTaskClient: { list, resolveSessionId, listSessionIds } as unknown as Pick<
           ScheduledTaskClient,
           'list' | 'resolveSessionId' | 'listSessionIds'
@@ -869,6 +870,7 @@ describe('story context cards cron dependency injection', () => {
       // 只读路径按映射 owner 查询，不再调用兜底式 resolveSessionId（不落主会话）
       expect(resolveSessionId).not.toHaveBeenCalled()
       expect(listSessionIds).toHaveBeenCalledWith(60288, projectDir)
+
       expect(cronMappingStore.list).toHaveBeenCalled()
       const card = cards.cards.find((item) => item.tapd?.tapdStoryId === '9001')
       expect(list).toHaveBeenCalledWith(60288, { sessionId: 'injected-session' })

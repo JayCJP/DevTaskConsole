@@ -1060,14 +1060,14 @@ describe('cron control API', () => {
   })
 
   it('按 Story 查询任务时用实时字段覆盖，但保留归属信息', async () => {
-    const { app } = await buildApp({
-      client: stubClient({
-        list: vi.fn().mockResolvedValue([
-          { id: 'task-1', cron: '15 * * * *', enabled: false, nextRun: '2026-02-01T00:00:00.000Z' },
-          { id: 'task-new', cron: '7 */4 * * *', enabled: true, prompt: '检查缺陷\n第二行' },
-        ]),
-      }),
+    const seededClient = stubClient({
+      list: vi.fn().mockResolvedValue([
+        { id: 'task-1', cron: '15 * * * *', enabled: false, nextRun: '2026-02-01T00:00:00.000Z' },
+        { id: 'task-new', cron: '7 */4 * * *', enabled: true, prompt: '检查缺陷\n第二行' },
+      ]),
     })
+    const { app } = await buildApp({ client: seededClient })
+    const client = seededClient
     const response = await app.inject({
       method: 'GET',
       url: '/api/v1/crons?storyId=STORY-1',
@@ -1085,6 +1085,193 @@ describe('cron control API', () => {
     })
     const created = body.tasks.find((task) => task.id === 'task-new')
     expect(created).toMatchObject({ storyId: 'STORY-1', promptFirstLine: '检查缺陷' })
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+  })
+
+  it('同一 Story 多个定时任务按各自 owner 查询并返回各自任务与执行记录，不串号', async () => {
+    const multiSnapshot: Snapshot = {
+      ...snapshot(),
+      crons: [
+        {
+          id: 'task-1',
+          storyId: 'STORY-1',
+          storyTitle: 'Requirement',
+          cron: '15 * * * *',
+          enabled: true,
+          workspacePath: 'work-one/repo-a',
+          ownerSessionId: 'owner-a',
+        },
+        {
+          id: 'task-2',
+          storyId: 'STORY-1',
+          storyTitle: 'Requirement',
+          cron: '45 * * * *',
+          enabled: true,
+          workspacePath: 'work-one/repo-a',
+          ownerSessionId: 'owner-b',
+        },
+      ],
+    }
+    const list = vi.fn(async (_port: number, query: { sessionId?: string }) =>
+      query.sessionId === 'owner-a'
+        ? [{ id: 'task-1', cron: '15 * * * *', enabled: true, sessionId: 'owner-a' }]
+        : query.sessionId === 'owner-b'
+          ? [{ id: 'task-2', cron: '45 * * * *', enabled: false, sessionId: 'owner-b' }]
+          : [{ id: 'task-stray', cron: '5 * * * *', enabled: true }],
+    )
+    const client = stubClient({
+      list,
+      listSessionIds: vi.fn().mockResolvedValue(['owner-a', 'owner-b']),
+    })
+    const read = vi.fn(async (options: { taskId: string; query: { sessionId?: string } }) => ({
+      executions: [
+        {
+          id: `exec-${options.taskId}`,
+          taskId: options.taskId,
+          status: 'succeeded' as const,
+          startedAt: '2026-01-01T00:00:00.000Z',
+          source: 'api' as const,
+        },
+      ],
+      hasMore: false,
+      source: 'api' as const,
+    }))
+    const { app, mappings } = await buildApp({
+      client,
+      snapshotProvider: async () => multiSnapshot,
+      executions: { read } as unknown as CronExecutionReader,
+    })
+    await mappings.save({
+      taskId: 'task-1',
+      storyId: 'STORY-1',
+      ownerSessionId: 'owner-a',
+      mode: 'query_only',
+    })
+    await mappings.save({
+      taskId: 'task-2',
+      storyId: 'STORY-1',
+      ownerSessionId: 'owner-b',
+      mode: 'query_only',
+    })
+
+    const listResponse = await app.inject({
+      method: 'GET',
+      url: '/api/v1/crons?storyId=STORY-1',
+      headers,
+    })
+    expect(listResponse.statusCode).toBe(200)
+    const body = listResponse.json<{
+      source: string
+      tasks: Array<{ id: string; ownerSessionId?: string; cron: string }>
+    }>()
+    expect(body.source).toBe('api')
+    expect(body.tasks.map((task) => task.id)).toEqual(['task-1', 'task-2'])
+    expect(body.tasks.find((task) => task.id === 'task-1')).toMatchObject({
+      ownerSessionId: 'owner-a',
+      cron: '15 * * * *',
+    })
+    expect(body.tasks.find((task) => task.id === 'task-2')).toMatchObject({
+      ownerSessionId: 'owner-b',
+      cron: '45 * * * *',
+      enabled: false,
+    })
+    expect(list).toHaveBeenCalledWith(servicePort, { sessionId: 'owner-a' })
+    expect(list).toHaveBeenCalledWith(servicePort, { sessionId: 'owner-b' })
+    expect(list).not.toHaveBeenCalledWith(servicePort, {})
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+
+    const execOne = await app.inject({
+      method: 'GET',
+      url: '/api/v1/crons/task-1/executions',
+      headers,
+    })
+    const execTwo = await app.inject({
+      method: 'GET',
+      url: '/api/v1/crons/task-2/executions',
+      headers,
+    })
+    expect(execOne.statusCode).toBe(200)
+    expect(execTwo.statusCode).toBe(200)
+    expect(execOne.json()).toMatchObject({
+      executions: [{ id: 'exec-task-1', taskId: 'task-1' }],
+    })
+    expect(execTwo.json()).toMatchObject({
+      executions: [{ id: 'exec-task-2', taskId: 'task-2' }],
+    })
+    expect(read).toHaveBeenCalledWith(
+      expect.objectContaining({
+        taskId: 'task-1',
+        query: expect.objectContaining({ sessionId: 'owner-a' }),
+      }),
+    )
+    expect(read).toHaveBeenCalledWith(
+      expect.objectContaining({
+        taskId: 'task-2',
+        query: expect.objectContaining({ sessionId: 'owner-b' }),
+      }),
+    )
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+  })
+
+  it('专属会话已丢失的任务读路径返回 ownerState=owner_missing 且不重建、不兜底主会话', async () => {
+    const missingSnapshot: Snapshot = {
+      ...snapshot(),
+      crons: [
+        {
+          id: 'task-1',
+          storyId: 'STORY-1',
+          storyTitle: 'Requirement',
+          cron: '15 * * * *',
+          enabled: true,
+          workspacePath: 'work-one/repo-a',
+          ownerSessionId: 'owner-missing',
+        },
+      ],
+    }
+    const list = vi.fn(async () => [])
+    const createSession = vi.fn()
+    const api = stubCodeBuddyApi()
+    const client = stubClient({
+      list,
+      create: createSession,
+      // 仅剩别的会话，映射里的 owner-missing 已不在该工作区
+      listSessionIds: vi.fn().mockResolvedValue(['session-other']),
+    })
+    const { app, mappings } = await buildApp({
+      client,
+      api: api.api,
+      snapshotProvider: async () => missingSnapshot,
+    })
+    await mappings.save({
+      taskId: 'task-1',
+      storyId: 'STORY-1',
+      ownerSessionId: 'owner-missing',
+      mode: 'query_only',
+    })
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/v1/crons?storyId=STORY-1',
+      headers,
+    })
+    expect(response.statusCode).toBe(200)
+    const body = response.json<{
+      source: string
+      tasks: Array<{ id: string; ownerState?: string; ownerSessionId?: string }>
+    }>()
+    expect(body.source).toBe('api')
+    expect(body.tasks).toHaveLength(1)
+    expect(body.tasks[0]).toMatchObject({
+      id: 'task-1',
+      ownerSessionId: 'owner-missing',
+      ownerState: 'owner_missing',
+    })
+    expect(list).not.toHaveBeenCalledWith(servicePort, {
+      sessionId: 'owner-missing',
+    })
+    expect(createSession).not.toHaveBeenCalled()
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+    // 读路径不通过 ACP 新建会话
+    expect(api.request).not.toHaveBeenCalledWith(servicePort, '/api/v1/acp/connect', 'POST', {})
   })
 })
 
