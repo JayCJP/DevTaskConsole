@@ -105,6 +105,36 @@ const RUNTIME_TIMEOUT_MS = 3_000
 /** ScheduledTaskClient 内部调用不透传单次超时，用短超时实例保证 cron 链路同样封顶 */
 const runtimeCronClient = new ScheduledTaskClient(new CodeBuddyApi(RUNTIME_TIMEOUT_MS))
 
+/**
+ * 定时任务聚合依赖：客户端、归属映射存储与 Story 服务监督器均由服务构造处注入。
+ * 测试可注入替身，聚合层不再直接构造或持有模块级客户端。
+ */
+export interface SnapshotCronDeps {
+  /** 定时任务客户端（构造处注入的同一实例） */
+  scheduledTaskClient?: Pick<ScheduledTaskClient, 'list' | 'resolveSessionId'>
+  /** 定时任务归属映射存储（构造处注入的同一实例） */
+  cronMappingStore?: Pick<CronMappingStore, 'list'>
+  /** Story 服务监督器（构造处注入的同一实例） */
+  storyServiceSupervisor?: Pick<StoryServiceSupervisor, 'list' | 'inspect'>
+}
+
+/**
+ * 解析定时任务聚合依赖：调用方显式注入优先，缺省回退到模块默认实例。
+ * @param overrides 调用方注入的依赖
+ * @returns 可用的完整依赖集合
+ */
+function resolveSnapshotCronDeps(overrides: SnapshotCronDeps = {}): {
+  scheduledTaskClient: Pick<ScheduledTaskClient, 'list' | 'resolveSessionId'>
+  cronMappingStore: Pick<CronMappingStore, 'list'>
+  storyServiceSupervisor: Pick<StoryServiceSupervisor, 'list' | 'inspect'>
+} {
+  return {
+    scheduledTaskClient: overrides.scheduledTaskClient ?? runtimeCronClient,
+    cronMappingStore: overrides.cronMappingStore ?? new CronMappingStore(),
+    storyServiceSupervisor: overrides.storyServiceSupervisor ?? storyServiceSupervisor,
+  }
+}
+
 /** 连通性 / viewer 内存缓存有效期：冷启动必拉一次，8 小时内复用，手动刷新强制失效 */
 const CONNECTIVITY_TTL_MS = 8 * 60 * 60 * 1000
 let connectivityMemory: { at: number; value: ConnectivitySegment } | undefined
@@ -163,6 +193,12 @@ export interface SnapshotBuildOptions {
    * 缺省时从默认数据目录的 workspaces 表读；生产由 server 注入同一 store 实例。
    */
   workspaceSummaries?: () => Promise<WorkspaceSummary[]>
+  /** 定时任务客户端（构造处注入）；缺省回退模块默认实例 */
+  scheduledTaskClient?: SnapshotCronDeps['scheduledTaskClient']
+  /** 定时任务归属映射存储（构造处注入）；缺省回退默认数据目录实例 */
+  cronMappingStore?: SnapshotCronDeps['cronMappingStore']
+  /** Story 服务监督器（构造处注入）；缺省回退模块默认实例 */
+  storyServiceSupervisor?: SnapshotCronDeps['storyServiceSupervisor']
 }
 
 /** 快照构建结果：快照本体 + 本次实时组装使用的段 */
@@ -315,10 +351,11 @@ export async function loadRuntimeSegment(
   workspacesRoot: string,
   requirements: Snapshot['requirements'],
   workspaces: WorkspaceSummary[],
+  deps: SnapshotCronDeps = {},
 ): Promise<RuntimeSegment> {
   const [codeBuddyResult, cronResult] = await Promise.all([
     loadCodeBuddySnapshot(fetchedAt, workspacesRoot, requirements),
-    loadCronSnapshot(fetchedAt, workspacesRoot, requirements, workspaces),
+    loadCronSnapshot(fetchedAt, workspacesRoot, requirements, workspaces, deps),
   ])
   return {
     codebuddyChannel: codeBuddyResult.channel,
@@ -455,9 +492,16 @@ export async function buildSnapshotResult(
     options.channels !== undefined,
   )
 
+  const cronDeps: SnapshotCronDeps = {
+    ...(options.scheduledTaskClient ? { scheduledTaskClient: options.scheduledTaskClient } : {}),
+    ...(options.cronMappingStore ? { cronMappingStore: options.cronMappingStore } : {}),
+    ...(options.storyServiceSupervisor
+      ? { storyServiceSupervisor: options.storyServiceSupervisor }
+      : {}),
+  }
   const [runtime, connectivity] = await Promise.all([
     // runtime 段每次请求实时拉（不缓存），保证 pipeline/inbox 的 jobs/crons 计数新鲜
-    loadRuntimeSegment(snapshotAt, workspacesRoot, local.requirements, local.workspaces),
+    loadRuntimeSegment(snapshotAt, workspacesRoot, local.requirements, local.workspaces, cronDeps),
     // connectivity 仅在 force 时刷新内存缓存；按段刷新不触达远端连通性检查
     loadConnectivitySegment(snapshotAt, force),
   ])
@@ -498,9 +542,21 @@ export type PageKind = 'inbox' | 'instances' | 'crons' | 'release-gate' | 'detai
 export interface PageSegmentLoaders {
   loadLocalSegment: typeof loadLocalSegment
   loadTapdSegment: typeof loadTapdSegment
-  loadRuntimeSegment: typeof loadRuntimeSegment
+  loadRuntimeSegment: (
+    fetchedAt: string,
+    workspacesRoot: string,
+    requirements: Snapshot['requirements'],
+    workspaces: WorkspaceSummary[],
+    deps?: SnapshotCronDeps,
+  ) => Promise<RuntimeSegment>
   loadCodeBuddySnapshot: typeof loadCodeBuddySnapshot
-  loadCronSnapshot: typeof loadCronSnapshot
+  loadCronSnapshot: (
+    fetchedAt: string,
+    workspacesRoot: string,
+    requirements: Snapshot['requirements'],
+    workspaces: WorkspaceSummary[],
+    deps?: SnapshotCronDeps,
+  ) => Promise<{ channel: ChannelState; crons: Snapshot['crons'] }>
   loadConnectivitySegment: typeof loadConnectivitySegment
   assembleSnapshot: typeof assembleSnapshot
 }
@@ -608,6 +664,14 @@ export async function buildPageData(
     devops: local.channel,
   }
 
+  const cronDeps: SnapshotCronDeps = {
+    ...(options.scheduledTaskClient ? { scheduledTaskClient: options.scheduledTaskClient } : {}),
+    ...(options.cronMappingStore ? { cronMappingStore: options.cronMappingStore } : {}),
+    ...(options.storyServiceSupervisor
+      ? { storyServiceSupervisor: options.storyServiceSupervisor }
+      : {}),
+  }
+
   if (page === 'crons') {
     // runtime 只取 cron 部分；jobs 不拉，流水线仍由 assembleSnapshot 派生
     const cron = await loaders.loadCronSnapshot(
@@ -615,6 +679,7 @@ export async function buildPageData(
       workspacesRoot,
       local.requirements,
       local.workspaces,
+      cronDeps,
     )
     const assembled = loaders.assembleSnapshot({
       workspacesRoot,
@@ -643,6 +708,7 @@ export async function buildPageData(
       workspacesRoot,
       local.requirements,
       local.workspaces,
+      cronDeps,
     )
     const assembled = loaders.assembleSnapshot({
       workspacesRoot,
@@ -724,6 +790,7 @@ export async function buildCronFacts(
   workspaceTapdIds?: Map<string, string>,
   storyIndex?: StoryIndexWriter,
   workspaceSummaries?: () => Promise<WorkspaceSummary[]>,
+  deps: SnapshotCronDeps = {},
 ): Promise<CronFacts> {
   const fetchedAt = new Date().toISOString()
   const [localResult, workspaceScan] = await Promise.all([
@@ -737,6 +804,7 @@ export async function buildCronFacts(
     workspacesRoot,
     localResult.requirements,
     workspaceScan.workspaces,
+    deps,
   )
   return {
     fetchedAt,
@@ -845,13 +913,15 @@ export async function loadCronSnapshot(
   workspacesRoot: string,
   requirements: Snapshot['requirements'],
   workspaces: WorkspaceSummary[],
+  deps: SnapshotCronDeps = {},
 ): Promise<{ channel: ChannelState; crons: Snapshot['crons'] }> {
+  const resolved = resolveSnapshotCronDeps(deps)
   try {
-    const mappings = await new CronMappingStore().list()
+    const mappings = await resolved.cronMappingStore.list()
     // 定时任务以工作区为根：先扫工作区项目目录，再补上 Story 目录，避免数据源与页面结构不一致
     const result = await readLocalCrons(workspacesRoot, requirements, mappings, workspaces)
     // 本地文件可能落后于实例（例如刚创建/刚启停），用实时数据覆盖运行期字段
-    const realtime = await loadRealtimeCrons(requirements, workspacesRoot, result.crons)
+    const realtime = await loadRealtimeCrons(requirements, workspacesRoot, result.crons, resolved)
     const errors = [...result.errors, ...realtime.errors]
     return {
       channel: {
@@ -887,12 +957,16 @@ async function loadRealtimeCrons(
   requirements: Snapshot['requirements'],
   workspacesRoot: string,
   localCrons: Snapshot['crons'],
+  deps: {
+    scheduledTaskClient: Pick<ScheduledTaskClient, 'list' | 'resolveSessionId'>
+    storyServiceSupervisor: Pick<StoryServiceSupervisor, 'list' | 'inspect'>
+  },
 ): Promise<{ sources: CronRealtimeSource[]; errors: string[] }> {
   const sources: CronRealtimeSource[] = []
   const errors: string[] = []
   let services
   try {
-    services = await storyServiceSupervisor.list()
+    services = await deps.storyServiceSupervisor.list()
   } catch (error) {
     return {
       sources,
@@ -904,7 +978,7 @@ async function loadRealtimeCrons(
   await Promise.all(
     services.map(async (service) => {
       if (service.status !== 'running') return
-      const inspected = await storyServiceSupervisor.inspect(service.storyId)
+      const inspected = await deps.storyServiceSupervisor.inspect(service.storyId)
       if (!inspected || inspected.status !== 'running') {
         errors.push(inspected?.error ?? `Story service ${service.storyId} is unavailable.`)
         return
@@ -922,12 +996,12 @@ async function loadRealtimeCrons(
         const bound = localCrons.find(
           (cron) => cron.storyId === service.storyId && (cron.ownerSessionId || cron.sessionId),
         )
-        const sessionId = await runtimeCronClient.resolveSessionId(
+        const sessionId = await deps.scheduledTaskClient.resolveSessionId(
           inspected.port,
           inspected.cwd,
           bound?.ownerSessionId ?? bound?.sessionId,
         )
-        const tasks = await runtimeCronClient.list(inspected.port, { sessionId })
+        const tasks = await deps.scheduledTaskClient.list(inspected.port, { sessionId })
         sources.push({
           storyId: service.storyId,
           ...(workspacePath ? { workspacePath } : {}),

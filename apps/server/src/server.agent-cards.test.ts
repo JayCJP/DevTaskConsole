@@ -4,7 +4,10 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { storyContextCardListResponseSchema } from '@devtask/shared'
 import { buildServer } from './server.js'
-import { loadStoryContextCardsByIds } from './aggregator/story-context-cards.js'
+import {
+  buildStoryContextCards,
+  loadStoryContextCardsByIds,
+} from './aggregator/story-context-cards.js'
 import { resetDatabaseForTests } from './storage/database.js'
 import { StoryStore } from './storage/stories-store.js'
 import { TapdSourceStore } from './storage/tapd-source-store.js'
@@ -780,5 +783,96 @@ describe('GET /api/v1/agent/cards', () => {
     expect(refreshed).toHaveLength(1)
     expect(refreshed[0]?.tapd?.title).toBe('批量拉取需求 A（已更新）')
     expect(refreshed[0]?.tapd?.status).toBe('已提测')
+  })
+})
+describe('story context cards cron dependency injection', () => {
+  it('reads cron list through the injected client and mapping store', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'devtask-agent-cards-inject-'))
+    const dataDirectory = join(root, 'data')
+    const workspacesRoot = join(root, 'workspaces')
+    const workspaceDir = join(workspacesRoot, 'feature-inject')
+    const projectDir = join(workspaceDir, 'repo-a')
+    await mkdir(join(projectDir, '.codebuddy', 'plans', 'STORY-INJECT'), { recursive: true })
+    await writeFile(
+      join(projectDir, '.codebuddy', 'plans', 'STORY-INJECT', 'e2e-state.json'),
+      JSON.stringify({
+        storyId: 'STORY-INJECT',
+        title: '注入测试需求',
+        phase: 1,
+        status: 'running',
+      }),
+    )
+    const tapdSource = new TapdSourceStore(dataDirectory)
+    await tapdSource.upsert({
+      tapdStoryId: '9001',
+      title: '注入测试需求',
+      status: '开发中',
+      bugNew: 0,
+      bugReopened: 0,
+      fetchedAt: '2026-12-16T00:00:00.000Z',
+    })
+    const bindings = new WorkspaceBindingStore(dataDirectory)
+    await bindings.upsertScan({
+      name: 'feature-inject',
+      path: workspaceDir,
+      projectsJson: JSON.stringify([{ name: 'repo-a', path: projectDir, branch: 'feat/inject' }]),
+      missingProjectsJson: JSON.stringify([]),
+    })
+    await bindings.upsert({ tapdStoryId: '9001', workspaceName: 'feature-inject' })
+    const storyStore = new StoryStore(dataDirectory)
+    const service = {
+      storyId: 'STORY-INJECT',
+      port: 60288,
+      cwd: projectDir,
+      status: 'running',
+      updatedAt: '2026-12-16T00:00:00.000Z',
+    }
+    const supervisor = {
+      list: vi.fn(async () => [service]),
+      inspect: vi.fn(async () => service),
+    } as unknown as Pick<StoryServiceSupervisor, 'list' | 'inspect'>
+    const list = vi.fn(async () => [
+      { id: 'cron-injected', cron: '13 * * * *', prompt: '注入的巡检', enabled: true },
+    ])
+    const resolveSessionId = vi.fn(async () => 'injected-session')
+    const cronMappingStore = {
+      list: vi.fn(async () => [
+        {
+          taskId: 'cron-injected',
+          storyId: 'STORY-INJECT',
+          ownerSessionId: 'injected-session',
+          mode: 'query_fix' as const,
+        },
+      ]),
+    }
+    const codeBuddyApi = { request: vi.fn(async () => ({ data: { jobs: [] } })) }
+    try {
+      const cards = await buildStoryContextCards({
+        workspacesRoot,
+        tapdSourceStore: tapdSource,
+        workspaceBindingStore: bindings,
+        storyStore,
+        cronMappingStore,
+        storyServiceSupervisor: supervisor,
+        codeBuddyApi: codeBuddyApi as unknown as Pick<CodeBuddyApi, 'request'>,
+        scheduledTaskClient: { list, resolveSessionId } as unknown as Pick<
+          ScheduledTaskClient,
+          'list' | 'resolveSessionId'
+        >,
+      })
+
+      expect(list).toHaveBeenCalledWith(60288, expect.anything())
+      expect(resolveSessionId).toHaveBeenCalled()
+      expect(cronMappingStore.list).toHaveBeenCalled()
+      const card = cards.cards.find((item) => item.tapd?.tapdStoryId === '9001')
+      expect(list).toHaveBeenCalledWith(60288, { sessionId: 'injected-session' })
+      expect(card?.crons).toEqual([
+        expect.objectContaining({ taskId: 'cron-injected', enabled: true, mode: 'query_fix' }),
+      ])
+    } finally {
+      // 先关闭 SQLite 单例再删除临时目录，避免 Windows 上 WAL 文件仍被占用导致 EBUSY
+      resetDatabaseForTests()
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })
