@@ -21,6 +21,7 @@ import {
   type CronFacts,
   type PageKind,
 } from './aggregator/snapshot.js'
+import { invalidateSessionsCache } from './aggregator/sessions-cache.js'
 import { buildBoard } from './aggregator/board.js'
 import {
   buildStoryContextCards,
@@ -584,6 +585,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       : {}),
   })
   app.addHook('onClose', async () => {
+    invalidateSessionsCache()
     await agentOrchestrator.shutdown()
   })
 
@@ -604,8 +606,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     api: codeBuddyApi,
     mappings: cronMappings,
     deleteSession: (port, sessionId, cwd) => scheduledTasks.deleteSession(port, sessionId, cwd),
+    invalidateSessionsCache,
   })
-  registerAcpRoutes(app, { ensureStoryService, api: codeBuddyApi })
+  registerAcpRoutes(app, { ensureStoryService, api: codeBuddyApi, invalidateSessionsCache })
   registerDevOpsRoutes(app, { devOps, snapshotProvider })
   registerGitLabRoutes(app, { gitLab })
   registerWorkspaceRoutes(app, {

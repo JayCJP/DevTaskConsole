@@ -8,6 +8,7 @@ import {
   codeBuddySessionReplaySchema,
   codeBuddySessionReplyRequestSchema,
   codeBuddySessionSchema,
+  type CodeBuddySessionListResponse,
 } from '@devtask/shared'
 import {
   CodeBuddyApi,
@@ -23,6 +24,7 @@ import { codeBuddySessionParamsSchema, storyParamsSchema } from './schemas.js'
 import { invalidParameters } from './support.js'
 import { findCronOwnerTasksForSession } from '../services/cron/cron-owner.js'
 import type { CronMappingStore } from '../aggregator/cron-data.js'
+import { loadSessionsPage } from '../aggregator/sessions-cache.js'
 
 /** CodeBuddy 会话路由依赖 */
 export interface CodeBuddySessionRouteDeps {
@@ -39,6 +41,8 @@ export interface CodeBuddySessionRouteDeps {
   mappings?: Pick<CronMappingStore, 'list'>
   /** 可选会话删除器（定时巡检客户端提供时优先使用；缺省回退 api.request DELETE） */
   deleteSession?: (port: number, sessionId: string, cwd?: string) => Promise<void>
+  /** 会话列表缓存失效回调：写操作成功后按 Story 失效，保证列表状态及时更新 */
+  invalidateSessionsCache?: (storyId: string) => void
 }
 
 /**
@@ -83,36 +87,40 @@ export function registerCodeBuddySessionRoutes(
           },
         })
       }
-      const query = new URLSearchParams({ cwd: service.cwd })
-      // 用 cwd=* 拉全量再本地按归一化路径过滤：上游按 cwd 精确匹配，
-      // ACP session/new 建的会话 cwd 在 Windows 上可能是小写盘符，按 cwd= 直查会漏掉新会话。
-      const allQuery = new URLSearchParams({ cwd: '*' })
-      const [sessionsRaw, pinsRaw] = await Promise.all([
-        deps.api.request(service.port, `/api/v1/sessions?${allQuery}`, 'GET'),
-        deps.api.request(service.port, `/api/v1/sessions/pins?${query}`, 'GET').catch(() => []),
-      ])
-      const list = extractSessionList(sessionsRaw)
-      if (!list) {
-        throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid sessions response.')
+      // 会话列表走 5s TTL 内存缓存：刷新页面时命中缓存可跳过上游两次请求；写操作主动失效。
+      const load: () => Promise<CodeBuddySessionListResponse> = async () => {
+        const query = new URLSearchParams({ cwd: service.cwd })
+        // 用 cwd=* 拉全量再本地按归一化路径过滤：上游按 cwd 精确匹配，
+        // ACP session/new 建的会话 cwd 在 Windows 上可能是小写盘符，按 cwd= 直查会漏掉新会话。
+        const allQuery = new URLSearchParams({ cwd: '*' })
+        const [sessionsRaw, pinsRaw] = await Promise.all([
+          deps.api.request(service.port, `/api/v1/sessions?${allQuery}`, 'GET'),
+          deps.api.request(service.port, `/api/v1/sessions/pins?${query}`, 'GET').catch(() => []),
+        ])
+        const list = extractSessionList(sessionsRaw)
+        if (!list) {
+          throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid sessions response.')
+        }
+        const pinnedIds = extractSessionPins(pinsRaw)
+        const pinnedSet = new Set(pinnedIds)
+        const parsed = codeBuddySessionSchema.array().safeParse(list)
+        if (!parsed.success) {
+          throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid sessions response.')
+        }
+        const sessions = parsed.data
+          .filter((session) => !session.cwd || sameWorkspacePath(session.cwd, service.cwd))
+          .map((session) => ({
+            ...session,
+            pinned: pinnedSet.has(session.id),
+            storyId: params.data.storyId,
+          }))
+          .sort((left, right) => {
+            if (Boolean(left.pinned) !== Boolean(right.pinned)) return left.pinned ? -1 : 1
+            return right.updatedAt - left.updatedAt
+          })
+        return codeBuddySessionListResponseSchema.parse({ sessions, pinned: pinnedIds })
       }
-      const pinnedIds = extractSessionPins(pinsRaw)
-      const pinnedSet = new Set(pinnedIds)
-      const parsed = codeBuddySessionSchema.array().safeParse(list)
-      if (!parsed.success) {
-        throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid sessions response.')
-      }
-      const sessions = parsed.data
-        .filter((session) => !session.cwd || sameWorkspacePath(session.cwd, service.cwd))
-        .map((session) => ({
-          ...session,
-          pinned: pinnedSet.has(session.id),
-          storyId: params.data.storyId,
-        }))
-        .sort((left, right) => {
-          if (Boolean(left.pinned) !== Boolean(right.pinned)) return left.pinned ? -1 : 1
-          return right.updatedAt - left.updatedAt
-        })
-      return codeBuddySessionListResponseSchema.parse({ sessions, pinned: pinnedIds })
+      return await loadSessionsPage(params.data.storyId, load)
     } catch (error) {
       return sessionUpstreamError(request, reply, error)
     }
@@ -131,6 +139,7 @@ export function registerCodeBuddySessionRoutes(
         'PUT',
         body.data,
       )
+      deps.invalidateSessionsCache?.(params.data.storyId)
       return { pinned: extractSessionPins(result) }
     } catch (error) {
       return sessionUpstreamError(request, reply, error)
@@ -205,6 +214,7 @@ export function registerCodeBuddySessionRoutes(
         'POST',
         body.data,
       )
+      deps.invalidateSessionsCache?.(params.data.storyId)
       return unwrapCodeBuddyData(result) ?? { ok: true }
     } catch (error) {
       return sessionUpstreamError(request, reply, error)
@@ -223,6 +233,7 @@ export function registerCodeBuddySessionRoutes(
         'POST',
         body.data,
       )
+      deps.invalidateSessionsCache?.(params.data.storyId)
       return unwrapCodeBuddyData(result) ?? { delivered: true }
     } catch (error) {
       return sessionUpstreamError(request, reply, error)
@@ -271,6 +282,7 @@ export function registerCodeBuddySessionRoutes(
           'DELETE',
         )
       }
+      deps.invalidateSessionsCache?.(storyId)
       return { deleted: true, sessionId, affectedTasks: affected.map((mapping) => mapping.taskId) }
     } catch (error) {
       return sessionUpstreamError(request, reply, error)
