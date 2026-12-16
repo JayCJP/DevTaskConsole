@@ -249,10 +249,24 @@ function stubCodeBuddyApi(
 } {
   const sessionId = overrides.acpSessionId ?? 'owner-session-new'
   const request = vi.fn(
-    async (port: number, path: string, method: string, body?: unknown): Promise<unknown> => {
+    async (
+      port: number,
+      path: string,
+      method: string,
+      body?: unknown,
+      options?: unknown,
+    ): Promise<unknown> => {
       overrides.onRequest?.(port, path, method, body)
       if (path === '/api/v1/acp/connect' && method === 'POST') {
         return { connectionId: 'conn-1', sessionToken: 'token-1' }
+      }
+      // 与真实上游一致：/api/v1/acp 必须带 acp-connection-id 请求头
+      const headers = (options as { headers?: Record<string, string> } | undefined)?.headers
+      if (path === '/api/v1/acp' && !headers?.['acp-connection-id']) {
+        throw new CodeBuddyApiError(
+          400,
+          'CodeBuddy request failed with HTTP 400: Missing acp-connection-id header',
+        )
       }
       if (path === '/api/v1/acp' && method === 'POST') {
         const record = body as Record<string, unknown>
@@ -305,8 +319,21 @@ function stubDispatchApi(
     params?: Record<string, unknown>
   }> = []
   const request = vi.fn(
-    async (port: number, path: string, httpMethod: string, body?: unknown): Promise<unknown> => {
+    async (
+      port: number,
+      path: string,
+      httpMethod: string,
+      body?: unknown,
+      options?: unknown,
+    ): Promise<unknown> => {
       const record = body as Record<string, unknown> | undefined
+      const reqHeaders = (options as { headers?: Record<string, string> } | undefined)?.headers
+      if (path === '/api/v1/acp' && !reqHeaders?.['acp-connection-id']) {
+        throw new CodeBuddyApiError(
+          400,
+          'CodeBuddy request failed with HTTP 400: Missing acp-connection-id header',
+        )
+      }
       const methodName =
         path === '/api/v1/acp' &&
         httpMethod === 'POST' &&
@@ -518,9 +545,16 @@ describe('cron control API', () => {
   it('ACP session/new 失败时不留下孤儿会话且不调用上游创建任务', async () => {
     const api = stubCodeBuddyApi()
     api.request.mockImplementation(
-      async (_port: number, path: string, method: string, body?: unknown) => {
+      async (_port: number, path: string, method: string, body?: unknown, options?: unknown) => {
         if (path === '/api/v1/acp/connect' && method === 'POST') {
           return { connectionId: 'conn-1', sessionToken: 'token-1' }
+        }
+        const reqHeaders = (options as { headers?: Record<string, string> } | undefined)?.headers
+        if (path === '/api/v1/acp' && !reqHeaders?.['acp-connection-id']) {
+          throw new CodeBuddyApiError(
+            400,
+            'CodeBuddy request failed with HTTP 400: Missing acp-connection-id header',
+          )
         }
         if (path === '/api/v1/acp' && method === 'POST') {
           const record = body as Record<string, unknown>

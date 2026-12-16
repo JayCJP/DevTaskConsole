@@ -11,11 +11,11 @@ const props = defineProps<{
   workspacePath?: string
   /** 服务登记；未登记时缺省 */
   service?: StoryServiceInfo
-  /** 该 Story 下的实例数量 */
-  jobCount: number
+  /** 该 Story 下的会话数量 */
+  sessionCount: number
   /** 是否正在查看该 Story 的主会话 */
   active: boolean
-  /** 是否正在查看该 Story 下的 Job 子任务 */
+  /** 是否正在查看该 Story 下的某个会话 */
   containsActive?: boolean
   /** 最近一次服务操作的失败原因 */
   error?: string
@@ -53,10 +53,10 @@ const statusClass = computed(() => {
   return 'tag-warning'
 })
 
-/** 副标题：端口与子任务数，窄屏下保持一行（超出省略），完整路径收进 title 悬停提示 */
+/** 副标题：端口与会话数，窄屏下保持一行（超出省略），完整路径收进 title 悬停提示 */
 const subtitle = computed(() => {
   const port = props.service?.port ? `端口 ${props.service.port}` : '端口未分配'
-  return `${port} · ${props.jobCount} Job`
+  return `${port} · ${props.sessionCount} 会话`
 })
 
 /** 悬停提示：完整 Story 与工作区路径 */
@@ -71,7 +71,7 @@ const tooltip = computed(
     :class="{
       'is-current': props.active,
       'has-current-child': props.containsActive,
-      'has-jobs': props.jobCount > 0,
+      'has-sessions': props.sessionCount > 0,
     }"
   >
     <button

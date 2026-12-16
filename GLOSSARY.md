@@ -54,3 +54,12 @@
 
 **需求上下文卡（Story Context Card）**:
 在**小熊 Agent** 对话中引用的结构化需求视图，按发送时的实时**快照**聚合 **TAPD 需求源数据**、**工作区**、**需求**、**实例**与**定时巡检**状态，同时涵盖未绑定**工作区**的 TAPD 项与未绑定 TAPD 的**工作区**。_Avoid_: 任务卡、目录卡片
+
+**生成式 UI（Generative UI）**:
+由模型流式输出结构化界面描述、前端边接收边渲染的对话呈现方式；在**小熊 Agent** 对话流中用于展示/交互类组件，区别于纯文本与 Markdown 正文。_Avoid_: 富文本回复、卡片消息
+
+**OpenUI Lang**:
+生成式 UI 的紧凑流式语言，模型只能输出预先登记在组件白名单中的组件；其语法描述见 `openui.spec.json`。_Avoid_: JSON-Render、普通文本_reply
+
+**组件白名单（Component Allowlist）**:
+登记模型可生成的组件集合及其 Zod props 契约，由它生成 **小熊 Agent** 的 system prompt，限定输出只能是已登记组件。_Avoid_: 模型自由输出、通用组件库

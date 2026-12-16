@@ -684,7 +684,13 @@ export class CronService {
         `会话 ${candidate} 不属于该 Story 工作区（共检测到 ${sessionIds.length} 个会话）。`,
       )
     }
-    return this.rebuildOwnerSession({ service, taskId, mapping, previousOwner: candidate })
+    return this.rebuildOwnerSession({
+      service,
+      taskId,
+      cron: cron.cron,
+      mapping,
+      previousOwner: candidate,
+    })
   }
 
   /**
@@ -703,10 +709,12 @@ export class CronService {
   private async rebuildOwnerSession(input: {
     service: StoryService
     taskId: string
+    /** 任务当前 cron 表达式（上游 PATCH 要求至少携带一个 task field，单传 sessionId 会 400） */
+    cron?: string
     mapping?: CronTaskMapping
     previousOwner: string
   }): Promise<ResolvedCronOwner> {
-    const { service, taskId, mapping, previousOwner } = input
+    const { service, taskId, cron, mapping, previousOwner } = input
     let newOwner: string
     try {
       newOwner = (await ensureCronOwnerSession(this.deps.api, service, this.deps.client))
@@ -721,7 +729,11 @@ export class CronService {
     try {
       // 改绑上游任务到新专属会话（下一次调度即落在新会话，不落到主会话）；
       // 上游 PATCH 自身会校验 sessionId 归属工作区，不在此重复列会话（会与新会话可见性时序冲突）
-      await this.deps.client.update(service.port, taskId, { ownerSessionId: newOwner })
+      await this.deps.client.update(service.port, taskId, {
+        ownerSessionId: newOwner,
+        // 上游 PATCH 要求至少一个 task field：单传 sessionId 会返回 400 At least one task field is required
+        ...(cron ? { cron } : {}),
+      })
       if (mapping) {
         await this.deps.mappings.save({
           ...mapping,

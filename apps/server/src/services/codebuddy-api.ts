@@ -51,6 +51,23 @@ export function extractSessionPins(payload: unknown): string[] {
   return pinned.filter((item): item is string => typeof item === 'string')
 }
 
+/**
+ * 比较两个工作目录是否指向同一项目（Windows 大小写不敏感、分隔符统一为正斜杠）。
+ * 上游会话列表按 cwd 精确匹配，而 ACP session/new 写入的 cwd 在 Windows 上可能为小写盘符，
+ * 导致按 cwd 查询漏掉新建会话；用本比较兼容大小写与分隔符差异。
+ * @param left 左侧路径
+ * @param right 右侧路径
+ * @returns 指向同一项目时返回 true
+ */
+export function sameWorkspacePath(left: string | undefined, right: string | undefined): boolean {
+  if (!left || !right) return false
+  const normalize = (value: string): string => {
+    const replaced = value.replace(/\\/g, '/').replace(/\/+$/, '')
+    return replaced.toLowerCase()
+  }
+  return normalize(left) === normalize(right)
+}
+
 export interface CodeBuddyRequestOptions {
   /** 单次超时（毫秒）；缺省用实例默认值 */
   timeoutMs?: number

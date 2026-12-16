@@ -170,8 +170,23 @@ describe('ScheduledTaskClient', () => {
       data: { sessions: [{ id: 'session-a' }, { id: 'session-b' }] },
     })
     const ids = await new ScheduledTaskClient(api).listSessionIds(60201, 'D:/workspace/repo')
-    expect(call.mock.calls[0]?.[1]).toBe('/api/v1/sessions?cwd=D%3A%2Fworkspace%2Frepo')
+    // 统一用 cwd=* 拉全量后在本地按归一化路径过滤（兼容 Windows 大小写盘符）
+    expect(call.mock.calls[0]?.[1]).toBe('/api/v1/sessions?cwd=*')
     expect(ids).toEqual(['session-a', 'session-b'])
+  })
+
+  it('按 cwd 过滤会话时忽略 Windows 盘符大小写与分隔符差异', async () => {
+    const { api } = stubApi({
+      data: {
+        sessions: [
+          { id: 'session-upper', cwd: 'D:/workspace/repo' },
+          { id: 'session-lower', cwd: 'd:/workspace/repo' },
+          { id: 'session-other', cwd: 'd:/workspace/other' },
+        ],
+      },
+    })
+    const ids = await new ScheduledTaskClient(api).listSessionIds(60201, 'D:/workspace/repo')
+    expect(ids).toEqual(['session-upper', 'session-lower'])
   })
 
   it('自动绑定优先保留有效绑定，其次使用当前活会话', async () => {

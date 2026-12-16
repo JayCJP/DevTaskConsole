@@ -32,10 +32,38 @@ function stubApi(
 ): { api: CodeBuddyApi; request: ReturnType<typeof vi.fn>; calls: unknown[][] } {
   const calls: unknown[][] = []
   const request = vi.fn(
-    async (port: number, path: string, method: string, body?: unknown): Promise<unknown> => {
-      calls.push([port, path, method, body])
+    async (
+      port: number,
+      path: string,
+      method: string,
+      body?: unknown,
+      reqOptions?: { headers?: Record<string, string> },
+    ): Promise<unknown> => {
+      calls.push(
+        reqOptions === undefined
+          ? [port, path, method, body]
+          : [port, path, method, body, reqOptions],
+      )
       if (path === '/api/v1/acp/connect' && method === 'POST') {
         return { connectionId: 'conn-1', sessionToken: 'token-1' }
+      }
+      // 与真实上游一致：POST /api/v1/acp 必须带 acp-connection-id 请求头，否则 HTTP 400
+      const headers = reqOptions?.headers
+      if (path === '/api/v1/acp' && method === 'POST' && !headers?.['acp-connection-id']) {
+        throw new CodeBuddyApiError(
+          400,
+          'CodeBuddy request failed with HTTP 400: Missing acp-connection-id header',
+        )
+      }
+      if (
+        path === '/api/v1/acp' &&
+        method === 'POST' &&
+        !(headers?.accept || '').includes('text/event-stream')
+      ) {
+        throw new CodeBuddyApiError(
+          406,
+          'CodeBuddy request failed with HTTP 406: Not Acceptable: Client must accept both application/json and text/event-stream',
+        )
       }
       if (path === '/api/v1/acp' && method === 'POST') {
         const record = body as Record<string, unknown>
@@ -104,6 +132,12 @@ describe('createSessionViaAcp', () => {
     })
     // 4) DELETE /api/v1/acp 断开临时连接，释放 writer
     expect(calls[3]?.slice(0, 3)).toEqual([runningService.port, '/api/v1/acp', 'DELETE'])
+    // 5) 所有 /api/v1/acp 请求（initialize / session/new / DELETE）都必须携带 acp-connection-id 头，否则真实上游 400
+    for (const call of calls.filter((item) => item[1] === '/api/v1/acp')) {
+      expect((call[4] as { headers?: Record<string, string> } | undefined)?.headers).toMatchObject({
+        'acp-connection-id': 'conn-1',
+      })
+    }
   })
 
   it('session/new 失败时仍会断开临时连接', async () => {

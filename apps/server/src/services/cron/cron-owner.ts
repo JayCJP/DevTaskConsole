@@ -70,7 +70,10 @@ export async function createSessionViaAcp(
   } finally {
     // 4) 断开临时连接，释放 writer；断开失败不覆盖主流程结果
     try {
-      await api.request(service.port, '/api/v1/acp', 'DELETE', undefined, ACP_REQUEST_TIMEOUT_MS)
+      await api.request(service.port, '/api/v1/acp', 'DELETE', undefined, {
+        timeoutMs: ACP_REQUEST_TIMEOUT_MS,
+        headers: { 'acp-connection-id': connectionId },
+      })
     } catch {
       // 仅记日志语义：临时连接断开失败不影响会话创建结果
     }
@@ -207,14 +210,17 @@ async function acpJsonRpc(
   requestId: string = randomUUID(),
   timeoutMs: number = ACP_REQUEST_TIMEOUT_MS,
 ): Promise<Record<string, unknown>> {
-  void connectionId
-  // 所有 ACP JSON-RPC 请求走 CodeBuddyApi.request，由统一客户端负责 HTTP 细节与错误映射
+  // 所有 ACP JSON-RPC 请求走 CodeBuddyApi.request，由统一客户端负责 HTTP 细节与错误映射；
+  // 上游 POST /api/v1/acp 要求携带 acp-connection-id 头，缺省返回 400 Missing acp-connection-id header。
   const response = await api.request(
     port,
     '/api/v1/acp',
     'POST',
     { jsonrpc: '2.0', id: requestId, method, params },
-    timeoutMs,
+    {
+      timeoutMs,
+      headers: { 'acp-connection-id': connectionId, accept: 'text/event-stream, application/json' },
+    },
   )
   const result = extractAcpResult(response, method, requestId)
   return result
@@ -390,7 +396,10 @@ export async function dispatchPromptViaAcp(
   } finally {
     // 4) 断开连接释放 writer；断开失败不覆盖主流程结果
     try {
-      await api.request(service.port, '/api/v1/acp', 'DELETE', undefined, ACP_REQUEST_TIMEOUT_MS)
+      await api.request(service.port, '/api/v1/acp', 'DELETE', undefined, {
+        timeoutMs: ACP_REQUEST_TIMEOUT_MS,
+        headers: { 'acp-connection-id': connectionId },
+      })
     } catch {
       // 仅记日志语义：临时连接断开失败不影响直发结果
     }

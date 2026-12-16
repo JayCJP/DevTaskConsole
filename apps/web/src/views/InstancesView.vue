@@ -447,8 +447,7 @@ watch(
                 :title="requirement.title"
                 :workspace-path="requirement.workspacePath"
                 :service="storyServices[requirement.storyId]"
-                :job-count="sessionsOf(requirement.storyId).length"
-                count-label="会话"
+                :session-count="sessionsOf(requirement.storyId).length"
                 :active="selectedStoryId === requirement.storyId && !agent.activeSessionId.value"
                 :contains-active="
                   selectedStoryId === requirement.storyId && Boolean(agent.activeSessionId.value)

@@ -13,6 +13,7 @@ import {
   CodeBuddyApi,
   CodeBuddyApiError,
   extractSessionList,
+  sameWorkspacePath,
   extractSessionPins,
   unwrapCodeBuddyData,
 } from '../services/codebuddy-api.js'
@@ -83,8 +84,11 @@ export function registerCodeBuddySessionRoutes(
         })
       }
       const query = new URLSearchParams({ cwd: service.cwd })
+      // 用 cwd=* 拉全量再本地按归一化路径过滤：上游按 cwd 精确匹配，
+      // ACP session/new 建的会话 cwd 在 Windows 上可能是小写盘符，按 cwd= 直查会漏掉新会话。
+      const allQuery = new URLSearchParams({ cwd: '*' })
       const [sessionsRaw, pinsRaw] = await Promise.all([
-        deps.api.request(service.port, `/api/v1/sessions?${query}`, 'GET'),
+        deps.api.request(service.port, `/api/v1/sessions?${allQuery}`, 'GET'),
         deps.api.request(service.port, `/api/v1/sessions/pins?${query}`, 'GET').catch(() => []),
       ])
       const list = extractSessionList(sessionsRaw)
@@ -98,6 +102,7 @@ export function registerCodeBuddySessionRoutes(
         throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid sessions response.')
       }
       const sessions = parsed.data
+        .filter((session) => !session.cwd || sameWorkspacePath(session.cwd, service.cwd))
         .map((session) => ({
           ...session,
           pinned: pinnedSet.has(session.id),
