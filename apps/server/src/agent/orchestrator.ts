@@ -34,9 +34,11 @@ import type { AgentSdkQueryHandle, AgentSdkRuntime } from './runtime.js'
 import {
   classifyAgentTool,
   deriveTargetLabel,
+  buildOpenUiLangForToolResult,
   extractAskQuestions,
   formatParamsPreview,
   formatToolResultPreview,
+  isDisplayTool,
   normalizeAskAnswers,
   truncatePreview,
 } from './tool-policy.js'
@@ -1656,6 +1658,20 @@ export class AgentOrchestrator {
       messageId: activeTurn.assistantMessageId,
       toolCall: { ...toolCall },
     })
+
+    // 展示 / 交互类工具的只读产出额外发射 openui-lang 内容块供前端结构化渲染；
+    // 叙述段仍由 text_delta 承载 Markdown 正文，不在此重复发射。
+    if (!block.is_error && isDisplayTool(toolCall.toolName)) {
+      const openUiText = buildOpenUiLangForToolResult(toolCall.toolName, resultPreview)
+      activeTurn.emit?.({
+        type: 'content_block',
+        sessionId: activeTurn.sessionId,
+        messageId: activeTurn.assistantMessageId,
+        blockId: `tool:${block.tool_use_id}`,
+        kind: 'openui-lang',
+        text: openUiText,
+      })
+    }
   }
 
   /** 确保同一 `toolCall.id` 仅推送一次 `tool_start` 事件 */

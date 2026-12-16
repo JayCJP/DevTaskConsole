@@ -82,6 +82,38 @@ export const DEVTASK_MCP_TOOL_NAMES: readonly string[] = Object.freeze(
   Object.keys(DEVTASK_MCP_TOOL_RISKS),
 )
 
+/**
+ * 判定工具产出是否属于「展示 / 交互类」，可供 OpenUI Lang 结构化渲染。
+ *
+ * 口径：仅 `devtask` MCP 中 `read_auto`（只读查询）类工具视作展示类产出；
+ * 原生工具与其它风险级别工具仍走普通文本，避免把副作用结果结构化。
+ *
+ * @param toolName SDK 传入的工具名（原生名或 `mcp__devtask__<name>`）
+ * @returns 是否为展示 / 交互类工具
+ */
+export function isDisplayTool(toolName: string): boolean {
+  const { shortName, hasDevtaskPrefix } = stripDevtaskMcpPrefix(toolName)
+  if (!hasDevtaskPrefix) return false
+  return DEVTASK_MCP_TOOL_RISKS[shortName] === 'read_auto'
+}
+
+/**
+ * 把展示类工具的返回结果包装为最小 OpenUI Lang 片段。
+ *
+ * 使用白名单中的 `Text` 组件承载工具摘要，保证输出能被 Renderer 流式解析；
+ * 不引入 Thesys / 外部 API Key。
+ *
+ * @param toolName 展示类工具名（用于文案）
+ * @param resultPreview 工具结果预览文本
+ * @returns 一段合法的 OpenUI Lang 程序文本
+ */
+export function buildOpenUiLangForToolResult(toolName: string, resultPreview: string): string {
+  const { shortName } = stripDevtaskMcpPrefix(toolName)
+  const summary = `${shortName}：${resultPreview || '无返回内容'}`
+  const escaped = summary.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('\n', ' ')
+  return `root = Text("${escaped}")`
+}
+
 /** 工具风险分类结果 */
 export interface AgentToolClassification {
   source: AgentToolSource
