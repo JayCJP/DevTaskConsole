@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: resolved
 
 # 思考链通用化 + 彻底移除 vue-element-plus-x（ticket 01 补充）
 

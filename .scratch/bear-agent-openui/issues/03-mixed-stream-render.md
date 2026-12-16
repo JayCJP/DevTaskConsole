@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: resolved
 
 # 混合流：SSE 内容块事件 + 前端分流渲染（阶段 C）
 

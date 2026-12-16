@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: resolved
 
 # 验证、文档与图谱刷新（阶段 D）
 

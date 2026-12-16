@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: resolved
 
 # 定义 OpenUI 组件库并生成 spec（阶段 B）
 
