@@ -53,6 +53,7 @@ import { useBearAgent } from '../composables/useBearAgent'
 import { CHANNELS_UPDATED_EVENT, useChannelStatus } from '../composables/useChannelStatus'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { formatAgentChannelSummary } from '../utils/channels'
+import { resolveOpenUiApprovalDecision } from '../utils/openui-actions'
 import {
   findFirstPlaceholderRange,
   formatMcpToolReference,
@@ -724,11 +725,8 @@ function resultBlocksOf(message: AgentMessage): AgentContentBlock[] {
 function handleOpenUiAction(event: ActionEvent, message: AgentMessage): void {
   const params = event.params ?? {}
   const approvalId = typeof params.approvalId === 'string' ? params.approvalId : undefined
-  const decision: 'approve' | 'reject' | undefined = /reject|deny|拒绝/i.test(event.type)
-    ? 'reject'
-    : /approve|confirm|批准|确认/i.test(event.type)
-      ? 'approve'
-      : undefined
+  // 显式 params.decision 优先，事件类型正则仅作后备（见 utils/openui-actions）
+  const decision = resolveOpenUiApprovalDecision(event.type, params)
   if (!decision) return
 
   const target =
