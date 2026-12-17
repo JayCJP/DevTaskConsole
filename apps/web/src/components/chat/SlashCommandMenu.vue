@@ -37,10 +37,27 @@ const rootRef = ref<HTMLElement | null>(null)
 /** 弹层是否实际展示：有候选且未禁用 */
 const visible = computed(() => props.open && !props.disabled && props.matches.length > 0)
 
+// 仅在查询文本变化（用户继续输入）时把高亮重置回第一项。
+// 候选列表因父组件 keyup/光标移动重新计算而生成新数组时，保留当前高亮，
+// 否则按 ↑/↓ 后紧跟的 keyup 会把高亮打回第一项，表现为「上下键无法移动」。
 watch(
-  () => props.matches,
+  () => props.query,
   () => {
     highlightedIndex.value = 0
+  },
+)
+
+// 候选数量缩减导致当前高亮越界时钳制到末尾合法项
+watch(
+  () => props.matches.length,
+  (length) => {
+    if (length === 0) {
+      highlightedIndex.value = 0
+      return
+    }
+    if (highlightedIndex.value >= length) {
+      highlightedIndex.value = length - 1
+    }
   },
 )
 
