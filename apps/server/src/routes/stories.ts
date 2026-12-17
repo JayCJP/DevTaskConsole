@@ -81,6 +81,8 @@ export interface StoryRouteDeps {
   resolveWorkspaceBinding?: (workspaceName: string) => Promise<WorkspaceBindingSource | undefined>
   /** 工作区列表读取器（常规走 DB）；未注入时回退扫盘，兼容既有测试 */
   workspaces?: () => Promise<WorkspaceSummary[]>
+  /** 新建 Story 成功后回调（用于失效收件箱/实例页页面缓存） */
+  onWorkspaceChanged?: () => void
 }
 
 /** 工作区绑定表提供的最小字段，用于补全 Story 身份卡 */
@@ -271,6 +273,8 @@ export function registerStoryRoutes(app: FastifyInstance, deps: StoryRouteDeps):
       } finally {
         await handle.close()
       }
+      // 新建 Story 影响收件箱（requirements）与实例页（workspacePipelines）：失效对应页面缓存
+      deps.onWorkspaceChanged?.()
 
       return reply.code(201).send({
         storyId: input.storyId,

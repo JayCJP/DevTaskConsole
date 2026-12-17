@@ -136,6 +136,69 @@ describe('createPageTtlCache 页面级短缓存（SWR）', () => {
     await first
     expect(await cached('inbox')).toEqual({ n: 2 })
   })
+
+  it('invalidate(page) 清掉缓存并让后续非 force 请求重新构建', async () => {
+    let n = 0
+    const provider = vi.fn(async (_page: PageKind, _force?: boolean) => ({ n: ++n }))
+    const cached = createPageTtlCache(provider, {
+      cacheablePages: PAGE_CACHEABLE_PAGES,
+      ttlMs: 60_000,
+    })
+
+    expect(await cached('inbox')).toEqual({ n: 1 })
+    cached.invalidate('inbox')
+    expect(await cached('inbox')).toEqual({ n: 2 })
+    // 其它页面缓存不受影响
+    expect(await cached('crons')).toEqual({ n: 3 })
+    cached.invalidate('inbox')
+    expect(await cached('crons')).toEqual({ n: 3 })
+  })
+
+  it('invalidate 不传参数时失效全部可缓存页面', async () => {
+    let n = 0
+    const provider = vi.fn(async (_page: PageKind, _force?: boolean) => ({ n: ++n }))
+    const cached = createPageTtlCache(provider, {
+      cacheablePages: PAGE_CACHEABLE_PAGES,
+      ttlMs: 60_000,
+    })
+
+    await cached('inbox')
+    await cached('crons')
+    await cached('instances')
+    cached.invalidate()
+    await cached('inbox')
+    await cached('crons')
+    await cached('instances')
+    expect(provider).toHaveBeenCalledTimes(6)
+  })
+
+  it('invalidate 后旧 in-flight 不被非 force 请求复用（返回新构建值）', async () => {
+    let resolveStale: ((value: { n: number }) => void) | undefined
+    const provider = vi
+      .fn<(page: PageKind, force?: boolean) => Promise<{ n: number }>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveStale = resolve
+          }),
+      )
+      .mockResolvedValueOnce({ n: 2 })
+    const cached = createPageTtlCache(provider, {
+      cacheablePages: PAGE_CACHEABLE_PAGES,
+      ttlMs: 60_000,
+    })
+
+    // 写前启动的重建（旧版本、未 settle）
+    const stale = cached('inbox')
+    // 写操作触发失效
+    cached.invalidate('inbox')
+    // 失效后的普通请求必须重新构建新值，而不是复用写前的 in-flight
+    expect(await cached('inbox')).toEqual({ n: 2 })
+    resolveStale?.({ n: 1 })
+    await stale
+    // 旧任务晚到也不得写回覆盖新值
+    expect(await cached('inbox')).toEqual({ n: 2 })
+  })
 })
 
 describe('refresh=1 通道重探测策略', () => {
