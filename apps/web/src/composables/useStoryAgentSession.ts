@@ -80,6 +80,25 @@ export function useStoryAgentSession() {
     () => sending.value || conversation.value.messages.some((msg) => msg.status === 'streaming'),
   )
 
+  /** 当前会话可用的斜杠命令清单（由 ACP `available_commands_update` 下发，含 Skill） */
+  const availableCommands = computed(() => conversation.value.availableCommands)
+
+  /**
+   * 在尚未创建会话的草稿态（如首次进入实例对话）提前建立 ACP 连接，
+   * 触发服务端推送 `available_commands_update`，让输入 `/` 时菜单有数据。
+   * 仅在已聚焦 Story 且尚无会话时执行，失败静默忽略（不影响发送时再建连）。
+   * @param storyId Story 标识
+   */
+  async function warmupCommandCatalog(storyId: string): Promise<void> {
+    if (!storyId || activeStoryId.value !== storyId || activeSessionId.value) return
+    try {
+      const connectionId = await ensureAcpConnection(storyId)
+      void connectionId
+    } catch {
+      // 预热失败由后续真实发送流程容错
+    }
+  }
+
   /**
    * 外部客户端正在占用当前会话写锁时提示用户（仍允许查看或轻量投递 reply）。
    */
@@ -939,6 +958,8 @@ export function useStoryAgentSession() {
     cancelling,
     isStreaming,
     writerOccupiedByExternal,
+    availableCommands,
+    warmupCommandCatalog,
     actionError,
     settingBusy,
     loadStorySessions,

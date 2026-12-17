@@ -24,6 +24,16 @@ export interface AcpConfigOption {
   options: Array<{ value: string; name: string; description?: string | null }>
 }
 
+/** ACP 下发的可用斜杠命令（含 Skill），来自 `available_commands_update` */
+export interface AcpAvailableCommand {
+  /** 命令名，不含前导 `/`（可含连字符、冒号、中文） */
+  name: string
+  /** 命令说明，缺失时为空串 */
+  description: string
+  /** 参数输入提示（如 `[prompt]`） */
+  inputHint?: string
+}
+
 export interface AcpSessionSettings {
   availableModels: AcpModelOption[]
   currentModelId: string
@@ -104,6 +114,8 @@ export interface AcpConversationState {
   turnId?: number
   replayingHistory: boolean
   settings: AcpSessionSettings
+  /** 当前会话可用的斜杠命令清单（ACP `available_commands_update` 全量下发） */
+  availableCommands: AcpAvailableCommand[]
 }
 
 /** 界面可消费的当前会话阶段：Agent 阶段 + 对应工具名 + 开始时间戳 */
@@ -220,7 +232,31 @@ export function createEmptyConversationState(): AcpConversationState {
     messages: [],
     replayingHistory: false,
     settings: createEmptyAcpSettings(),
+    availableCommands: [],
   }
+}
+
+/**
+ * 解析 `available_commands_update` 中的 availableCommands 列表（容错丢弃非法条目）。
+ * @param rawList 原始 availableCommands 数组（未知类型时视为空）
+ * @returns 归一化后的命令清单，保持服务端顺序
+ */
+function parseAvailableCommands(rawList: unknown): AcpAvailableCommand[] {
+  if (!Array.isArray(rawList)) return []
+  const result: AcpAvailableCommand[] = []
+  for (const item of rawList) {
+    if (!isRecord(item)) continue
+    const name = pickString(item.name)?.trim()
+    if (!name) continue
+    const input = isRecord(item.input) ? item.input : undefined
+    const inputHint = input ? pickString(input.hint)?.trim() : undefined
+    result.push({
+      name,
+      description: typeof item.description === 'string' ? item.description : '',
+      ...(inputHint ? { inputHint } : {}),
+    })
+  }
+  return result
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -855,6 +891,12 @@ export function applySessionUpdate(
     if (Array.isArray(update.configOptions)) {
       state.settings.configOptions = parseConfigOptions(update.configOptions)
     }
+    return
+  }
+
+  if (kind === 'available_commands_update') {
+    // 服务端每次下发全量清单，直接覆盖
+    state.availableCommands = parseAvailableCommands(update.availableCommands)
   }
 }
 
@@ -877,6 +919,7 @@ export function buildConversationFromReplay(
     messages: [],
     replayingHistory: false,
     settings: baseSettings,
+    availableCommands: [],
   }
   for (const event of events) {
     applySessionUpdate(state, event, { isReplay: true })

@@ -39,7 +39,15 @@ import { formatSessionTime, summarizeSessionCost } from '../utils/session-displa
 import { isCronOwnerSessionId } from '../utils/cron-owner'
 import { renderMarkdown } from '../utils/markdown'
 import { buildChatBubbleItems, type ChatBubbleItem } from '../utils/chat-view-model'
+import {
+  applySlashCommandCompletion,
+  filterAvailableCommands,
+  resolveSlashCommandContext,
+  type SlashCommandContext,
+} from '../utils/slash-command'
+import type { AcpAvailableCommand } from '../utils/acp-events'
 import ChatBubbleList from '../components/chat/ChatBubbleList.vue'
+import SlashCommandMenu from '../components/chat/SlashCommandMenu.vue'
 import SessionThoughtChain, {
   type AcpThoughtDotColors,
 } from '../components/chat/SessionThoughtChain.vue'
@@ -111,6 +119,14 @@ watch(
 
 /** 输入框草稿 */
 const composerText = ref('')
+/** `el-input` 组件实例（用于读取内部 textarea 的光标位置与聚焦） */
+const composerInputRef = ref<{ textarea?: HTMLTextAreaElement } | null>(null)
+/** 斜杠命令弹层组件实例（键盘事件转发） */
+const slashMenuRef = ref<InstanceType<typeof SlashCommandMenu> | null>(null)
+/** 当前光标处的 `/token` 上下文，null 表示不在命令输入中 */
+const slashContext = ref<SlashCommandContext | null>(null)
+/** 斜杠命令弹层是否打开 */
+const slashMenuOpen = ref(false)
 const uploading = ref(false)
 /** 正在重命名的会话 */
 const renamingSessionId = ref<string | null>(null)
@@ -356,6 +372,7 @@ async function send(): Promise<void> {
   const storyId = selectedStoryId.value
   if (!storyId) return
   if (agent.activeStoryId.value !== storyId) agent.focusStoryWorkspace(storyId, cwdOf(storyId))
+  closeSlashMenu()
   composerText.value = ''
   void scrollToBottom()
   // 外部客户端占用写锁时走轻量投递，避免抢占 writer
@@ -368,12 +385,93 @@ async function send(): Promise<void> {
   if (!ok && !agent.activeSessionId.value) composerText.value = text
 }
 
+/** 取得 `el-input` 内部的原生 textarea（Element Plus textarea 模式下通过 textarea 属性暴露） */
+function composerTextarea(): HTMLTextAreaElement | null {
+  return composerInputRef.value?.textarea ?? null
+}
+
+/** 读取输入框当前选区，优先原生 textarea，兜底用文本末尾（避免无 DOM 环境报错） */
+function readComposerSelection(): { text: string; cursor: number } {
+  const el = composerTextarea()
+  const text = composerText.value
+  const cursor = el ? (el.selectionStart ?? text.length) : text.length
+  return { text, cursor }
+}
+
+/** 根据当前文本与光标重新解析 `/` 命令上下文，并同步弹层开关 */
+function syncSlashContext(): void {
+  if (!showChat.value) {
+    closeSlashMenu()
+    return
+  }
+  const { text, cursor } = readComposerSelection()
+  const context = resolveSlashCommandContext(text, cursor)
+  slashContext.value = context
+  slashMenuOpen.value = context !== null
+  if (context) void agent.warmupCommandCatalog(selectedStoryId.value ?? '')
+}
+
+/** 关闭斜杠命令弹层并清空上下文 */
+function closeSlashMenu(): void {
+  slashMenuOpen.value = false
+  slashContext.value = null
+}
+
+/** 过滤后的候选命令（随输入文本与命令清单响应式变化） */
+const slashMatches = computed(() => {
+  const context = slashContext.value
+  if (!context) return []
+  return filterAvailableCommands(agent.availableCommands.value, context.query)
+})
+
+/** 点击命令后补全到输入框并关闭弹层 */
+function onSelectSlashCommand(command: AcpAvailableCommand): void {
+  const context = slashContext.value
+  if (!context) return
+  const { text } = readComposerSelection()
+  const next = applySlashCommandCompletion(text, context, command)
+  composerText.value = next.text
+  closeSlashMenu()
+  void nextTick(() => {
+    const el = composerTextarea()
+    if (!el) return
+    el.focus()
+    el.setSelectionRange(next.cursor, next.cursor)
+  })
+}
+
+/** 输入框文本变化（含键盘输入、粘贴、删除）：重新解析并同步 `/` 命令上下文 */
+function onComposerInput(): void {
+  syncSlashContext()
+}
+
+/** 光标位置变化（键盘方向键/Home/End）：重新解析 `/` 命令上下文，不与 onComposerInput 重复 */
+function onComposerCursorMove(): void {
+  if (!slashMenuOpen.value) return
+  syncSlashContext()
+}
+
+/** 输入框 keydown：斜杠命令弹层打开时优先交给弹层处理 ↑/↓/Enter/Tab/Esc */
 function onComposerKeydown(event: KeyboardEvent): void {
+  if (slashMenuOpen.value && slashMenuRef.value?.handleKeydown(event)) {
+    return
+  }
   if (event.key !== 'Enter' || event.isComposing) return
   if (event.shiftKey) return
   event.preventDefault()
   void send()
 }
+
+/** 触发 `/` 命令菜单所需的预热（进入对话工作台时预取命令清单） */
+watch(
+  () => [showChat.value, selectedStoryId.value, agent.activeSessionId.value] as const,
+  ([chat, storyId]) => {
+    if (chat && storyId && !agent.activeSessionId.value) {
+      void agent.warmupCommandCatalog(storyId)
+    }
+  },
+  { immediate: true },
+)
 
 /** 快捷模板：沿用原「需求开发 / Bug 修复」提示词 */
 function applyTemplate(story: Requirement, mode: 'run' | 'fixbugs'): void {
@@ -1117,15 +1215,30 @@ watch(
 
           <!-- 输入台 -->
           <div class="ac-composer">
-            <el-input
-              v-model="composerText"
-              type="textarea"
-              :autosize="{ minRows: 2, maxRows: 8 }"
-              resize="none"
-              placeholder="输入消息，Enter 发送，Shift+Enter 换行"
-              aria-label="对话输入框"
-              @keydown="onComposerKeydown"
-            />
+            <div class="ac-composer-input">
+              <SlashCommandMenu
+                ref="slashMenuRef"
+                :matches="slashMatches"
+                :query="slashContext?.query ?? ''"
+                :open="slashMenuOpen"
+                :disabled="!showChat || agent.sending.value"
+                @select="onSelectSlashCommand"
+                @close="closeSlashMenu"
+              />
+              <el-input
+                ref="composerInputRef"
+                v-model="composerText"
+                type="textarea"
+                :autosize="{ minRows: 2, maxRows: 8 }"
+                resize="none"
+                placeholder="输入消息，Enter 发送，Shift+Enter 换行（输入 / 唤起斜杠命令）"
+                aria-label="对话输入框"
+                @keydown="onComposerKeydown"
+                @input="onComposerInput"
+                @click="onComposerCursorMove"
+                @keyup="onComposerCursorMove"
+              />
+            </div>
             <div class="ac-composer-actions">
               <div class="ac-composer-left">
                 <el-upload :auto-upload="false" :show-file-list="false" :on-change="onFileChange">
@@ -1706,6 +1819,10 @@ watch(
   display: grid;
   gap: 8px;
   margin-top: 10px;
+}
+/* 定位上下文：斜杠命令弹层以输入框为锚点向上弹出 */
+.ac-composer-input {
+  position: relative;
 }
 .ac-composer-actions {
   display: flex;
