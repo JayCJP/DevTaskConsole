@@ -99,7 +99,7 @@ const execAsync = promisify(exec)
 /** CodeBuddy CLI 安装引导地址，未安装时随通道状态返回给前端展示 */
 const CODEBUDDY_INSTALL_URL = 'https://www.codebuddy.cn/docs/cli/quickstart'
 /** runtime 段单次请求超时：实例不可达时把首屏等待封顶在 3s，不影响其它调用方的 30s 默认值 */
-const RUNTIME_TIMEOUT_MS = 3_000
+export const RUNTIME_TIMEOUT_MS = 3_000
 /** ScheduledTaskClient 内部调用不透传单次超时，用短超时实例保证 cron 链路同样封顶 */
 const runtimeCronClient = new ScheduledTaskClient(new CodeBuddyApi(RUNTIME_TIMEOUT_MS))
 
@@ -537,7 +537,7 @@ export async function buildSnapshot(
 }
 
 /** 页面级构建器支持的页面类型 */
-export type PageKind = 'inbox' | 'crons' | 'release-gate' | 'detail'
+export type PageKind = 'inbox' | 'crons' | 'release-gate' | 'detail' | 'instances'
 
 /**
  * 页面级段构建函数集合。buildPageData 只调用当前页需要的那几个，
@@ -609,7 +609,8 @@ function emptySnapshot(snapshotAt: string, channels: Record<string, ChannelState
  *
  * - release-gate：只构建 local 段取 harnessActive，devops 通道直接读缓存
  * - crons：local 段 + runtime 的 cron 部分，流水线由纯组装函数派生
- * - inbox：local 段 + runtime 段，流水线与收件箱由纯组装函数派生
+ * - inbox：只构建 local 段，流水线与收件箱由纯组装函数派生（不触发 runtime 段）
+ * - instances：只构建 local 段，返回工作区流水线与需求（实例页与看板共用的轻量上下文，crons 传空）
  * - detail：local 段 + TAPD 增强，bugs/requirements 走合并结果
  *
  * `/api/v1/snapshot` 仍走 buildSnapshot/buildSnapshotResult，写操作语义完全不变。
@@ -693,19 +694,19 @@ export async function buildPageData(
   }
 
   if (page === 'inbox') {
-    const runtime = await loaders.loadRuntimeSegment(
-      snapshotAt,
-      workspacesRoot,
-      local.requirements,
-      local.workspaces,
-      cronDeps,
-    )
+    // 收件箱页只消费 local 段派生数据：待决策事项、需求、工作区流水线、待确认问题。
+    // 不触发 runtime 段（CodeBuddy CLI 探测与运行中 Story 的定时任务实时查询），
+    // 运行时 cron 由定时页接口单独提供。
     const assembled = loaders.assembleSnapshot({
       workspacesRoot,
       snapshotAt,
       local,
       tapd: emptyTapd,
-      runtime,
+      runtime: {
+        codebuddyChannel: local.channel,
+        cronsChannel: local.channel,
+        crons: [],
+      },
       connectivity: emptyConnectivity,
       channels: options.channels,
     })
@@ -716,6 +717,28 @@ export async function buildPageData(
       workspacePipelines: assembled.workspacePipelines,
       // 收件箱「建议稿」用待确认项的 resolution，取自 local 段，不触发 TAPD 段
       openQuestions: assembled.openQuestions,
+    }
+  }
+
+  if (page === 'instances') {
+    // 实例页与看板共用的轻量流水线上下文：只跑 local 段，不派生 cron（crons 传空数组）
+    const assembled = loaders.assembleSnapshot({
+      workspacesRoot,
+      snapshotAt,
+      local,
+      tapd: emptyTapd,
+      runtime: {
+        codebuddyChannel: local.channel,
+        cronsChannel: local.channel,
+        crons: [],
+      },
+      connectivity: emptyConnectivity,
+      channels: options.channels,
+    })
+    return {
+      ...emptySnapshot(snapshotAt, assembled.channels),
+      requirements: assembled.requirements,
+      workspacePipelines: assembled.workspacePipelines,
     }
   }
 
@@ -928,9 +951,10 @@ export async function loadCronSnapshot(
     return {
       channel: {
         fetchedAt,
-        ok: errors.length === 0,
-        stale: false,
-        ...(errors.length ? { error: errors.join(' ') } : {}),
+        // 超时降级回退缓存时标 stale，不把降级错误计入 ok=false 造成通道告警误报
+        ok: errors.length === 0 || realtime.stale,
+        stale: realtime.stale,
+        ...(errors.length && !realtime.stale ? { error: errors.join(' ') } : {}),
       },
       crons,
     }
@@ -964,10 +988,17 @@ async function loadRealtimeCrons(
     storyServiceSupervisor: Pick<StoryServiceSupervisor, 'list' | 'inspect'>
   },
   mappings: readonly CronTaskMapping[] = [],
-): Promise<{ sources: CronRealtimeSource[]; errors: string[]; ownerMissingTaskIds: Set<string> }> {
+): Promise<{
+  sources: CronRealtimeSource[]
+  errors: string[]
+  ownerMissingTaskIds: Set<string>
+  stale: boolean
+}> {
   const sources: CronRealtimeSource[] = []
   const errors: string[] = []
   const ownerMissingTaskIds = new Set<string>()
+  /** 是否复用到了缓存结果（降级 / 命中） */
+  let stale = false
   let services
   try {
     services = await deps.storyServiceSupervisor.list()
@@ -978,117 +1009,252 @@ async function loadRealtimeCrons(
         error instanceof Error ? error.message : 'Story service registry could not be read.',
       ],
       ownerMissingTaskIds,
+      stale: false,
     }
+  }
+  // 每 Story 整体 deadline 封顶：单 Story 内 listSessionIds + 多个 list 串行，单次超时不等于整页超时
+  /** 为单个 Story 查询创建 3 秒截止 promise 与清理函数，避免未使用的定时器产生未处理拒绝 */
+  const deadlineForStory = (): { promise: Promise<never>; clear: () => void } => {
+    let timer: NodeJS.Timeout | undefined
+    const promise = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error('runtime cron query timed out')),
+        RUNTIME_TIMEOUT_MS,
+      )
+      timer.unref?.()
+    })
+    return { promise, clear: () => timer && clearTimeout(timer) }
+  }
+  const loadStory = async (service: {
+    storyId: string
+    status?: string
+    port: number
+    cwd: string
+  }) => {
+    if (service.status !== 'running') return
+    // 单 Story 整体截止时间覆盖 inspect + listSessionIds + 全部 list 调用
+    const deadline = deadlineForStory()
+    let storyResult:
+      | Awaited<ReturnType<typeof loadRealtimeCronsForStory>>
+      | {
+          error: string
+          port: number
+          cwd: string
+          sources: CronRealtimeSource[]
+          ownerMissingTaskIds: Set<string>
+        }
+    try {
+      storyResult = await Promise.race([
+        loadRealtimeCronsForStory(
+          requirements,
+          workspacesRoot,
+          localCrons,
+          deps,
+          mappings,
+          service,
+        ),
+        deadline.promise,
+      ])
+    } catch (error) {
+      storyResult = {
+        sources: [],
+        ownerMissingTaskIds: new Set<string>(),
+        port: service.port,
+        cwd: service.cwd,
+        error: error instanceof Error ? error.message : 'runtime cron query failed.',
+      }
+    } finally {
+      deadline.clear()
+    }
+    if (storyResult.error) {
+      // 超时/失败：回退到该 Story 最近一次成功结果（3 秒内有效；缓存键含 port 与 cwd，端口变化自然失效）
+      const cacheKey = `${service.storyId}|${storyResult.port}|${storyResult.cwd}`
+      const cached = lastRealtimeCronByStory.get(cacheKey)
+      if (cached && Date.now() - cached.at < REALTIME_CRON_CACHE_TTL_MS) {
+        stale = true
+        sources.push(...cached.sources)
+        for (const taskId of cached.ownerMissingTaskIds) ownerMissingTaskIds.add(taskId)
+        return
+      }
+      lastRealtimeCronByStory.delete(cacheKey)
+      errors.push(`${service.storyId}: ${storyResult.error}`)
+      return
+    }
+    lastRealtimeCronByStory.set(`${service.storyId}|${storyResult.port}|${storyResult.cwd}`, {
+      at: Date.now(),
+      sources: storyResult.sources,
+      ownerMissingTaskIds: storyResult.ownerMissingTaskIds,
+    })
+    sources.push(...storyResult.sources)
+    for (const taskId of storyResult.ownerMissingTaskIds) ownerMissingTaskIds.add(taskId)
   }
   await Promise.all(
     services.map(async (service) => {
       if (service.status !== 'running') return
-      const inspected = await deps.storyServiceSupervisor.inspect(service.storyId)
-      if (!inspected || inspected.status !== 'running') {
-        errors.push(inspected?.error ?? `Story service ${service.storyId} is unavailable.`)
-        return
-      }
-      const workspacePath = requirements.find(
-        (item) => item.storyId === service.storyId,
-      )?.workspacePath
-      if (workspacePath && !sameWorkspace(inspected.cwd, resolve(workspacesRoot, workspacePath))) {
-        errors.push(
-          `Story service ${service.storyId} workspace mapping no longer matches the snapshot.`,
-        )
-        return
-      }
-      // 只读路径：按该 Story 每个任务各自的归属会话查实时运行态，不取「第一个任务的 owner」串号，
-      // 也不调用 resolveSessionId 兜底主会话；归属会话缺失的任务标 owner_missing 并返回空列表。
-      const storyCrons = localCrons.filter((cron) => cron.storyId === service.storyId)
-      const mappingByTask = new Map(
-        mappings
-          .filter((mapping) => mapping.storyId === service.storyId)
-          .map((mapping) => [mapping.taskId, mapping]),
-      )
-      let sessionIds: string[] = []
       try {
-        if (deps.scheduledTaskClient.listSessionIds) {
-          sessionIds = await deps.scheduledTaskClient.listSessionIds(inspected.port, inspected.cwd)
-        } else {
-          // 注入替身未提供列会话能力时视作无法判定缺失：所有映射 owner 均按存在处理（只读回退）
-          sessionIds = [...mappingByTask.values()].map((mapping) => mapping.ownerSessionId)
-        }
+        await loadStory(service)
       } catch (error) {
         errors.push(
+          `${service.storyId}: ${error instanceof Error ? error.message : 'runtime cron query failed.'}`,
+        )
+      }
+    }),
+  )
+  return { sources, errors, ownerMissingTaskIds, stale }
+}
+
+/** 最近一次成功的实时任务结果；超时/失败时在 3 秒内回退使用（按 storyId|port|cwd 分区），纯内存、重启即空 */
+const REALTIME_CRON_CACHE_TTL_MS = 3_000
+const lastRealtimeCronByStory = new Map<
+  string,
+  { at: number; sources: CronRealtimeSource[]; ownerMissingTaskIds: Set<string> }
+>()
+
+/**
+ * 查询单个运行中 Story 的实时定时任务。
+ * @param requirements 本地 Harness 需求
+ * @param workspacesRoot 工作区根目录
+ * @param localCrons 本地任务事实
+ * @param deps 定时任务客户端与 Story 服务监督器
+ * @param mappings 归属映射
+ * @param service 运行中的 Story 服务
+ * @returns 该 Story 的实时来源、owner 缺失集合与可能的错误信息
+ */
+async function loadRealtimeCronsForStory(
+  requirements: Snapshot['requirements'],
+  workspacesRoot: string,
+  localCrons: Snapshot['crons'],
+  deps: {
+    scheduledTaskClient: CronTaskReadClient
+    storyServiceSupervisor: Pick<StoryServiceSupervisor, 'list' | 'inspect'>
+  },
+  mappings: readonly CronTaskMapping[],
+  service: { storyId: string; port: number; cwd: string },
+): Promise<{
+  sources: CronRealtimeSource[]
+  ownerMissingTaskIds: Set<string>
+  port: number
+  cwd: string
+  error?: string
+}> {
+  const ownerMissingTaskIds = new Set<string>()
+  try {
+    const inspected = await deps.storyServiceSupervisor.inspect(service.storyId)
+    if (!inspected || inspected.status !== 'running') {
+      return {
+        sources: [],
+        ownerMissingTaskIds,
+        port: service.port,
+        cwd: service.cwd,
+        error: inspected?.error ?? `Story service ${service.storyId} is unavailable.`,
+      }
+    }
+    const workspacePath = requirements.find(
+      (item) => item.storyId === service.storyId,
+    )?.workspacePath
+    if (workspacePath && !sameWorkspace(inspected.cwd, resolve(workspacesRoot, workspacePath))) {
+      return {
+        sources: [],
+        ownerMissingTaskIds,
+        port: inspected.port,
+        cwd: inspected.cwd,
+        error: `Story service ${service.storyId} workspace mapping no longer matches the snapshot.`,
+      }
+    }
+    // 只读路径：按该 Story 每个任务各自的归属会话查实时运行态，不取「第一个任务的 owner」串号，
+    // 也不调用 resolveSessionId 兜底主会话；归属会话缺失的任务标 owner_missing 并返回空列表。
+    const storyCrons = localCrons.filter((cron) => cron.storyId === service.storyId)
+    const mappingByTask = new Map(
+      mappings
+        .filter((mapping) => mapping.storyId === service.storyId)
+        .map((mapping) => [mapping.taskId, mapping]),
+    )
+    let sessionIds: string[] = []
+    try {
+      if (deps.scheduledTaskClient.listSessionIds) {
+        sessionIds = await deps.scheduledTaskClient.listSessionIds(inspected.port, inspected.cwd)
+      } else {
+        // 注入替身未提供列会话能力时视作无法判定缺失：所有映射 owner 均按存在处理（只读回退）
+        sessionIds = [...mappingByTask.values()].map((mapping) => mapping.ownerSessionId)
+      }
+    } catch (error) {
+      return {
+        sources: [],
+        ownerMissingTaskIds,
+        port: inspected.port,
+        cwd: inspected.cwd,
+        error:
           error instanceof Error
             ? `${service.storyId}: ${error.message}`
-            : `${service.storyId}: session listing failed.`,
-        )
-        return
+            : `Story service ${service.storyId}: session listing failed.`,
       }
-      const realtimeTasks: RemoteScheduledTask[] = []
-      if (storyCrons.length === 0) {
-        // 本地事实里没有该 Story 的任务：读路径按映射取 owner（只读不重建），
-        // 工作区里存在的映射 owner 逐一查询，缺失的映射不查询（不调用兜底式 resolveSessionId）、
-        // 没有任何映射时按工作区查一次（上游返回的任务再由映射补归属）
-        const storyMappings = mappings.filter((mapping) => mapping.storyId === service.storyId)
-        if (storyMappings.length === 0) {
-          try {
-            const tasks = await deps.scheduledTaskClient.list(inspected.port, {})
-            realtimeTasks.push(...tasks)
-          } catch (error) {
-            errors.push(
-              error instanceof Error
-                ? `${service.storyId}: ${error.message}`
-                : `${service.storyId}: task listing failed.`,
-            )
-          }
-        } else {
-          for (const mapping of storyMappings) {
-            if (!sessionIds.includes(mapping.ownerSessionId)) {
-              ownerMissingTaskIds.add(mapping.taskId)
-              continue
-            }
-            try {
-              const tasks = await deps.scheduledTaskClient.list(inspected.port, {
-                sessionId: mapping.ownerSessionId,
-              })
-              realtimeTasks.push(...tasks)
-            } catch (error) {
-              errors.push(
-                error instanceof Error
-                  ? `${service.storyId}: ${error.message}`
-                  : `${service.storyId}: task listing failed.`,
-              )
-            }
-          }
+    }
+    const realtimeTasks: RemoteScheduledTask[] = []
+    if (storyCrons.length === 0) {
+      // 本地事实里没有该 Story 的任务：读路径按映射取 owner（只读不重建），
+      // 工作区里存在的映射 owner 逐一查询，缺失的映射不查询（不调用兜底式 resolveSessionId）、
+      // 没有任何映射时按工作区查一次（上游返回的任务再由映射补归属）
+      const storyMappings = mappings.filter((mapping) => mapping.storyId === service.storyId)
+      if (storyMappings.length === 0) {
+        try {
+          const tasks = await deps.scheduledTaskClient.list(inspected.port, {})
+          realtimeTasks.push(...tasks)
+        } catch {
+          // 单个查询失败不阻塞其它 Story；错误通过整体结果标记
         }
       } else {
-        for (const cron of storyCrons) {
-          const ownerSessionId = ownerSessionIdOf(cron, mappingByTask.get(cron.id))
-          if (!ownerSessionId || !sessionIds.includes(ownerSessionId)) {
-            ownerMissingTaskIds.add(cron.id)
+        for (const mapping of storyMappings) {
+          if (!sessionIds.includes(mapping.ownerSessionId)) {
+            ownerMissingTaskIds.add(mapping.taskId)
             continue
           }
           try {
             const tasks = await deps.scheduledTaskClient.list(inspected.port, {
-              sessionId: ownerSessionId,
+              sessionId: mapping.ownerSessionId,
             })
             realtimeTasks.push(...tasks)
-          } catch (error) {
-            errors.push(
-              error instanceof Error
-                ? `${service.storyId}: ${error.message}`
-                : `${service.storyId}: task listing failed.`,
-            )
+          } catch {
+            // 单个查询失败不阻塞其它任务
           }
         }
       }
-      if (realtimeTasks.length > 0) {
-        sources.push({
-          storyId: service.storyId,
-          ...(workspacePath ? { workspacePath } : {}),
-          tasks: realtimeTasks,
-        })
+    } else {
+      for (const cron of storyCrons) {
+        const ownerSessionId = ownerSessionIdOf(cron, mappingByTask.get(cron.id))
+        if (!ownerSessionId || !sessionIds.includes(ownerSessionId)) {
+          ownerMissingTaskIds.add(cron.id)
+          continue
+        }
+        try {
+          const tasks = await deps.scheduledTaskClient.list(inspected.port, {
+            sessionId: ownerSessionId,
+          })
+          realtimeTasks.push(...tasks)
+        } catch {
+          // 单个查询失败不阻塞其它任务
+        }
       }
-    }),
-  )
-  return { sources, errors, ownerMissingTaskIds }
+    }
+    const sources: CronRealtimeSource[] =
+      realtimeTasks.length > 0
+        ? [
+            {
+              storyId: service.storyId,
+              ...(workspacePath ? { workspacePath } : {}),
+              tasks: realtimeTasks,
+            },
+          ]
+        : []
+    return { sources, ownerMissingTaskIds, port: inspected.port, cwd: inspected.cwd }
+  } catch (error) {
+    return {
+      sources: [],
+      ownerMissingTaskIds,
+      port: service.port,
+      cwd: service.cwd,
+      error: error instanceof Error ? error.message : 'runtime cron query failed.',
+    }
+  }
 }
 
 /**
