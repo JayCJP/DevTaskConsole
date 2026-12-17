@@ -117,7 +117,7 @@ export function registerCodeBuddySessionRoutes(
           },
         })
       }
-      // 会话列表走 5s TTL 内存缓存：刷新页面时命中缓存可跳过上游两次请求；写操作主动失效。
+      // 会话列表走 3 小时 TTL 内存缓存：刷新页面时命中缓存可跳过上游两次请求；仅删除会话时主动失效。
       const load: () => Promise<CodeBuddySessionListResponse> = async () => {
         const query = new URLSearchParams({ cwd: service.cwd })
         // 用 cwd=* 拉全量再本地按归一化路径过滤：上游按 cwd 精确匹配，

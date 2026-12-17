@@ -38,12 +38,12 @@ describe('会话列表内存缓存', () => {
     vi.restoreAllMocks()
   })
 
-  it('TTL 为 8 小时，TTL 内重复读取命中缓存不重复调用 loader', async () => {
+  it('TTL 为 3 小时，TTL 内重复读取命中缓存不重复调用 loader', async () => {
     const loader = vi.fn(async () => makeSessions('a'))
     const first = await loadSessionsPage('story-1', loader)
     const second = await loadSessionsPage('story-1', loader)
 
-    expect(SESSIONS_CACHE_TTL_MS).toBe(8 * 60 * 60 * 1000)
+    expect(SESSIONS_CACHE_TTL_MS).toBe(3 * 60 * 60 * 1000)
     expect(loader).toHaveBeenCalledTimes(1)
     expect(second).toEqual(first)
   })
@@ -117,9 +117,9 @@ describe('会话子接口缓存（live / replay / cost）', () => {
     await loadSessionCost('story-1', 'sess-1', cost)
     await loadSessionCost('story-1', 'sess-1', cost)
 
-    expect(LIVE_SESSION_CACHE_TTL_MS).toBe(5_000)
-    expect(SESSION_REPLAY_CACHE_TTL_MS).toBe(30_000)
-    expect(SESSION_COST_CACHE_TTL_MS).toBe(15_000)
+    expect(LIVE_SESSION_CACHE_TTL_MS).toBe(3 * 60 * 60 * 1000)
+    expect(SESSION_REPLAY_CACHE_TTL_MS).toBe(3 * 60 * 60 * 1000)
+    expect(SESSION_COST_CACHE_TTL_MS).toBe(3 * 60 * 60 * 1000)
     expect(live).toHaveBeenCalledTimes(1)
     expect(replay).toHaveBeenCalledTimes(1)
     expect(cost).toHaveBeenCalledTimes(1)

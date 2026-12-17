@@ -430,11 +430,11 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         })
       }),
   )
-  // 页面级短缓存（5-10s，仅进程内存）：只对 inbox/crons/instances 生效，detail/release-gate 不缓存；
+  // 页面级短缓存（3 小时，仅进程内存）：只对 inbox/crons/instances 生效，detail/release-gate 不缓存；
   // 缓存放在单飞外层，不影响写操作依赖的 /api/v1/snapshot（仍走 snapshotProvider，实时组装）。
   const pageDataProvider = createPageTtlCache(pageDataBuild, {
     cacheablePages: PAGE_CACHEABLE_PAGES,
-    ttlMs: 8_000,
+    ttlMs: 3 * 60 * 60 * 1000,
     onError: (page, error) => app.log.warn({ page, error }, '页面数据后台重建失败，保留旧值'),
   })
   // 定时任务只读事实：并发去重，且完全不触达上游系统

@@ -1,14 +1,14 @@
 import type { CodeBuddySessionListResponse } from '@devtask/shared'
 
-/** session 列表内存缓存有效期：8 小时；仅在删除会话时清理对应 Story 的缓存，其余写操作不清缓存 */
-export const SESSIONS_CACHE_TTL_MS = 8 * 60 * 60 * 1000
+/** session 列表内存缓存有效期：3 小时；仅在删除会话时清理对应 Story 的缓存，其余写操作不清缓存 */
+export const SESSIONS_CACHE_TTL_MS = 3 * 60 * 60 * 1000
 
-/** 实时活会话缓存有效期：5 秒（仅挡连点，不影响占用判定） */
-export const LIVE_SESSION_CACHE_TTL_MS = 5 * 1000
-/** 历史会话回放缓存有效期：30 秒 */
-export const SESSION_REPLAY_CACHE_TTL_MS = 30 * 1000
-/** 会话用量缓存有效期：15 秒 */
-export const SESSION_COST_CACHE_TTL_MS = 15 * 1000
+/** 实时活会话缓存有效期：3 小时 */
+export const LIVE_SESSION_CACHE_TTL_MS = 3 * 60 * 60 * 1000
+/** 历史会话回放缓存有效期：3 小时 */
+export const SESSION_REPLAY_CACHE_TTL_MS = 3 * 60 * 60 * 1000
+/** 会话用量缓存有效期：3 小时 */
+export const SESSION_COST_CACHE_TTL_MS = 3 * 60 * 60 * 1000
 
 /** 按 Story 分区的缓存值：只缓存列表响应，服务不可达时由调用方直接返回错误 */
 interface SessionListCache {
@@ -87,7 +87,7 @@ export async function loadSessionsPage(
 }
 
 /**
- * 读取实时活会话缓存（5 秒 TTL）。
+ * 读取实时活会话缓存（3 小时 TTL）。
  * @param storyId Story ID
  * @param loader 未命中时拉取上游的函数
  * @returns 实时活会话响应
@@ -97,7 +97,7 @@ export async function loadLiveSession<T>(storyId: string, loader: () => Promise<
 }
 
 /**
- * 读取历史回放缓存（30 秒 TTL）。
+ * 读取历史回放缓存（3 小时 TTL）。
  * @param storyId Story ID
  * @param sessionId 会话 ID
  * @param loader 未命中时拉取上游的函数
@@ -117,7 +117,7 @@ export async function loadSessionReplay<T>(
 }
 
 /**
- * 读取会话用量缓存（15 秒 TTL）。
+ * 读取会话用量缓存（3 小时 TTL）。
  * @param storyId Story ID
  * @param sessionId 会话 ID
  * @param loader 未命中时拉取上游的函数
