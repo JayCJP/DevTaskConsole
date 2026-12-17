@@ -5,8 +5,8 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import { useConsoleContext } from '../composables/useConsoleContext'
-import TapdStatusPill from '../components/TapdStatusPill.vue'
 import { phaseLabel, phaseTag } from '../utils/phase-labels'
+import { resolveTapdStatus } from '../utils/tapd-status'
 
 const ctx = useConsoleContext()
 // reactive(useBoardStories()) 跨 provide 边界后 TS 会把内部 ref 推断退化，
@@ -181,6 +181,18 @@ function phaseLabelOf(story: { storyId: string; workspaceName?: string }): strin
   if (!requirement) return ''
   const mode = activeModeByStory.value.get(requirement.storyId)
   return phaseLabel(requirement.phase, mode) ?? '阶段未知'
+}
+
+/**
+ * 看板行的 TAPD 状态中文名。
+ * 优先用 TAPD 实时返回的中文名；缺失时用共享常量表按状态码兜底中文名
+ * （例如 status_9 → 已发布），避免展示原始状态码。
+ * @param status TAPD 原始状态码
+ * @param label TAPD 工作流返回的中文状态名（可能为空）
+ * @returns 展示用的中文状态名
+ */
+function tapdStatusText(status?: string, label?: string): string {
+  return resolveTapdStatus(status, label).text
 }
 
 /**
@@ -391,11 +403,9 @@ const phaseTicks = [0, 1, 2, 3, 4, 5, 6]
             }}</a>
             <small>
               <code>{{ story.storyId }}</code>
-              <TapdStatusPill
-                v-if="story.statusLabel || story.status"
-                :code="story.status"
-                :label="story.statusLabel"
-              />
+              <span v-if="story.statusLabel || story.status" :title="story.status">{{
+                tapdStatusText(story.status, story.statusLabel)
+              }}</span>
               <span v-if="story.iterationName">{{ story.iterationName }}</span>
               <span v-if="story.owner">{{ story.owner }}</span>
               <span v-if="board.childrenOf(story).length" class="board-child-count"
@@ -497,11 +507,9 @@ const phaseTicks = [0, 1, 2, 3, 4, 5, 6]
               }}</a>
               <small>
                 <code>{{ child.storyId }}</code>
-                <TapdStatusPill
-                  v-if="child.statusLabel || child.status"
-                  :code="child.status"
-                  :label="child.statusLabel"
-                />
+                <span v-if="child.statusLabel || child.status" :title="child.status">{{
+                  tapdStatusText(child.status, child.statusLabel)
+                }}</span>
                 <span v-if="child.owner">{{ child.owner }}</span>
               </small>
             </div>
