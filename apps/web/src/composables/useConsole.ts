@@ -106,8 +106,15 @@ export function useConsole() {
    */
   async function refreshCurrentPage(): Promise<void> {
     const current = page.value
+    // 刷新本页数据后补一次通道状态加载：后端页面接口的 refresh=1 不再一律重测外部通道，
+    // 顶栏连接状态需由前端显式刷新，保证刷新后仍是最新（release-gate/tools 自身已重测通道，无需重复）。
+    const refreshChannels = (): Promise<void> => channelStatus.load().catch(() => undefined)
     if (current === 'inbox') {
-      await Promise.all([pageData.loadInbox(true), refreshWorkspacesAndBoard(true)])
+      await Promise.all([
+        pageData.loadInbox(true),
+        refreshWorkspacesAndBoard(true),
+        refreshChannels(),
+      ])
       return
     }
     if (current === 'board') {
@@ -116,20 +123,25 @@ export function useConsole() {
         board.load(true),
         pageData.loadBoardContext(),
         pageData.loadReleaseGate(true),
+        refreshChannels(),
       ])
       return
     }
     if (current === 'workspaces') {
-      await Promise.all([refreshWorkspacesAndBoard(true), refreshRepositoryCandidates()])
+      await Promise.all([
+        refreshWorkspacesAndBoard(true),
+        refreshRepositoryCandidates(),
+        refreshChannels(),
+      ])
       return
     }
     if (current === 'instances') {
-      await Promise.all([pageData.loadInstances(true), refreshStoryServices()])
+      await Promise.all([pageData.loadInstances(true), refreshStoryServices(), refreshChannels()])
       return
     }
     if (current === 'crons') {
       // 自动修复模板要用 Story 服务的 cwd 拼 plans 绝对路径；定时页接口已自带需求数据，不再请求收件箱接口。
-      await Promise.all([pageData.loadCrons(true), refreshStoryServices()])
+      await Promise.all([pageData.loadCrons(true), refreshStoryServices(), refreshChannels()])
       return
     }
     if (current === 'releases') {
