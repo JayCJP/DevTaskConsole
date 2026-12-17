@@ -55,6 +55,7 @@ import { useConsoleStore } from '../stores/console'
 import { buildMappingRows } from '../utils/application-mapping'
 import { copyToClipboard } from '../utils/clipboard'
 import { formatTime } from '../utils/format-time'
+import { buildInstanceGroups, type InstanceGroup } from '../utils/instance-groups'
 import { mrStatusClass, mrStatusLabel } from '../utils/mr-status'
 
 export function useConsole() {
@@ -738,57 +739,12 @@ export function useConsole() {
   }
 
   /**
-  /** 实例页的「工作区 → 第一个项目 → Story」分组 */
-  interface InstanceGroup {
-    key: string
-    name: string
-    path: string
-    /** 第一个项目；`.code-workspace` 没声明项目时缺省 */
-    project?: { name: string; branch?: string }
-    /** 该工作区的唯一 Story */
-    stories: Requirement[]
-  }
-
-  /**
    * 实例页分组：以工作区为根，只展示第一个项目下识别到的 Story。
+   * 运行中（status === 'running'）的分组排在前面，其余状态与空工作区保持原相对顺序。
    * @returns 实例页分组数组
    */
-  /**
-   * 判断 Story 服务状态是否命中实例状态筛选。
-   * @param storyId Harness Story ID
-   * @returns 命中返回 true
-   */
-  function storyServiceMatchesFilter(storyId: string): boolean {
-    const filter = jobStateFilter.value
-    if (filter === 'all') return true
-    const running = storyServices.value[storyId]?.status === 'running'
-    return filter === 'running' ? running : !running
-  }
-
   const instanceGroups = computed<InstanceGroup[]>(() =>
-    workspacePipelines.value
-      .filter(
-        (pipeline) =>
-          // 「全部」时保留空工作区以展示「新建 Story」引导；按状态筛选时只留命中的工作区
-          jobStateFilter.value === 'all' ||
-          (pipeline.story && storyServiceMatchesFilter(pipeline.story.requirement.storyId)),
-      )
-      .map((pipeline) => ({
-        key: `instance:${pipeline.path}`,
-        name: pipeline.name,
-        path: pipeline.path,
-        ...(pipeline.primaryProject
-          ? {
-              project: {
-                name: pipeline.primaryProject.name,
-                ...(pipeline.primaryProject.branch
-                  ? { branch: pipeline.primaryProject.branch }
-                  : {}),
-              },
-            }
-          : {}),
-        stories: pipeline.story ? [pipeline.story.requirement] : [],
-      })),
+    buildInstanceGroups(workspacePipelines.value, storyServices.value, jobStateFilter.value),
   )
 
   /**

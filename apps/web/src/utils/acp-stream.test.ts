@@ -418,3 +418,66 @@ describe('用户提供样本：agentPhase 流转 + usage_update + heartbeat', ()
     expect(state.lastPhase?.toolName).toBe('Read')
   })
 })
+
+describe('compact 内部消息标记', () => {
+  it('两种 _meta 键名的 isCompactInternal 都生成一条 kind=compact 的压缩上下文消息，不写入摘要原文', () => {
+    const state = createEmptyConversationState()
+    applySessionUpdate(state, {
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'cmp_1',
+      content: { type: 'text', text: '<cb_summary>压缩摘要</cb_summary>' },
+      _meta: {
+        'codebuddy.ai/isCompactInternal': true,
+        'codebuddy.ai/compactType': 'pre-message-auto',
+      },
+    })
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0]!.kind).toBe('compact')
+    expect(state.messages[0]!.compactType).toBe('pre-message-auto')
+    expect(state.messages[0]!.messageId).toBe('cmp_1')
+    expect(state.messages[0]!.content).toBe('')
+    expect(state.messages[0]!.status).toBe('done')
+
+    // 另一种无前缀键名 + 不同 messageId：再生成一条
+    applySessionUpdate(state, {
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'cmp_2',
+      content: { type: 'text', text: '摘要2' },
+      _meta: { isCompactInternal: true },
+    })
+    expect(state.messages).toHaveLength(2)
+    expect(state.messages[1]!.kind).toBe('compact')
+  })
+
+  it('相同 messageId 的 compact 分片合并为同一消息，不重复插入', () => {
+    const state = createEmptyConversationState()
+    for (const text of ['<cb_summary>', '片段', '</cb_summary>']) {
+      applySessionUpdate(state, {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'cmp_same',
+        content: { type: 'text', text },
+        _meta: { 'codebuddy.ai/isCompactInternal': true },
+      })
+    }
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0]!.kind).toBe('compact')
+    expect(state.messages[0]!.content).toBe('')
+  })
+
+  it('普通 agent_message_chunk 正常累积，不受过滤影响', () => {
+    const state = createEmptyConversationState()
+    applySessionUpdate(state, {
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: '你好' },
+      _meta: {},
+    })
+    applySessionUpdate(state, {
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: '世界' },
+      _meta: {},
+    })
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0]!.kind).toBeUndefined()
+    expect(state.messages[0]!.content).toBe('你好世界')
+  })
+})

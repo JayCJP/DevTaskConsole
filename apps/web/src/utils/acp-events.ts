@@ -76,6 +76,10 @@ export interface AcpInterruptionItem {
 export interface AcpChatMessage {
   id: string
   role: 'user' | 'assistant'
+  /** 消息样式类型：普通消息不填，'compact' 表示上下文压缩提示（compact 内部摘要） */
+  kind?: 'compact'
+  /** 压缩类型（仅 kind='compact' 时，如 pre-message-auto） */
+  compactType?: string
   content: string
   thought: string
   toolCalls: AcpToolCallItem[]
@@ -221,6 +225,16 @@ export function createEmptyConversationState(): AcpConversationState {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * 判断是否为上下文压缩（compact）产生的内部消息：这类消息携带完整历史摘要（cb_summary），
+ * 仅用于模型上下文重建，不应出现在对话流界面。兼容两种 _meta 键名。
+ * @param meta SessionUpdate._meta
+ * @returns 是压缩内部消息时为 true
+ */
+function isCompactInternalMessage(meta: Record<string, unknown> | undefined): boolean {
+  return meta?.isCompactInternal === true || meta?.['codebuddy.ai/isCompactInternal'] === true
 }
 
 /**
@@ -508,7 +522,41 @@ export function applySessionUpdate(
   if (kind === 'agent_message_chunk') {
     const content = isRecord(update.content) ? update.content : undefined
     if (!content || typeof content.text !== 'string') return
-    if (meta?.isCompactInternal === true) return
+    // 压缩摘要内部消息：不渲染 408KB 的 cb_summary 原文，改为一条「压缩上下文」样式消息占位
+    if (isCompactInternalMessage(meta)) {
+      const compactType =
+        typeof meta?.['codebuddy.ai/compactType'] === 'string'
+          ? meta['codebuddy.ai/compactType']
+          : undefined
+      const messageId =
+        typeof update.messageId === 'string'
+          ? update.messageId
+          : typeof meta?.['codebuddy.ai/messageId'] === 'string'
+            ? meta['codebuddy.ai/messageId']
+            : undefined
+      const existing = messageId
+        ? state.messages.find((m) => m.kind === 'compact' && m.messageId === messageId)
+        : undefined
+      if (existing) {
+        existing.createdAt = Date.now()
+        return
+      }
+      state.messages.push({
+        id: messageId ? `compact-${messageId}` : nextMessageId('assistant'),
+        role: 'assistant',
+        kind: 'compact',
+        content: '',
+        thought: '',
+        toolCalls: [],
+        plan: [],
+        interruptions: [],
+        status: 'done',
+        ...(messageId ? { messageId } : {}),
+        ...(compactType ? { compactType } : {}),
+        createdAt: Date.now(),
+      })
+      return
+    }
     const target = ensureAssistantMessage(state)
     target.content += content.text
     return

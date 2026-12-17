@@ -62,6 +62,8 @@ export interface ThoughtItem {
 export interface ChatBubbleSource {
   id: string
   role: 'user' | 'assistant'
+  /** 消息样式类型：'compact' 表示上下文压缩提示 */
+  kind?: string
   content: string
   status: string
   hasThought: boolean

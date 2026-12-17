@@ -1,188 +1,107 @@
-Status: proposed
+Status: ready-for-agent
 
-# 实例页慢接口治理：轻量化实例页数据 + 缓存与降级
+# 页面级接口职责拆清与页面加载提速
+
+来源：2026-12-17 已登录浏览器实测 + 两轮开发者 review + `/grill-with-docs` 访谈（用户确认 Q1–Q8 全部同意；Q3 实例页与 cron 无关、Q6 `inboxRequirements` 更名为通用 `requirements`）。决策记录见 ADR-0011（修订 ADR-0008 的页面接口映射）。
 
 ## Problem Statement
 
-2026-12-17 用已登录浏览器实测 `http://127.0.0.1:5432/instances`（web :5432 → server :7788 → CodeBuddy Story 服务 :60207），实例页相关接口存在多类 >1s 延迟：
+开发者在实例页（`/instances`）打开或刷新页面时，左侧工作区分组要等 6.7–17s 才出现；点开运行中 Story 的主会话或历史会话，会话列表、实时状态、回放与用量要等 4.5–13.4s 白屏；收件箱页（`/inbox`）同样被拖到 6.7–17s，定时页（`/crons`）7.5s，看板上下文也要等收件箱聚合。原因是这些页面借用了收件箱页的页面级快照接口来拿工作区流水线与需求上下文，而该接口每次都跑完整本地扫描 + 运行时聚合（含对每个运行中 Story 服务的 30 秒未封顶上游查询）；页面级接口本身也没有任何短时缓存，会话子接口（实时活会话、历史回放、用量）完全无缓存、无短超时。开发者需要各页面在自己需要的数据上尽快出首屏，且上游 Story 服务慢或挂起时有确定性的等待上限和降级表现，而不是把页面拖到数十秒。
 
-| 接口                                               | 实测耗时                                        | 触发时机                                                                                   |
-| -------------------------------------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `GET /api/v1/pages/inbox`                          | 6.7–17s（多次 6.8s / 8.7s / 11s / 12.8s / 17s） | 实例页 `loadInstances()` 只为了拿 `workspacePipelines` 分组，却承担了整页 inbox 的聚合成本 |
-| `GET /api/v1/pages/inbox?refresh=1`                | ~17s                                            | 实例页刷新按钮（`useConsole.ts:124-126` → `loadInstances(true)`）                          |
-| `GET /api/v1/stories/:id/sessions`（运行中 Story） | 4.5s → 10.7s（5s TTL 命中时回到 5ms）           | 点击运行中 Story 的「主会话」                                                              |
-| `GET /api/v1/stories/:id/sessions/live`            | 6.4s（返回体仅 75B）                            | 打开会话                                                                                   |
-| `GET /api/v1/stories/:id/sessions/:sid/replay`     | 13.4s（返回 154KB）                             | 打开历史会话                                                                               |
-| `GET /api/v1/stories/:id/sessions/:sid/cost`       | 6.5s（返回 594B）                               | 打开会话（与 replay 并行请求，不叠加）                                                     |
-| `GET /api/v1/pages/crons`                          | 7.5s                                            | 定时页，与 inbox 同源的 runtime 段                                                         |
-| `GET /api/v1/pages/release-gate`                   | 2.4s                                            | 仅 `force` 首次探测 6 个外部通道时                                                         |
+## Solution
 
-实例页其余接口均很快：`/api/v1/workspaces` 7–14ms、`/api/v1/stories/services` 30–130ms、`/api/v1/services/events?limit=50` 8ms；已停止/未启动 Story 的 `/sessions` 直接 503（5–7ms）。
+把页面级快照接口按页面职责拆清，并给慢链路加上确定性上限：
 
-## Root Cause（代码已核实）
+- 收件箱页接口只保留它真正消费的本地派生数据（待决策事项、需求、工作区流水线、待确认问题、快照时间），不再触发运行时聚合；
+- 重新提供实例页自己的轻量接口，只跑本地段返回工作区流水线与需求；实例页与看板的流水线上下文都走它，看板的定时任务计数与下次运行时间改由本地定时任务事实推导；
+- 定时页接口补上需求列表，定时页不再请求收件箱接口；
+- 前端把「收件箱需求」这个全局 Story 需求索引更名为通用的需求列表，由各页面加载共同写入；
+- 运行时聚合的只读链路改用 3 秒超时的上游客户端，按 Story 整体设 3 秒截止时间，结果短时缓存并在超时/失败时降级为旧值；
+- 页面级接口外层加 5–10 秒内存短缓存（过期先返回旧值再异步重建，强制刷新穿透并回写），且强制刷新不再一律重测全部外部通道；
+- 会话列表缓存延长到 30 秒，实时活会话 5 秒、历史回放 30 秒、用量 15 秒，四者统一随写操作失效，并按接口区分短超时与前端降级；打开历史会话时用量不再阻塞消息渲染。
 
-1. **实例页为拿流水线走了整个 inbox 聚合**：`apps/web/src/composables/usePageData.ts:167-177` 的 `loadInstances()` 直接 `await loadInbox(force)`。后端 `buildPageData('inbox')`（`apps/server/src/aggregator/snapshot.ts:622-728`）串行执行两级：`loadLocalSegment`（`readLocalHarness` 递归扫描工作区目录并 upsert stories 索引，`apps/server/src/aggregator/local-harness.ts:176`）→ `loadRuntimeSegment`（`detectCodeBuddyChannel` 执行 `codebuddy --version`，3s 超时；`loadCronSnapshot`）。
-2. **runtime 段的 cron 实时查询按 Story 逐个打上游，且超时未封顶**：`loadRealtimeCrons`（`snapshot.ts:901` 起）对每个 running Story 服务先 `listSessionIds(port, cwd)`（上游 `/api/v1/sessions/live`），再对每个 cron/映射**串行** `scheduledTaskClient.list(port, ...)`。`snapshot.ts:102-104` 虽定义了 3s 的 `runtimeCronClient`，但只在聚合器默认替身里用到；`server.ts:369` 注入给页面聚合器、`buildCronFacts`、`/api/v1/snapshot`、storyContextCards 的 `scheduledTasks` 是 `new ScheduledTaskClient(codeBuddyApi)`（默认 **30s** 超时），因此单个慢/挂起的 Story 服务会把 `pages/inbox` 拖到 30s 级别；实测 6–17s 即运行中 Story :60207 的 `sessions/live` 6s 级延迟的叠加。
-3. **页面级接口单飞只去重不缓存**：`server.ts:413` 的 `createSingleFlight` 每次请求仍实时构建，连续访问/刷新都重跑全程；`channel-status.ts` 有 8h 缓存，但 `loadChannelStatus(force)` 在 `force=true`（`?refresh=1`）时并行重测 GitLab/DevOps/TAPD 等外部通道，进一步抬高 refresh 路径耗时。
-4. **会话列表缓存过短且子接口完全无缓存**：`sessions-cache.ts` 仅 5s TTL（按 Story 分区）且路由层 `loadSessionsPage(storyId, load)` 从未传 `force`；`/sessions/live`、`/sessions/:sid/replay`、`/sessions/:sid/cost` 路由（`apps/server/src/routes/codebuddy-sessions.ts:149-200`）均无缓存、无短超时，单次透传上游（30s 默认超时）。
-5. **慢点在 Story 服务上游**：`/sessions/live`（75B）6.4s、`/sessions/:sid/cost`（594B）6.5s 说明延迟在 CodeBuddy Story 服务进程 :60207 自身处理（会话文件扫描/状态聚合），不在 DevTaskConsole 路由层（路由只做 `ensureStoryService` + 单次 `api.request`）。`replay` 154KB/13.4s 是该上游回放聚合慢，前端 `useStoryAgentSession.ts:487` 已与 `cost` 并发拉取，不叠加但都等。
+收件箱页、实例页、会话页、发布页的既有展示行为与写操作后的数据新鲜度语义保持不变。
 
 ## User Stories
 
-1. 作为使用实例页的开发者，我打开或刷新 `/instances` 时，期望首屏分组数据在 1s 内出现，而不是等待整个收件箱聚合（含定时任务运行时查询）完成。
-2. 作为使用实例页的开发者，我点开某个运行中 Story 的主会话或历史会话时，期望会话列表、实时状态、历史回放和用量在 1s 量级内返回，而不是 4–13s 白屏。
-3. 作为开发者，我不希望优化改变实例页、会话页、收件箱页、发布页的既有展示行为和写操作后的数据新鲜度语义（写操作后应立刻看到最新）。
-4. 作为开发者，我希望上游 Story 服务不可达/挂起时有确定性的降级上限，而不是把页面拖到 30s。
-5. 作为维护者，我希望改动只触及「页面数据聚合、会话路由缓存、前端加载顺序」，不重写界面、不改审批/对话流链路，且每一项都有单测与浏览器实测数据。
+1. 作为使用实例页的开发者，我打开或刷新实例页时想尽快看到工作区分组，而不是等整个收件箱聚合（含定时任务运行时查询）完成。
+2. 作为使用实例页的开发者，我切到别的页面再切回实例页时想立刻看到上次的流水线分组，而不是重新等待。
+3. 作为使用实例页的开发者，我点击「刷新」时想强制拿到最新的本地工作区与 Story 数据，而不是命中旧缓存。
+4. 作为使用实例页的开发者，我点开某个运行中 Story 的主会话时想先看到会话列表，而不是等实时状态与历史回放都回来。
+5. 作为使用实例页的开发者，我点开历史会话时想消息区先渲染，用量（cost）晚到也不应该拖住对话。
+6. 作为使用实例页的开发者，当实时活会话或历史回放查询失败/超时时想保留已加载的会话列表与骨架，而不是整块白屏或清空对话区。
+7. 作为使用实例页的开发者，我删除会话、重命名、发消息后想立刻看到最新会话列表与回放/用量，而不是 15–30 秒内看到旧数据。
+8. 作为使用收件箱页的开发者，我打开收件箱页时想只等本地 Harness 数据（待决策事项、建议稿、工作区分组），不受运行中 Story 服务延迟影响。
+9. 作为使用收件箱页的开发者，我希望收件箱接口返回的字段与之前完全一致，页面展示与交互无回归。
+10. 作为使用定时页的开发者，我打开定时页时不想再被收件箱接口的运行时聚合拖慢，定时页自己的接口应直接给出它需要的需求列表与流水线。
+11. 作为使用看板的开发者，我看板上的定时任务计数与下次运行时间仍要正确显示，但不应依赖收件箱接口。
+12. 作为使用看板的开发者，我打开看板时流水线上下文与活跃流程应尽快返回，而不是等收件箱聚合。
+13. 作为使用发布页的开发者，我在发布页点击刷新时仍会重测 DevOps 通道状态，发布门控语义不变。
+14. 作为使用需求详情抽屉的开发者，我在抽屉里强制刷新时仍会实时查询 TAPD，且切换不同 Story 不会看到上一个 Story 的缓存数据。
+15. 作为开发者，我希望当某个运行中 Story 服务很慢或挂起时，收件箱/定时等页面的运行时查询在 3 秒内确定性地放弃并记录错误，而不是把页面拖到 30 秒。
+16. 作为开发者，我希望运行时查询超时降级时可以回退到上一次成功结果并标记数据为过期，而不是误报通道异常。
+17. 作为开发者，我希望对页面数据做强制刷新（refresh=1）时不再重测 GitLab / DevOps / TAPD 等外部通道，但顶栏连接状态仍能保持更新。
+18. 作为开发者，我希望连续切换页面或重复进入同一页面时命中短缓存（毫秒级），且重建失败时保留旧值不清空缓存。
+19. 作为开发者，我希望新增的页面级短缓存只作用于页面派生结果，不影响写操作所依赖的实时快照门控与 Story 启动判断。
+20. 作为开发者，我希望后端保留 `/api/v1/snapshot` 兼容聚合器的原有语义，不删除、不缓存、不改变写操作语义。
+21. 作为开发者，我希望全局的定时任务写客户端超时（30 秒）不被缩短，只有聚合只读链路使用 3 秒超时的短客户端。
+22. 作为开发者，我希望会话列表的缓存统一由同一失效入口管理，服务刚启动的空列表不会被缓存 30 秒。
+23. 作为维护者，我希望前端代码里「收件箱需求」变量更名为通用的需求列表，不再误导为收件箱专属。
+24. 作为维护者，我希望改动只触及页面数据聚合、会话路由缓存与前端加载顺序，不重写实例页界面与对话流组件。
+25. 作为维护者，我希望每一项改动都有对应的单元测试与浏览器实测数据，且不引入新依赖。
+26. 作为维护者，我希望决策有书面记录（ADR 与术语表），后续改动可追溯。
 
-## Proposed Changes
+## Implementation Decisions
 
-### 1. 实例页专用轻量接口（P0，预计收益最大）
+**API 契约与页面职责划分**
 
-- 新增 `GET /api/v1/pages/instances`，返回 `{ workspacePipelines, requirements, snapshotAt }`。
-- 后端在 `PageKind` 增加 `'instances'`，`buildPageData` 只执行 `loadLocalSegment`（只读 `workspacePipelines` 与 `requirements`，不碰 `loadRuntimeSegment` / `loadCronSnapshot` / `codebuddy --version`）；流水线复用 `buildWorkspacePipelines`（`apps/server/src/aggregator/workspace-pipelines.ts:38`）纯派生逻辑，避免复制判定规则。
-- `buildWorkspacePipelines` 的 `crons` 入参在 instances 页传空数组：实例页分组 `buildInstanceGroups`（`apps/web/src/utils/instance-groups.ts:21-59`）只读取 `pipeline.path/name/primaryProject/story.requirement`，不读取 `pipeline.crons`（该字段是 `useCronsPage.ts:108-138` 的 crons 页在用），此语义变化可接受，需在 ticket 中写测试断言。
-- `usePageData.loadInstances(force)` 改请求 `/api/v1/pages/instances`（force 时带 `refresh=1`），保留 `workspacePipelines` 写入与 `loaded` 标记；`fetchPage` 去重 key 用 `instances:${force}`。
-- 同步更新两处既有断言：前端 `usePageData.test.ts` 的「实例页复用收件箱接口」改为「实例页请求 `/pages/instances` 且不请求 `/pages/inbox`」；后端 `server.page-data.test.ts:88-95` 的「instances endpoint is removed and returns 404」改为 200 响应格式断言。
-- 备注：`.scratch/snapshot-split/spec.md` 曾规划过 `/pages/instances` 后被下线（因实例页切到 Sessions + ACP 不再需要实例列表），本次以「只返回流水线上下文」的最小形态恢复，不是回退到旧的实例列表接口。
+- `GET /api/v1/pages/inbox` 响应字段不变（`inbox`、`requirements`、`workspacePipelines`、`openQuestions`、`snapshotAt`），但构建时只执行本地段（`loadLocalSegment`），不再触发运行时段、定时任务运行时聚合与 CodeBuddy CLI 检测。`inbox` 由工作区流水线与本地 `blocked` 需求、待确认问题纯派生。
+- 重开 `GET /api/v1/pages/instances`，返回 `{ workspacePipelines, requirements, snapshotAt }`，只执行本地段；`buildWorkspacePipelines` 的 `crons` 入参一律传空数组（实例页不读流水线 cron；其「定时专属会话」标识来自定时页接口的 `cronsTasks`）。实例页与看板共用该接口的流水线上下文，不新开 `/api/v1/pages/pipelines`。
+- `GET /api/v1/pages/crons` 响应在原有 `{ crons, workspacePipelines, snapshotAt }` 上增加 `requirements`。
+- 看板上下文改为并发请求 `/api/v1/pages/instances` 与 `/api/v1/pages/release-gate`，不再请求收件箱接口；看板的 `cronCount`/`nextRun` 改由本地定时任务事实（`readLocalCrons`，本地事实已含 `nextRun`）或定时页接口的 `crons` 推导，不触达运行中 Story 服务。
+- 前端「收件箱需求」引用更名为通用 `requirements` 引用（全局 Story 需求索引），由 `loadInbox`、`loadInstances`、`loadCrons`、`loadBoardContext` 共同写入，不留别名。
 
-### 2. runtime 段 cron 查询加短超时、缓存与降级（P0）
+**运行时聚合超时与降级**
 
-- **超时对齐（只对聚合只读派生短客户端，不动写路径）**：在 `server.ts:367-372` 为聚合器派生一个 3s 的只读客户端 `new ScheduledTaskClient(new CodeBuddyApi(RUNTIME_TIMEOUT_MS))` 放进 `defaultCronAggregatorDeps`（或仅注入给 `buildPageData`/`buildCronFacts`/`snapshotProvider`/`storyContextCardsProvider`），全局 `scheduledTasks`（cron 写路由、MCP、cron-service）保持 30s，不能把全局实例改短。`RUNTIME_TIMEOUT_MS` 从 `snapshot.ts` 导出复用。
-- **单 Story 整体 deadline（不只是单次调用超时）**：`loadRealtimeCrons` 对每个 Story 整体加 `Promise.race` + 3s deadline（例如用 AbortController/定时器包住 `listSessionIds` + 全部 `list` 调用），超时后跳过该 Story 并把错误记入 `errors`。否则一个 Story 有 K 个 cron 时最坏 (K+1)×3s 串行，目标「单页 worst-case ≤3s」不成立。同时核实 `storyServiceSupervisor.inspect`（app-hc 模式下可能走 `hc get` CLI，默认 15s）是否在 runtime 段内无超时阻塞，有则加短超时或复用已缓存的 service 信息。
-- **结果短缓存 + stale 降级（缓存键含 storyId/port/cwd）**：`loadRealtimeCrons` 按 `(storyId, port, cwd)` 缓存最近一次成功结果（`sources` + `ownerMissingTaskIds`）3–5s；超时/失败时用缓存值，服务重启换端口时旧缓存自然失效。缓存命中时 `channel.stale=true`，不把降级错误计入 `channel.ok=false`（避免顶栏通道告警误报），并避免旧的 `errors` 在缓存命中时重复累加。
-- **`listSessionIds` 减少上游负载**：上游 `/api/v1/sessions?cwd=<service.cwd>` 在 Windows 小写盘符下会漏会话（`codebuddy-sessions.ts:82-86` 注释），保留 `cwd=*` 全量拉取后本地过滤，但给 `ScheduledTaskClient.listSessions` 层加按 `cwd` 键的 5s 结果缓存，使 runtime 聚合、`cron-service`/`cron-recovery`/`story-context-cards` 等调用方共享同一份缓存，不只让 runtime 段受益。
+- 在服务装配处为聚合只读链路派生一个 3 秒超时的 `ScheduledTaskClient`（独立 `CodeBuddyApi(3000)`）注入到页面聚合器、cron 事实构建、兼容快照聚合与 Story 上下文卡；全局 `scheduledTasks`（cron 写路由、MCP、cron 服务）保持 30 秒，不能改短。`RUNTIME_TIMEOUT_MS` 常量从聚合模块导出复用。
+- `loadRealtimeCrons` 对每个运行中 Story 整体设 3 秒截止时间（`Promise.race` + 定时器），覆盖 `listSessionIds` 与全部 `list` 调用（串联调用不会再叠加 K×3 秒）；超时后跳过该 Story 并记录一条错误。`storyServiceSupervisor.inspect` 在 app-hc 模式下可能走 `hc get`（15 秒），一并纳入该 3 秒截止时间，或直接复用 `list()` 中已有的 service 快照。
+- 运行中 Story 的实时查询结果按 `(storyId, port, cwd)` 缓存 3–5 秒，缓存内容含实时任务来源与 `ownerMissingTaskIds`；超时/失败时使用缓存值，服务重启换端口时旧缓存自然失效。缓存命中时通道状态标 `stale`，降级错误不计入通道 `ok=false`，不重复累加旧错误。
+- `ScheduledTaskClient.listSessions` 按归一化后的 `cwd` 加 5 秒共享缓存，使运行时聚合、cron 服务、cron 恢复与 Story 上下文卡共享同一份结果（可选，可单拆）。
 
-### 3. 页面级快照短缓存（P1）
+**页面级短缓存与强制刷新语义**
 
-- 在 `createSingleFlight` **外层**（`server.ts:409-422`）加一层按 `page` 分区的 TTL 缓存（建议 5–10s），仅对 `inbox` / `crons` / `instances` 生效；`release-gate` 本身已快（只读 local 段 + channel 缓存），`detail` 含 TAPD 增强且每次切换 Story 带不同 storyId，**不纳入页面级缓存**（或按 storyId 单独建 key），避免切换 Story 显示上一份数据、以及吞掉抽屉刷新时的 `force=1` TAPD 重拉。
-- 规则：`force=false` 命中有效缓存直接返回（带 `stale: true` 或原 `snapshotAt`）；过期后先返回旧值并异步重建（stale-while-revalidate）；`force=true` 穿透缓存重建并回写。异步重建期间若来了 `force=true` 请求，用递增版本号/时间戳守卫，旧的 in-flight 结果不得覆盖新结果；重建失败保留旧值并标 `stale: true`，不清空缓存。
-- 缓存边界只放「页面级派生结果」，不缓存 TAPD/外部通道原始探测（`channel-status.ts` 独立 8h 缓存维持现有规则）。
+- 在页面数据 provider 的外层（`createSingleFlight` 之外）加按页面分区、仅进程内存的 TTL 缓存（5–10 秒），仅对 `inbox`、`crons`、`instances` 生效；`release-gate` 与 `detail` 不纳入页面级缓存（`detail` 含 TAPD 增强且按 storyId 维度，避免切换 Story 看到旧数据或吞掉强制刷新的 TAPD 查询）。
+- 普通请求命中有效缓存直接返回（带 `stale` 标记或原 `snapshotAt`）；过期后先返回旧值并异步重建（stale-while-revalidate，单飞）；强制刷新穿透缓存重建并回写。异步重建期间若来了强制刷新请求，用递增版本号/时间戳守卫，旧的在途结果不得覆盖新结果；重建失败保留旧值并标 `stale`，不清空缓存。
+- 不缓存 `/api/v1/snapshot`（写操作门控、Story 启动、cron 回退定位依赖其实时判断）。
+- 强制刷新（refresh=1）时不再一律重测外部通道：`inbox`/`crons`/`instances` 使用通道状态缓存（`channelStatusProvider(false)`）；`release-gate` 与 `detail` 仍重测（发布页响应依赖 DevOps 通道状态，抽屉强制刷新要真打 TAPD）。前端 `refreshCurrentPage` 的收件箱/看板/定时/实例分支补一次通道状态加载或事件分发，保证顶栏连接状态在页面刷新后仍更新。
 
-### 4. `refresh=1` 路径减少不必要的通道重探测（P1，需按页面区分）
+**会话接口缓存、超时与前端加载顺序**
 
-- 现状：`server.ts:368-370` 的 `pageDataProvider` 对所有页面统一执行 `channelStatusProvider(force)`，`?refresh=1` 会把 GitLab / DevOps / TAPD / CodeBuddy CLI / crons / localHarness / agent 全部重测，外部 HTTP 探测是秒级开销。
-- 改动：把 `channelStatusProvider(force)` 的选择下沉到各页面：
-  - `inbox` / `crons` / `instances` 的 `force=1` **不重测通道**，只用 `channelStatusProvider(false)`（8h 缓存）；
-  - `release-gate` 的 `force=1` 仍要重测（其响应体依赖 `channels.devops`，`routes/page-data.ts:100-118`，`useConsole.ts` 的发布页刷新依赖此语义）；
-  - `detail` 的 `force=1` 仍要重测 TAPD（`snapshot.ts:700` 依赖 `channels !== undefined` 跳过 listTools 探测，抽屉里强制刷新要真打 TAPD）。
-- 同步补偿：`useConsole.ts:106-145` 的 `refreshCurrentPage` 目前依赖 `pages/*?refresh=1` 顺带刷新 `channel-status` 进程内缓存来更新顶栏；拆分后 `inbox`/`board`/`crons`/`instances`/`workspaces` 等分支需补一次 `channelStatus.load()`（或分发 `CHANNELS_UPDATED_EVENT`），保证顶栏通道状态在页面刷新后仍更新。
+- 会话列表缓存 TTL 从 5 秒延长到 30 秒；服务刚启动返回的空列表不写入缓存（或服务启动成功后主动失效）。
+- `/sessions/live` 缓存 5 秒（只挡连点；前端 `isCronOwnerSessionBusy` 直连上游不经本路由，不受影响）；`/replay` 按 `(storyId, sessionId)` 缓存 30 秒；`/cost` 缓存 15 秒；四个缓存统一由 `invalidateSessionsCache(storyId)` 清理（重命名、置顶、回复、删除、ACP 写操作后失效；已确认 ACP 回复成功处已有失败调用点）。
+- 子接口超时按接口区分：`live`/`cost` 用 8 秒级短超时，`replay` 用 15–20 秒（避免 13.4 秒的慢回放变成必失败）；超时时后端显式识别 `TimeoutError` 返回 504 与明确错误码（当前统一映射为 503，需统一口径），或前端按「任意非 200 / 空结果」降级。
+- 前端 `openSession` 把 `cost` 移出 `Promise.all([replay, cost])`：`replay` 与 ACP 恢复决定 `historyLoading` 收尾，`cost` 单独发起后回填 `sessionCost`，失败静默；`replay` 失败不清空已加载的会话列表与骨架，不写 `actionError` 清空对话区；`loadStorySessions` 保持先 `/sessions` 后（可选）`live`，`live` 失败不阻塞列表渲染。
 
-### 5. 会话接口缓存与前端加载顺序（P1）
+## Testing Decisions
 
-- **服务端缓存**：
-  - `/sessions` 的 TTL 由 5s 提到 30s（写操作经 `invalidateSessionsCache(storyId)` 主动失效，已有通道）；服务刚启动后若返回空列表不写入缓存（或 `ensureStoryService` 启动成功后主动失效），避免启动空响应被缓存 30s。
-  - `/sessions/live` 单独缓存 5s（返回体仅 75B，挡连点）。注意前端 `cron-owner.ts` 的 `isCronOwnerSessionBusy` 直连上游 `/api/v1/sessions/live` 不经本路由，缓存不影响占用判定；需确认前端无「刷新活会话立即生效」按钮。
-  - `/replay` 按 `(storyId, sessionId)` 缓存 30s，`/cost` 缓存 15s；**三个缓存统一纳入 `invalidateSessionsCache(storyId)` 的失效入口**，rename/pins/reply/delete/ACP 写操作后一并清理，避免删除会话后 replay 返回旧数据、发消息后 cost 15s 内不更新。
-  - 子接口超时按接口区分：`live`/`cost` 用 8s 级短超时，`replay` 至少 15–20s（否则 13.4s 的慢回放会变成永远失败，只能靠缓存命中）；超时时后端显式识别 `TimeoutError` 返回 504 与明确 code，或前端按「任意非 200 / 空结果」降级（当前 `codeBuddyError` 把超时映射成 503，需统一口径），live 缺失则只显示会话列表、cost 缺失不显示用量区、replay 失败保留已渲染的会话列表。
-- **前端加载顺序**：
-  - 现状 `loadStorySessions` 已先 `/sessions` 后（可选）`/sessions/live`，`selectStory` 走 `loadStorySessionsOnly`（仅 sessions）；保持「`/sessions` 回来即渲染会话列表，`/sessions/live` 并行或后置且失败不阻塞」。
-  - `useStoryAgentSession.ts:487` 的 `openSession` 目前是 `Promise.all([replay, cost.catch()])`，`historyLoading` 包住 replay+cost+ACP resume，导致 **cost 的超时会拖住消息渲染**；需把 `cost` 移出 `Promise.all` 单独 await/回填，不参与 `historyLoading` 的收尾；`replay` 失败不能把整个 `openSession` 的 `catch` 走到 `actionError` 而清掉会话列表渲染（保留已加载的列表与骨架）。
-- **根治项（超出本仓库）**：`/sessions`、`/sessions/live`、`/replay`、`/cost` 的 4–13s 延迟来自 CodeBuddy Story 服务 :60207 进程自身（读取 Windows 会话文件、回放聚合），需同步反馈上游排查；本仓库只能通过缓存、短超时与降级把用户可感知等待压到 1s 量级。
-
-## 目标指标
-
-| 场景                                | 现状        | 目标                                                |
-| ----------------------------------- | ----------- | --------------------------------------------------- |
-| `/instances` 首屏 `pages/instances` | 6.7–17s     | < 1s（仅 local 段）                                 |
-| `/pages/inbox`（含运行中 Story）    | 6.7–17s     | ≤ 3s（单 Story 整体 deadline 封顶），命中缓存毫秒级 |
-| `/pages/inbox?refresh=1`            | ~17s        | ≤ 5s（不重测全部通道）                              |
-| `/sessions`（缓存过期首次）         | 4.5–10.7s   | 上游返回决定；缓存内 ≤5ms                           |
-| `/sessions/live` / `/cost`          | 6.4s / 6.5s | 缓存命中毫秒级；未命中短超时降级                    |
-| `/replay`                           | 13.4s       | 缓存命中毫秒级；未命中不阻塞会话列表渲染            |
+- 好测试只测外部可观察行为：接口响应字段与状态码、各段构建函数的调用计数、缓存命中/穿透/降级后的响应内容、前端加载后的状态变化；不断言内部实现细节或私有函数调用顺序。
+- 最高测试缝在 HTTP 路由层（`server.inject` / 页面 provider 注入假段构建器），复用 `server.page-data.test.ts` 已有的可注入段构建器计数方式；会话缓存复用 `sessions-cache.test.ts` 的 loader 桩；前端复用 `usePageData.test.ts` 的 `apiRequest` mock 与 `useStoryAgentSession.test.ts` 的 fetch/状态桩。
+- 后端用例：`instances` 页只调用本地段（`calls = { local:1, tapd:0, runtime:0, cron:0 }`）并返回三字段；原 `/pages/instances` 404 断言改为 200；`inbox` 页只跑本地段且仍能派生 blocked 与待确认事项；`/pages/crons` 响应字段含 `requirements`；运行时段：1 个 Story 3 个 cron 每次 list 阻塞 2 秒时页面在 3 秒截止时间内返回且仅 1 条超时错误、缓存命中标 `stale` 且 `ownerMissingTaskIds` 一致、端口变化缓存失效；页面级缓存：两次普通请求只构建一次、强制刷新穿透并回写、`detail` 不同 storyId 不命中、重建期间强制刷新不被旧的在途结果覆盖、重建失败保留旧值；`release-gate?refresh=1` 仍重测通道；会话缓存：TTL、单飞、四缓存统一失效、启动空列表不缓存；会话路由：`live`/`cost`/`replay` 缓存与超时降级。
+- 前端用例：实例页请求 `/api/v1/pages/instances`、不请求 `/api/v1/pages/inbox`，强制刷新带 `refresh=1`；定时页与看板上下文不请求 `/api/v1/pages/inbox`；`loadInstances` 写入通用 `requirements`；`openSession` 中 `cost` 超时 30 秒时消息区先渲染、`replay` 失败会话列表仍在、`live` 失败列表仍在。
+- 回归：`pnpm lint`、`pnpm typecheck`、`pnpm test` 全绿；用已登录浏览器的实测脚本复跑基准（`pages/instances`、`pages/inbox`、运行中 Story `/sessions`、`live`、`replay`、`cost`）记录前后耗时，确认实例页首屏与打开会话在 1 秒量级、顶栏通道状态刷新后仍更新、无加载卡死；执行 `graphify update .` 刷新知识图谱。
 
 ## Out of Scope
 
-- 不重写实例页界面与对话流组件（`InstancesView.vue` 当前已有未提交改动，不在本方案内碰 UI 行为）。
-- 不修改 CodeBuddy Story 服务（:60207）实现；仅在本仓库做缓存/降级与上游反馈。
-- 不改审批链路、不引入新依赖、不改 `/api/v1/snapshot` 兼容语义（写操作内部依赖继续保留）。
-- 不下沉改造 `cron-service`/`cron-recovery` 自身的会话解析逻辑（仅共享 `listSessions` 缓存）。
+- 不重写实例页界面与对话流组件（实例页当前有未提交改动，只动数据加载路径）。
+- 不修改 CodeBuddy Story 服务进程本身（`/sessions`、`live`、`replay`、`cost` 的 4–13 秒延迟在 Story 服务上游，本仓库只做缓存、短超时与降级，并需向上游反馈）。
+- 不改审批链路、不引入新依赖、不改 `/api/v1/snapshot` 兼容语义。
+- 不下沉改造 cron 服务/cron 恢复自身的会话解析逻辑（仅共享会话列表缓存）。
+- 不新增 `/api/v1/pages/pipelines`；不保留 `inboxRequirements` 别名；不缓存 `/api/v1/snapshot` 或全局缩短写客户端 30 秒超时。
 
-## Verification
+## Further Notes
 
-1. **后端单测**：
-   - `server.page-data.test.ts`：新增 `'instances'` 页不调用 `loadRuntimeSegment`/`loadCronSnapshot`/`detectCodeBuddyChannel`，只返回 `workspacePipelines`/`requirements`；旧 404 断言改写。
-   - 新增 runtime 段超时/降级用例：某 Story 服务 slow/mock 超时后 `pages/inbox` 在 3s deadline 内返回且 error 记录、不抛 500；单 Story 多 cron 不叠加超时；cron 缓存命中返回 `stale` 且 `ownerMissingTaskIds` 一致。
-   - 页面级短缓存：`inbox` 普通请求命中缓存、`force=1` 穿透；`detail` 不命中缓存；异步重建期间 `force=1` 不被旧 in-flight 覆盖。
-   - `sessions-cache.test.ts` 扩展 TTL、单飞与三缓存统一失效；`codebuddy-sessions` 路由测试补 live/cost/replay 缓存与超时降级；`snapshot.test.ts` 注入替身的既有测试确认不受默认 `runtimeCronClient` 影响。
-2. **前端单测**：`usePageData.test.ts` 改断言；`useStoryAgentSession.test.ts` 补 live 失败不影响会话列表渲染、cost 超时不阻塞消息渲染用例。
-3. **浏览器实测**（ego-browser，已登录 :5432）：复跑本次基准（`pages/instances`、`pages/inbox`、运行中 Story `/sessions`、`live`、`replay`、`cost`）记录优化前后耗时；确认实例页首屏与打开会话 1s 量级、顶栏通道状态刷新后仍更新、无加载卡死。
-4. **回归**：`pnpm lint`、`pnpm typecheck`、`pnpm test` 全绿；`graphify update .` 刷新图谱。
-
-## Notes
-
-- 本次实测环境：web :5432，server :7788，运行中 Story 服务 :60207（`opt-offline-pool`，1 个历史会话 `01a21742-52d8-7625-9db0-b66c221f80a2`）。运行中 Story 越多、`pages/inbox` 的 runtime 段越慢；已停止 Story 的 `/sessions` 返回 503 且仅 5–7ms。
-- 现有限制：`.scratch/snapshot-split/spec.md` 的「无缓存、按请求实时组装」是当时决策（避免 TAPD 429），本方案只对页面级派生结果加极短 TTL（5–10s）缓存并以 `force=1` 穿透，不缓存 TAPD/外部通道原始探测；`detail` 不纳入页面缓存，抽屉刷新仍实时打 TAPD，需在评审时确认此边界可接受。
-- 两处超时/通道隐患点须在 ticket 中一并修正：① `apps/server/src/aggregator/snapshot.ts:102-104` 的 `runtimeCronClient` 与 `server.ts:369` 的 `scheduledTasks` 是两套客户端，`RUNTIME_TIMEOUT_MS` 未作用到运行时 cron 只读链路（聚合器需派生 3s 只读实例，写路由保持 30s）；② 第 4 项拆分通道重探测后，`refreshCurrentPage` 要补通道状态刷新，否则顶栏状态不再随页面刷新更新。
-
-## Comments
-
-### 2026-12-17 开发者 agent review 结论
-
-Reviewer（general-purpose 开发者 agent）逐条核对了根因行号与第 1–5 项可行性，结论如下，已全部吸收进正文：
-
-**必须修改（已并入正文）**
-
-1. 第 3 项：短缓存按 `page` 分区时须区分 `force`；`detail` 的 key 不分 storyId 会串数据且会吞掉抽屉 `force=1` 的 TAPD 重拉 → 已改为仅 `inbox`/`crons`/`instances` 纳入缓存，`detail`/`release-gate` 不纳入。
-2. 第 3 项：SWR 异步重建需版本号/时间戳守卫，重建失败保留旧值并标 `stale`。
-3. 第 4 项：`release-gate` 的 `force` 依赖 `channels.devops`、`detail` 依赖 TAPD 通道探测，不能一律不重测通道 → 已按页面下沉；且 `refreshCurrentPage` 现依赖 `pages/*?refresh=1` 顺带刷新顶栏通道状态，拆分后需补 `channelStatus.load()`。
-4. 第 2 项：`loadRealtimeCrons` 单 Story 内 `listSessionIds` + 多次 `list` 是串行的，单次 3s 不等于页面 3s → 已改为单 Story 整体 deadline；并核实 `supervisor.inspect` 无超时阻塞风险。
-5. 第 2 项：降级缓存必须连同 `ownerMissingTaskIds` 一起恢复，缓存键含 `(storyId, port, cwd)`。
-6. 第 5 项：`invalidateSessionsCache` 现有入口只清 `/sessions`，新缓存必须统一纳入失效（删除会话后 replay 不能返回旧数据、发消息后 cost 要刷新）。
-7. 单测：`server.page-data.test.ts:88-95` 有「/pages/instances 返回 404」的既有断言，新路由后需改写（正文已写明）。
-8. 第 2 项：仅聚合只读派生一个 3s `ScheduledTaskClient`，不能改全局 `scheduledTasks`（cron 写路由/MCP 共用 30s 实例）。
-
-**建议修改（已并入正文）**
-
-1. `pipeline.crons`：instances 页传空数组前已核实 `buildInstanceGroups` 不读取 `pipeline.crons`（仅 `useCronsPage.ts` 使用），正文补了语义说明。
-2. `openSession` 的 `cost` 目前在 `Promise.all` 内被 `historyLoading` 等待，需移出以不阻塞消息渲染；`replay` 失败不应清掉已渲染的会话列表。
-3. `listSessions` 的 5s 缓存应放在 `ScheduledTaskClient` 层共享给 runtime 聚合与 cron-service/cron-recovery/story-context-cards。
-4. 降级的 `channel.ok` 口径：缓存命中标 `stale` 不误报通道告警，避免旧 errors 重复累加。
-5. `release-gate` 不纳入页面缓存（收益低且干扰 force 语义）。
-6. 超时口径：`codeBuddyError` 现在把超时映射成 503 不是 504，需显式识别 `TimeoutError` 或前端按非 200 降级；`replay` 超时至少 15–20s。
-7. `/sessions` 30s TTL 下服务刚启动的空列表不能缓存 30s，需启动成功后失效或空结果不缓存。
-
-**无问题 / 方向确认**
-
-- 新增 `/pages/instances` 只跑 local 段并复用 `buildWorkspacePipelines`；`usePageData` 的 `fetchPage` key 机制兼容。
-- 页面级短缓存放在 `createSingleFlight` 外层，不影响 `/api/v1/snapshot` 写操作实时语义。
-- 根因「:60207 Story 服务上游慢」与路由层代码事实一致。
-
-### 2026-12-17 review 增量：值得做的补充项
-
-以下为对「必须改 / 建议改」重新筛选后的**值得做**项（与上面正文已并入的一次 review 不重复），直接对应代码位置与实施方式，评审确认后按此拆 ticket。
-
-#### 必做（建议并入正文对应条款）
-
-1. **页面级短缓存的边界与单测清单**（对应第 3 项）
-   - 缓存只包 `pageDataProvider`（`server.ts:413-422`），**不包** `snapshotProvider`（`/api/v1/snapshot`，写操作门控 `devops.ts:127,176`、`story-services.ts:95`、`cron-service.ts:846` 都走它，必须保持实时）；`cronFactsProvider`/`storyContextCardsProvider` 也不缓存。
-   - 单测固定：① `inbox` 两次普通请求只构建一次；② `inbox?refresh=1` 不命中缓存且回写；③ `detail` 两次不同 storyId 各构建一次、不命中；④ SWR 异步重建期间来 `force=1`，旧 in-flight 结果不得覆盖新结果；⑤ 重建失败保留旧值并标 `stale`。
-   - 缓存**仅进程内存**（与 `channel-status.ts` 一致），不写盘，重启即空；不引入新缓存文件。
-
-2. **会话缓存与 `invalidateSessionsCache` 的失效矩阵**（对应第 5 项）
-   - 三个新缓存（`/sessions` 30s、`live` 5s、`replay` 30s、`cost` 15s）全部挂在 `sessions-cache.ts` 同一模块，`invalidateSessionsCache(storyId)` 一次性清掉；ACP 回复/发送成功后按已有 `invalidateSessionsCache` 调用点统一触发（核对确认 `apps/server/src/routes/acp.ts:155` 已有调用，无需新增路由）。
-   - 单测：rename/pins/reply/delete/ACP 写后四个缓存均失效；服务刚启动的 `sessions: []` 不写入缓存（空结果不缓存或 `ensureStoryService` 启动成功后失效）。
-
-3. **前端 `openSession` 拆分 `cost`**（对应第 5 项）
-   - 现状 `useStoryAgentSession.ts:487` 是 `Promise.all([replay, cost.catch()])`，`historyLoading`（501-563）等两者都完成才收尾；改为 `replay` 与 `ACP resume` 决定 `historyLoading`，`cost` 单独发起、完成后回填 `sessionCost`，失败静默；`replay` 失败时保留已加载的 `/sessions` 列表与会话骨架，不写 `actionError` 清空对话区。
-   - 单测：mock `cost` 超时 30s 时消息区先渲染；mock `replay` 失败时会话列表仍在；`live` 失败时列表仍在。
-
-4. **`loadRealtimeCrons` 单 Story deadline 的落地方式**（对应第 2 项）
-   - 在 `snapshot.ts` 的 `loadRealtimeCrons` 里按 Story 包一层 `withTimeout(promise, 3000)`（`Promise.race` + 定时器，不用全局状态），超时后记录一条 timeout error 并跳过该 Story；`storyServiceSupervisor.inspect` 在 app-hc 模式可能走 `hc get` CLI 默认 15s，一并纳入该 3s deadline（或直接用 `list()` 里已有的 service 快照，不做二次 inspect）。
-   - 单测：构造 1 个 Story 含 3 个 cron、每次 `list` 阻塞 2s，断言 `pages/inbox` 整体 ≤3s 返回、仅 1 条 timeout error。
-
-#### 可选 / 后置（先不做，记录理由）
-
-1. **`/pages/instances` 是否返回 `requirements`**：实例页实际上只用 `workspacePipelines`（`buildInstanceGroups` 只读 `pipeline.path/name/primaryProject/story.requirement`）；实施时先查 `useConsole.ts:478,641,769` 对 `workspacePipelines` 的消费字段，只返回用到的字段即可，避免大响应。此项为实施细节，不阻塞。
-2. **`ScheduledTaskClient.listSessions` 5s 共享缓存**：收益有但不急；缓存键必须是 `cwd`（`sameWorkspacePath` 归一化后）且需要能被写操作失效，保留为 P1 第二批。
-3. **`/sessions` 增加 `?refresh=1` 穿透**：当前路由从未传 force，用户没有对会话列表的强制刷新入口，本次不新增。
-4. **`/api/v1/workspaces` 与 `/api/v1/stories/services` 的轮询/刷新节奏**：实测 7–130ms 已达标，不在本次范围。
-5. **`release-gate` 首次全通道探测 2.4s**：仅 `force` 首次出现，8h 缓存后稳定，暂不做（如后续用户反馈发布页刷新慢再单独处理）。
-
-#### 不建议做（记录理由，防止后续反复讨论）
-
-1. **不碰 `/api/v1/snapshot` 的缓存**：写操作门控与 `story-services` 的 Story 启动都依赖它实时判断「是否可构建/可发布」（`devops.ts:127,176`、`story-services.ts:95`、`cron-service.ts:846`），缓存会改变门控语义。
-2. **不改全局 `scheduledTasks` 的 30s 超时**：cron 写路由、MCP、`cron-service` 共用该实例，只给聚合只读链路派生 3s 实例。
-3. **不在服务端缓存 `/sessions/live` 超过 5s**：前端 `isCronOwnerSessionBusy` 直连上游不经本路由，路由缓存只挡连点，不影响占用判定；再长会与「实时状态」语义冲突。
-4. **不重写实例页 UI / 对话流组件**：`InstancesView.vue` 当前有未提交改动，本方案只动数据加载路径（前端改动限 `usePageData.ts` / `useStoryAgentSession.ts` 与对应测试）。
-5. **不修 :60207 上游**：`/sessions`、`live`、`replay`、`cost` 的 4–13s 延迟在 Story 服务进程自身（读取 Windows 会话文件、回放聚合），需反馈上游；本仓库只做缓存 + 短超时 + 降级。
+- 目标指标：`/pages/instances` < 1 秒；`/pages/inbox` ≤ 3 秒（运行时段封顶），命中缓存毫秒级；`/pages/inbox?refresh=1` ≤ 5 秒（不重测全部通道）；`/sessions` 缓存内 ≤ 5ms；`/sessions/live`、`/cost`、`/replay` 缓存命中毫秒级，未命中短超时降级且不阻塞会话列表渲染。
+- 实测环境：web :5432 → server :7788 → 运行中 Story 服务 :60207（Story `opt-offline-pool`，1 个历史会话 `01a21742-52d8-7625-9db0-b66c221f80a2`）。运行中 Story 越多、收件箱接口运行时段越慢；已停止 Story 的会话列表返回 503 且仅 5–7ms。
+- 仍待实现时拍板的两项：`replay` 超时取值 15 秒还是 20 秒；超时错误返回 504 还是 503 + 错误码（影响前端降级判断）。
+- 实施顺序、分 ticket 与风险回滚见同目录 `dev-plan.md`（T01、T01b、T01c、T02–T06）；决策记录见 ADR-0011（修订 ADR-0008 的页面接口映射）。
+- 代码改动前注意工作树可能混有他人未提交改动（实例页、对话流等），提交时逐文件核对，不要一次性全量暂存。

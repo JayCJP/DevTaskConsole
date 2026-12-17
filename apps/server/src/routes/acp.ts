@@ -17,8 +17,6 @@ export interface AcpRouteDeps {
   ) => Promise<StoryService>
   /** CodeBuddy 原始 API 客户端 */
   api: CodeBuddyApi
-  /** 会话列表缓存失效回调：ACP 会话写操作后按 Story 失效，保证列表状态及时更新 */
-  invalidateSessionsCache?: (storyId: string) => void
 }
 
 function readConnectionId(request: FastifyRequest): string | undefined {
@@ -152,7 +150,6 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
         },
       })
       await pipeAcpUpstreamResponse(upstream, reply)
-      deps.invalidateSessionsCache?.(params.data.storyId)
     } catch (error) {
       if (reply.sent) return
       return acpUpstreamError(request, reply, error)

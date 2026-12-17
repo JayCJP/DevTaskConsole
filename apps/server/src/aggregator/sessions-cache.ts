@@ -1,7 +1,7 @@
 import type { CodeBuddySessionListResponse } from '@devtask/shared'
 
-/** session 列表内存缓存有效期：5s；写操作会主动失效，TTL 仅作兜底 */
-export const SESSIONS_CACHE_TTL_MS = 5 * 1000
+/** session 列表内存缓存有效期：8 小时；仅在删除会话时清理对应 Story 的缓存，其余写操作不清缓存 */
+export const SESSIONS_CACHE_TTL_MS = 8 * 60 * 60 * 1000
 
 /** 按 Story 分区的缓存值：只缓存列表响应，服务不可达时由调用方直接返回错误 */
 interface SessionListCache {

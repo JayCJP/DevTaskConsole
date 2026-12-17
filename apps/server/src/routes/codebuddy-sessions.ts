@@ -41,7 +41,7 @@ export interface CodeBuddySessionRouteDeps {
   mappings?: Pick<CronMappingStore, 'list'>
   /** 可选会话删除器（定时巡检客户端提供时优先使用；缺省回退 api.request DELETE） */
   deleteSession?: (port: number, sessionId: string, cwd?: string) => Promise<void>
-  /** 会话列表缓存失效回调：写操作成功后按 Story 失效，保证列表状态及时更新 */
+  /** 会话列表缓存失效回调：仅删除会话成功后按 Story 失效（其余写操作不清缓存） */
   invalidateSessionsCache?: (storyId: string) => void
 }
 
@@ -139,7 +139,6 @@ export function registerCodeBuddySessionRoutes(
         'PUT',
         body.data,
       )
-      deps.invalidateSessionsCache?.(params.data.storyId)
       return { pinned: extractSessionPins(result) }
     } catch (error) {
       return sessionUpstreamError(request, reply, error)
@@ -214,7 +213,6 @@ export function registerCodeBuddySessionRoutes(
         'POST',
         body.data,
       )
-      deps.invalidateSessionsCache?.(params.data.storyId)
       return unwrapCodeBuddyData(result) ?? { ok: true }
     } catch (error) {
       return sessionUpstreamError(request, reply, error)
@@ -233,7 +231,6 @@ export function registerCodeBuddySessionRoutes(
         'POST',
         body.data,
       )
-      deps.invalidateSessionsCache?.(params.data.storyId)
       return unwrapCodeBuddyData(result) ?? { delivered: true }
     } catch (error) {
       return sessionUpstreamError(request, reply, error)

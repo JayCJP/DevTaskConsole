@@ -100,7 +100,7 @@ async function getSessions(): Promise<number> {
 }
 
 describe('会话列表缓存链路（HTTP 层）', () => {
-  it('连续两次 GET 命中缓存，仅请求上游一次；写操作后重新拉取', async () => {
+  it('连续两次 GET 命中缓存，仅请求上游一次；rename 等写操作不清缓存', async () => {
     const port = await startUpstream()
     app = buildTestServer(port)
 
@@ -115,6 +115,25 @@ describe('会话列表缓存链路（HTTP 层）', () => {
       payload: { name: 'new name' },
     })
     expect(rename.statusCode, rename.body).toBe(200)
+
+    expect(await getSessions()).toBe(200)
+    expect(sessionListHits).toBe(1)
+  }, 20_000)
+
+  it('删除会话后清空对应 Story 的缓存，下次 GET 重新请求上游', async () => {
+    const port = await startUpstream()
+    app = buildTestServer(port)
+
+    expect(await getSessions()).toBe(200)
+    expect(await getSessions()).toBe(200)
+    expect(sessionListHits).toBe(1)
+
+    const del = await app.inject({
+      method: 'DELETE',
+      url: '/api/v1/stories/STORY-1/sessions/sess-1',
+      headers: { 'x-devtask-token': token },
+    })
+    expect(del.statusCode, del.body).toBe(200)
 
     expect(await getSessions()).toBe(200)
     expect(sessionListHits).toBe(2)

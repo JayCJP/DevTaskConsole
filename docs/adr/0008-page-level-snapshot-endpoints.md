@@ -16,3 +16,4 @@
 - 接受跨接口数据不一致：每个页面接口自带 `snapshotAt`；ADR-0006 下跨上游的原子性本就不成立，不再追求各页同一时刻快照。
 - 收件箱接口额外返回 `openQuestions`，供「建议稿」消费；该字段取自 local 段，不触发 TAPD 段。
 - 后端测试通过可注入的段构建函数计数断言各页只触发必要段；前端 `usePageData` 测试覆盖各页请求路径、force 刷新、写操作后刷新链路与陈旧响应丢弃。
+- 映射修订：ADR-0011 将 `/api/v1/pages/inbox` 改为只跑 local 段、重开 `/api/v1/pages/instances`（只返回流水线上下文）、`/api/v1/pages/crons` 补 `requirements`、看板上下文改走 `/pages/instances`。

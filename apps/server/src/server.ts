@@ -608,7 +608,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     deleteSession: (port, sessionId, cwd) => scheduledTasks.deleteSession(port, sessionId, cwd),
     invalidateSessionsCache,
   })
-  registerAcpRoutes(app, { ensureStoryService, api: codeBuddyApi, invalidateSessionsCache })
+  registerAcpRoutes(app, { ensureStoryService, api: codeBuddyApi })
   registerDevOpsRoutes(app, { devOps, snapshotProvider })
   registerGitLabRoutes(app, { gitLab })
   registerWorkspaceRoutes(app, {

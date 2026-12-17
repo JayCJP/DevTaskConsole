@@ -153,12 +153,15 @@ function sessionsOf(storyId: string): CodeBuddySession[] {
   return agent.sessionsByStory.value[storyId] ?? []
 }
 
-/** 选中 Story（进入草稿新对话态），并在首次选中时按需加载该实例的会话列表 */
+/** 选中 Story（进入草稿新对话态），并在首次选中时按需加载该实例的会话列表。
+ *  仅当服务处于运行中时才加载会话，已停止/未启动实例不请求 sessions。 */
 async function selectStory(storyId: string): Promise<void> {
   ctx.focusStory(storyId)
   agent.focusStoryWorkspace(storyId, cwdOf(storyId))
   confirmingDeleteId.value = null
-  await agent.loadStorySessionsOnly(storyId)
+  if (storyServices.value[storyId]?.status === 'running') {
+    await agent.loadStorySessionsOnly(storyId)
+  }
 }
 
 async function openSession(storyId: string, sessionId: string): Promise<void> {
@@ -219,6 +222,7 @@ const bubbleItems = computed<AcpBubbleItem[]>(() =>
     messages.value.map((msg) => ({
       id: msg.id,
       role: msg.role,
+      kind: msg.kind,
       content: msg.content,
       status: msg.status,
       hasThought: Boolean(msg.thought),
@@ -460,6 +464,17 @@ async function refreshSessions(): Promise<void> {
 async function stopService(storyId: string): Promise<void> {
   agent.clearStorySessions(storyId)
   await stopStoryService(storyId)
+}
+
+/**
+ * 上下文压缩类型的中文提示（来自 compact 事件 _meta.codebuddy.ai/compactType）。
+ * @param compactType 原始压缩类型
+ * @returns 中文说明；未知/缺省返回空串
+ */
+function compactTypeLabel(compactType: string | undefined): string {
+  if (compactType === 'pre-message-auto') return '自动压缩'
+  if (compactType === 'manual' || compactType === 'user') return '手动压缩'
+  return ''
 }
 
 function messageStatusLabel(msg: AcpChatMessage): string {
@@ -926,14 +941,19 @@ watch(
             >
               <template #avatar="{ item }">
                 <span
-                  v-if="item.message.role === 'assistant'"
+                  v-if="item.message.role === 'assistant' && item.message.kind !== 'compact'"
                   class="job-output-avatar is-assistant"
                   aria-hidden="true"
                   >CB</span
                 >
               </template>
               <template #header="{ item }">
-                <div v-if="item.message.role === 'user'" class="job-output-msg-head is-user">
+                <div
+                  v-if="item.message.kind === 'compact'"
+                  class="ac-compact-head"
+                  aria-hidden="true"
+                />
+                <div v-else-if="item.message.role === 'user'" class="job-output-msg-head is-user">
                   <button
                     v-if="item.message.content"
                     type="button"
@@ -996,7 +1016,21 @@ watch(
                 </div>
               </template>
               <template #content="{ item }">
-                <div class="ac-msg">
+                <div v-if="item.message.kind === 'compact'" class="ac-compact" role="status">
+                  <span class="ac-compact-line" aria-hidden="true" />
+                  <span class="ac-compact-label">
+                    <el-icon class="ac-compact-icon"><Refresh /></el-icon>
+                    上下文已压缩
+                    <small
+                      v-if="compactTypeLabel(item.message.compactType)"
+                      class="ac-compact-hint"
+                    >
+                      {{ compactTypeLabel(item.message.compactType) }}
+                    </small>
+                  </span>
+                  <span class="ac-compact-line" aria-hidden="true" />
+                </div>
+                <div v-else class="ac-msg">
                   <SessionThoughtChain
                     v-if="item.message.thought"
                     :status="thinkingStatusOf(item.message)"
@@ -1583,6 +1617,45 @@ watch(
   flex-direction: column;
   gap: 8px;
   min-width: 0;
+}
+/* 上下文压缩提示：对话流中的居中分隔线样式（非普通消息气泡） */
+.ac-compact-head {
+  display: none;
+}
+.ac-compact {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  margin: 4px 0;
+  color: var(--text-faint);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+  user-select: none;
+}
+.ac-compact-line {
+  flex: 1 1 auto;
+  height: 1px;
+  background: var(--line-subtle);
+}
+.ac-compact-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 10px;
+  border: 1px solid var(--line-subtle);
+  border-radius: 999px;
+  background: var(--bg-raised);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.ac-compact-icon {
+  font-size: 11px;
+  color: var(--text-faint);
+}
+.ac-compact-hint {
+  color: var(--text-faint);
+  font-size: var(--text-2xs);
 }
 .ac-plan {
   display: grid;

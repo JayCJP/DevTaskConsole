@@ -32,14 +32,14 @@ describe('会话列表内存缓存', () => {
     vi.restoreAllMocks()
   })
 
-  it('TTL 内重复读取命中缓存，不重复调用 loader', async () => {
+  it('TTL 为 8 小时，TTL 内重复读取命中缓存不重复调用 loader', async () => {
     const loader = vi.fn(async () => makeSessions('a'))
     const first = await loadSessionsPage('story-1', loader)
     const second = await loadSessionsPage('story-1', loader)
 
+    expect(SESSIONS_CACHE_TTL_MS).toBe(8 * 60 * 60 * 1000)
     expect(loader).toHaveBeenCalledTimes(1)
     expect(second).toEqual(first)
-    expect(SESSIONS_CACHE_TTL_MS).toBeGreaterThan(0)
   })
 
   it('不同 Story 的缓存互相隔离', async () => {
