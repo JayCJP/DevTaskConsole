@@ -1,4 +1,6 @@
 import {
+  BUG_STATUS_META,
+  CLOSED_BUG_STATUS_CODES,
   defaultTapdOwner,
   defaultTapdWorkspaceId,
   type Bug,
@@ -33,18 +35,24 @@ const singleBugDetailFields =
 /** 按单条需求 ID 查完整详情时请求的字段 */
 const singleStoryDetailFields =
   'id,name,description,status,priority_label,owner,creator,created,modified,iteration_id,iteration_name,parent_id,children_id'
-/** TAPD 常见缺陷状态码的兜底中文名（当工作流状态映射接口不可用或缺失条目时生效） */
-const FALLBACK_BUG_STATUS_LABELS: Readonly<Record<string, string>> = Object.freeze({
-  new: '新',
-  in_progress: '接受/处理',
-  resolved: '已解决',
-  verified: '已验证',
-  reopened: '重新打开',
-  rejected: '已拒绝',
-  closed: '已关闭',
-})
-/** 视为已收敛/非未关闭态的缺陷状态码集合 */
-const CLOSED_BUG_STATUSES = new Set(['closed', 'verified', 'resolved', 'rejected'])
+/**
+ * TAPD 常见缺陷状态码的兜底中文名（当工作流状态映射接口不可用或缺失条目时生效）。
+ * 从共享 BUG_STATUS_META 派生，避免前后端各维护一份副本。
+ */
+const FALLBACK_BUG_STATUS_LABELS: Readonly<Record<string, string>> = Object.freeze(
+  Object.fromEntries(
+    Object.values(BUG_STATUS_META)
+      // 保持与历史兜底表一致的 7 个常见状态，避免改变既有展示行为
+      .filter((meta) =>
+        ['new', 'in_progress', 'resolved', 'verified', 'reopened', 'rejected', 'closed'].includes(
+          meta.code,
+        ),
+      )
+      .map((meta) => [meta.code, meta.label]),
+  ),
+)
+/** 视为已收敛/非未关闭态的缺陷状态码集合，取自共享常量 */
+const CLOSED_BUG_STATUSES = CLOSED_BUG_STATUS_CODES
 
 /** `aggregate()` 的返回结果 */
 export interface TapdAggregateResult {

@@ -1,5 +1,6 @@
 import {
   defaultTapdOwner,
+  RELEASED_STATUS_CODES,
   releasedStoryStatusLabels,
   type BoardChildStory,
   type BoardResponse,
@@ -20,9 +21,6 @@ export interface BoardOptions {
   /** 手动刷新：true 时打 MCP 重算并落库，false（默认）时从 tapd_source 读取 */
   force?: boolean
 }
-
-/** 状态中文名缺失时用于识别“已发布”的 TAPD 状态码（该工作区 status_9 = 已发布） */
-const releasedStoryStatusCode = 'status_9'
 
 /** 看板聚合所需的最小依赖，便于测试时注入替身 */
 export interface BoardDependencies {
@@ -244,8 +242,8 @@ function toBoardChild(story: TapdStory, parentTapdUrl: string): BoardChildStory 
  * @returns 是否为已发布需求
  */
 function isReleasedStory(story: TapdStory): boolean {
-  if (story.statusLabel) return releasedStoryStatusLabels.includes(story.statusLabel)
-  return story.status === releasedStoryStatusCode
+  if (story.statusLabel && releasedStoryStatusLabels.includes(story.statusLabel)) return true
+  return story.status ? RELEASED_STATUS_CODES.has(story.status) : false
 }
 
 /**

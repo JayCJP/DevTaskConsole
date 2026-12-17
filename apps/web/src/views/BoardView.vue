@@ -5,6 +5,7 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import { useConsoleContext } from '../composables/useConsoleContext'
+import TapdStatusPill from '../components/TapdStatusPill.vue'
 import { phaseLabel, phaseTag } from '../utils/phase-labels'
 
 const ctx = useConsoleContext()
@@ -390,9 +391,11 @@ const phaseTicks = [0, 1, 2, 3, 4, 5, 6]
             }}</a>
             <small>
               <code>{{ story.storyId }}</code>
-              <span v-if="story.statusLabel || story.status" :title="story.status"
-                >状态 {{ story.statusLabel ?? story.status }}</span
-              >
+              <TapdStatusPill
+                v-if="story.statusLabel || story.status"
+                :code="story.status"
+                :label="story.statusLabel"
+              />
               <span v-if="story.iterationName">{{ story.iterationName }}</span>
               <span v-if="story.owner">{{ story.owner }}</span>
               <span v-if="board.childrenOf(story).length" class="board-child-count"
@@ -494,9 +497,11 @@ const phaseTicks = [0, 1, 2, 3, 4, 5, 6]
               }}</a>
               <small>
                 <code>{{ child.storyId }}</code>
-                <span v-if="child.statusLabel || child.status" :title="child.status"
-                  >状态 {{ child.statusLabel ?? child.status }}</span
-                >
+                <TapdStatusPill
+                  v-if="child.statusLabel || child.status"
+                  :code="child.status"
+                  :label="child.statusLabel"
+                />
                 <span v-if="child.owner">{{ child.owner }}</span>
               </small>
             </div>

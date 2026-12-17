@@ -43,6 +43,7 @@ import AgentOpenUiBlock from '../components/agent/AgentOpenUiBlock.vue'
 import AgentResultBlock from '../components/agent/AgentResultBlock.vue'
 import AgentStoryCard from '../components/agent/AgentStoryCard.vue'
 import AgentThoughtChain from '../components/agent/AgentThoughtChain.vue'
+import TapdStatusPill from '../components/TapdStatusPill.vue'
 import AgentMcpPickerPopover from '../components/AgentMcpPickerPopover.vue'
 import AgentModelPickerPopover from '../components/AgentModelPickerPopover.vue'
 import AgentPromptTemplateBar from '../components/AgentPromptTemplateBar.vue'
@@ -2642,7 +2643,11 @@ onBeforeUnmount(() => {
             <div class="va-kv">
               <span>状态 / 迭代</span>
               <span>
-                {{ inspectorCard.tapd.status || '未知' }}
+                <TapdStatusPill
+                  v-if="inspectorCard.tapd.status"
+                  :code="inspectorCard.tapd.status"
+                />
+                <span v-else>未知</span>
                 <template v-if="inspectorCard.tapd.iterationName">
                   · {{ inspectorCard.tapd.iterationName }}
                 </template>
@@ -2668,7 +2673,8 @@ onBeforeUnmount(() => {
               >
                 <span class="mono" :title="ch.tapdStoryId">#{{ ch.tapdStoryId.slice(-7) }}</span>
                 <span class="va-child-title">{{ ch.title }}</span>
-                <em>{{ ch.status || '未知' }}</em>
+                <TapdStatusPill v-if="ch.status" :code="ch.status" />
+                <em v-else>未知</em>
               </div>
             </div>
           </section>

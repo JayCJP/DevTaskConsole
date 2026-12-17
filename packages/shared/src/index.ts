@@ -2248,3 +2248,5 @@ export type AgentPromptTemplateRecommend = z.infer<typeof agentPromptTemplateRec
 export type AgentPromptTemplate = z.infer<typeof agentPromptTemplateSchema>
 export type AgentModelCapability = z.infer<typeof agentModelCapabilitySchema>
 export type AgentCatalogResponse = z.infer<typeof agentCatalogResponseSchema>
+
+export * from './tapd-status.js'
