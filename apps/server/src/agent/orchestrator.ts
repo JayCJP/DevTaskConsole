@@ -29,13 +29,16 @@ import {
   AgentSessionNotFoundError,
   type AgentSessionStore,
 } from '../storage/agent-sessions-store.js'
+import { buildOpenUiSystemPrompt } from './openui-spec.js'
 import type { AgentSdkQueryHandle, AgentSdkRuntime } from './runtime.js'
 import {
   classifyAgentTool,
   deriveTargetLabel,
+  buildOpenUiLangForToolResult,
   extractAskQuestions,
   formatParamsPreview,
   formatToolResultPreview,
+  isDisplayTool,
   normalizeAskAnswers,
   truncatePreview,
 } from './tool-policy.js'
@@ -113,7 +116,19 @@ const BEAR_AGENT_SYSTEM_PROMPT = [
   '   - 单条缺陷完整详情与复现步骤：`get_tapd_bug`（支持传缺陷 ID 或缺陷链接）。',
   '2. 上下文事实优先：当消息附带 `<story_context_cards>` 时，优先使用卡片中的 `tapdStoryId`、工作区绝对路径、分支与实例状态，避免重复询问用户。',
   '3. 术语与安全：统一使用「需求上下文卡」「工作区」「实例」「定时巡检」「快照」等术语；发起需人工审批的写操作或 Shell 命令前，简明说明目标与影响范围。',
+  '4. 结构化输出：展示 / 交互类结果用 OpenUI Lang 输出（受下方组件白名单约束），纯叙述性说明保留普通文本。',
 ].join('\n')
+
+/**
+ * 注入 SDK 的完整 system prompt：内置人格说明 + OpenUI 白名单组件说明。
+ *
+ * OpenUI 片段由构建期生成的 spec.json 经 lang-core 生成，确保模型只能输出白名单组件。
+ * 在模块加载时计算一次，避免每轮对话重复读盘。
+ */
+const BEAR_AGENT_SYSTEM_PROMPT_WITH_OPENUI = [
+  BEAR_AGENT_SYSTEM_PROMPT,
+  buildOpenUiSystemPrompt(),
+].join('\n\n')
 
 /** 未配置 API Key 时抛出的领域错误 */
 export class AgentApiKeyMissingError extends Error {
@@ -1120,7 +1135,7 @@ export class AgentOrchestrator {
         ...(prepared.model && prepared.model !== 'auto' ? { model: prepared.model } : {}),
         maxTurns: prepared.maxTurns,
         ...(resumeSessionId ? { resumeSessionId } : {}),
-        systemPrompt: { append: BEAR_AGENT_SYSTEM_PROMPT },
+        systemPrompt: { append: BEAR_AGENT_SYSTEM_PROMPT_WITH_OPENUI },
         ...(resolvedMcpServers && Object.keys(resolvedMcpServers).length > 0
           ? { mcpServers: resolvedMcpServers }
           : {}),
@@ -1643,6 +1658,20 @@ export class AgentOrchestrator {
       messageId: activeTurn.assistantMessageId,
       toolCall: { ...toolCall },
     })
+
+    // 展示 / 交互类工具的只读产出额外发射 openui-lang 内容块供前端结构化渲染；
+    // 叙述段仍由 text_delta 承载 Markdown 正文，不在此重复发射。
+    if (!block.is_error && isDisplayTool(toolCall.toolName)) {
+      const openUiText = buildOpenUiLangForToolResult(toolCall.toolName, resultPreview)
+      activeTurn.emit?.({
+        type: 'content_block',
+        sessionId: activeTurn.sessionId,
+        messageId: activeTurn.assistantMessageId,
+        blockId: `tool:${block.tool_use_id}`,
+        kind: 'openui-lang',
+        text: openUiText,
+      })
+    }
   }
 
   /** 确保同一 `toolCall.id` 仅推送一次 `tool_start` 事件 */

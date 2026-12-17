@@ -13,21 +13,44 @@ import {
   CopyDocument,
   Delete,
   EditPen,
+  MoreFilled,
   Plus,
   Promotion,
   Refresh,
   Star,
   StarFilled,
 } from '@element-plus/icons-vue'
-import { BubbleList, Thinking, ThoughtChain } from 'vue-element-plus-x'
 import type { CodeBuddySession, Requirement } from '@devtask/shared'
 import { apiRequest } from '../api/client'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { useStoryAgentSession } from '../composables/useStoryAgentSession'
-import { mapAcpToolCallsToThoughtItems, type AcpChatMessage } from '../utils/acp-events'
+import {
+  mapAcpToolCallsToThoughtItems,
+  type AcpChatMessage,
+  type AcpThinkingStatus,
+} from '../utils/acp-events'
+import {
+  formatUsagePercent,
+  isActiveAgentPhase,
+  resolveAgentPhaseLabel,
+  type AcpAgentPhaseLabel,
+} from '../utils/acp-stream'
 import { formatSessionTime, summarizeSessionCost } from '../utils/session-display'
 import { isCronOwnerSessionId } from '../utils/cron-owner'
 import { renderMarkdown } from '../utils/markdown'
+import { buildChatBubbleItems, type ChatBubbleItem } from '../utils/chat-view-model'
+import {
+  applySlashCommandCompletion,
+  filterAvailableCommands,
+  resolveSlashCommandContext,
+  type SlashCommandContext,
+} from '../utils/slash-command'
+import type { AcpAvailableCommand } from '../utils/acp-events'
+import ChatBubbleList from '../components/chat/ChatBubbleList.vue'
+import SlashCommandMenu from '../components/chat/SlashCommandMenu.vue'
+import SessionThoughtChain, {
+  type AcpThoughtDotColors,
+} from '../components/chat/SessionThoughtChain.vue'
 import InstanceStoryCard from '../components/InstanceStoryCard.vue'
 
 const ctx = useConsoleContext()
@@ -83,7 +106,7 @@ async function openFromQuery(): Promise<void> {
   if (sessionId) {
     await openSession(storyId, sessionId)
   } else {
-    selectStory(storyId)
+    await selectStory(storyId)
   }
 }
 
@@ -96,6 +119,14 @@ watch(
 
 /** 输入框草稿 */
 const composerText = ref('')
+/** `el-input` 组件实例（用于读取内部 textarea 的光标位置与聚焦） */
+const composerInputRef = ref<{ textarea?: HTMLTextAreaElement } | null>(null)
+/** 斜杠命令弹层组件实例（键盘事件转发） */
+const slashMenuRef = ref<InstanceType<typeof SlashCommandMenu> | null>(null)
+/** 当前光标处的 `/token` 上下文，null 表示不在命令输入中 */
+const slashContext = ref<SlashCommandContext | null>(null)
+/** 斜杠命令弹层是否打开 */
+const slashMenuOpen = ref(false)
 const uploading = ref(false)
 /** 正在重命名的会话 */
 const renamingSessionId = ref<string | null>(null)
@@ -117,14 +148,12 @@ const runningStoryIds = computed(() =>
     .map((service) => service!.storyId),
 )
 
-/** 服务进入运行态时加载会话；离开运行态时清理连接与缓存 */
+/** 离开运行态时清理连接与缓存；会话列表改为点击选中实例时按需加载 */
 watch(
   runningStoryIds,
   (next, prev) => {
     const prevSet = new Set(prev ?? [])
     const nextSet = new Set(next)
-    const added = next.filter((id) => !prevSet.has(id))
-    if (added.length) void agent.loadAllRunningStorySessions(added)
     for (const id of prevSet) {
       if (!nextSet.has(id)) agent.clearStorySessions(id)
     }
@@ -140,11 +169,15 @@ function sessionsOf(storyId: string): CodeBuddySession[] {
   return agent.sessionsByStory.value[storyId] ?? []
 }
 
-/** 选中 Story（进入草稿新对话态） */
-function selectStory(storyId: string): void {
+/** 选中 Story（进入草稿新对话态），并在首次选中时按需加载该实例的会话列表。
+ *  仅当服务处于运行中时才加载会话，已停止/未启动实例不请求 sessions。 */
+async function selectStory(storyId: string): Promise<void> {
   ctx.focusStory(storyId)
   agent.focusStoryWorkspace(storyId, cwdOf(storyId))
   confirmingDeleteId.value = null
+  if (storyServices.value[storyId]?.status === 'running') {
+    await agent.loadStorySessionsOnly(storyId)
+  }
 }
 
 async function openSession(storyId: string, sessionId: string): Promise<void> {
@@ -191,44 +224,118 @@ const chatTitle = computed(() => {
 const messages = computed(() => agent.conversation.value.messages)
 
 /**
- * BubbleList 的每一项：与组件 Bubble 的基础属性结构兼容，
- * 并附加原始 ACP 对话消息供 avatar/header/content 插槽读取思考过程、工具调用、审批等字段。
+ * 自有气泡列表的每一项：在通用气泡项基础上附加原始 ACP 对话消息，
+ * 供 avatar/header/content 插槽读取思考过程、工具调用、审批等字段。
  */
-interface AcpBubbleItem {
-  key: string
-  id: string
-  placement: 'start' | 'end'
-  shape: 'round' | 'corner'
-  variant: 'filled' | 'borderless' | 'outlined' | 'shadow'
-  content: string
-  loading: boolean
-  noStyle: boolean
-  maxWidth?: string
+interface AcpBubbleItem extends ChatBubbleItem {
   /** 当前泡泡对应的 ACP 对话消息 */
   message: AcpChatMessage
 }
 
+/** 把 ACP 消息映射为自有气泡列表条目，复用通用视图模型保持两页一致的角色/loading 口径 */
 const bubbleItems = computed<AcpBubbleItem[]>(() =>
-  messages.value.map((msg): AcpBubbleItem => ({
-    key: msg.id,
-    id: msg.id,
-    placement: msg.role === 'user' ? 'end' : 'start',
-    shape: 'corner',
-    variant: msg.role === 'user' ? 'filled' : 'borderless',
-    content: msg.content,
-    loading:
-      msg.role === 'assistant' &&
-      msg.status === 'streaming' &&
-      !msg.content &&
-      !msg.thought &&
-      msg.toolCalls.length === 0,
-    noStyle: false,
-    maxWidth: msg.role === 'user' ? '82%' : '96%',
-    message: msg,
-  })),
+  buildChatBubbleItems(
+    messages.value.map((msg) => ({
+      id: msg.id,
+      role: msg.role,
+      kind: msg.kind,
+      content: msg.content,
+      status: msg.status,
+      hasThought: Boolean(msg.thought),
+      toolCallCount: msg.toolCalls.length,
+    })),
+  ).map((item, idx) => ({ ...item, message: messages.value[idx]! })),
 )
 
+/**
+ * 最近一条助手消息的 id：用于把「流式阶段条」挂到该助手气泡的 header 上，
+ * 仅当 id 变化时才重新计算，不随 chunk 重算。
+ * @returns 最近助手消息 id，无则空串
+ */
+const lastAssistantMessageId = computed(() => {
+  for (let i = messages.value.length - 1; i >= 0; i -= 1) {
+    if (messages.value[i]!.role === 'assistant') return messages.value[i]!.id
+  }
+  return ''
+})
+
+/** ACP 思考链节点圆点颜色（session 页专用组件使用，对齐语义状态令牌） */
+const thoughtDotColors: AcpThoughtDotColors = {
+  loading: 'var(--brand)',
+  success: 'var(--success)',
+  error: 'var(--danger)',
+}
+
+/** 会话历史加载中的 ACP 思考过程状态 */
+const loadingThinkingStatus: AcpThinkingStatus = 'thinking'
+
+/** 流式等待首个 token 时的 ACP 思考过程状态 */
+const thinkingPlaceholderStatus: AcpThinkingStatus = 'thinking'
+
+/**
+ * 把一条 ACP 消息的流式状态映射为 session 思考链状态。
+ * @param msg ACP 对话消息
+ * @returns ACP 思考过程状态（streaming 且无正文为 thinking，错误/取消对应 error/cancel，其余为 end）
+ */
+function thinkingStatusOf(msg: AcpChatMessage): AcpThinkingStatus {
+  if (msg.status === 'streaming' && !msg.content) {
+    // 服务端 agentPhase 已离开进行中阶段时按「思考结束」展示，避免思考中状态卡住
+    const active = isActiveAgentPhase(
+      agent.conversation.value.lastPhase?.phase ?? agent.conversation.value.agentPhase,
+    )
+    return active === false ? 'end' : 'thinking'
+  }
+  if (msg.status === 'error') return 'error'
+  if (msg.status === 'cancelled') return 'cancel'
+  return 'end'
+}
+
+/**
+ * 思考过程触发器文案：流式中且尚未产出正文时为「思考中」，其余为「思考过程」。
+ * @param msg ACP 对话消息
+ * @returns 触发器标签
+ */
+function thoughtLabelOf(msg: AcpChatMessage): string {
+  if (msg.status === 'streaming' && !msg.content && livePhaseLabel.value) {
+    return `${livePhaseLabel.value.label}…`
+  }
+  return msg.status === 'streaming' && !msg.content ? '思考中' : '思考过程'
+}
+
 const costSummary = computed(() => summarizeSessionCost(agent.sessionCost.value))
+
+/**
+ * 当前流式回复的 Agent 阶段标签（来自 session_info_update._meta["codebuddy.ai/agentPhase"]）。
+ * 仅在助手消息 streaming 时展示；空闲/未知阶段返回 null，不渲染状态条。
+ * @returns 阶段标签或 null
+ */
+const livePhaseLabel = computed<AcpAgentPhaseLabel | null>(() => {
+  if (!agent.isStreaming.value) return null
+  const lastPhase = agent.conversation.value.lastPhase
+  const phase = lastPhase?.phase ?? agent.conversation.value.agentPhase
+  if (!phase || phase === 'idle') return null
+  return resolveAgentPhaseLabel(phase, lastPhase?.toolName)
+})
+
+/**
+ * 上下文用量文案（来自 usage_update 事件的 used/size），展示在流式阶段标签旁。
+ * @returns 形如「上下文 8%」的文案，无用量数据时为 null
+ */
+const usageLabel = computed(() => {
+  const usage = agent.conversation.value.usage
+  if (!usage) return null
+  return formatUsagePercent(usage)
+})
+
+/**
+ * 流式占位文案：优先使用服务端实时 agentPhase（等待模型响应 / 正在执行工具 / 等待权限确认…），
+ * 无阶段信息时退回「CodeBuddy 正在思考…」，避免长时间只显示静态思考文案。
+ * @returns 占位标签
+ */
+const placeholderLabel = computed(() => {
+  if (livePhaseLabel.value) return `${livePhaseLabel.value.label}…`
+  return 'CodeBuddy 正在思考…'
+})
 
 const settings = computed(() => agent.conversation.value.settings)
 /** 深度思考配置项的 id（CodeBuddy ACP 实际下发为 thought_level，兼容旧版 thinking） */
@@ -265,6 +372,7 @@ async function send(): Promise<void> {
   const storyId = selectedStoryId.value
   if (!storyId) return
   if (agent.activeStoryId.value !== storyId) agent.focusStoryWorkspace(storyId, cwdOf(storyId))
+  closeSlashMenu()
   composerText.value = ''
   void scrollToBottom()
   // 外部客户端占用写锁时走轻量投递，避免抢占 writer
@@ -277,12 +385,93 @@ async function send(): Promise<void> {
   if (!ok && !agent.activeSessionId.value) composerText.value = text
 }
 
+/** 取得 `el-input` 内部的原生 textarea（Element Plus textarea 模式下通过 textarea 属性暴露） */
+function composerTextarea(): HTMLTextAreaElement | null {
+  return composerInputRef.value?.textarea ?? null
+}
+
+/** 读取输入框当前选区，优先原生 textarea，兜底用文本末尾（避免无 DOM 环境报错） */
+function readComposerSelection(): { text: string; cursor: number } {
+  const el = composerTextarea()
+  const text = composerText.value
+  const cursor = el ? (el.selectionStart ?? text.length) : text.length
+  return { text, cursor }
+}
+
+/** 根据当前文本与光标重新解析 `/` 命令上下文，并同步弹层开关 */
+function syncSlashContext(): void {
+  if (!showChat.value) {
+    closeSlashMenu()
+    return
+  }
+  const { text, cursor } = readComposerSelection()
+  const context = resolveSlashCommandContext(text, cursor)
+  slashContext.value = context
+  slashMenuOpen.value = context !== null
+  if (context) void agent.warmupCommandCatalog(selectedStoryId.value ?? '')
+}
+
+/** 关闭斜杠命令弹层并清空上下文 */
+function closeSlashMenu(): void {
+  slashMenuOpen.value = false
+  slashContext.value = null
+}
+
+/** 过滤后的候选命令（随输入文本与命令清单响应式变化） */
+const slashMatches = computed(() => {
+  const context = slashContext.value
+  if (!context) return []
+  return filterAvailableCommands(agent.availableCommands.value, context.query)
+})
+
+/** 点击命令后补全到输入框并关闭弹层 */
+function onSelectSlashCommand(command: AcpAvailableCommand): void {
+  const context = slashContext.value
+  if (!context) return
+  const { text } = readComposerSelection()
+  const next = applySlashCommandCompletion(text, context, command)
+  composerText.value = next.text
+  closeSlashMenu()
+  void nextTick(() => {
+    const el = composerTextarea()
+    if (!el) return
+    el.focus()
+    el.setSelectionRange(next.cursor, next.cursor)
+  })
+}
+
+/** 输入框文本变化（含键盘输入、粘贴、删除）：重新解析并同步 `/` 命令上下文 */
+function onComposerInput(): void {
+  syncSlashContext()
+}
+
+/** 光标位置变化（键盘方向键/Home/End）：重新解析 `/` 命令上下文，不与 onComposerInput 重复 */
+function onComposerCursorMove(): void {
+  if (!slashMenuOpen.value) return
+  syncSlashContext()
+}
+
+/** 输入框 keydown：斜杠命令弹层打开时优先交给弹层处理 ↑/↓/Enter/Tab/Esc */
 function onComposerKeydown(event: KeyboardEvent): void {
+  if (slashMenuOpen.value && slashMenuRef.value?.handleKeydown(event)) {
+    return
+  }
   if (event.key !== 'Enter' || event.isComposing) return
   if (event.shiftKey) return
   event.preventDefault()
   void send()
 }
+
+/** 触发 `/` 命令菜单所需的预热（进入对话工作台时预取命令清单） */
+watch(
+  () => [showChat.value, selectedStoryId.value, agent.activeSessionId.value] as const,
+  ([chat, storyId]) => {
+    if (chat && storyId && !agent.activeSessionId.value) {
+      void agent.warmupCommandCatalog(storyId)
+    }
+  },
+  { immediate: true },
+)
 
 /** 快捷模板：沿用原「需求开发 / Bug 修复」提示词 */
 function applyTemplate(story: Requirement, mode: 'run' | 'fixbugs'): void {
@@ -308,6 +497,29 @@ async function onFileChange(file: UploadFile): Promise<void> {
     agent.actionError.value = cause instanceof Error ? cause.message : '上传文件失败。'
   } finally {
     uploading.value = false
+  }
+}
+
+/** 会话操作菜单命令 */
+type SessionActionCommand = 'pin' | 'rename' | 'delete'
+
+/**
+ * 处理会话操作菜单（更多）选择的命令。
+ * @param command 菜单命令：pin / rename / delete
+ * @param storyId 所属 Story
+ * @param session 目标会话
+ */
+function handleSessionCommand(
+  command: SessionActionCommand,
+  storyId: string,
+  session: CodeBuddySession,
+): void {
+  if (command === 'pin') {
+    void agent.togglePinSession(storyId, session.id, !session.pinned)
+  } else if (command === 'rename') {
+    startRename(session)
+  } else if (command === 'delete') {
+    confirmingDeleteId.value = session.id
   }
 }
 
@@ -342,12 +554,25 @@ async function copyMessage(msg: AcpChatMessage): Promise<void> {
 }
 
 async function refreshSessions(): Promise<void> {
-  if (selectedStoryId.value) await agent.loadStorySessions(selectedStoryId.value)
+  if (selectedStoryId.value) {
+    await agent.loadStorySessions(selectedStoryId.value, { includeLive: false })
+  }
 }
 
 async function stopService(storyId: string): Promise<void> {
   agent.clearStorySessions(storyId)
   await stopStoryService(storyId)
+}
+
+/**
+ * 上下文压缩类型的中文提示（来自 compact 事件 _meta.codebuddy.ai/compactType）。
+ * @param compactType 原始压缩类型
+ * @returns 中文说明；未知/缺省返回空串
+ */
+function compactTypeLabel(compactType: string | undefined): string {
+  if (compactType === 'pre-message-auto') return '自动压缩'
+  if (compactType === 'manual' || compactType === 'user') return '手动压缩'
+  return ''
 }
 
 function messageStatusLabel(msg: AcpChatMessage): string {
@@ -532,35 +757,39 @@ watch(
                       >
                     </button>
                     <div class="ac-session-actions">
-                      <button
-                        type="button"
-                        class="ac-icon-btn"
-                        :title="session.pinned ? '取消置顶' : '置顶'"
-                        :aria-label="session.pinned ? '取消置顶' : '置顶'"
-                        @click="
-                          agent.togglePinSession(requirement.storyId, session.id, !session.pinned)
+                      <el-dropdown
+                        trigger="click"
+                        placement="bottom-end"
+                        @command="
+                          (cmd: SessionActionCommand) =>
+                            handleSessionCommand(cmd, requirement.storyId, session)
                         "
                       >
-                        <el-icon><StarFilled v-if="session.pinned" /><Star v-else /></el-icon>
-                      </button>
-                      <button
-                        type="button"
-                        class="ac-icon-btn"
-                        title="重命名"
-                        aria-label="重命名会话"
-                        @click="startRename(session)"
-                      >
-                        <el-icon><EditPen /></el-icon>
-                      </button>
-                      <button
-                        type="button"
-                        class="ac-icon-btn is-danger"
-                        title="删除"
-                        aria-label="删除会话"
-                        @click="confirmingDeleteId = session.id"
-                      >
-                        <el-icon><Delete /></el-icon>
-                      </button>
+                        <button
+                          type="button"
+                          class="ac-icon-btn ac-session-more"
+                          :aria-label="`会话操作：${session.name}`"
+                          title="更多操作"
+                        >
+                          <el-icon><MoreFilled /></el-icon>
+                        </button>
+                        <template #dropdown>
+                          <el-dropdown-menu>
+                            <el-dropdown-item command="pin">
+                              <el-icon><StarFilled v-if="session.pinned" /><Star v-else /></el-icon>
+                              {{ session.pinned ? '取消置顶' : '置顶' }}
+                            </el-dropdown-item>
+                            <el-dropdown-item command="rename">
+                              <el-icon><EditPen /></el-icon>重命名
+                            </el-dropdown-item>
+                            <el-dropdown-item command="delete" divided>
+                              <span class="ac-dropdown-danger">
+                                <el-icon><Delete /></el-icon>删除
+                              </span>
+                            </el-dropdown-item>
+                          </el-dropdown-menu>
+                        </template>
+                      </el-dropdown>
                     </div>
                   </template>
                   <div
@@ -763,14 +992,15 @@ watch(
           <!-- 对话流 -->
           <div class="ac-stream" aria-label="对话">
             <div v-if="agent.historyLoading.value" class="ac-empty">
-              <Thinking
-                status="thinking"
-                :disabled="true"
-                :model-value="false"
-                button-width="fit-content"
+              <SessionThoughtChain
+                :status="loadingThinkingStatus"
+                :items="[]"
+                :dot-colors="thoughtDotColors"
+                :loading="true"
+                variant-class="ac-thinking-summary"
               >
                 <template #label><span>正在加载会话历史…</span></template>
-              </Thinking>
+              </SessionThoughtChain>
             </div>
             <div v-else-if="!messages.length" class="ac-empty">
               <p class="ac-empty-title">
@@ -797,11 +1027,11 @@ watch(
                 </button>
               </div>
             </div>
-            <BubbleList
+            <ChatBubbleList
               v-else
               ref="bubbleListRef"
               class="ac-bubble-list job-output-bubble-list"
-              :list="bubbleItems"
+              :items="bubbleItems"
               :auto-scroll="true"
               :show-back-button="true"
               :back-button-threshold="64"
@@ -809,20 +1039,56 @@ watch(
             >
               <template #avatar="{ item }">
                 <span
-                  class="job-output-avatar"
-                  :class="item.message.role === 'user' ? 'is-user' : 'is-assistant'"
+                  v-if="item.message.role === 'assistant' && item.message.kind !== 'compact'"
+                  class="job-output-avatar is-assistant"
                   aria-hidden="true"
-                  >{{ item.message.role === 'user' ? '你' : 'CB' }}</span
+                  >CB</span
                 >
               </template>
               <template #header="{ item }">
                 <div
-                  class="job-output-msg-head"
-                  :class="{ 'is-user': item.message.role === 'user' }"
-                >
-                  <span class="job-output-role">{{
-                    item.message.role === 'user' ? '你' : 'CodeBuddy'
-                  }}</span>
+                  v-if="item.message.kind === 'compact'"
+                  class="ac-compact-head"
+                  aria-hidden="true"
+                />
+                <div v-else-if="item.message.role === 'user'" class="job-output-msg-head is-user">
+                  <button
+                    v-if="item.message.content"
+                    type="button"
+                    class="job-output-copy-btn is-user-copy"
+                    :class="{ 'is-copied': copiedKey === item.message.id }"
+                    :title="copiedKey === item.message.id ? '已复制指令内容' : '复制此条指令'"
+                    :aria-label="copiedKey === item.message.id ? '已复制指令内容' : '复制此条指令'"
+                    @click="copyMessage(item.message)"
+                  >
+                    <el-icon
+                      ><Check v-if="copiedKey === item.message.id" /><CopyDocument v-else
+                    /></el-icon>
+                  </button>
+                  <span class="vu-avatar" aria-hidden="true">你</span>
+                </div>
+                <div v-else class="job-output-msg-head">
+                  <span class="job-output-role">CodeBuddy</span>
+                  <span
+                    v-if="
+                      item.message.id === lastAssistantMessageId &&
+                      item.message.status === 'streaming' &&
+                      livePhaseLabel
+                    "
+                    class="ac-phase-tag"
+                    :class="`ac-phase-tag--${livePhaseLabel.tone}`"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    <span class="ac-phase-tag-dot" aria-hidden="true" />
+                    <span>{{ livePhaseLabel.label }}</span>
+                  </span>
+                  <span
+                    v-if="usageLabel && item.message.id === lastAssistantMessageId"
+                    class="ac-usage-tag"
+                    :title="`上下文已用 ${agent.conversation.value.usage?.used ?? 0} / ${agent.conversation.value.usage?.size ?? 0} tokens`"
+                    >{{ usageLabel }}</span
+                  >
                   <span
                     v-if="messageStatusLabel(item.message)"
                     class="tag"
@@ -835,38 +1101,53 @@ watch(
                   <button
                     v-if="item.message.content"
                     type="button"
-                    class="job-output-copy-btn"
+                    class="job-output-copy-btn is-assistant-copy"
+                    :class="{ 'is-copied': copiedKey === item.message.id }"
+                    :title="copiedKey === item.message.id ? '已复制回复内容' : '复制整条回复'"
+                    :aria-label="copiedKey === item.message.id ? '已复制回复内容' : '复制整条回复'"
                     @click="copyMessage(item.message)"
                   >
                     <el-icon
                       ><Check v-if="copiedKey === item.message.id" /><CopyDocument v-else
                     /></el-icon>
-                    <span>{{ copiedKey === item.message.id ? '已复制' : '复制' }}</span>
                   </button>
                 </div>
               </template>
               <template #content="{ item }">
-                <div class="ac-msg">
-                  <Thinking
+                <div v-if="item.message.kind === 'compact'" class="ac-compact" role="status">
+                  <span class="ac-compact-line" aria-hidden="true" />
+                  <span class="ac-compact-label">
+                    <el-icon class="ac-compact-icon"><Refresh /></el-icon>
+                    上下文已压缩
+                    <small
+                      v-if="compactTypeLabel(item.message.compactType)"
+                      class="ac-compact-hint"
+                    >
+                      {{ compactTypeLabel(item.message.compactType) }}
+                    </small>
+                  </span>
+                  <span class="ac-compact-line" aria-hidden="true" />
+                </div>
+                <div v-else class="ac-msg">
+                  <SessionThoughtChain
                     v-if="item.message.thought"
-                    :status="
-                      item.message.status === 'streaming' && !item.message.content
-                        ? 'thinking'
-                        : 'end'
-                    "
+                    :status="thinkingStatusOf(item.message)"
                     :content="item.message.thought"
-                    button-width="fit-content"
-                    max-width="100%"
+                    :items="[]"
+                    :dot-colors="thoughtDotColors"
                     class="ac-thought"
                   >
-                    <template #label><span>思考过程</span></template>
-                  </Thinking>
-                  <ThoughtChain
+                    <template #label
+                      ><span>{{ thoughtLabelOf(item.message) }}</span></template
+                    >
+                  </SessionThoughtChain>
+                  <SessionThoughtChain
                     v-if="item.message.toolCalls.length"
+                    :status="null"
+                    :items="mapAcpToolCallsToThoughtItems(item.message.toolCalls)"
+                    :dot-colors="thoughtDotColors"
+                    :bare="true"
                     class="ac-tools"
-                    :thinking-items="mapAcpToolCallsToThoughtItems(item.message.toolCalls)"
-                    dot-size="small"
-                    max-width="100%"
                   />
                   <div v-if="item.message.plan.length" class="ac-plan" aria-label="执行计划">
                     <div
@@ -917,29 +1198,47 @@ watch(
                 </div>
               </template>
               <template #loading>
-                <Thinking
-                  status="thinking"
-                  :disabled="true"
-                  :model-value="false"
-                  button-width="fit-content"
+                <SessionThoughtChain
+                  :status="thinkingPlaceholderStatus"
+                  :items="[]"
+                  :dot-colors="thoughtDotColors"
+                  :loading="true"
+                  variant-class="ac-thinking-summary"
                 >
-                  <template #label><span>CodeBuddy 正在思考…</span></template>
-                </Thinking>
+                  <template #label
+                    ><span>{{ placeholderLabel }}</span></template
+                  >
+                </SessionThoughtChain>
               </template>
-            </BubbleList>
+            </ChatBubbleList>
           </div>
 
           <!-- 输入台 -->
           <div class="ac-composer">
-            <el-input
-              v-model="composerText"
-              type="textarea"
-              :autosize="{ minRows: 2, maxRows: 8 }"
-              resize="none"
-              placeholder="输入消息，Enter 发送，Shift+Enter 换行"
-              aria-label="对话输入框"
-              @keydown="onComposerKeydown"
-            />
+            <div class="ac-composer-input">
+              <SlashCommandMenu
+                ref="slashMenuRef"
+                :matches="slashMatches"
+                :query="slashContext?.query ?? ''"
+                :open="slashMenuOpen"
+                :disabled="!showChat || agent.sending.value"
+                @select="onSelectSlashCommand"
+                @close="closeSlashMenu"
+              />
+              <el-input
+                ref="composerInputRef"
+                v-model="composerText"
+                type="textarea"
+                :autosize="{ minRows: 2, maxRows: 8 }"
+                resize="none"
+                placeholder="输入消息，Enter 发送，Shift+Enter 换行（输入 / 唤起斜杠命令）"
+                aria-label="对话输入框"
+                @keydown="onComposerKeydown"
+                @input="onComposerInput"
+                @click="onComposerCursorMove"
+                @keyup="onComposerCursorMove"
+              />
+            </div>
             <div class="ac-composer-actions">
               <div class="ac-composer-left">
                 <el-upload :auto-upload="false" :show-file-list="false" :on-change="onFileChange">
@@ -1143,6 +1442,21 @@ watch(
   display: none;
   gap: 2px;
   padding-right: 4px;
+  align-items: center;
+}
+.ac-session-more {
+  color: var(--text-faint);
+}
+.ac-session-item:hover .ac-session-more,
+.ac-session-item:focus-within .ac-session-more,
+.ac-session-item.is-active .ac-session-more {
+  color: var(--text-muted);
+}
+.ac-dropdown-danger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--danger);
 }
 .ac-session-item:hover .ac-session-actions,
 .ac-session-item:focus-within .ac-session-actions,
@@ -1283,6 +1597,79 @@ watch(
   background: var(--danger-soft);
   color: var(--danger);
 }
+/* 实时阶段标签：挂在流式助手气泡头部的阶段状态（随 agentPhase 推送变化） */
+.ac-phase-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 16px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-raised);
+  color: var(--text-muted);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.ac-phase-tag-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--text-faint);
+  flex: 0 0 auto;
+}
+/* 上下文用量标签：与阶段标签同排，弱化样式避免抢戏 */
+.ac-usage-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-faint);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+  font-feature-settings: 'tnum';
+  white-space: nowrap;
+}
+.ac-phase-tag--brand {
+  color: var(--brand);
+  border-color: color-mix(in oklch, var(--brand) 40%, transparent);
+}
+.ac-phase-tag--brand .ac-phase-tag-dot {
+  background: var(--brand);
+  animation: ac-phase-pulse 1.2s ease-in-out infinite;
+}
+.ac-phase-tag--warning {
+  color: var(--warning);
+  border-color: color-mix(in oklch, var(--warning) 40%, transparent);
+  background: var(--warning-soft);
+}
+.ac-phase-tag--warning .ac-phase-tag-dot {
+  background: var(--warning);
+}
+.ac-phase-tag--success {
+  color: var(--success);
+  border-color: color-mix(in oklch, var(--success) 40%, transparent);
+}
+.ac-phase-tag--success .ac-phase-tag-dot {
+  background: var(--success);
+}
+@keyframes ac-phase-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ac-phase-tag--brand .ac-phase-tag-dot {
+    animation: none;
+  }
+}
 .ac-stream {
   display: flex;
   flex: 1 1 auto;
@@ -1344,6 +1731,45 @@ watch(
   gap: 8px;
   min-width: 0;
 }
+/* 上下文压缩提示：对话流中的居中分隔线样式（非普通消息气泡） */
+.ac-compact-head {
+  display: none;
+}
+.ac-compact {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  margin: 4px 0;
+  color: var(--text-faint);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+  user-select: none;
+}
+.ac-compact-line {
+  flex: 1 1 auto;
+  height: 1px;
+  background: var(--line-subtle);
+}
+.ac-compact-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 10px;
+  border: 1px solid var(--line-subtle);
+  border-radius: 999px;
+  background: var(--bg-raised);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.ac-compact-icon {
+  font-size: 11px;
+  color: var(--text-faint);
+}
+.ac-compact-hint {
+  color: var(--text-faint);
+  font-size: var(--text-2xs);
+}
 .ac-plan {
   display: grid;
   gap: 2px;
@@ -1393,6 +1819,10 @@ watch(
   display: grid;
   gap: 8px;
   margin-top: 10px;
+}
+/* 定位上下文：斜杠命令弹层以输入框为锚点向上弹出 */
+.ac-composer-input {
+  position: relative;
 }
 .ac-composer-actions {
   display: flex;

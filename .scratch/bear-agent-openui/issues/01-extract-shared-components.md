@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: resolved
 
 # 抽取对话流公共组件并移除 vue-element-plus-x（阶段 A）
 

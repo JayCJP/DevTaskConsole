@@ -21,6 +21,13 @@ import {
   type CronFacts,
   type PageKind,
 } from './aggregator/snapshot.js'
+import {
+  invalidateLiveSession,
+  invalidateSessionCost,
+  invalidateSessionReplay,
+  invalidateSessionsCache,
+  invalidateStorySessionDetails,
+} from './aggregator/sessions-cache.js'
 import { buildBoard } from './aggregator/board.js'
 import {
   buildStoryContextCards,
@@ -407,12 +414,17 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         })
       }),
   )
-  // 页面级构建器：按页只执行必要段，单飞只做并发去重、不缓存数据。
-  // 通道状态仍走独立缓存：只有需要通道的页面才读取，轻量页用自己的段构建路径。
-  const pageDataProvider = createSingleFlight(
+  // 页面级构建器：按页只执行必要段；单飞做并发去重，外层再套极短进程内 TTL 缓存（见下）。
+  // 通道状态策略按页决定：inbox/crons/instances 的强制刷新不再重测外部通道（沿用 8h 缓存），
+  // release-gate（响应依赖 devops）与 detail（TAPD 探测）的强制刷新仍重测通道。
+  const pageChannelForce = (page: PageKind, force?: boolean): boolean => {
+    if (page === 'release-gate' || page === 'detail') return force === true
+    return false
+  }
+  const pageDataBuild = createSingleFlight(
     options.pageDataProvider ??
       (async (page: PageKind, force?: boolean): Promise<Snapshot> => {
-        const channels = (await channelStatusProvider(force)).channels
+        const channels = (await channelStatusProvider(pageChannelForce(page, force))).channels
         return buildPageData(workspacesRoot, page, {
           force,
           channels,
@@ -424,6 +436,23 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         })
       }),
   )
+  // 页面级短缓存（3 小时，仅进程内存）：只对 inbox/crons/instances 生效，detail/release-gate 不缓存；
+  // 缓存放在单飞外层，不影响写操作依赖的 /api/v1/snapshot（仍走 snapshotProvider，实时组装）。
+  // 写路由成功分支调用 pageDataProvider.invalidate(...)，让对应页面缓存立即失效。
+  const pageDataProvider = createPageTtlCache(pageDataBuild, {
+    cacheablePages: PAGE_CACHEABLE_PAGES,
+    ttlMs: 3 * 60 * 60 * 1000,
+    onError: (page, error) => app.log.warn({ page, error }, '页面数据后台重建失败，保留旧值'),
+  })
+  /** 写操作后失效的页面集合（集中在一处，路由只声明它影响的数据类别） */
+  const invalidatePageCache = {
+    /** 定时任务写/派发后：只影响定时页（收件箱不读 crons） */
+    crons: () => pageDataProvider.invalidate('crons'),
+    /** 工作区/Story 变更后：影响收件箱与实例页（都吃本地工作区与流水线） */
+    workspace: () => pageDataProvider.invalidate('inbox', 'instances'),
+    /** Story 服务启停删后：影响实例页与定时页（crons 依赖运行中服务） */
+    service: () => pageDataProvider.invalidate('instances', 'crons'),
+  }
   // 定时任务只读事实：并发去重，且完全不触达上游系统
   const cronFactsProvider = createSingleFlight(
     options.cronFactsProvider ??
@@ -513,6 +542,20 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     executions: cronExecutions,
     mappings: cronMappings,
     log: options.cronLog ?? ((message) => app.log.warn(message)),
+    // 后台 ACP（派发 / 专属会话重建）改变会话回放/用量或新增会话时失效会话缓存
+    onSessionMutated: ({ storyId, sessionId, created }) => {
+      if (created) {
+        invalidateSessionsCache(storyId)
+        return
+      }
+      if (sessionId) {
+        invalidateSessionReplay(storyId, sessionId)
+        invalidateSessionCost(storyId, sessionId)
+      } else {
+        invalidateStorySessionDetails(storyId)
+      }
+      invalidateLiveSession(storyId)
+    },
   })
   // 需求上下文卡 provider：每次请求实时组装，不设派生缓存（ADR-0006）；单飞仅做并发去重
   const storyContextCardsProvider = createSingleFlight(
@@ -584,11 +627,12 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       : {}),
   })
   app.addHook('onClose', async () => {
+    invalidateSessionsCache()
     await agentOrchestrator.shutdown()
   })
 
   // 定时巡检路由与 MCP 工具共用同一用例服务
-  registerCronRoutes(app, { cronService })
+  registerCronRoutes(app, { cronService, onCronsChanged: invalidatePageCache.crons })
   registerStoryServiceRoutes(app, {
     supervisor: storyServiceSupervisor,
     ...(options.serviceMonitor ? { monitor: options.serviceMonitor } : {}),
@@ -596,6 +640,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     client: scheduledTasks,
     workspacesRoot,
     snapshotProvider,
+    onServiceChanged: invalidatePageCache.service,
   })
   registerUploadRoutes(app, { ensureStoryService })
   registerCodeBuddySessionRoutes(app, {
@@ -604,8 +649,25 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     api: codeBuddyApi,
     mappings: cronMappings,
     deleteSession: (port, sessionId, cwd) => scheduledTasks.deleteSession(port, sessionId, cwd),
+    invalidateSessionsCache,
   })
-  registerAcpRoutes(app, { ensureStoryService, api: codeBuddyApi })
+  registerAcpRoutes(app, {
+    ensureStoryService,
+    api: codeBuddyApi,
+    onAcpExchange: ({ storyId, method, sessionId }) => {
+      // 对话类请求（prompt/new 等）会改回放与用量：清该会话的 replay/cost（拿不到 sessionId 时清该 Story）；
+      // session/new 还会在列表里多出一条会话，清该 Story 列表缓存让下次读取重新拉取
+      if (method === 'session/new' || !sessionId) {
+        invalidateStorySessionDetails(storyId)
+        invalidateLiveSession(storyId)
+      } else {
+        invalidateSessionReplay(storyId, sessionId)
+        invalidateSessionCost(storyId, sessionId)
+        invalidateLiveSession(storyId)
+      }
+      if (method === 'session/new') invalidateSessionsCache(storyId)
+    },
+  })
   registerDevOpsRoutes(app, { devOps, snapshotProvider })
   registerGitLabRoutes(app, { gitLab })
   registerWorkspaceRoutes(app, {
@@ -618,6 +680,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     gitLab,
     applicationMappings,
     supervisor: storyServiceSupervisor,
+    onWorkspaceChanged: invalidatePageCache.workspace,
   })
   registerSettingsRoutes(app, { settings })
   // 初始化状态与配置读写：与认证钩子共用同一 appSettings 实例，
@@ -649,6 +712,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   registerStoryRoutes(app, {
     workspacesRoot,
     workspaces: () => workspaceBindings.listWorkspaceSummaries(),
+    onWorkspaceChanged: invalidatePageCache.workspace,
     // 请求未带 TAPD 来源时按工作区绑定表反查，保证骨架一创建就带上需求 ID
     resolveWorkspaceBinding: async (workspaceName) => {
       const bindings = await workspaceBindings.list()
@@ -750,6 +814,115 @@ function createSingleFlight<TArgs extends unknown[], TResult>(
   }
 }
 
+/** 纳入页面级短缓存的页面：仅派生结果可缓存的页面；detail/release-gate 不纳入 */
+export const PAGE_CACHEABLE_PAGES: readonly PageKind[] = ['inbox', 'crons', 'instances']
+
+/**
+ * 给页面数据 provider 外层套一个进程内 TTL 短缓存（stale-while-revalidate）。
+ * - 仅对 `cacheablePages` 生效；其他页直接透传实时构建。
+ * - `force=false`：命中未过期缓存直接返回；过期先返回旧值并在后台重建（单飞、版本号守卫，旧 in-flight 不覆盖新结果）。
+ * - `force=true`：穿透缓存重建并回写；重建期间到达的普通请求不触发新重建。
+ * - 重建失败保留旧值并标记 stale，不清空缓存。
+ * @param provider 原始页面数据构建函数（已套单飞）
+ * @param options 可缓存页面、TTL 与后台重建失败日志回调
+ * @returns 带短缓存能力的页面数据 provider
+ */
+export function createPageTtlCache<T>(
+  provider: (page: PageKind, force?: boolean) => Promise<T>,
+  options: {
+    cacheablePages: readonly PageKind[]
+    ttlMs: number
+    onError?: (page: PageKind, error: unknown) => void
+  },
+): PageDataProvider<T> {
+  const cache = new Map<PageKind, { at: number; value: T }>()
+  /** 每个页面一个版本号：重建开始/失效时递增，写回与复用 in-flight 时校验 */
+  const versions = new Map<PageKind, number>()
+  /** 在途重建：带启动时的版本号，仅同版本才允许复用；settle 时同步删除 */
+  const inflight = new Map<PageKind, { promise: Promise<T>; version: number }>()
+  const versionOf = (page: PageKind): number => versions.get(page) ?? 0
+
+  /**
+   * 主动失效页面缓存（写操作后由路由调用）。
+   * 同时递增版本号，使在途重建无法写回、也不会被后续普通请求复用（避免失效后仍返回旧值）。
+   * @param pages 要失效的页面；不传时失效全部可缓存页面
+   * @returns 无返回值
+   */
+  const invalidate = (...pages: PageKind[]): void => {
+    const targets = pages.length > 0 ? pages : options.cacheablePages
+    for (const page of targets) {
+      cache.delete(page)
+      versions.set(page, versionOf(page) + 1)
+    }
+  }
+
+  /**
+   * 触发一次页面重建并回写缓存（单飞去重 + 版本号守卫）。
+   * @param page 页面类型
+   * @param force 是否强制穿透
+   * @returns 重建结果
+   */
+  const rebuild = (page: PageKind, force: boolean): Promise<T> => {
+    if (!force) {
+      const existing = inflight.get(page)
+      // 仅复用同版本的 in-flight：invalidate 之后旧任务不可复用（它带的是失效前的数据）
+      if (existing && existing.version === versionOf(page)) return existing.promise
+    }
+    const version = versionOf(page) + 1
+    versions.set(page, version)
+    const promise: Promise<T> = provider(page, force).then(
+      (value) => {
+        // 版本号仍是最新才写回，避免旧的 in-flight 覆盖强制刷新/失效后的新结果
+        if (versions.get(page) === version) cache.set(page, { at: Date.now(), value })
+        if (inflight.get(page)?.promise === promise) inflight.delete(page)
+        return value
+      },
+      (error) => {
+        if (inflight.get(page)?.promise === promise) inflight.delete(page)
+        throw error
+      },
+    )
+    inflight.set(page, { promise, version })
+    return promise
+  }
+
+  /**
+   * 读取页面数据：普通请求命中 TTL 内缓存或返回旧值并后台重建；force 穿透重建并回写。
+   * @param page 页面类型
+   * @param force 是否强制穿透
+   * @returns 页面数据
+   */
+  const read = async (page: PageKind, force = false): Promise<T> => {
+    if (!options.cacheablePages.includes(page)) return provider(page, force)
+    const cached = cache.get(page)
+    if (cached && !force) {
+      if (Date.now() - cached.at < options.ttlMs) return cached.value
+      // 过期：先返回旧值并后台重建（不阻塞本次请求）；重建失败保留旧值
+      void rebuild(page, false).catch((error) => options.onError?.(page, error))
+      return cached.value
+    }
+    try {
+      return await rebuild(page, force)
+    } catch (error) {
+      // 强制刷新失败且仍有旧值时保留旧值，不清空缓存
+      if (cached) return cached.value
+      throw error
+    }
+  }
+
+  return Object.assign(read, { invalidate })
+}
+
+/** 页面级数据 provider：可调用并附带主动失效能力（写操作后清对应页面缓存） */
+export type PageDataProvider<T> = ((page: PageKind, force?: boolean) => Promise<T>) & {
+  /**
+   * 主动失效页面缓存：不传参数时失效全部可缓存页面。
+   * @param pages 要失效的页面类型
+   * @returns 无返回值
+   */
+  invalidate: (...pages: PageKind[]) => void
+}
+
 export async function startServer(): Promise<void> {
   // 不再读取/生成 control-panel-token 文件：密码来自配置表，由认证钩子实时读取。
   // 启动顺序：settings 文件 → 数据目录 → 数据库文件。所有 store 已迁到 SQLite，
@@ -813,6 +986,17 @@ export async function startServer(): Promise<void> {
         // 恢复流程发现 owner 缺失时经 ACP 重建专属会话，不兜底主会话
         api: codeBuddyApi,
         log: (message) => app.log.info({ code: 'CRON_OWNER_RECOVERY' }, message),
+        onSessionMutated: ({ storyId, sessionId, created }) => {
+          if (created) {
+            invalidateSessionsCache(storyId)
+            return
+          }
+          if (sessionId) {
+            invalidateSessionReplay(storyId, sessionId)
+            invalidateSessionCost(storyId, sessionId)
+          }
+          invalidateLiveSession(storyId)
+        },
       })
       if (result.restored.length || result.failed.length) {
         app.log.info(

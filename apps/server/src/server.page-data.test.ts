@@ -92,7 +92,7 @@ describe('page data endpoints', () => {
     expect(provider).toHaveBeenCalledTimes(1)
   })
 
-  it('instances endpoint is removed and returns 404', async () => {
+  it('instances endpoint returns workspacePipelines, requirements and snapshotAt', async () => {
     const provider = buildPageServer()
     const response = await server.inject({
       method: 'GET',
@@ -100,11 +100,15 @@ describe('page data endpoints', () => {
       headers,
     })
 
-    expect(response.statusCode).toBe(404)
-    expect(provider).not.toHaveBeenCalled()
+    expect(response.statusCode).toBe(200)
+    expect(Object.keys(response.json()).sort()).toEqual(
+      ['requirements', 'snapshotAt', 'workspacePipelines'].sort(),
+    )
+    expect(response.json().workspacePipelines).toEqual(fullSnapshot.workspacePipelines)
+    expect(provider).toHaveBeenCalledTimes(1)
   })
 
-  it('crons endpoint returns only crons, workspacePipelines and snapshotAt', async () => {
+  it('crons endpoint returns crons, workspacePipelines, requirements and snapshotAt', async () => {
     buildPageServer()
     const response = await server.inject({
       method: 'GET',
@@ -114,7 +118,7 @@ describe('page data endpoints', () => {
 
     expect(response.statusCode).toBe(200)
     expect(Object.keys(response.json()).sort()).toEqual(
-      ['crons', 'snapshotAt', 'workspacePipelines'].sort(),
+      ['crons', 'requirements', 'snapshotAt', 'workspacePipelines'].sort(),
     )
   })
 
@@ -252,11 +256,16 @@ describe('page data only builds required segments', () => {
     expect(calls).toEqual({ local: 1, tapd: 0, runtime: 0, cron: 1, assemble: 1 })
   })
 
-  it('inbox page loads local + full runtime segment', async () => {
+  it('inbox page loads local segment only (no runtime segment)', async () => {
     const { snapshot, calls, local } = await buildWithCountedLoaders('inbox')
-    expect(calls).toEqual({ local: 1, tapd: 0, runtime: 1, cron: 0, assemble: 1 })
+    expect(calls).toEqual({ local: 1, tapd: 0, runtime: 0, cron: 0, assemble: 1 })
     // 建议稿依赖待确认项；该字段来自 local 段，不需要额外触发 TAPD 段
     expect(snapshot.openQuestions).toEqual(local.openQuestions)
+  })
+
+  it('instances page loads local segment only', async () => {
+    const { calls } = await buildWithCountedLoaders('instances')
+    expect(calls).toEqual({ local: 1, tapd: 0, runtime: 0, cron: 0, assemble: 1 })
   })
 
   it('detail page loads local + tapd segment', async () => {

@@ -20,6 +20,8 @@ export interface CronRecoveryDeps {
   api?: Pick<CodeBuddyApi, 'request'>
   /** 可注入的日志回调，默认静默 */
   log?: (message: string) => void
+  /** 重建专属会话（新建 + 改名）成功后的回调：用于失效该 Story 的会话缓存 */
+  onSessionMutated?: (input: { storyId: string; sessionId?: string; created?: boolean }) => void
 }
 
 /** 恢复结果 */
@@ -87,6 +89,11 @@ export async function restoreCronOwners(deps: CronRecoveryDeps): Promise<CronRec
       if (rebuilt) {
         // 重命名失败不视为恢复失败
         await renameCronOwnerSession(deps.client, service, ownerSessionId, mapping.taskId)
+        deps.onSessionMutated?.({
+          storyId: mapping.storyId,
+          sessionId: ownerSessionId,
+          created: true,
+        })
       }
       result.restored.push(mapping.taskId)
     } catch (error) {

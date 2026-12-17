@@ -15,6 +15,8 @@ import { RouteError, controlError, invalidParameters } from './support.js'
 export interface CronRouteDeps {
   /** 定时巡检用例服务（HTTP 与 MCP 共用） */
   cronService: CronService
+  /** 定时任务写操作成功后回调（失效定时页页面缓存；收件箱不读 crons） */
+  onCronsChanged?: () => void
 }
 
 /** 任务 ID 路径参数 */
@@ -83,6 +85,8 @@ function mapCronError(error: unknown): unknown {
  */
 export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): void {
   const service = deps.cronService
+  /** 写操作成功后失效定时页缓存 */
+  const notifyChanged = (): void => deps.onCronsChanged?.()
 
   app.get('/api/v1/crons', async (request, reply) => {
     const query = z
@@ -107,6 +111,7 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
     }
     try {
       const result = await service.createTask(body.data)
+      notifyChanged()
       return reply.code(201).send(result)
     } catch (error) {
       return controlError(request, reply, mapCronError(error))
@@ -126,7 +131,9 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
       }
     }
     try {
-      return await service.updateTask(params.data.taskId, body.data)
+      const result = await service.updateTask(params.data.taskId, body.data)
+      notifyChanged()
+      return result
     } catch (error) {
       return controlError(request, reply, mapCronError(error))
     }
@@ -137,6 +144,7 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
     if (!params.success) return invalidParameters(reply)
     try {
       await service.deleteTask(params.data.taskId)
+      notifyChanged()
       return reply.code(204).send()
     } catch (error) {
       return controlError(request, reply, mapCronError(error))
@@ -147,7 +155,9 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
     const params = z.object({ taskId: taskIdSchema }).safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
     try {
-      return await service.renewTask(params.data.taskId)
+      const result = await service.renewTask(params.data.taskId)
+      notifyChanged()
+      return result
     } catch (error) {
       return controlError(request, reply, mapCronError(error))
     }
@@ -189,6 +199,8 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
       // 并发窗口兜底：后台 resume 若判定专属会话被占用（409），把本次回执改写为 409 CRON_OWNER_BUSY
       const conflict = await waitForDispatchConflict(service, result.dispatchId)
       if (conflict) throw conflict
+      // 派发可能重建专属会话/改绑任务：后台 ACP 结束会自行失效会话缓存；这里失效定时页缓存
+      notifyChanged()
       return reply.code(202).send(result)
     } catch (error) {
       return controlError(request, reply, mapCronError(error))
@@ -200,7 +212,9 @@ export function registerCronRoutes(app: FastifyInstance, deps: CronRouteDeps): v
     const body = cronOwnerRequestSchema.safeParse(request.body)
     if (!params.success || !body.success) return invalidParameters(reply)
     try {
-      return await service.saveMapping(params.data.taskId, body.data)
+      const result = await service.saveMapping(params.data.taskId, body.data)
+      notifyChanged()
+      return result
     } catch (error) {
       return controlError(request, reply, mapCronError(error))
     }

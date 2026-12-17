@@ -9,6 +9,7 @@ import { ChatDotRound } from '@element-plus/icons-vue'
 import type { Requirement } from '@devtask/shared'
 import type { Snapshot } from '@devtask/shared'
 import { requirementToAgentRouteQuery } from '../utils/agent-cards'
+import TapdStatusPill from './TapdStatusPill.vue'
 
 /** 关联缺陷条目 */
 type Bug = Snapshot['bugs'][number]
@@ -87,11 +88,9 @@ function handOffToBearAgent(): void {
         <h3>关联缺陷</h3>
         <article v-for="bug in props.bugs" :key="bug.id" class="bug-detail">
           <div class="inbox-title-line">
-            <strong>{{ bug.title || `Bug ${bug.id}` }}</strong><span
-              class="tag"
-              :class="bug.status === 'reopened' ? 'tag-danger' : 'tag-warning'"
-              >{{ bug.status }}{{ bug.status === 'reopened' ? ' · 需读评论' : '' }}</span
-            >
+            <strong>{{ bug.title || `Bug ${bug.id}` }}</strong>
+            <TapdStatusPill :code="bug.status" kind="bug" />
+            <span v-if="bug.status === 'reopened'" class="tag tag-danger">需读评论</span>
           </div>
           <p>
             {{ bug.currentOwner }}<span v-if="bug.module"> · {{ bug.module }}</span
@@ -111,12 +110,10 @@ function handOffToBearAgent(): void {
         <h3>Harness 修复记录</h3>
         <article v-for="bug in props.harnessBugs" :key="bug.bugId" class="bug-detail">
           <div class="inbox-title-line">
-            <strong>{{ bug.title }}</strong><span
-              class="tag"
-              :class="bug.status === 'reopened' ? 'tag-danger' : ''"
-              >{{ bug.bugId }} · {{ bug.status
-              }}{{ bug.category ? ` · ${bug.category}` : '' }}</span
-            >
+            <strong>{{ bug.title }}</strong>
+            <code>{{ bug.bugId }}</code>
+            <TapdStatusPill :code="bug.status" kind="bug" />
+            <span v-if="bug.category" class="tag tag-info">{{ bug.category }}</span>
           </div>
           <p v-if="bug.commentDigest">{{ bug.commentDigest }}</p>
           <p v-if="bug.writeback">

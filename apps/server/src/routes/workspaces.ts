@@ -56,6 +56,8 @@ export interface WorkspaceRouteDeps {
   applicationMappings: ApplicationMappingStore
   /** Story 服务监督器；删除工作区/解绑时联动停止并删除关联服务注册 */
   supervisor: Pick<StoryServiceSupervisor, 'get' | 'stop' | 'remove'>
+  /** 工作区写操作成功后回调（失效收件箱/实例页页面缓存） */
+  onWorkspaceChanged?: () => void
 }
 
 /**
@@ -232,6 +234,8 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
       }
       // 目录已删除，定点清理 DB 行，避免工作区列表残留
       await deps.bindings.deleteWorkspaceByName(params.data.name)
+      // 工作区已变化：失效收件箱/实例页页面缓存
+      deps.onWorkspaceChanged?.()
       return result
     } catch (error) {
       if (error instanceof WorkspaceNotFoundError) {
@@ -322,6 +326,8 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
         ...(body.data.storyTitle ? { storyTitle: body.data.storyTitle } : {}),
         ...(tapdUrl ? { tapdUrl } : {}),
       })
+      // 绑定变化可能影响收件箱需求与流水线上下文：失效页面缓存
+      deps.onWorkspaceChanged?.()
       return bindings
     } catch (error) {
       if (error instanceof WorkspaceBindingConflictError) {
@@ -361,6 +367,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
       const warnings: string[] = []
       const logs: string[] = []
       await cleanupBoundService(deps, params.data.tapdStoryId, warnings, logs)
+      deps.onWorkspaceChanged?.()
       return { bindings, warnings, logs }
     } catch (error) {
       request.log.error(
@@ -387,6 +394,8 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
   app.post('/api/v1/workspaces/initialize', async (request, reply) => {
     try {
       const job = await deps.initializer.start(request.body)
+      // 初始化任务已提交（202，尚未落盘）：先失效一次，完成后的 GET job 状态变化也会再失效
+      deps.onWorkspaceChanged?.()
       return reply.code(202).send(job)
     } catch (error) {
       return workspaceInitializationError(request, reply, error)
@@ -404,6 +413,10 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
           message: 'Workspace initialization job was not found.',
         },
       })
+    // 任务完成后工作区落盘：状态轮询到终态时失效页面缓存（保证任务完成即看到新工作区/Story）
+    if (job.status === 'succeeded' || job.status === 'failed') {
+      deps.onWorkspaceChanged?.()
+    }
     return job
   })
 

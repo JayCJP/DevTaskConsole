@@ -198,6 +198,25 @@ describe('agent-catalog helpers', () => {
 
     const bashOut = formatToolResultDisplay('Stdout: ego-qa-ok\nExit Code: 0')
     expect(bashOut.summary).toBe('Stdout: ego-qa-ok')
+
+    // 被截断的 MCP JSON：摘要不退化成原文，formatted 美化成多行
+    const truncatedMcp = JSON.stringify([
+      {
+        type: 'text',
+        text: '{"cards":[{"cardId":"tapd:1","title":"需求一"},{"cardId":"tapd:2"',
+      },
+    ])
+    const truncated = formatToolResultDisplay(truncatedMcp)
+    expect(truncated.summary).toContain('张需求上下文卡')
+    expect(truncated.summary).toContain('截断')
+    expect(truncated.summary).not.toContain('{"cards"')
+    expect(truncated.formatted).toContain('\n')
+
+    const truncatedMr = formatToolResultDisplay(
+      JSON.stringify([{ type: 'text', text: '{"mergeRequests":[{"id":"471","title":"MR"' }]),
+    )
+    expect(truncatedMr.summary).toContain('个合并请求')
+    expect(truncatedMr.formatted).toContain('\n')
   })
 
   it('resolves Chinese tool label from catalog or native fallback', () => {

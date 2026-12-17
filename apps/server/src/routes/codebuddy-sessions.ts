@@ -8,6 +8,7 @@ import {
   codeBuddySessionReplaySchema,
   codeBuddySessionReplyRequestSchema,
   codeBuddySessionSchema,
+  type CodeBuddySessionListResponse,
 } from '@devtask/shared'
 import {
   CodeBuddyApi,
@@ -23,6 +24,22 @@ import { codeBuddySessionParamsSchema, storyParamsSchema } from './schemas.js'
 import { invalidParameters } from './support.js'
 import { findCronOwnerTasksForSession } from '../services/cron/cron-owner.js'
 import type { CronMappingStore } from '../aggregator/cron-data.js'
+import {
+  invalidateLiveSession,
+  invalidateSessionCost,
+  invalidateSessionReplay,
+  loadLiveSession,
+  loadSessionCost,
+  loadSessionReplay,
+  loadSessionsPage,
+  renameCachedSession,
+  updateCachedPins,
+} from '../aggregator/sessions-cache.js'
+
+/** 会话子接口（live/cost）单次上游超时：8 秒；超时由 sessionUpstreamError 映射为 504 */
+const SESSION_SUB_TIMEOUT_MS = 8_000
+/** 历史回放单次上游超时：20 秒（实测慢回放 13.4 秒，留出余量） */
+const SESSION_REPLAY_TIMEOUT_MS = 20_000
 
 /** CodeBuddy 会话路由依赖 */
 export interface CodeBuddySessionRouteDeps {
@@ -39,10 +56,23 @@ export interface CodeBuddySessionRouteDeps {
   mappings?: Pick<CronMappingStore, 'list'>
   /** 可选会话删除器（定时巡检客户端提供时优先使用；缺省回退 api.request DELETE） */
   deleteSession?: (port: number, sessionId: string, cwd?: string) => Promise<void>
+  /** 会话列表缓存失效回调：仅删除会话成功后按 Story 失效（其余写操作不清缓存） */
+  invalidateSessionsCache?: (storyId: string) => void
 }
 
 /**
- * 保留上游语义明确的 4xx 错误码（400/404/409），其余仍委托 `codeBuddyError` 映射为 502/503。
+ * 判断错误是否为上游请求超时（AbortSignal.timeout 抛出的 TimeoutError / AbortError）。
+ * @param error 原始错误
+ * @returns 超时返回 true
+ */
+function isTimeoutError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  return error.name === 'TimeoutError' || error.name === 'AbortError'
+}
+
+/**
+ * 保留上游语义明确的 4xx 错误码（400/404/409），超时映射为 504 + CODEBUDDY_TIMEOUT，
+ * 其余仍委托 `codeBuddyError` 映射为 502/503。
  */
 function sessionUpstreamError(
   request: FastifyRequest,
@@ -52,6 +82,15 @@ function sessionUpstreamError(
   if (reply.raw.destroyed) return undefined
   if (error instanceof StoryWorkspaceUnavailableError) {
     return codeBuddyError(request, reply, error)
+  }
+  if (isTimeoutError(error)) {
+    request.log.error({ code: 'CODEBUDDY_TIMEOUT' }, 'CodeBuddy session request timed out')
+    return reply.code(504).send({
+      error: {
+        code: 'CODEBUDDY_TIMEOUT',
+        message: error instanceof Error ? error.message : 'CodeBuddy request timed out.',
+      },
+    })
   }
   if (error instanceof CodeBuddyApiError && [400, 404, 409].includes(error.status)) {
     return reply.code(error.status).send({
@@ -83,36 +122,40 @@ export function registerCodeBuddySessionRoutes(
           },
         })
       }
-      const query = new URLSearchParams({ cwd: service.cwd })
-      // 用 cwd=* 拉全量再本地按归一化路径过滤：上游按 cwd 精确匹配，
-      // ACP session/new 建的会话 cwd 在 Windows 上可能是小写盘符，按 cwd= 直查会漏掉新会话。
-      const allQuery = new URLSearchParams({ cwd: '*' })
-      const [sessionsRaw, pinsRaw] = await Promise.all([
-        deps.api.request(service.port, `/api/v1/sessions?${allQuery}`, 'GET'),
-        deps.api.request(service.port, `/api/v1/sessions/pins?${query}`, 'GET').catch(() => []),
-      ])
-      const list = extractSessionList(sessionsRaw)
-      if (!list) {
-        throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid sessions response.')
+      // 会话列表走 3 小时 TTL 内存缓存：刷新页面时命中缓存可跳过上游两次请求；仅删除会话时主动失效。
+      const load: () => Promise<CodeBuddySessionListResponse> = async () => {
+        const query = new URLSearchParams({ cwd: service.cwd })
+        // 用 cwd=* 拉全量再本地按归一化路径过滤：上游按 cwd 精确匹配，
+        // ACP session/new 建的会话 cwd 在 Windows 上可能是小写盘符，按 cwd= 直查会漏掉新会话。
+        const allQuery = new URLSearchParams({ cwd: '*' })
+        const [sessionsRaw, pinsRaw] = await Promise.all([
+          deps.api.request(service.port, `/api/v1/sessions?${allQuery}`, 'GET'),
+          deps.api.request(service.port, `/api/v1/sessions/pins?${query}`, 'GET').catch(() => []),
+        ])
+        const list = extractSessionList(sessionsRaw)
+        if (!list) {
+          throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid sessions response.')
+        }
+        const pinnedIds = extractSessionPins(pinsRaw)
+        const pinnedSet = new Set(pinnedIds)
+        const parsed = codeBuddySessionSchema.array().safeParse(list)
+        if (!parsed.success) {
+          throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid sessions response.')
+        }
+        const sessions = parsed.data
+          .filter((session) => !session.cwd || sameWorkspacePath(session.cwd, service.cwd))
+          .map((session) => ({
+            ...session,
+            pinned: pinnedSet.has(session.id),
+            storyId: params.data.storyId,
+          }))
+          .sort((left, right) => {
+            if (Boolean(left.pinned) !== Boolean(right.pinned)) return left.pinned ? -1 : 1
+            return right.updatedAt - left.updatedAt
+          })
+        return codeBuddySessionListResponseSchema.parse({ sessions, pinned: pinnedIds })
       }
-      const pinnedIds = extractSessionPins(pinsRaw)
-      const pinnedSet = new Set(pinnedIds)
-      const parsed = codeBuddySessionSchema.array().safeParse(list)
-      if (!parsed.success) {
-        throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid sessions response.')
-      }
-      const sessions = parsed.data
-        .filter((session) => !session.cwd || sameWorkspacePath(session.cwd, service.cwd))
-        .map((session) => ({
-          ...session,
-          pinned: pinnedSet.has(session.id),
-          storyId: params.data.storyId,
-        }))
-        .sort((left, right) => {
-          if (Boolean(left.pinned) !== Boolean(right.pinned)) return left.pinned ? -1 : 1
-          return right.updatedAt - left.updatedAt
-        })
-      return codeBuddySessionListResponseSchema.parse({ sessions, pinned: pinnedIds })
+      return await loadSessionsPage(params.data.storyId, load)
     } catch (error) {
       return sessionUpstreamError(request, reply, error)
     }
@@ -131,7 +174,10 @@ export function registerCodeBuddySessionRoutes(
         'PUT',
         body.data,
       )
-      return { pinned: extractSessionPins(result) }
+      const pinned = extractSessionPins(result)
+      // 就地更新缓存里的置顶列表并重排（缓存存在时）；不存在时 no-op
+      updateCachedPins(params.data.storyId, pinned)
+      return { pinned }
     } catch (error) {
       return sessionUpstreamError(request, reply, error)
     }
@@ -141,13 +187,22 @@ export function registerCodeBuddySessionRoutes(
     const params = storyParamsSchema.safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
     try {
-      const service = await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
-      const result = await deps.api.request(service.port, '/api/v1/sessions/live', 'GET')
-      const parsed = codeBuddyLiveSessionSchema.safeParse(unwrapCodeBuddyData(result))
-      if (!parsed.success) {
-        throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid live session response.')
-      }
-      return parsed.data
+      const data = await loadLiveSession(params.data.storyId, async () => {
+        const service = await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
+        const result = await deps.api.request(
+          service.port,
+          '/api/v1/sessions/live',
+          'GET',
+          undefined,
+          SESSION_SUB_TIMEOUT_MS,
+        )
+        const parsed = codeBuddyLiveSessionSchema.safeParse(unwrapCodeBuddyData(result))
+        if (!parsed.success) {
+          throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid live session response.')
+        }
+        return parsed.data
+      })
+      return data
     } catch (error) {
       return sessionUpstreamError(request, reply, error)
     }
@@ -157,17 +212,22 @@ export function registerCodeBuddySessionRoutes(
     const params = codeBuddySessionParamsSchema.safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
     try {
-      const service = await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
-      const result = await deps.api.request(
-        service.port,
-        `/api/v1/sessions/${encodeURIComponent(params.data.sessionId)}/replay`,
-        'GET',
-      )
-      const parsed = codeBuddySessionReplaySchema.safeParse(unwrapCodeBuddyData(result))
-      if (!parsed.success) {
-        throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid session replay response.')
-      }
-      return parsed.data
+      const data = await loadSessionReplay(params.data.storyId, params.data.sessionId, async () => {
+        const service = await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
+        const result = await deps.api.request(
+          service.port,
+          `/api/v1/sessions/${encodeURIComponent(params.data.sessionId)}/replay`,
+          'GET',
+          undefined,
+          SESSION_REPLAY_TIMEOUT_MS,
+        )
+        const parsed = codeBuddySessionReplaySchema.safeParse(unwrapCodeBuddyData(result))
+        if (!parsed.success) {
+          throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid session replay response.')
+        }
+        return parsed.data
+      })
+      return data
     } catch (error) {
       return sessionUpstreamError(request, reply, error)
     }
@@ -177,17 +237,22 @@ export function registerCodeBuddySessionRoutes(
     const params = codeBuddySessionParamsSchema.safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
     try {
-      const service = await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
-      const result = await deps.api.request(
-        service.port,
-        `/api/v1/sessions/${encodeURIComponent(params.data.sessionId)}/cost`,
-        'GET',
-      )
-      const parsed = codeBuddySessionCostSchema.safeParse(unwrapCodeBuddyData(result))
-      if (!parsed.success) {
-        throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid session cost response.')
-      }
-      return parsed.data
+      const data = await loadSessionCost(params.data.storyId, params.data.sessionId, async () => {
+        const service = await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
+        const result = await deps.api.request(
+          service.port,
+          `/api/v1/sessions/${encodeURIComponent(params.data.sessionId)}/cost`,
+          'GET',
+          undefined,
+          SESSION_SUB_TIMEOUT_MS,
+        )
+        const parsed = codeBuddySessionCostSchema.safeParse(unwrapCodeBuddyData(result))
+        if (!parsed.success) {
+          throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid session cost response.')
+        }
+        return parsed.data
+      })
+      return data
     } catch (error) {
       return sessionUpstreamError(request, reply, error)
     }
@@ -205,6 +270,9 @@ export function registerCodeBuddySessionRoutes(
         'POST',
         body.data,
       )
+      // 就地更新缓存里的会话名（缓存存在时）；回放可能含旧会话摘要，一并清掉
+      renameCachedSession(params.data.storyId, params.data.sessionId, body.data.name)
+      invalidateSessionReplay(params.data.storyId, params.data.sessionId)
       return unwrapCodeBuddyData(result) ?? { ok: true }
     } catch (error) {
       return sessionUpstreamError(request, reply, error)
@@ -223,6 +291,10 @@ export function registerCodeBuddySessionRoutes(
         'POST',
         body.data,
       )
+      // 对话回复产生新消息/用量：清该会话回放与用量缓存；列表不重拉（高频读，等自然过期或下次写）
+      invalidateSessionReplay(params.data.storyId, params.data.sessionId)
+      invalidateSessionCost(params.data.storyId, params.data.sessionId)
+      invalidateLiveSession(params.data.storyId)
       return unwrapCodeBuddyData(result) ?? { delivered: true }
     } catch (error) {
       return sessionUpstreamError(request, reply, error)
@@ -271,6 +343,7 @@ export function registerCodeBuddySessionRoutes(
           'DELETE',
         )
       }
+      deps.invalidateSessionsCache?.(storyId)
       return { deleted: true, sessionId, affectedTasks: affected.map((mapping) => mapping.taskId) }
     } catch (error) {
       return sessionUpstreamError(request, reply, error)

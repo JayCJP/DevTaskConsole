@@ -17,6 +17,13 @@ export interface AcpRouteDeps {
   ) => Promise<StoryService>
   /** CodeBuddy 原始 API 客户端 */
   api: CodeBuddyApi
+  /**
+   * 一次 ACP 交互结束后的回调（正常结束 / 上游报错 / 客户端 abort 都会调用，放在 finally 里）。
+   * 用于失效会话相关缓存：sessionId 能拿到时精确清，拿不到时由回调按 method 退化处理。
+   * @param input storyId、JSON-RPC method 与解析出的 sessionId（可能为空）
+   * @returns 无返回值
+   */
+  onAcpExchange?: (input: { storyId: string; method: string; sessionId?: string }) => void
 }
 
 function readConnectionId(request: FastifyRequest): string | undefined {
@@ -45,8 +52,18 @@ function acpUpstreamError(
 
 /**
  * 代理上游 SSE 响应流到浏览器客户端；若上游返回非 SSE（如通知类请求返回 JSON/204），则直接透传。
+ * 顺带从 SSE 的 JSON-RPC 消息里提取本次交互涉及的 sessionId（session/new 的 result、session/update 的
+ * params、或请求 params 中的 sessionId），写入 `sessionIdOut` 供调用方在流结束后清理缓存。
+ * @param upstream 上游响应
+ * @param reply Fastify 响应
+ * @param sessionIdOut 输出：解析到的 sessionId（可选）
+ * @returns 无返回值
  */
-async function pipeAcpUpstreamResponse(upstream: Response, reply: FastifyReply): Promise<void> {
+async function pipeAcpUpstreamResponse(
+  upstream: Response,
+  reply: FastifyReply,
+  sessionIdOut?: { value?: string },
+): Promise<void> {
   const contentType = upstream.headers.get('content-type') ?? ''
   if (!contentType.includes('text/event-stream')) {
     if (upstream.status === 204) {
@@ -83,7 +100,62 @@ async function pipeAcpUpstreamResponse(upstream: Response, reply: FastifyReply):
     connection: 'keep-alive',
   })
   reply.raw.flushHeaders()
-  await pipeline(Readable.from(upstream.body), reply.raw)
+  // 观察流（不改变透传内容）：按行解析 SSE data 提取 sessionId，由 sessionIdOut 带回给调用方
+  let buffer = ''
+  const inspectChunk = (chunk: Uint8Array | string): void => {
+    if (!sessionIdOut) return
+    buffer += typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk)
+    const lines = buffer.split(/\r?\n/)
+    buffer = lines.pop() ?? ''
+    for (const rawLine of lines) {
+      const line = rawLine.trim()
+      if (!line.startsWith('data:')) continue
+      const text = line.slice('data:'.length).trim()
+      if (!text || text === '[DONE]') continue
+      try {
+        const msg = JSON.parse(text) as Record<string, unknown>
+        const found = extractSessionIdFromMessage(msg)
+        if (found && !sessionIdOut.value) sessionIdOut.value = found
+      } catch {
+        // 心跳或非 JSON 注释块忽略
+      }
+    }
+  }
+  if (!sessionIdOut) {
+    await pipeline(Readable.from(upstream.body), reply.raw)
+    return
+  }
+  const observer = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      inspectChunk(chunk)
+      controller.enqueue(chunk)
+    },
+    flush() {
+      if (buffer) inspectChunk('\n')
+    },
+  })
+  await pipeline(Readable.from(upstream.body.pipeThrough(observer)), reply.raw)
+}
+
+/**
+ * 从一条 JSON-RPC 消息中提取 sessionId：覆盖 session/new 的 result、session/update 的 params、以及 params.sessionId。
+ * @param msg JSON-RPC 消息
+ * @returns sessionId；无法提取时返回 undefined
+ */
+function extractSessionIdFromMessage(msg: Record<string, unknown>): string | undefined {
+  const asRecord = (v: unknown): Record<string, unknown> | undefined =>
+    typeof v === 'object' && v !== null && !Array.isArray(v)
+      ? (v as Record<string, unknown>)
+      : undefined
+  const params = asRecord(msg.params)
+  if (params && typeof params.sessionId === 'string' && params.sessionId) return params.sessionId
+  const result = asRecord(msg.result)
+  if (result) {
+    if (typeof result.sessionId === 'string' && result.sessionId) return result.sessionId
+    const data = asRecord(result.data)
+    if (data && typeof data.sessionId === 'string' && data.sessionId) return data.sessionId
+  }
+  return undefined
 }
 
 /**
@@ -149,7 +221,22 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
           accept: 'text/event-stream, application/json',
         },
       })
-      await pipeAcpUpstreamResponse(upstream, reply)
+      // 先取请求 params 里的 sessionId（session/prompt、session/resume 等都有），
+      // 再补 SSE 响应里解析出的（session/new 的 result）；两者都没有时回调按 method 退化处理
+      const sessionIdOut: { value?: string } = {}
+      const requestSessionId =
+        typeof body.data.params?.sessionId === 'string' ? body.data.params.sessionId : undefined
+      if (requestSessionId) sessionIdOut.value = requestSessionId
+      try {
+        await pipeAcpUpstreamResponse(upstream, reply, sessionIdOut)
+      } finally {
+        // 正常完成 / 上游报错 / 客户端 abort（pipeline 抛错）都执行：确保会话缓存不会长期陈旧
+        deps.onAcpExchange?.({
+          storyId: params.data.storyId,
+          method: body.data.method,
+          ...(sessionIdOut.value ? { sessionId: sessionIdOut.value } : {}),
+        })
+      }
     } catch (error) {
       if (reply.sent) return
       return acpUpstreamError(request, reply, error)
