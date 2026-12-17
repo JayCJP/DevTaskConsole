@@ -38,10 +38,17 @@ const inboxPageSchema = z.object({
   snapshotAt: z.string(),
 })
 
-/** 定时页响应：仅含定时任务、归属分组所需工作区流水线与时间 */
+/** 定时页响应：仅含定时任务、归属分组所需工作区流水线、需求与时间 */
 const cronsPageSchema = z.object({
   crons: z.array(cronSchema),
   workspacePipelines: z.array(workspacePipelineSchema),
+  requirements: z.array(requirementSchema),
+  snapshotAt: z.string(),
+})
+/** 实例页响应：仅含工作区流水线、需求与时间（实例页与看板共用的轻量上下文） */
+const instancesPageSchema = z.object({
+  workspacePipelines: z.array(workspacePipelineSchema),
+  requirements: z.array(requirementSchema),
   snapshotAt: z.string(),
 })
 
@@ -70,8 +77,8 @@ const storyDetailSchema = z.object({
 export function usePageData() {
   /** 收件箱页数据 */
   const inboxItems = ref<InboxItem[]>([])
-  /** 收件箱页需求（标题映射与搜索） */
-  const inboxRequirements = ref<Requirement[]>([])
+  /** 本地 Harness 需求列表（全局 Story 需求索引：标题映射、搜索、归属分组与详情共用） */
+  const requirements = ref<Requirement[]>([])
   /** 收件箱页待确认项：收件箱「建议稿」用其 resolution，取自 local 段 */
   const inboxOpenQuestions = ref<OpenQuestion[]>([])
   /** 定时页任务 */
@@ -146,7 +153,7 @@ export function usePageData() {
         inboxPageSchema,
         (parsed) => {
           inboxItems.value = parsed.inbox
-          inboxRequirements.value = parsed.requirements
+          requirements.value = parsed.requirements
           inboxOpenQuestions.value = parsed.openQuestions
           workspacePipelines.value = parsed.workspacePipelines
           snapshotAt.value = parsed.snapshotAt
@@ -159,16 +166,25 @@ export function usePageData() {
   }
 
   /**
-   * 加载实例页数据。实例页已改为 Sessions + ACP，不再请求 /pages/instances；
-   * 分组依赖工作区流水线，因此只加载收件箱接口提供的流水线上下文。
+   * 加载实例页数据：只请求实例页自己的轻量接口（只跑 local 段，不碰收件箱接口）。
+   * 分组依赖工作区流水线，同时返回本地需求列表。
    * @param force 为 true 强制后端重建本页所需数据段
    * @returns Promise<void>
    */
   async function loadInstances(force = false): Promise<void> {
     try {
-      await loadInbox(force)
+      await fetchPage(
+        `instances:${force}`,
+        `/api/v1/pages/instances${force ? '?refresh=1' : ''}`,
+        instancesPageSchema,
+        (parsed) => {
+          workspacePipelines.value = parsed.workspacePipelines
+          requirements.value = parsed.requirements
+          snapshotAt.value = parsed.snapshotAt
+        },
+      )
     } catch (cause) {
-      // 子请求内部已吞错并写入 error，此处仅作防御性兜底，避免 unhandled rejection
+      // fetchPage 内部已吞错并写入 error，此处仅作防御性兜底，避免 unhandled rejection
       console.error('[pageData] 加载实例页数据失败', cause)
     }
   }
@@ -187,6 +203,7 @@ export function usePageData() {
         (parsed) => {
           cronsTasks.value = parsed.crons
           workspacePipelines.value = parsed.workspacePipelines
+          requirements.value = parsed.requirements
           snapshotAt.value = parsed.snapshotAt
         },
       )
@@ -257,12 +274,12 @@ export function usePageData() {
 
   /**
    * 看板行需要工作区流水线与活跃流程；看板本身仍走 /api/v1/board/stories，
-   * 这两份上下文从对应页面接口获取。
+   * 流水线上下文走实例页轻量接口（与实例页共用），活跃流程走发布门控接口，不再请求收件箱接口。
    * @returns Promise<void>
    */
   async function loadBoardContext(): Promise<void> {
     try {
-      await Promise.all([loadInbox(), loadReleaseGate()])
+      await Promise.all([loadInstances(), loadReleaseGate()])
     } catch (cause) {
       // 子请求内部已吞错并写入 error，此处仅作防御性兜底，避免 unhandled rejection
       console.error('[pageData] 加载看板上下文数据失败', cause)
@@ -271,7 +288,7 @@ export function usePageData() {
 
   return {
     inboxItems,
-    inboxRequirements,
+    requirements,
     inboxOpenQuestions,
     cronsTasks,
     workspacePipelines,

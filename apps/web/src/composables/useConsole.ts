@@ -111,9 +111,10 @@ export function useConsole() {
       return
     }
     if (current === 'board') {
+      // 看板上下文走实例页轻量流水线接口 + 发布门控，不再请求收件箱接口
       await Promise.all([
         board.load(true),
-        pageData.loadInbox(true),
+        pageData.loadBoardContext(),
         pageData.loadReleaseGate(true),
       ])
       return
@@ -127,12 +128,8 @@ export function useConsole() {
       return
     }
     if (current === 'crons') {
-      // 自动修复模板要用 Story 服务的 cwd 拼 plans 绝对路径；同时重拉定时页与编辑器所需的需求数据。
-      await Promise.all([
-        pageData.loadCrons(true),
-        pageData.loadInbox(true),
-        refreshStoryServices(),
-      ])
+      // 自动修复模板要用 Story 服务的 cwd 拼 plans 绝对路径；定时页接口已自带需求数据，不再请求收件箱接口。
+      await Promise.all([pageData.loadCrons(true), refreshStoryServices()])
       return
     }
     if (current === 'releases') {
@@ -387,7 +384,7 @@ export function useConsole() {
 
   const page = computed(() => String(route.meta.page ?? 'inbox'))
   const requirements = computed(() => {
-    const rows = pageData.inboxRequirements.value
+    const rows = pageData.requirements.value
     const query = search.value.trim().toLocaleLowerCase()
     return query
       ? rows.filter(
@@ -441,10 +438,7 @@ export function useConsole() {
 
   const inboxGroups = computed<InboxWorkspaceGroup[]>(() => {
     const titles = new Map(
-      pageData.inboxRequirements.value.map((requirement) => [
-        requirement.storyId,
-        requirement.title,
-      ]),
+      pageData.requirements.value.map((requirement) => [requirement.storyId, requirement.title]),
     )
     const itemsByStory = new Map<string, InboxItem[]>()
     const unattachedItems: InboxItem[] = []
@@ -644,7 +638,7 @@ export function useConsole() {
   const cronsPage = useCronsPage({
     sourceTasks: computed(() => pageData.cronsTasks.value),
     workspacePipelines,
-    requirements: computed(() => pageData.inboxRequirements.value),
+    requirements: computed(() => pageData.requirements.value),
     storyServices,
     tapdOwner: computed(() => consoleSettings.settings.value.tapdOwner),
     refreshCrons: pageData.loadCrons,
@@ -911,7 +905,7 @@ export function useConsole() {
       .flatMap((group) => group.stories)
       .find((requirement) => requirement.storyId === selectedStoryId.value)
     if (grouped) return grouped
-    return pageData.inboxRequirements.value.find((row) => row.storyId === selectedStoryId.value)
+    return pageData.requirements.value.find((row) => row.storyId === selectedStoryId.value)
   })
 
   /** 当前 Story 的服务登记（未启动时缺省） */
@@ -973,7 +967,7 @@ export function useConsole() {
   // 依赖 requirements.length：路由切换时立即触发一次，数据到达后再触发一次，
   // 让 refreshStoryServices 能拿到 Story 列表。
   watch(
-    [page, () => pageData.inboxRequirements.value.length],
+    [page, () => pageData.requirements.value.length],
     ([value]) => {
       if (value === 'instances') void refreshStoryServices()
       // 定时页新建弹层的自动修复模板依赖 Story 服务 cwd 推导 plans 目录
@@ -1013,7 +1007,7 @@ export function useConsole() {
 
   watch([page, () => route.query.storyId], ([value, storyId]) => {
     if (value !== 'board' || typeof storyId !== 'string') return
-    const requirement = pageData.inboxRequirements.value.find((row) => row.storyId === storyId)
+    const requirement = pageData.requirements.value.find((row) => row.storyId === storyId)
     if (requirement) openRequirement(requirement)
   })
 
