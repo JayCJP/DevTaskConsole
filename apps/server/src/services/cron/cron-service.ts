@@ -261,7 +261,7 @@ export class CronService {
   }
 
   /**
-   * 创建定时巡检任务并登记 owner 映射（未指定 mode 时仅返回告警）。
+   * 创建定时巡检任务并登记 owner 映射（未指定 mode 时按 query_only 落库并告警）。
    *
    * 控制台看门：owner 一律由 `ensureCronOwnerSession` 通过 ACP 新建专属会话产生，
    * 调用方传入的 `ownerSessionId` 被忽略并回告 warning，不再兜底当前活会话/最近会话。
@@ -301,42 +301,38 @@ export class CronService {
       warnings.push('上游未返回任务 ID，无法登记 owner 映射。')
       return { taskId: null, ownerSessionId, result, warnings }
     }
-    if (body.mode) {
-      try {
-        await this.deps.mappings.save({
-          taskId,
-          storyId: body.storyId,
-          ownerSessionId,
-          mode: body.mode,
-          ownerOrigin: 'console',
-        })
-      } catch (saveError) {
-        // 映射保存失败：补偿删除刚建的任务与专属会话；补偿失败给出明确错误码并记日志
-        const rollbackErrors = await this.rollbackCreatedTask(
-          service,
-          taskId,
-          ownerSessionId,
-          body.ownerSessionId,
-        )
-        if (rollbackErrors.length > 0) {
-          const message = `定时任务 ${taskId} 创建后映射保存失败，且补偿未完全成功：${rollbackErrors.join('；')}`
-          this.deps.log?.(`CRON_CREATE_ROLLBACK_FAILED ${message}`)
-          throw new CronError('CRON_CREATE_ROLLBACK_FAILED', message, 500)
-        }
-        throw saveError
-      }
-      // 任务与映射写入成功：把临时名重命名为 cron-{taskId}（失败不视为创建失败）
-      const renamed = await renameCronOwnerSession(
-        this.deps.client,
-        service,
-        ownerSessionId,
+    // 映射必须始终落库：否则任务没有本地 owner 映射，后续写路径无 candidate 可用，
+    // 虽会自动补建专属会话，但仍缺少 mode 无法保存映射。缺省给保守模式 query_only。
+    try {
+      await this.deps.mappings.save({
         taskId,
+        storyId: body.storyId,
+        ownerSessionId,
+        mode: body.mode ?? 'query_only',
+        ownerOrigin: 'console',
+      })
+    } catch (saveError) {
+      // 映射保存失败：补偿删除刚建的任务与专属会话；补偿失败给出明确错误码并记日志
+      const rollbackErrors = await this.rollbackCreatedTask(
+        service,
+        taskId,
+        ownerSessionId,
+        body.ownerSessionId,
       )
-      if (!renamed) {
-        warnings.push(`专属会话重命名为 cron-${taskId} 失败，当前保留临时名，后续可重试。`)
+      if (rollbackErrors.length > 0) {
+        const message = `定时任务 ${taskId} 创建后映射保存失败，且补偿未完全成功：${rollbackErrors.join('；')}`
+        this.deps.log?.(`CRON_CREATE_ROLLBACK_FAILED ${message}`)
+        throw new CronError('CRON_CREATE_ROLLBACK_FAILED', message, 500)
       }
-    } else {
-      warnings.push('任务已绑定 Story 实例；任务模式尚未设置，不影响启用与调度编辑。')
+      throw saveError
+    }
+    if (!body.mode) {
+      warnings.push('任务模式未指定，已按默认 query_only 保存，可在「归属设置」中修改。')
+    }
+    // 任务与映射写入成功：把临时名重命名为 cron-{taskId}（失败不视为创建失败）
+    const renamed = await renameCronOwnerSession(this.deps.client, service, ownerSessionId, taskId)
+    if (!renamed) {
+      warnings.push(`专属会话重命名为 cron-${taskId} 失败，当前保留临时名，后续可重试。`)
     }
     return { taskId, ownerSessionId, result, warnings }
   }
@@ -396,8 +392,11 @@ export class CronService {
     if (body.ownerSessionId || body.mode || rebuilt) {
       // 映射不存在时必须新建：CronMappingStore.update 找不到记录会直接返回 undefined，
       // 只调 update 会造成「接口成功但归属没保存」的静默失败。
-      const nextOwnerSessionId = body.ownerSessionId ?? current?.ownerSessionId
-      const nextMode = body.mode ?? current?.mode
+      // 重建/补建场景（尤其从未绑定过的任务可能没有映射，也没有 body.mode）落库时给默认模式 query_only，
+      // 保证归属先落库生效，后续可在「归属设置」里改成期望模式。
+      const nextOwnerSessionId =
+        body.ownerSessionId ?? (rebuilt ? ownerSessionId : current?.ownerSessionId)
+      const nextMode = body.mode ?? current?.mode ?? (rebuilt ? 'query_only' : undefined)
       if (!nextOwnerSessionId || !nextMode) {
         throw new CronError(
           'CRON_MAPPING_INCOMPLETE',
@@ -649,20 +648,21 @@ export class CronService {
   }
 
   /**
-   * 写路径严格解析任务的专属归属会话，并在映射绑定的会话已不在工作区会话列表时惰性重建。
+   * 写路径严格解析任务的专属归属会话：无绑定时补建专属会话，已绑定但会话丢失时惰性重建。
    *
    * 解析优先级只认真实映射：已保存映射的 ownerSessionId → 调用方传入的 ownerSessionId（仅用于尚无映射的旧调用）→
    * 现有绑定值（存量映射/上游任务回显）。绝不读取当前活会话或最近会话，不兜底主会话。
    *
-   * 当解析出的归属会话属于已保存映射（或任务已保存绑定的专属会话）但不在该工作区会话列表时：
-   * 通过 ACP 新建专属会话（临时名由 creatingOwnerSessionName 生成）→ 校验新会话属于工作区 → 改绑上游任务
-   * （client.update 的 ownerSessionId=新会话）→ 更新映射（owner_origin=console）。
+   * - 完全没有候选 owner（从未绑定、也没有存量回显）时：直接经 ACP 新建专属会话并改绑任务，
+   *   而不是报错拒绝写操作。这样上游导入/历史遗留的无 owner 任务在首次写操作时即可自动补齐归属。
+   * - 候选 owner 存在但已不在该工作区会话列表时：同样新建专属会话 → 改绑上游任务
+   *   （client.update 的 ownerSessionId=新会话）→ 更新映射（owner_origin=console）。
    * 重建失败时保持上游任务与映射原样，抛出 CRON_OWNER_SESSION_MISSING。
    *
    * @param input 解析上下文
    * @param input.service 运行中的 Story 服务
    * @param input.taskId 定时任务 ID
-   * @param input.cron 定位到的任务事实（提供存量绑定）
+   * @param input.cron 定位到的任务事实（提供存量绑定与 cron 表达式）
    * @param input.mapping 当前映射（若有）
    * @param input.preferredOwnerSessionId 调用方显式传入的 owner（仅无映射时参与）
    * @returns 最终归属会话与是否重建
@@ -678,10 +678,14 @@ export class CronService {
     const savedOwner = ownerSessionIdOf(cron, mapping)
     const candidate = mapping?.ownerSessionId ?? preferredOwnerSessionId ?? savedOwner
     if (!candidate) {
-      throw new CronError(
-        'CRON_OWNER_INVALID',
-        `定时任务 ${taskId} 尚未绑定专属会话，无法继续执行该操作。`,
-      )
+      // 从未绑定过 owner：补建全新专属会话并改绑，不再因缺少 owner 拒绝写操作
+      return this.rebuildOwnerSession({
+        service,
+        taskId,
+        cron: cron.cron,
+        mapping,
+        previousOwner: '(未绑定)',
+      })
     }
     const sessionIds = await this.deps.client.listSessionIds(service.port, service.cwd)
     if (sessionIds.includes(candidate)) {

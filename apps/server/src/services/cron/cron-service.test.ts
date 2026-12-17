@@ -381,15 +381,21 @@ describe('CronService.createTask', () => {
     })
   })
 
-  it('未指定 mode 时只给出告警不落映射', async () => {
+  it('未指定 mode 时按 query_only 落映射并给出告警', async () => {
     const { service, mappings } = buildService()
     const result = await service.createTask({
       storyId: 'STORY-1',
       cron: '15,45 * * * *',
       prompt: '检查缺陷',
     })
-    expect(result.warnings[0]).toContain('任务模式尚未设置')
-    expect(mappings.save).not.toHaveBeenCalled()
+    expect(result.warnings[0]).toContain('query_only')
+    expect(mappings.save).toHaveBeenCalledWith({
+      taskId: 'task-new',
+      storyId: 'STORY-1',
+      ownerSessionId: 'owner-session-new',
+      mode: 'query_only',
+      ownerOrigin: 'console',
+    })
   })
 
   it('上游未返回任务 ID 时给出告警', async () => {
@@ -618,8 +624,8 @@ describe('CronService.listExecutions / deleteExecutions', () => {
     expect(second.query.sessionId).toBe('owner-b')
   })
 
-  it('执行记录查询任务没有映射且无存量归属时报 CRON_OWNER_INVALID，不启用兜底解析', async () => {
-    const { service, client } = buildService({
+  it('执行记录查询任务没有映射且无存量归属时补建专属会话并按新 owner 查询，不启用兜底解析', async () => {
+    const { service, client, executions } = buildService({
       facts: {
         crons: [
           {
@@ -634,9 +640,11 @@ describe('CronService.listExecutions / deleteExecutions', () => {
       },
       mappings: { find: vi.fn().mockResolvedValue(undefined) },
     })
-    await expect(service.listExecutions('task-1', { status: 'failed' })).rejects.toMatchObject({
-      code: 'CRON_OWNER_INVALID',
-    })
+    await service.listExecutions('task-1', { status: 'failed' })
+    const readCall = executions.read.mock.calls.at(-1)?.[0] as {
+      query: { sessionId?: string }
+    }
+    expect(readCall.query.sessionId).toBe('owner-session-new')
     expect(client.resolveSessionId).not.toHaveBeenCalled()
   })
 
@@ -655,7 +663,7 @@ describe('CronService.listExecutions / deleteExecutions', () => {
     expect(client.resolveSessionId).not.toHaveBeenCalled()
   })
 
-  it('批量删除执行记录在任务无映射且无存量归属时报 CRON_OWNER_INVALID，不启用兜底解析', async () => {
+  it('批量删除执行记录在任务无映射且无存量归属时补建专属会话后用新 owner 删除，不启用兜底解析', async () => {
     const client = stubClient({ deleteExecutions: vi.fn().mockResolvedValue({ deleted: [] }) })
     const { service } = buildService({
       client,
@@ -673,9 +681,17 @@ describe('CronService.listExecutions / deleteExecutions', () => {
       },
       mappings: { find: vi.fn().mockResolvedValue(undefined) },
     })
-    await expect(service.deleteExecutions('task-1', ['exec-1'])).rejects.toMatchObject({
-      code: 'CRON_OWNER_INVALID',
+    await expect(service.deleteExecutions('task-1', ['exec-1'])).resolves.toMatchObject({
+      deleted: [],
+      rebuilt: true,
+      ownerSessionId: 'owner-session-new',
     })
+    expect(client.deleteExecutions).toHaveBeenCalledWith(
+      runningService.port,
+      'task-1',
+      ['exec-1'],
+      'owner-session-new',
+    )
     expect(client.resolveSessionId).not.toHaveBeenCalled()
   })
 })

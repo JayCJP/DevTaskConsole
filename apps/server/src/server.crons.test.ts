@@ -714,10 +714,14 @@ describe('cron control API', () => {
     expect(response.json<{ warnings: string[] }>().warnings.join('')).toContain('cron-task-new')
   })
 
-  it('既无映射也无绑定的任务启用和编辑时不再兜底主会话，而是明确报错', async () => {
+  it('既无映射也无绑定的任务启用和编辑时补建专属会话后成功，不兜底主会话', async () => {
     const unbound = snapshot()
     delete unbound.crons[0]?.ownerSessionId
-    const { app, client } = await buildApp({ snapshotProvider: async () => unbound })
+    const api = stubCodeBuddyApi()
+    const { app, client, mappings } = await buildApp({
+      snapshotProvider: async () => unbound,
+      api: api.api,
+    })
 
     const enabled = await app.inject({
       method: 'PATCH',
@@ -725,11 +729,19 @@ describe('cron control API', () => {
       headers,
       payload: { enabled: true },
     })
-    expect(enabled.statusCode).toBe(409)
-    expect(enabled.json()).toMatchObject({ error: { code: 'CRON_OWNER_INVALID' } })
+    expect(enabled.statusCode).toBe(200)
+    expect(enabled.json()).toMatchObject({ rebuilt: true, ownerSessionId: 'owner-session-new' })
     // 不读当前活会话/最近活跃会话（不兜底主会话）
     expect(client.resolveSessionId).not.toHaveBeenCalled()
-    expect(client.update).not.toHaveBeenCalled()
+    expect(client.update).toHaveBeenCalledWith(
+      servicePort,
+      'task-1',
+      expect.objectContaining({ enabled: true, ownerSessionId: 'owner-session-new' }),
+    )
+    expect(await mappings.find('task-1')).toMatchObject({
+      ownerSessionId: 'owner-session-new',
+      mode: 'query_only',
+    })
 
     const edited = await app.inject({
       method: 'PATCH',
@@ -737,8 +749,12 @@ describe('cron control API', () => {
       headers,
       payload: { cron: '7 */4 * * *' },
     })
-    expect(edited.statusCode).toBe(409)
-    expect(client.update).not.toHaveBeenCalled()
+    expect(edited.statusCode).toBe(200)
+    expect(client.update).toHaveBeenCalledWith(
+      servicePort,
+      'task-1',
+      expect.objectContaining({ cron: '7 */4 * * *', ownerSessionId: 'owner-session-new' }),
+    )
   })
 
   it('Story 未登记服务时返回 409 且不调用上游', async () => {
