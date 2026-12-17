@@ -69,10 +69,33 @@ onMounted(() => {
 
 /**
  * 内容变化时自动跟随：仅当开启 autoScroll 且用户在底部附近时滚底。
- * 流式输出期间正文逐字增长，用 content 拼接 + 条目数作为变化信号，避免深层 watch 的性能损耗。
+ * 观察源 = 正文拼接 + 条目数，正文逐字增长时触发；不观察深层结构，避免工具/思考高频增长引发抖动。
  */
 watch(
   () => props.items.map((item) => item.content).join('\u0000') + `|${props.items.length}`,
+  () => {
+    if (!props.autoScroll) return
+    void nextTick(() => {
+      if (isAtBottom.value) scrollToBottom(false)
+    })
+  },
+)
+
+/**
+ * 思考链/工具调用数量变化时也补一次跟随（不带正文的流式阶段，例如只新增工具步骤）。
+ * 比较摘要字符串，只有数量真正变化才触发。
+ */
+watch(
+  () =>
+    props.items
+      .map((item) => {
+        const extra = item as ChatBubbleItem & {
+          toolCallCount?: number
+          hasThought?: boolean
+        }
+        return `${extra.hasThought ? 1 : 0}:${extra.toolCallCount ?? 0}`
+      })
+      .join('|'),
   () => {
     if (!props.autoScroll) return
     void nextTick(() => {

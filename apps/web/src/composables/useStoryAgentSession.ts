@@ -10,6 +10,7 @@ import {
   type CodeBuddySessionCost,
 } from '@devtask/shared'
 import { apiRequest, readConsoleToken } from '../api/client'
+import { createFrameCoalescer } from '../utils/acp-stream'
 import {
   applySessionInitResult,
   applySessionUpdate,
@@ -51,6 +52,11 @@ export function useStoryAgentSession() {
 
   /** 每个 Story 复用一条 ACP 连接 */
   const connectionsByStory = new Map<string, { connectionId: string; initialized: boolean }>()
+  /**
+   * 已成功加载过会话列表的 Story 集合，仅用于点击选中时的按需加载去重。
+   * 与 sessionsLoadingByStory（仅表示请求在途）区分：loading 为 false 不代表已加载过。
+   */
+  const sessionsLoadedByStory = new Set<string>()
   let notifyAbortController: AbortController | null = null
   let notifyStoryId: string | null = null
   let promptAbortController: AbortController | null = null
@@ -143,41 +149,51 @@ export function useStoryAgentSession() {
 
     let rpcResult: AcpRpcResult = {}
     let sawReplayBoundary = false
-    await consumeAcpSseStream(
-      response,
-      (msg) => {
-        if (
-          msg.method === 'session/update' &&
-          typeof msg.params === 'object' &&
-          msg.params !== null
-        ) {
-          const p = msg.params as { sessionId?: string; update?: Record<string, unknown> }
+    // 帧级合并：SSE 一帧内到达的多条 session/update 合并为一次状态写入，减少重渲染
+    const frame = createFrameCoalescer()
+    try {
+      await consumeAcpSseStream(
+        response,
+        (msg) => {
           if (
-            p.update &&
-            (!p.sessionId || !activeSessionId.value || p.sessionId === activeSessionId.value)
+            msg.method === 'session/update' &&
+            typeof msg.params === 'object' &&
+            msg.params !== null
           ) {
-            if (method === 'session/load') {
-              const meta = p.update._meta as Record<string, unknown> | undefined
-              if (meta?.['codebuddy.ai/historyReplay'] === 'start') {
-                sawReplayBoundary = true
+            const p = msg.params as { sessionId?: string; update?: Record<string, unknown> }
+            if (
+              p.update &&
+              typeof p.update.sessionUpdate === 'string' &&
+              (!p.sessionId || !activeSessionId.value || p.sessionId === activeSessionId.value)
+            ) {
+              const isReplayUpdate = method === 'session/load' && sawReplayBoundary
+              if (method === 'session/load') {
+                const meta = p.update._meta as Record<string, unknown> | undefined
+                if (meta?.['codebuddy.ai/historyReplay'] === 'start') {
+                  sawReplayBoundary = true
+                }
               }
+              const update = p.update
+              frame.push(() => {
+                applySessionUpdate(conversation.value, update, { isReplay: isReplayUpdate })
+              })
             }
-            applySessionUpdate(conversation.value, p.update, {
-              isReplay: method === 'session/load' && sawReplayBoundary,
-            })
+            return
           }
-          return
-        }
-        if (requestId !== undefined && msg.id === requestId) {
-          if ('error' in msg && typeof msg.error === 'object' && msg.error !== null) {
-            rpcResult = { error: msg.error as AcpRpcResult['error'] }
-          } else {
-            rpcResult = { result: msg.result }
+          if (requestId !== undefined && msg.id === requestId) {
+            if ('error' in msg && typeof msg.error === 'object' && msg.error !== null) {
+              rpcResult = { error: msg.error as AcpRpcResult['error'] }
+            } else {
+              rpcResult = { result: msg.result }
+            }
           }
-        }
-      },
-      options.signal,
-    )
+        },
+        options.signal,
+      )
+    } finally {
+      // 流结束后立即同步执行剩余队列，保证终态消息落地
+      frame.flushNow()
+    }
 
     if (rpcResult.error?.message) {
       throw new Error(rpcResult.error.message)
@@ -210,37 +226,47 @@ export function useStoryAgentSession() {
           signal: controller.signal,
         })
         if (!response.ok || !response.body) return
-        await consumeAcpSseStream(
-          response,
-          (msg) => {
-            if (
-              msg.method !== 'session/update' ||
-              typeof msg.params !== 'object' ||
-              msg.params === null
-            ) {
-              return
-            }
-            const p = msg.params as { sessionId?: string; update?: Record<string, unknown> }
-            if (!p.update) return
-            if (activeStoryId.value !== storyId) return
-            if (p.sessionId && activeSessionId.value && p.sessionId !== activeSessionId.value)
-              return
-            applySessionUpdate(conversation.value, p.update)
-            // 收到自动标题更新时同步左侧列表
-            if (
-              p.update.sessionUpdate === 'session_info_update' &&
-              typeof p.update.title === 'string' &&
-              p.update.title
-            ) {
-              updateLocalSessionTitle(
-                storyId,
-                p.sessionId ?? activeSessionId.value ?? '',
-                p.update.title,
-              )
-            }
-          },
-          controller.signal,
-        )
+        // 通知通道可能一轮推送大量事件（含 team 成员流），同样做帧级合并
+        const notifyFrame = createFrameCoalescer()
+        try {
+          await consumeAcpSseStream(
+            response,
+            (msg) => {
+              if (
+                msg.method !== 'session/update' ||
+                typeof msg.params !== 'object' ||
+                msg.params === null
+              ) {
+                return
+              }
+              const p = msg.params as { sessionId?: string; update?: Record<string, unknown> }
+              if (!p.update) return
+              if (activeStoryId.value !== storyId) return
+              if (p.sessionId && activeSessionId.value && p.sessionId !== activeSessionId.value)
+                return
+              const update = p.update
+              const sessionId = p.sessionId
+              notifyFrame.push(() => {
+                applySessionUpdate(conversation.value, update)
+                // 收到自动标题更新时同步左侧列表
+                if (
+                  update.sessionUpdate === 'session_info_update' &&
+                  typeof update.title === 'string' &&
+                  update.title
+                ) {
+                  updateLocalSessionTitle(
+                    storyId,
+                    sessionId ?? activeSessionId.value ?? '',
+                    update.title,
+                  )
+                }
+              })
+            },
+            controller.signal,
+          )
+        } finally {
+          notifyFrame.flushNow()
+        }
       } catch {
         // 通知通道断开或取消时静默收尾，由下次 RPC 按需重连
       }
@@ -316,24 +342,34 @@ export function useStoryAgentSession() {
   }
 
   /**
-   * 加载某个已运行 Story 的会话列表与 live 状态。
+   * 加载某个 Story 的会话列表；live 状态默认拉取，可通过 includeLive 关闭。
+   * @param storyId Story 标识
+   * @param options.includeLive 是否同时请求 /sessions/live，默认 true 兼容历史调用
    */
-  async function loadStorySessions(storyId: string): Promise<void> {
+  async function loadStorySessions(
+    storyId: string,
+    options: { includeLive?: boolean } = {},
+  ): Promise<void> {
+    const { includeLive = true } = options
     sessionsLoadingByStory.value = { ...sessionsLoadingByStory.value, [storyId]: true }
     sessionsErrorByStory.value = { ...sessionsErrorByStory.value, [storyId]: '' }
     try {
-      const [listRaw, liveRaw] = await Promise.all([
-        apiRequest<unknown>(`/api/v1/stories/${encodeURIComponent(storyId)}/sessions`),
-        apiRequest<unknown>(`/api/v1/stories/${encodeURIComponent(storyId)}/sessions/live`).catch(
-          () => undefined,
-        ),
-      ])
+      // 会话列表始终加载；live 状态按需请求，失败时静默忽略。
+      const listRaw = await apiRequest<unknown>(
+        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions`,
+      )
       const parsed = codeBuddySessionListResponseSchema.parse(listRaw)
       sessionsByStory.value = { ...sessionsByStory.value, [storyId]: parsed.sessions }
-      if (liveRaw) {
-        const liveParsed = codeBuddyLiveSessionSchema.safeParse(liveRaw)
-        if (liveParsed.success) {
-          liveSessionByStory.value = { ...liveSessionByStory.value, [storyId]: liveParsed.data }
+      sessionsLoadedByStory.add(storyId)
+      if (includeLive) {
+        const liveRaw = await apiRequest<unknown>(
+          `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/live`,
+        ).catch(() => undefined)
+        if (liveRaw) {
+          const liveParsed = codeBuddyLiveSessionSchema.safeParse(liveRaw)
+          if (liveParsed.success) {
+            liveSessionByStory.value = { ...liveSessionByStory.value, [storyId]: liveParsed.data }
+          }
         }
       }
     } catch (cause) {
@@ -346,8 +382,14 @@ export function useStoryAgentSession() {
     }
   }
 
-  async function loadAllRunningStorySessions(runningStoryIds: readonly string[]): Promise<void> {
-    await Promise.all(runningStoryIds.map((storyId) => loadStorySessions(storyId)))
+  /**
+   * 点击选中实例时按需加载会话列表（仅请求 /sessions，不请求 live）。
+   * 已加载过或正在加载则跳过，避免重复点击造成重复请求。
+   * @param storyId Story 标识
+   */
+  async function loadStorySessionsOnly(storyId: string): Promise<void> {
+    if (sessionsLoadedByStory.has(storyId) || sessionsLoadingByStory.value[storyId]) return
+    await loadStorySessions(storyId, { includeLive: false })
   }
 
   function clearStorySessions(storyId: string): void {
@@ -357,6 +399,7 @@ export function useStoryAgentSession() {
     const nextLive = { ...liveSessionByStory.value }
     delete nextLive[storyId]
     liveSessionByStory.value = nextLive
+    sessionsLoadedByStory.delete(storyId)
     void disconnectAcp(storyId)
     if (activeStoryId.value === storyId) {
       resetActiveConversation()
@@ -415,7 +458,7 @@ export function useStoryAgentSession() {
       if (!sessionId) throw new Error('ACP session/new did not return a sessionId.')
       activeSessionId.value = sessionId
       conversation.value.settings = applySessionInitResult(createEmptyAcpSettings(), result)
-      await loadStorySessions(storyId)
+      await loadStorySessions(storyId, { includeLive: false })
       return sessionId
     } catch (cause) {
       actionError.value = cause instanceof Error ? cause.message : '新建会话失败。'
@@ -551,7 +594,7 @@ export function useStoryAgentSession() {
         targetSessionId = createdId
         activeSessionId.value = createdId
         conversation.value.settings = applySessionInitResult(createEmptyAcpSettings(), result)
-        void loadStorySessions(storyId)
+        void loadStorySessions(storyId, { includeLive: false })
       }
 
       // 立即落入本地消息流，保证用户点击发送即见气泡与流式 Thinking
@@ -580,6 +623,9 @@ export function useStoryAgentSession() {
           createdAt: now,
         },
       )
+      // 新一轮开始：阶段复位为准备中，等待服务端 agentPhase 推送
+      conversation.value.agentPhase = 'preparing'
+      conversation.value.lastPhase = { phase: 'preparing' }
       optimisticCreated = true
 
       const { result } = await callAcpRpc(
@@ -614,7 +660,10 @@ export function useStoryAgentSession() {
       }
 
       if (targetSessionId) {
-        void Promise.all([loadStorySessions(storyId), refreshSessionCost(storyId, targetSessionId)])
+        void Promise.all([
+          loadStorySessions(storyId, { includeLive: false }),
+          refreshSessionCost(storyId, targetSessionId),
+        ])
       }
       return true
     } catch (cause) {
@@ -833,7 +882,7 @@ export function useStoryAgentSession() {
         method: 'PUT',
         body: JSON.stringify({ sessionId, pinned }),
       })
-      await loadStorySessions(storyId)
+      await loadStorySessions(storyId, { includeLive: false })
     } catch (cause) {
       actionError.value = cause instanceof Error ? cause.message : '更新置顶状态失败。'
     }
@@ -849,7 +898,7 @@ export function useStoryAgentSession() {
       if (activeStoryId.value === storyId && activeSessionId.value === sessionId) {
         resetActiveConversation()
       }
-      await loadStorySessions(storyId)
+      await loadStorySessions(storyId, { includeLive: false })
       return true
     } catch (cause) {
       actionError.value = cause instanceof Error ? cause.message : '删除会话失败。'
@@ -890,7 +939,7 @@ export function useStoryAgentSession() {
     actionError,
     settingBusy,
     loadStorySessions,
-    loadAllRunningStorySessions,
+    loadStorySessionsOnly,
     clearStorySessions,
     focusStoryWorkspace,
     createNewSession,

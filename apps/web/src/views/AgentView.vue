@@ -22,7 +22,6 @@ import {
   Plus,
   Promotion,
   Refresh,
-  RefreshLeft,
   Right,
   Timer,
   WarningFilled,
@@ -589,12 +588,6 @@ async function copyText(key: string, text: string): Promise<void> {
   } catch {
     // 忽略非安全上下文剪贴板权限拒绝
   }
-}
-
-function refillMessageToComposer(content: string): void {
-  if (!content.trim() || showMissingKeyBanner.value) return
-  agent.draftText.value = content
-  focusComposer()
 }
 
 function toggleMessageCard(key: string): void {
@@ -1884,19 +1877,20 @@ onBeforeUnmount(() => {
               :class="`elx-bubble--${entry.placement}`"
               :style="{ '--elx-bubble-content-max-width': getBubbleMaxWidth(entry.message.role) }"
             >
-              <div class="elx-bubble__avatar">
-                <span class="va-role-avatar" :class="`is-${entry.message.role}`" aria-hidden="true">
-                  {{ entry.message.role === 'user' ? '我' : '熊' }}
+              <div v-if="entry.message.role === 'assistant'" class="elx-bubble__avatar">
+                <span class="va-role-avatar is-assistant" aria-hidden="true">
+                  {{ '熊' }}
                 </span>
               </div>
 
               <div class="elx-bubble__content-wrapper">
-                <div class="elx-bubble__header" :class="`is-${entry.message.role}`">
-                  <div class="va-msg-head" :class="`is-${entry.message.role}`">
+                <div
+                  v-if="entry.message.role === 'assistant'"
+                  class="elx-bubble__header is-assistant"
+                >
+                  <div class="va-msg-head is-assistant">
                     <div class="va-msg-author">
-                      <span class="va-role-badge" :class="`is-${entry.message.role}`">
-                        {{ entry.message.role === 'user' ? '我' : '小熊 Agent' }}
-                      </span>
+                      <span class="va-role-badge is-assistant">小熊 Agent</span>
                       <span
                         v-if="entry.message.status === 'streaming'"
                         class="va-pill va-pill-brand"
@@ -1918,17 +1912,7 @@ onBeforeUnmount(() => {
                     </div>
                     <div class="va-msg-meta-actions">
                       <button
-                        v-if="entry.message.role === 'user' && entry.message.content"
-                        type="button"
-                        class="va-msg-action-btn"
-                        title="将此条指令重新填入输入框"
-                        @click="refillMessageToComposer(entry.message.content)"
-                      >
-                        <el-icon><RefreshLeft /></el-icon>
-                        <span>重填</span>
-                      </button>
-                      <button
-                        v-if="entry.message.role === 'assistant' && entry.message.content"
+                        v-if="entry.message.content"
                         type="button"
                         class="va-msg-action-btn"
                         :title="
@@ -1949,6 +1933,36 @@ onBeforeUnmount(() => {
                       <span class="mono tabular va-time">{{
                         formatAgentTimestamp(entry.message.createdAt)
                       }}</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div v-else class="elx-bubble__header is-user">
+                  <div class="va-msg-head is-user">
+                    <div class="va-msg-meta-actions">
+                      <button
+                        v-if="entry.message.content"
+                        type="button"
+                        class="va-msg-action-btn is-user-copy"
+                        :class="{ 'is-copied': copiedKey === `msg-${entry.message.id}` }"
+                        :title="
+                          copiedKey === `msg-${entry.message.id}`
+                            ? '已复制指令内容'
+                            : '复制此条指令'
+                        "
+                        :aria-label="
+                          copiedKey === `msg-${entry.message.id}`
+                            ? '已复制指令内容'
+                            : '复制此条指令'
+                        "
+                        @click="copyText(`msg-${entry.message.id}`, entry.message.content)"
+                      >
+                        <el-icon>
+                          <Check v-if="copiedKey === `msg-${entry.message.id}`" />
+                          <CopyDocument v-else />
+                        </el-icon>
+                      </button>
+                      <span class="vu-avatar" aria-hidden="true">你</span>
                     </div>
                   </div>
                 </div>
@@ -2029,7 +2043,7 @@ onBeforeUnmount(() => {
                     <div v-if="entry.message.role === 'user'" class="va-msg-text">
                       {{ entry.message.content }}
                     </div>
-                    <template v-if="resultBlocksOf(entry.message).length > 0">
+                    <template v-else-if="resultBlocksOf(entry.message).length > 0">
                       <template
                         v-for="block in resultBlocksOf(entry.message)"
                         :key="`${entry.message.id}-${block.blockId}`"
@@ -3633,23 +3647,88 @@ onBeforeUnmount(() => {
 .va-bubble-list :deep(.elx-bubble--end .elx-bubble__content-wrapper) {
   align-items: flex-end;
 }
+/* 用户消息：气泡贴右侧对齐（靠右单列），中性表面底（参考深色圆角气泡），头部「复制 + 你头像」贴气泡右上角（与气泡右缘对齐） */
 .va-bubble-list :deep(.elx-bubble--end .elx-bubble__content) {
-  --elx-bubble-bg: var(--brand-soft);
-  --elx-bubble-border-color: color-mix(in oklch, var(--brand) 34%, transparent);
-  --elx-bubble-text-color: var(--text-strong);
+  --elx-bubble-bg: #3a3a3e;
+  --elx-bubble-border-color: transparent;
+  --elx-bubble-text-color: #f2f2f4;
   --elx-bubble-radius: var(--radius-md);
-  padding: 12px 14px;
-  border: 1px solid color-mix(in oklch, var(--brand) 34%, transparent);
-  border-radius: var(--radius-md) var(--radius-md) var(--radius-xs) var(--radius-md);
-  /* 用户消息由内容决定宽度并靠右；覆盖通识的 width:100%（那条仅用于约束助手的
-     表格/长文本），否则用户气泡会被撑满整行、视觉上贴到左边 */
+  margin-inline: 0;
   width: fit-content;
-  min-width: min(180px, 100%);
-  text-align: right;
+  max-width: 68%;
+  min-width: 0;
+  padding: 6px 10px 8px;
+  border: 0;
+  border-radius: var(--radius-md);
+  text-align: left;
 }
-.va-bubble-list :deep(.elx-bubble--end .elx-bubble__header),
+/* 头部不占用户气泡宽度：宽度随气泡内容，靠右贴齐气泡右缘 */
+.va-bubble-list :deep(.elx-bubble--end .elx-bubble__header) {
+  align-self: auto;
+  width: fit-content;
+  max-width: 100%;
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 2px;
+}
 .va-bubble-list :deep(.elx-bubble--end .va-msg-head) {
-  align-self: flex-end;
+  align-self: auto;
+  justify-content: flex-end;
+  gap: 0;
+}
+.va-msg-action-btn.is-user-copy {
+  padding: 0 5px;
+  height: 22px;
+  position: relative;
+  color: var(--text-muted);
+}
+.va-msg-action-btn.is-user-copy .el-icon {
+  font-size: 15px;
+}
+/* 参考图「复制」文字形式：文字浮在图标右侧，悬停/已复制时显示 */
+.va-msg-action-btn.is-user-copy::after {
+  content: '复制';
+  position: absolute;
+  right: calc(100% + 6px);
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s;
+}
+.va-msg-action-btn.is-user-copy:hover::after,
+.va-msg-action-btn.is-user-copy.is-copied::after {
+  opacity: 1;
+}
+.va-msg-action-btn.is-user-copy.is-copied::after {
+  content: '已复制';
+}
+.va-msg-action-btn.is-user-copy:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: transparent;
+  color: var(--text-strong);
+}
+/* 参考图「你」头像：靠右的小号方块圆角字牌 */
+.vu-avatar {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-hover);
+  color: var(--text-strong);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  line-height: 1;
+  flex-shrink: 0;
 }
 
 .va-bubble-body {
@@ -3698,21 +3777,11 @@ onBeforeUnmount(() => {
   border: 1px solid var(--line-strong);
   color: var(--text-strong);
 }
-.va-role-avatar.is-user {
-  background: var(--brand);
-  color: var(--text-inverse);
-}
 
 .va-role-badge {
   font-size: var(--text-xs);
   font-weight: 600;
   color: var(--text-strong);
-}
-.va-role-badge.is-assistant {
-  color: var(--text-strong);
-}
-.va-role-badge.is-user {
-  color: var(--brand);
 }
 
 .va-msg-meta-actions {
@@ -3744,11 +3813,6 @@ onBeforeUnmount(() => {
   border-color: var(--line);
   color: var(--text-strong);
 }
-.va-msg-head.is-user .va-msg-action-btn:hover {
-  background: var(--bg-surface);
-  border-color: color-mix(in oklch, var(--brand) 34%, transparent);
-}
-
 .va-time {
   color: var(--text-faint);
   font-size: var(--text-xs);
@@ -3760,20 +3824,6 @@ onBeforeUnmount(() => {
   line-height: 1.65;
   font-size: var(--text-base);
   color: var(--text-strong);
-}
-
-.va-bubble-body.is-user .va-msg-text {
-  text-align: right;
-}
-
-.va-bubble-body.is-user .va-cited-stack {
-  align-items: flex-end;
-}
-
-.va-bubble-body.is-user .va-cited-files-card,
-.va-bubble-body.is-user .va-inline-card {
-  width: 100%;
-  text-align: left;
 }
 
 .va-msg-markdown {
