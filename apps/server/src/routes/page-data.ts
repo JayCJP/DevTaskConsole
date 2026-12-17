@@ -65,7 +65,7 @@ export function registerPageDataRoutes(app: FastifyInstance, deps: PageDataRoute
   })
 
   /**
-   * 定时页：返回定时任务、工作区流水线（归属分组所需）与快照时间。
+   * 定时页：返回定时任务、工作区流水线（归属分组所需）、需求（归属分组/编辑弹层所需）与快照时间。
    */
   app.get('/api/v1/pages/crons', async (request, reply) => {
     const force = parseRefresh(request.query)
@@ -75,12 +75,34 @@ export function registerPageDataRoutes(app: FastifyInstance, deps: PageDataRoute
       return {
         crons: snapshot.crons,
         workspacePipelines: snapshot.workspacePipelines,
+        requirements: snapshot.requirements,
         snapshotAt: snapshot.snapshotAt,
       }
     } catch (error) {
       request.log.error({ error }, 'Failed to build crons page data')
       return reply.code(500).send({
         error: { code: 'PAGE_DATA_FAILED', message: 'Failed to build crons page data.' },
+      })
+    }
+  })
+
+  /**
+   * 实例页：返回工作区流水线、需求与快照时间（实例页与看板共用的轻量上下文，不跑 runtime 段）。
+   */
+  app.get('/api/v1/pages/instances', async (request, reply) => {
+    const force = parseRefresh(request.query)
+    if (force === undefined) return invalidParameters(reply)
+    try {
+      const snapshot = await deps.pageDataProvider('instances', force)
+      return {
+        workspacePipelines: snapshot.workspacePipelines,
+        requirements: snapshot.requirements,
+        snapshotAt: snapshot.snapshotAt,
+      }
+    } catch (error) {
+      request.log.error({ error }, 'Failed to build instances page data')
+      return reply.code(500).send({
+        error: { code: 'PAGE_DATA_FAILED', message: 'Failed to build instances page data.' },
       })
     }
   })

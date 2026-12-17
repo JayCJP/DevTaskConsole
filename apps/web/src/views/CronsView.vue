@@ -11,7 +11,6 @@ import CronExecutionList from '../components/CronExecutionList.vue'
 import CronEditorDialog from '../components/CronEditorDialog.vue'
 const {
   loadCrons,
-  loadInbox,
   crons,
   activeCronCount,
   pausedCronCount,
@@ -70,9 +69,9 @@ function openCronOwnerSession(sessionId: string, storyId?: string): void {
   })
 }
 
-/** 打开定时页即加载本页数据；编辑器模板需要需求骨架，故同时加载收件箱页的需求数据 */
+/** 打开定时页即加载本页数据（接口已自带需求骨架，不再请求收件箱接口） */
 onMounted(() => {
-  void Promise.all([loadCrons(), loadInbox()])
+  void loadCrons()
 })
 </script>
 

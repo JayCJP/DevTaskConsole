@@ -608,4 +608,54 @@ describe('snapshot cron dependency injection', () => {
       (deps.storyServiceSupervisor as unknown as { inspect: ReturnType<typeof vi.fn> }).inspect,
     ).toHaveBeenCalled()
   })
+
+  it('运行中 Story 的 cron 实时查询超过 3s 时整页 ≤3s 返回，且只记录 1 条超时错误', async () => {
+    // 1 个 Story 有 3 个任务：每次 list 阻塞 2s，若按单次超时串行会超过 6s，整体 deadline 应封顶在 3s
+    const list = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2_000))
+      return []
+    })
+    const listSessionIds = vi.fn(async () => ['s-1', 's-2', 's-3'])
+    const client = { list, listSessionIds } as unknown as Pick<
+      ScheduledTaskClient,
+      'list' | 'listSessionIds'
+    >
+    const mappings = {
+      list: vi.fn(async () => []),
+    }
+    const service = {
+      storyId: 'STORY-TIMEOUT',
+      port: 60299,
+      cwd: '/workspaces/feature-timeout/repo-a',
+      status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    }
+    const supervisor = {
+      list: vi.fn(async () => [service]),
+      inspect: vi.fn(async () => service),
+    } as unknown as Pick<StoryServiceSupervisor, 'list' | 'inspect'>
+    workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-snapshot-timeout-'))
+    process.env.DEVTASK_MCP_CONFIG = join(workspacesRoot, 'missing-mcp.json')
+    // 本地事实里没有该 Story 的任务、映射为空 → 只按工作区查一次 list（阻塞 2s），
+    // 再构造 3 个映射任务各阻塞 2s 来触发整体 deadline
+    ;(mappings.list as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { taskId: 't1', storyId: 'STORY-TIMEOUT', ownerSessionId: 's-1', mode: 'query_only' },
+      { taskId: 't2', storyId: 'STORY-TIMEOUT', ownerSessionId: 's-2', mode: 'query_only' },
+      { taskId: 't3', storyId: 'STORY-TIMEOUT', ownerSessionId: 's-3', mode: 'query_only' },
+    ])
+    const startedAt = Date.now()
+    const facts = await buildCronFacts(workspacesRoot, undefined, undefined, undefined, {
+      scheduledTaskClient: client,
+      cronMappingStore: mappings,
+      storyServiceSupervisor: supervisor,
+    })
+    const elapsed = Date.now() - startedAt
+    expect(elapsed).toBeLessThan(4_000)
+    expect(facts.channel.ok).toBe(false)
+    // 仅 1 条超时错误（该 Story 整体超时后不再逐个 list 报错叠加）
+    const timeoutOccurrences =
+      (facts.channel.error ?? '').split('runtime cron query timed out').length - 1
+    expect(timeoutOccurrences).toBe(1)
+    expect(facts.channel.error ?? '').toContain('runtime cron query timed out')
+  }, 10_000)
 })

@@ -468,7 +468,7 @@ export function useStoryAgentSession() {
 
   /**
    * 打开并恢复一个已有会话：
-   * 1. 并行拉取 `/replay` + `/cost` 秒开渲染历史；
+   * 1. 拉取 `/replay` 渲染历史；`/cost` 单独异步回填，不参与 historyLoading，超时也不阻塞消息渲染；
    * 2. 通过 ACP `session/resume`（若不支持或失败再回退 `session/load`）接管运行态并获取模型/模式选项。
    */
   async function openSession(storyId: string, sessionId: string, cwd = ''): Promise<void> {
@@ -483,23 +483,25 @@ export function useStoryAgentSession() {
     conversation.value = createEmptyConversationState()
     sessionCost.value = null
 
+    // 用量属只读增强：单独发起后回填，失败静默；不与 replay 一起进入 historyLoading 的等待
+    apiRequest<unknown>(
+      `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/cost`,
+    )
+      .then((costRaw) => {
+        if (seq !== openSequence) return
+        const parsedCost = codeBuddySessionCostSchema.safeParse(costRaw)
+        if (parsedCost.success) sessionCost.value = parsedCost.data
+      })
+      .catch(() => undefined)
+
     try {
-      const [replayRaw, costRaw] = await Promise.all([
-        apiRequest<unknown>(
-          `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/replay`,
-        ),
-        apiRequest<unknown>(
-          `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/cost`,
-        ).catch(() => undefined),
-      ])
+      const replayRaw = await apiRequest<unknown>(
+        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/replay`,
+      )
       if (seq !== openSequence) return
 
       const replay = codeBuddySessionReplaySchema.parse(replayRaw)
       conversation.value = buildConversationFromReplay(replay.events, conversation.value.settings)
-      if (costRaw) {
-        const parsedCost = codeBuddySessionCostSchema.safeParse(costRaw)
-        if (parsedCost.success) sessionCost.value = parsedCost.data
-      }
       historyLoading.value = false
 
       // 接管 ACP 运行态以支持流式追问与模型/模式切换
@@ -533,6 +535,7 @@ export function useStoryAgentSession() {
       }
     } catch (cause) {
       if (seq !== openSequence) return
+      // replay 失败不清空已加载的会话列表与骨架，仅记录错误提示
       actionError.value = cause instanceof Error ? cause.message : '加载会话失败。'
     } finally {
       if (seq === openSequence) historyLoading.value = false

@@ -16,7 +16,10 @@ function responseFor(path: string): unknown {
     return { inbox: [], requirements: [], workspacePipelines: [], openQuestions: [], snapshotAt }
   }
   if (path.includes('/pages/crons')) {
-    return { crons: [], workspacePipelines: [], snapshotAt }
+    return { crons: [], workspacePipelines: [], requirements: [], snapshotAt }
+  }
+  if (path.includes('/pages/instances')) {
+    return { workspacePipelines: [], requirements: [], snapshotAt }
   }
   if (path.includes('/pages/release-gate')) {
     return { harnessActive: [], channels: { devops: channel }, snapshotAt }
@@ -41,10 +44,10 @@ describe('usePageData', () => {
 
     const paths = mockedRequest.mock.calls.map(([path]) => path)
     expect(paths).toContain('/api/v1/pages/inbox')
+    expect(paths).toContain('/api/v1/pages/instances')
     expect(paths).toContain('/api/v1/pages/crons')
     expect(paths).toContain('/api/v1/pages/release-gate')
-    // 实例页不再请求已下线的 /pages/instances，复用收件箱接口做流水线分组；并发请求被在途去重合并为一次
-    expect(paths).not.toContain('/api/v1/pages/instances')
+    // 实例页只请求自己的轻量接口，不再借道收件箱接口
     expect(paths.filter((path) => path === '/api/v1/pages/inbox').length).toBe(1)
     expect(data.loaded.value).toBe(true)
     expect(data.devopsChannel.value).toEqual(channel)
@@ -110,11 +113,38 @@ describe('usePageData', () => {
     expect(data.inboxOpenQuestions.value).toEqual([question])
   })
 
-  it('loads instances page only through inbox pipelines after instances endpoint removal', async () => {
+  it('loads instances page through its own endpoint without requesting inbox', async () => {
     const data = usePageData()
     await data.loadInstances()
-    expect(mockedRequest).toHaveBeenCalledWith('/api/v1/pages/inbox')
-    expect(mockedRequest.mock.calls.some(([path]) => path.includes('/pages/instances'))).toBe(false)
+    expect(mockedRequest).toHaveBeenCalledWith('/api/v1/pages/instances')
+    expect(mockedRequest.mock.calls.some(([path]) => path.includes('/pages/inbox'))).toBe(false)
     expect(data.loaded.value).toBe(true)
+  })
+
+  it('loads crons page without requesting inbox and writes requirements', async () => {
+    mockedRequest.mockImplementation(async (path: string) =>
+      path.includes('/pages/crons')
+        ? {
+            crons: [],
+            workspacePipelines: [],
+            requirements: [{ storyId: 'S1', title: '需求一' }],
+            snapshotAt,
+          }
+        : responseFor(path),
+    )
+    const data = usePageData()
+    await data.loadCrons()
+    expect(mockedRequest).toHaveBeenCalledWith('/api/v1/pages/crons')
+    expect(mockedRequest.mock.calls.some(([path]) => path.includes('/pages/inbox'))).toBe(false)
+    expect(data.requirements.value).toEqual([{ storyId: 'S1', title: '需求一' }])
+  })
+
+  it('loads board context without requesting inbox', async () => {
+    const data = usePageData()
+    await data.loadBoardContext()
+    const paths = mockedRequest.mock.calls.map(([path]) => path)
+    expect(paths).toContain('/api/v1/pages/crons')
+    expect(paths).toContain('/api/v1/pages/release-gate')
+    expect(paths.some((path) => path.includes('/pages/inbox'))).toBe(false)
   })
 })

@@ -1,8 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CodeBuddySessionListResponse } from '@devtask/shared'
 import {
+  LIVE_SESSION_CACHE_TTL_MS,
+  SESSION_COST_CACHE_TTL_MS,
+  SESSION_REPLAY_CACHE_TTL_MS,
   SESSIONS_CACHE_TTL_MS,
   invalidateSessionsCache,
+  loadLiveSession,
+  loadSessionCost,
+  loadSessionReplay,
   loadSessionsPage,
 } from './sessions-cache.js'
 
@@ -32,12 +38,12 @@ describe('会话列表内存缓存', () => {
     vi.restoreAllMocks()
   })
 
-  it('TTL 为 8 小时，TTL 内重复读取命中缓存不重复调用 loader', async () => {
+  it('TTL 为 3 小时，TTL 内重复读取命中缓存不重复调用 loader', async () => {
     const loader = vi.fn(async () => makeSessions('a'))
     const first = await loadSessionsPage('story-1', loader)
     const second = await loadSessionsPage('story-1', loader)
 
-    expect(SESSIONS_CACHE_TTL_MS).toBe(8 * 60 * 60 * 1000)
+    expect(SESSIONS_CACHE_TTL_MS).toBe(3 * 60 * 60 * 1000)
     expect(loader).toHaveBeenCalledTimes(1)
     expect(second).toEqual(first)
   })
@@ -90,5 +96,67 @@ describe('会话列表内存缓存', () => {
     await loadSessionsPage('story-2', loader)
 
     expect(loader).toHaveBeenCalledTimes(4)
+  })
+})
+
+describe('会话子接口缓存（live / replay / cost）', () => {
+  beforeEach(() => {
+    invalidateSessionsCache()
+    vi.restoreAllMocks()
+  })
+
+  it('live / replay / cost 命中缓存不重复调用 loader，TTL 常量符合约定', async () => {
+    const live = vi.fn(async () => ({ sessionId: 's1' }))
+    const replay = vi.fn(async () => ({ events: [] }))
+    const cost = vi.fn(async () => ({ totalCost: 1 }))
+
+    await loadLiveSession('story-1', live)
+    await loadLiveSession('story-1', live)
+    await loadSessionReplay('story-1', 'sess-1', replay)
+    await loadSessionReplay('story-1', 'sess-1', replay)
+    await loadSessionCost('story-1', 'sess-1', cost)
+    await loadSessionCost('story-1', 'sess-1', cost)
+
+    expect(LIVE_SESSION_CACHE_TTL_MS).toBe(3 * 60 * 60 * 1000)
+    expect(SESSION_REPLAY_CACHE_TTL_MS).toBe(3 * 60 * 60 * 1000)
+    expect(SESSION_COST_CACHE_TTL_MS).toBe(3 * 60 * 60 * 1000)
+    expect(live).toHaveBeenCalledTimes(1)
+    expect(replay).toHaveBeenCalledTimes(1)
+    expect(cost).toHaveBeenCalledTimes(1)
+  })
+
+  it('invalidateSessionsCache(storyId) 同时清掉该 Story 的列表、实时、回放、用量缓存', async () => {
+    const list = vi.fn(async () => makeSessions('a'))
+    const live = vi.fn(async () => ({ sessionId: 's1' }))
+    const replay = vi.fn(async () => ({ events: [] }))
+    const cost = vi.fn(async () => ({ totalCost: 1 }))
+
+    await loadSessionsPage('story-1', list)
+    await loadLiveSession('story-1', live)
+    await loadSessionReplay('story-1', 'sess-1', replay)
+    await loadSessionCost('story-1', 'sess-1', cost)
+    invalidateSessionsCache('story-1')
+    await loadSessionsPage('story-1', list)
+    await loadLiveSession('story-1', live)
+    await loadSessionReplay('story-1', 'sess-1', replay)
+    await loadSessionCost('story-1', 'sess-1', cost)
+
+    expect(list).toHaveBeenCalledTimes(2)
+    expect(live).toHaveBeenCalledTimes(2)
+    expect(replay).toHaveBeenCalledTimes(2)
+    expect(cost).toHaveBeenCalledTimes(2)
+  })
+
+  it('其他 Story 的会话缓存不受影响', async () => {
+    const replayA = vi.fn(async () => ({ events: ['a'] }))
+    const replayB = vi.fn(async () => ({ events: ['b'] }))
+
+    await loadSessionReplay('story-1', 'sess-1', replayA)
+    await loadSessionReplay('story-2', 'sess-1', replayB)
+    invalidateSessionsCache('story-1')
+
+    await loadSessionReplay('story-2', 'sess-1', replayB)
+    expect(replayA).toHaveBeenCalledTimes(1)
+    expect(replayB).toHaveBeenCalledTimes(1)
   })
 })
