@@ -25,10 +25,15 @@ import { invalidParameters } from './support.js'
 import { findCronOwnerTasksForSession } from '../services/cron/cron-owner.js'
 import type { CronMappingStore } from '../aggregator/cron-data.js'
 import {
+  invalidateLiveSession,
+  invalidateSessionCost,
+  invalidateSessionReplay,
   loadLiveSession,
   loadSessionCost,
   loadSessionReplay,
   loadSessionsPage,
+  renameCachedSession,
+  updateCachedPins,
 } from '../aggregator/sessions-cache.js'
 
 /** 会话子接口（live/cost）单次上游超时：8 秒；超时由 sessionUpstreamError 映射为 504 */
@@ -169,7 +174,10 @@ export function registerCodeBuddySessionRoutes(
         'PUT',
         body.data,
       )
-      return { pinned: extractSessionPins(result) }
+      const pinned = extractSessionPins(result)
+      // 就地更新缓存里的置顶列表并重排（缓存存在时）；不存在时 no-op
+      updateCachedPins(params.data.storyId, pinned)
+      return { pinned }
     } catch (error) {
       return sessionUpstreamError(request, reply, error)
     }
@@ -262,6 +270,9 @@ export function registerCodeBuddySessionRoutes(
         'POST',
         body.data,
       )
+      // 就地更新缓存里的会话名（缓存存在时）；回放可能含旧会话摘要，一并清掉
+      renameCachedSession(params.data.storyId, params.data.sessionId, body.data.name)
+      invalidateSessionReplay(params.data.storyId, params.data.sessionId)
       return unwrapCodeBuddyData(result) ?? { ok: true }
     } catch (error) {
       return sessionUpstreamError(request, reply, error)
@@ -280,6 +291,10 @@ export function registerCodeBuddySessionRoutes(
         'POST',
         body.data,
       )
+      // 对话回复产生新消息/用量：清该会话回放与用量缓存；列表不重拉（高频读，等自然过期或下次写）
+      invalidateSessionReplay(params.data.storyId, params.data.sessionId)
+      invalidateSessionCost(params.data.storyId, params.data.sessionId)
+      invalidateLiveSession(params.data.storyId)
       return unwrapCodeBuddyData(result) ?? { delivered: true }
     } catch (error) {
       return sessionUpstreamError(request, reply, error)

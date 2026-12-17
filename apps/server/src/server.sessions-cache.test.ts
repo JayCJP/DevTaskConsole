@@ -71,12 +71,38 @@ function startUpstream(): Promise<number> {
     if (url.startsWith('/api/v1/sessions?')) {
       sessionListHits += 1
       response.writeHead(200, { 'content-type': 'application/json' })
-      response.end(JSON.stringify({ data: { sessions: [] } }))
+      // 两个同 cwd 的会话：sess-1 较新、sess-2 较旧；供 rename/pins 就地更新的断言使用
+      response.end(
+        JSON.stringify({
+          data: {
+            sessions: [
+              {
+                id: 'sess-1',
+                name: 'session-1',
+                createdAt: 1,
+                updatedAt: 200,
+                messageCount: 1,
+                cwd: workspace,
+                isCurrent: false,
+              },
+              {
+                id: 'sess-2',
+                name: 'session-2',
+                createdAt: 1,
+                updatedAt: 100,
+                messageCount: 1,
+                cwd: workspace,
+                isCurrent: false,
+              },
+            ],
+          },
+        }),
+      )
       return
     }
     if (url.startsWith('/api/v1/sessions/pins')) {
       response.writeHead(200, { 'content-type': 'application/json' })
-      response.end(JSON.stringify({ data: { pinned: [] } }))
+      response.end(JSON.stringify({ data: { pinned: ['sess-2'] } }))
       return
     }
     if (url.includes('/rename')) {
@@ -99,8 +125,21 @@ async function getSessions(): Promise<number> {
   return res.statusCode
 }
 
+/** 读取会话列表响应体（供就地更新断言使用） */
+async function getSessionsBody(): Promise<{
+  sessions: Array<{ id: string; name: string; pinned: boolean }>
+  pinned: string[]
+}> {
+  const res = await app!.inject({
+    method: 'GET',
+    url: '/api/v1/stories/STORY-1/sessions',
+    headers: { 'x-devtask-token': token },
+  })
+  return res.json()
+}
+
 describe('会话列表缓存链路（HTTP 层）', () => {
-  it('连续两次 GET 命中缓存，仅请求上游一次；rename 等写操作不清缓存', async () => {
+  it('连续两次 GET 命中缓存仅请求上游一次；rename 就地更新缓存里的会话名（不重拉上游）', async () => {
     const port = await startUpstream()
     app = buildTestServer(port)
 
@@ -117,7 +156,34 @@ describe('会话列表缓存链路（HTTP 层）', () => {
     expect(rename.statusCode, rename.body).toBe(200)
 
     expect(await getSessions()).toBe(200)
+    // rename 不重拉上游：仍命中缓存，但内容已更新为新名
     expect(sessionListHits).toBe(1)
+    const body = await getSessionsBody()
+    expect(body.sessions.find((session) => session.id === 'sess-1')?.name).toBe('new name')
+  }, 20_000)
+
+  it('pins 就地更新缓存里的置顶列表并重排（不重拉上游）', async () => {
+    const port = await startUpstream()
+    app = buildTestServer(port)
+
+    expect(await getSessions()).toBe(200)
+    expect(sessionListHits).toBe(1)
+
+    const pins = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/stories/STORY-1/sessions/pins',
+      headers: { 'x-devtask-token': token },
+      payload: { sessionId: 'sess-2', pinned: true },
+    })
+    expect(pins.statusCode, pins.body).toBe(200)
+
+    expect(await getSessions()).toBe(200)
+    expect(sessionListHits).toBe(1)
+    const body = await getSessionsBody()
+    expect(body.pinned).toContain('sess-2')
+    // 置顶优先：sess-2 排到第一且 pinned=true
+    expect(body.sessions[0]?.id).toBe('sess-2')
+    expect(body.sessions[0]?.pinned).toBe(true)
   }, 20_000)
 
   it('删除会话后清空对应 Story 的缓存，下次 GET 重新请求上游', async () => {

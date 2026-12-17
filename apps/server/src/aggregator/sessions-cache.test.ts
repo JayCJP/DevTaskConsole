@@ -5,11 +5,17 @@ import {
   SESSION_COST_CACHE_TTL_MS,
   SESSION_REPLAY_CACHE_TTL_MS,
   SESSIONS_CACHE_TTL_MS,
+  invalidateLiveSession,
+  invalidateSessionCost,
+  invalidateSessionReplay,
   invalidateSessionsCache,
+  invalidateStorySessionDetails,
   loadLiveSession,
   loadSessionCost,
   loadSessionReplay,
   loadSessionsPage,
+  renameCachedSession,
+  updateCachedPins,
 } from './sessions-cache.js'
 
 /** 构造一条最小会话列表响应，仅用于缓存测试 */
@@ -158,5 +164,110 @@ describe('会话子接口缓存（live / replay / cost）', () => {
     await loadSessionReplay('story-2', 'sess-1', replayB)
     expect(replayA).toHaveBeenCalledTimes(1)
     expect(replayB).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('会话缓存就地更新与版本守卫', () => {
+  beforeEach(() => {
+    invalidateSessionsCache()
+    vi.restoreAllMocks()
+  })
+
+  /** 构造两个会话的列表响应，供就地更新断言 */
+  function makeTwoSessions(): CodeBuddySessionListResponse {
+    return {
+      sessions: [
+        {
+          id: 'a',
+          name: 'session-a',
+          createdAt: 1,
+          isCurrent: false,
+          messageCount: 1,
+          updatedAt: 200,
+          cwd: '/tmp/workspace',
+          storyId: 'story-1',
+          pinned: false,
+        },
+        {
+          id: 'b',
+          name: 'session-b',
+          createdAt: 1,
+          isCurrent: false,
+          messageCount: 1,
+          updatedAt: 100,
+          cwd: '/tmp/workspace',
+          storyId: 'story-1',
+          pinned: false,
+        },
+      ],
+      pinned: [],
+    }
+  }
+
+  it('renameCachedSession 就地改会话名，不触发重拉；缓存不存在时 no-op', async () => {
+    const loader = vi.fn(async () => makeTwoSessions())
+    await loadSessionsPage('story-1', loader)
+    renameCachedSession('story-1', 'a', 'new-name')
+
+    const cached = await loadSessionsPage('story-1', loader)
+    expect(loader).toHaveBeenCalledTimes(1)
+    expect(cached.sessions.find((s) => s.id === 'a')?.name).toBe('new-name')
+    // 不存在缓存的 Story：no-op 不抛错
+    expect(() => renameCachedSession('story-x', 'a', 'x')).not.toThrow()
+  })
+
+  it('updateCachedPins 重算 pinned 并按置顶优先 + updatedAt 倒序重排', async () => {
+    const loader = vi.fn(async () => makeTwoSessions())
+    await loadSessionsPage('story-1', loader)
+    updateCachedPins('story-1', ['b'])
+
+    const cached = await loadSessionsPage('story-1', loader)
+    expect(loader).toHaveBeenCalledTimes(1)
+    expect(cached.pinned).toEqual(['b'])
+    expect(cached.sessions[0]?.id).toBe('b')
+    expect(cached.sessions[0]?.pinned).toBe(true)
+    expect(cached.sessions[1]?.pinned).toBe(false)
+  })
+
+  it('loader 在途期间发生失效，旧结果不写回缓存（版本守卫）', async () => {
+    let resolveFirst: ((value: CodeBuddySessionListResponse) => void) | undefined
+    const first = loadSessionsPage(
+      'story-1',
+      () =>
+        new Promise<CodeBuddySessionListResponse>((resolve) => {
+          resolveFirst = resolve
+        }),
+    )
+    await Promise.resolve()
+    invalidateSessionsCache('story-1')
+    resolveFirst?.(makeTwoSessions())
+    await first
+    // 写前启动的 loader 回来后不得写回缓存：下次读取需重新调用 loader
+    const secondLoader = vi.fn(async () => makeTwoSessions())
+    await loadSessionsPage('story-1', secondLoader)
+    expect(secondLoader).toHaveBeenCalledTimes(1)
+  })
+
+  it('invalidateSessionReplay / Cost / Live / StorySessionDetails 只清对应项', async () => {
+    const live = vi.fn(async () => ({ sessionId: 's1' }))
+    const replay = vi.fn(async () => ({ events: [] }))
+    const cost = vi.fn(async () => ({ totalCost: 1 }))
+
+    await loadLiveSession('story-1', live)
+    await loadSessionReplay('story-1', 'sess-1', replay)
+    await loadSessionCost('story-1', 'sess-1', cost)
+    invalidateSessionReplay('story-1', 'sess-1')
+    invalidateSessionCost('story-1', 'sess-1')
+    invalidateLiveSession('story-1')
+    await loadLiveSession('story-1', live)
+    await loadSessionReplay('story-1', 'sess-1', replay)
+    await loadSessionCost('story-1', 'sess-1', cost)
+    expect(live).toHaveBeenCalledTimes(2)
+    expect(replay).toHaveBeenCalledTimes(2)
+    expect(cost).toHaveBeenCalledTimes(2)
+
+    invalidateStorySessionDetails('story-1')
+    await loadSessionReplay('story-1', 'sess-1', replay)
+    expect(replay).toHaveBeenCalledTimes(3)
   })
 })

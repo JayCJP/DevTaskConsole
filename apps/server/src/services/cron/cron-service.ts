@@ -135,6 +135,13 @@ export interface CronServiceDeps {
   mappings: CronMappingStore
   /** 错误与补偿日志回调（缺省静默） */
   log?: (message: string) => void
+  /**
+   * 后台 ACP 交互（派发 / 专属会话重建与改名）结束或新增会话后的回调。
+   * 用于失效该 Story 的会话缓存（这链路绕过 HTTP 路由，路由层无法感知）。
+   * @param input storyId、涉及的会话 ID 与是否新建了会话
+   * @returns 无返回值
+   */
+  onSessionMutated?: (input: { storyId: string; sessionId?: string; created?: boolean }) => void
 }
 
 /**
@@ -635,6 +642,9 @@ export class CronService {
           ? `CRON_OWNER_BUSY 派发 ${dispatchId} 目标专属会话 ${ownerSessionId} 正忙：${messageOf(error)}`
           : `CRON_DISPATCH_FAILED 派发 ${dispatchId}（任务 ${taskId}，会话 ${ownerSessionId}）失败：${messageOf(error)}`,
       )
+    } finally {
+      // 无论成功/失败/冲突，后台 ACP 直发已可能改变该会话回放与用量：通知失效会话缓存
+      this.deps.onSessionMutated?.({ storyId: service.storyId, sessionId: ownerSessionId })
     }
   }
 
@@ -754,6 +764,8 @@ export class CronService {
     }
     // 任务与映射写入成功后重命名为 cron-{taskId}；失败不视为重建失败
     await renameCronOwnerSession(this.deps.client, service, newOwner, taskId)
+    // 新建并改名了专属会话：列表里会多出一条且名字变化，通知失效该 Story 的会话缓存
+    this.deps.onSessionMutated?.({ storyId: service.storyId, sessionId: newOwner, created: true })
     return { ownerSessionId: newOwner, rebuilt: true }
   }
 

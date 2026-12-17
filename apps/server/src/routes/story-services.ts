@@ -23,6 +23,8 @@ export interface StoryServiceRouteDeps {
   workspacesRoot: string
   /** 快照获取函数；启动服务前用于确认 Story 已关联工作区 */
   snapshotProvider: (force?: boolean) => Promise<Snapshot>
+  /** 服务启动/停止/删除成功后回调（失效实例页与定时页页面缓存） */
+  onServiceChanged?: () => void
 }
 
 /**
@@ -108,6 +110,7 @@ export function registerStoryServiceRoutes(
         resolve(deps.workspacesRoot, requirement.workspacePath),
         deps.workspacesRoot,
       )
+      deps.onServiceChanged?.()
       return reply.code(200).send(publicStoryService(service))
     } catch (error) {
       request.log.error(
@@ -154,6 +157,7 @@ export function registerStoryServiceRoutes(
           `${messageOf(error)}（已尝试恢复 ${restored}/${pause.paused.length} 个被暂停的定时任务，请确认后再重试。）`,
         )
       }
+      deps.onServiceChanged?.()
       return {
         storyId: stopped.storyId,
         status: stopped.status,
@@ -174,6 +178,7 @@ export function registerStoryServiceRoutes(
       const mappings = (await deps.mappings.list()).filter(
         (mapping) => mapping.storyId === params.data.storyId,
       )
+      deps.onServiceChanged?.()
       return {
         storyId: removed.storyId,
         removed: true,
