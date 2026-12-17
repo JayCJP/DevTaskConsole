@@ -46,8 +46,15 @@ import {
   type SlashCommandContext,
 } from '../utils/slash-command'
 import type { AcpAvailableCommand } from '../utils/acp-events'
+import {
+  applyFileMentionCompletion,
+  resolveFileMentionContext,
+  type FileMentionContext,
+  type FileSearchHit,
+} from '../utils/file-mention'
 import ChatBubbleList from '../components/chat/ChatBubbleList.vue'
 import SlashCommandMenu from '../components/chat/SlashCommandMenu.vue'
+import FileMentionMenu from '../components/chat/FileMentionMenu.vue'
 import SessionThoughtChain, {
   type AcpThoughtDotColors,
 } from '../components/chat/SessionThoughtChain.vue'
@@ -127,6 +134,20 @@ const slashMenuRef = ref<InstanceType<typeof SlashCommandMenu> | null>(null)
 const slashContext = ref<SlashCommandContext | null>(null)
 /** 斜杠命令弹层是否打开 */
 const slashMenuOpen = ref(false)
+/** `@` 文件引用弹层组件实例（键盘事件转发） */
+const fileMenuRef = ref<InstanceType<typeof FileMentionMenu> | null>(null)
+/** 当前光标处的 `@token` 上下文，null 表示不在文件引用输入中 */
+const fileMentionContext = ref<FileMentionContext | null>(null)
+/** `@` 文件引用弹层是否打开 */
+const fileMenuOpen = ref(false)
+/** 文件搜索候选列表 */
+const fileHits = ref<FileSearchHit[]>([])
+/** 文件搜索进行中 */
+const fileSearching = ref(false)
+/** 文件搜索防抖计时器 */
+let fileSearchTimer: ReturnType<typeof setTimeout> | undefined
+/** 文件搜索请求序号：忽略过期响应，避免快速输入时旧结果覆盖新结果 */
+let fileSearchSeq = 0
 const uploading = ref(false)
 /** 正在重命名的会话 */
 const renamingSessionId = ref<string | null>(null)
@@ -440,22 +461,116 @@ function onSelectSlashCommand(command: AcpAvailableCommand): void {
   })
 }
 
-/** 输入框文本变化（含键盘输入、粘贴、删除）：重新解析并同步 `/` 命令上下文 */
-function onComposerInput(): void {
-  syncSlashContext()
+/** 关闭 `@` 文件引用弹层，清空上下文与候选并取消在途搜索 */
+function closeFileMenu(): void {
+  fileMenuOpen.value = false
+  fileMentionContext.value = null
+  fileHits.value = []
+  fileSearching.value = false
+  fileSearchSeq += 1
+  if (fileSearchTimer) {
+    clearTimeout(fileSearchTimer)
+    fileSearchTimer = undefined
+  }
 }
 
-/** 光标位置变化（键盘方向键/Home/End）：重新解析 `/` 命令上下文，不与 onComposerInput 重复 */
-function onComposerCursorMove(): void {
-  if (!slashMenuOpen.value) return
-  syncSlashContext()
+/**
+ * 调用服务端 fs-search 代理搜索文件。
+ * 用序号忽略过期响应，避免快速输入时旧结果覆盖新结果；无故事 ID 时不发请求。
+ * @param storyId 实例故事 ID
+ * @param query 文件名/路径查询词
+ * @param seq 本次请求序号
+ */
+async function runFileSearch(storyId: string, query: string, seq: number): Promise<void> {
+  if (!storyId) return
+  fileSearching.value = true
+  try {
+    const result = await apiRequest<{ files: FileSearchHit[] }>(
+      `/api/v1/stories/${encodeURIComponent(storyId)}/fs-search?query=${encodeURIComponent(query)}&limit=20`,
+    )
+    if (seq !== fileSearchSeq) return
+    fileHits.value = result.files ?? []
+  } catch {
+    if (seq !== fileSearchSeq) return
+    fileHits.value = []
+  } finally {
+    if (seq === fileSearchSeq) fileSearching.value = false
+  }
 }
 
-/** 输入框 keydown：斜杠命令弹层打开时优先交给弹层处理 ↑/↓/Enter/Tab/Esc */
-function onComposerKeydown(event: KeyboardEvent): void {
-  if (slashMenuOpen.value && slashMenuRef.value?.handleKeydown(event)) {
+/** 根据当前文本与光标重新解析 `@` 文件引用上下文，并触发防抖搜索 */
+function syncFileMentionContext(): void {
+  const { text, cursor } = readComposerSelection()
+  const context = resolveFileMentionContext(text, cursor)
+  if (!context) {
+    closeFileMenu()
     return
   }
+  fileMentionContext.value = context
+  fileMenuOpen.value = true
+  fileSearchSeq += 1
+  const seq = fileSearchSeq
+  if (fileSearchTimer) clearTimeout(fileSearchTimer)
+  // 空查询只展开提示，不请求；有查询时防抖 180ms 再搜索，减轻服务端压力
+  if (!context.query.trim()) {
+    fileHits.value = []
+    fileSearching.value = false
+    return
+  }
+  fileSearchTimer = setTimeout(() => {
+    void runFileSearch(selectedStoryId.value ?? '', context.query.trim(), seq)
+  }, 180)
+}
+
+/** 根据输入内容决定展开斜杠命令还是 `@` 文件引用，两者互斥 */
+function syncComposerMenus(): void {
+  if (!showChat.value) {
+    closeSlashMenu()
+    closeFileMenu()
+    return
+  }
+  const { text, cursor } = readComposerSelection()
+  const fileContext = resolveFileMentionContext(text, cursor)
+  if (fileContext) {
+    closeSlashMenu()
+    syncFileMentionContext()
+    return
+  }
+  closeFileMenu()
+  syncSlashContext()
+}
+
+/** 选中文件后把纯路径补全到输入框 */
+function onSelectFile(file: FileSearchHit): void {
+  const context = fileMentionContext.value
+  if (!context) return
+  const { text } = readComposerSelection()
+  const next = applyFileMentionCompletion(text, context, file.displayPath)
+  composerText.value = next.text
+  closeFileMenu()
+  void nextTick(() => {
+    const el = composerTextarea()
+    if (!el) return
+    el.focus()
+    el.setSelectionRange(next.cursor, next.cursor)
+  })
+}
+
+/** 输入框文本变化（含键盘输入、粘贴、删除）：重新解析并同步弹层 */
+function onComposerInput(): void {
+  syncComposerMenus()
+}
+
+/** 光标位置变化（键盘方向键/Home/End）：重新解析弹层，不与 onComposerInput 重复 */
+function onComposerCursorMove(): void {
+  if (!slashMenuOpen.value && !fileMenuOpen.value) return
+  syncComposerMenus()
+}
+
+/** 输入框 keydown：弹层打开时优先交给弹层处理 ↑/↓/Enter/Tab/Esc */
+function onComposerKeydown(event: KeyboardEvent): void {
+  if (fileMenuOpen.value && fileMenuRef.value?.handleKeydown(event)) return
+  if (slashMenuOpen.value && slashMenuRef.value?.handleKeydown(event)) return
   if (event.key !== 'Enter' || event.isComposing) return
   if (event.shiftKey) return
   event.preventDefault()
@@ -1225,13 +1340,23 @@ watch(
                 @select="onSelectSlashCommand"
                 @close="closeSlashMenu"
               />
+              <FileMentionMenu
+                ref="fileMenuRef"
+                :files="fileHits"
+                :query="fileMentionContext?.query ?? ''"
+                :open="fileMenuOpen"
+                :loading="fileSearching"
+                :disabled="!showChat || agent.sending.value"
+                @select="onSelectFile"
+                @close="closeFileMenu"
+              />
               <el-input
                 ref="composerInputRef"
                 v-model="composerText"
                 type="textarea"
                 :autosize="{ minRows: 2, maxRows: 8 }"
                 resize="none"
-                placeholder="输入消息，Enter 发送，Shift+Enter 换行（输入 / 唤起斜杠命令）"
+                placeholder="输入消息，Enter 发送，Shift+Enter 换行（输入 / 斜杠命令、@ 引用文件）"
                 aria-label="对话输入框"
                 @keydown="onComposerKeydown"
                 @input="onComposerInput"

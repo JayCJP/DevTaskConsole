@@ -70,6 +70,7 @@ import { registerStoryServiceRoutes } from './routes/story-services.js'
 import { registerUploadRoutes } from './routes/uploads.js'
 import { registerCodeBuddySessionRoutes } from './routes/codebuddy-sessions.js'
 import { registerAcpRoutes } from './routes/acp.js'
+import { registerFsSearchRoutes } from './routes/fs-search.js'
 import { registerDevOpsRoutes } from './routes/devops.js'
 import { registerGitLabRoutes } from './routes/gitlab.js'
 import { registerWorkspaceRoutes } from './routes/workspaces.js'
@@ -643,6 +644,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     onServiceChanged: invalidatePageCache.service,
   })
   registerUploadRoutes(app, { ensureStoryService })
+  registerFsSearchRoutes(app, { ensureStoryService, api: codeBuddyApi })
   registerCodeBuddySessionRoutes(app, {
     supervisor: storyServiceSupervisor,
     ensureStoryService,
