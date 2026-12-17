@@ -273,13 +273,14 @@ export function usePageData() {
   }
 
   /**
-   * 看板行需要工作区流水线与活跃流程；看板本身仍走 /api/v1/board/stories，
-   * 流水线上下文走实例页轻量接口（与实例页共用），活跃流程走发布门控接口，不再请求收件箱接口。
+   * 看板行需要工作区流水线（含定时任务事实，用于 cronCount/nextRun）、需求与活跃流程；
+   * 看板本身仍走 /api/v1/board/stories；流水线+定时+需求走定时页接口（带 pipeline.crons 的本地事实），
+   * 活跃流程走发布门控接口，不再请求收件箱接口。
    * @returns Promise<void>
    */
   async function loadBoardContext(): Promise<void> {
     try {
-      await Promise.all([loadInstances(), loadReleaseGate()])
+      await Promise.all([loadCrons(), loadReleaseGate()])
     } catch (cause) {
       // 子请求内部已吞错并写入 error，此处仅作防御性兜底，避免 unhandled rejection
       console.error('[pageData] 加载看板上下文数据失败', cause)

@@ -118,7 +118,7 @@ export function useConsole() {
       return
     }
     if (current === 'board') {
-      // 看板上下文走实例页轻量流水线接口 + 发布门控，不再请求收件箱接口
+      // 看板上下文走定时页接口（含 pipeline.crons）与发布门控，不再请求收件箱接口
       await Promise.all([
         board.load(true),
         pageData.loadBoardContext(),

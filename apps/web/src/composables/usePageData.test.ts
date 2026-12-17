@@ -143,7 +143,7 @@ describe('usePageData', () => {
     const data = usePageData()
     await data.loadBoardContext()
     const paths = mockedRequest.mock.calls.map(([path]) => path)
-    expect(paths).toContain('/api/v1/pages/instances')
+    expect(paths).toContain('/api/v1/pages/crons')
     expect(paths).toContain('/api/v1/pages/release-gate')
     expect(paths.some((path) => path.includes('/pages/inbox'))).toBe(false)
   })
