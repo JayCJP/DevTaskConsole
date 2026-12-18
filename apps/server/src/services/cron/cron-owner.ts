@@ -14,6 +14,9 @@ export const CRON_OWNER_NAME_PREFIX = 'cron-'
 /** 每次 ACP 请求的超时时间（毫秒） */
 const ACP_REQUEST_TIMEOUT_MS = 15_000
 
+/** prompt/dispatch 类 ACP 请求超时（毫秒）：需等待模型生成，比普通请求更长 */
+const ACP_DISPATCH_TIMEOUT_MS = 30_000
+
 /**
  * 计算专属会话的临时名。
  * @param uuid 本次创建使用的随机标识
@@ -227,6 +230,66 @@ async function acpJsonRpc(
 }
 
 /**
+ * 定时任务专属会话的初始化提示词。
+ * ACP session/new 创建的空白会话没有用户消息，CodeBuddy 的会话列表会用
+ * HistoryUtils.hasResumableHistory 把它判为空会话而不返回；发一条初始化 prompt
+ * 写入真实用户消息后，会话才会出现在实例页会话列表中。
+ */
+export const CRON_OWNER_PRIME_PROMPT =
+  '这是一个定时任务的专属会话，已初始化完成。请简短确认即可，不要执行其它操作。'
+
+/**
+ * 给刚创建的空白定时专属会话发一条初始化 prompt，使其进入 CodeBuddy 会话列表。
+ * 流程：connect → initialize → session/resume → session/prompt → disconnect；
+ * 临时连接无论成功失败都在 finally 中断开，避免占用 writer。
+ * @param api CodeBuddy 原始 API 客户端
+ * @param service 运行中的 Story 服务
+ * @param ownerSessionId 刚创建的专属会话 ID
+ * @returns 初始化 prompt 的 JSON-RPC result
+ * @throws Error ACP 连接或 prompt 失败时抛出（由调用方决定是否忽略）
+ */
+export async function primeCronOwnerSession(
+  api: Pick<CodeBuddyApi, 'request'>,
+  service: Pick<StoryService, 'port' | 'cwd'>,
+  ownerSessionId: string,
+): Promise<Record<string, unknown>> {
+  const connectPayload = await api.request(service.port, '/api/v1/acp/connect', 'POST', {})
+  const connectionId = extractAcpConnectionId(connectPayload)
+  if (!connectionId) {
+    throw new Error('ACP connect 未返回 connectionId，无法初始化专属会话。')
+  }
+  try {
+    await acpJsonRpc(api, service.port, connectionId, 'initialize', {
+      protocolVersion: 1,
+      clientInfo: { name: 'DevTaskConsole', version: '1.0.0' },
+      clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
+    })
+    await acpJsonRpc(api, service.port, connectionId, 'session/resume', {
+      sessionId: ownerSessionId,
+      cwd: service.cwd,
+    })
+    return await acpJsonRpc(
+      api,
+      service.port,
+      connectionId,
+      'session/prompt',
+      { sessionId: ownerSessionId, prompt: [{ type: 'text', text: CRON_OWNER_PRIME_PROMPT }] },
+      randomUUID(),
+      ACP_DISPATCH_TIMEOUT_MS,
+    )
+  } finally {
+    try {
+      await api.request(service.port, '/api/v1/acp', 'DELETE', undefined, {
+        timeoutMs: ACP_REQUEST_TIMEOUT_MS,
+        headers: { 'acp-connection-id': connectionId },
+      })
+    } catch {
+      // 仅记日志语义：临时连接断开失败不影响初始化结果
+    }
+  }
+}
+
+/**
  * 从 ACP 响应中提取本次 JSON-RPC 请求的 result。
  * 兼容三种形态：已解析的 JSON-RPC 对象（含 error/result）、SSE/NDJSON 文本、以及 `data` 包装。
  * @param response api.request 的返回值
@@ -329,9 +392,6 @@ function matchResponse(
 
 /** 异步直发派发占用的 writer 被占用时抛出的冲突错误码 */
 export const CRON_OWNER_BUSY_CODE = 'CRON_OWNER_BUSY'
-
-/** 异步后台直发任务的超时时间（毫秒）；覆盖 session/resume + session/prompt 全程 */
-const ACP_DISPATCH_TIMEOUT_MS = 30_000
 
 /**
  * 通过 ACP 异步直发一条提示词到专属会话（session/resume + session/prompt）。

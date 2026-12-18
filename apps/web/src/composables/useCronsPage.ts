@@ -314,9 +314,16 @@ export function useCronsPage(options: CronsPageOptions) {
 
   /** 新建弹层对应的 Story 与 TAPD 上下文；处理人统一取当前项目配置，与巡检口径一致 */
   const editorRequirement = computed(() => {
-    const requirement = options.requirements.value.find(
-      (item) => item.storyId === editorStoryId.value,
-    )
+    // 优先取定时页分组实际使用的 workspacePipelines.story.requirement：
+    // 它与 openCronCreator 传入的 storyId 严格一致，且往往带完整的 TAPD 字段；
+    // 仅当流水线里没有该 Story 时才回退到快照的扁平 requirements 列表，
+    // 避免两个列表不同步时弹窗拿不到需求、误报「缺少模板信息」。
+    const fromPipeline = options.workspacePipelines.value
+      .map((pipeline) => pipeline.story?.requirement)
+      .find((requirement) => requirement?.storyId === editorStoryId.value)
+    const requirement =
+      fromPipeline ??
+      options.requirements.value.find((item) => item.storyId === editorStoryId.value)
     if (!requirement) return null
     return {
       ...requirement,

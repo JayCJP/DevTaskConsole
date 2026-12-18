@@ -61,3 +61,48 @@ describe('available_commands_update 解析', () => {
     expect(state.availableCommands).toEqual([])
   })
 })
+
+describe('/clear 会话重置通知', () => {
+  it('sessionReset 清空所有消息、复位阶段与用量，界面回到正常空闲态', () => {
+    const state = buildState()
+    state.messages.push({
+      id: 'local-user-1',
+      role: 'user',
+      content: '/clear',
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      interruptions: [],
+      status: 'done',
+      createdAt: 1,
+    })
+    state.messages.push({
+      id: 'local-assistant-1',
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      interruptions: [],
+      status: 'streaming',
+      createdAt: 2,
+    })
+    state.agentPhase = 'preparing'
+    state.lastPhase = { phase: 'preparing' }
+    state.usage = { used: 100, size: 1000 }
+
+    applySessionUpdate(state, {
+      sessionUpdate: 'session_info_update',
+      _meta: {
+        'codebuddy.ai/sessionReset': true,
+        'codebuddy.ai/newSessionId': 'new-session-id',
+      },
+    })
+
+    expect(state.messages).toEqual([])
+    expect(state.agentPhase).toBe('idle')
+    expect(state.lastPhase).toEqual({ phase: 'idle' })
+    expect(state.usage).toBeUndefined()
+    expect(state.replayingHistory).toBe(false)
+  })
+})

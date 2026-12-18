@@ -22,6 +22,7 @@ import {
   ensureCronOwnerSession,
   isCronOwnerSessionBusy,
   ownerSessionIdOf,
+  primeCronOwnerSession,
   renameCronOwnerSession,
 } from './cron-owner.js'
 
@@ -284,6 +285,16 @@ export class CronService {
       service,
       this.deps.client,
     )
+    // ACP session/new 建的是空白会话：CodeBuddy 会话列表会过滤掉没有用户消息的空会话，
+    // 因此先发一条初始化 prompt 写入真实用户消息，专属会话才会出现在实例页会话列表中。
+    // 初始化失败不阻断任务创建（会话仍可用，只是暂时不在列表），但记 warning 便于排查。
+    try {
+      await primeCronOwnerSession(this.deps.api, service, ownerSessionId)
+    } catch (primeError) {
+      warnings.push(
+        `专属会话初始化失败，可能暂不显示在会话列表：${primeError instanceof Error ? primeError.message : String(primeError)}`,
+      )
+    }
     let result: unknown
     try {
       // 上游创建任务（owner 使用控制台新建的专属会话）
@@ -334,6 +345,13 @@ export class CronService {
     if (!renamed) {
       warnings.push(`专属会话重命名为 cron-${taskId} 失败，当前保留临时名，后续可重试。`)
     }
+    // 专属会话是通过 ACP session/new 新建的：失效该 Story 的会话列表缓存，
+    // 否则实例页会话列表在 TTL 内读旧缓存，看不到刚创建的定时会话。
+    this.deps.onSessionMutated?.({
+      storyId: service.storyId,
+      sessionId: ownerSessionId,
+      created: true,
+    })
     return { taskId, ownerSessionId, result, warnings }
   }
 

@@ -799,6 +799,21 @@ export function applySessionUpdate(
   }
 
   if (kind === 'session_info_update') {
+    /**
+     * `/clear`（及 `/new`）命令的会话重置通知：SDK 清空服务端上下文后，
+     * 通过 session_info_update + _meta["codebuddy.ai/sessionReset"]=true 通知所有 ACP 连接。
+     * 前端同步清空整条对话流、复位阶段与用量，使界面回到正常空闲态，
+     * 不残留「准备中/生成中」与已清空的聊天气泡。
+     */
+    if (meta?.['codebuddy.ai/sessionReset'] === true) {
+      state.messages = []
+      state.agentPhase = 'idle'
+      state.lastPhase = { phase: 'idle' }
+      state.usage = undefined
+      state.turnId = undefined
+      state.replayingHistory = false
+      return
+    }
     if (typeof update.title === 'string' && update.title) {
       state.sessionTitle = update.title
     }

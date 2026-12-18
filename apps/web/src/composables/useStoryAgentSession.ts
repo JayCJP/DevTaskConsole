@@ -43,6 +43,24 @@ export function useStoryAgentSession() {
 
   const conversation = ref<AcpConversationState>(createEmptyConversationState())
   const sessionCost = ref<CodeBuddySessionCost | null>(null)
+
+  /**
+   * 同步 `/clear` 会话重置通知中的新 sessionId。
+   * SDK 在清空上下文后会创建新 session 并通过 session_info_update 下发
+   * `_meta["codebuddy.ai/sessionReset"]=true` 与 `newSessionId`；
+   * 前端切换到新 id，保证后续 prompt 发往新会话而非已废弃的旧会话。
+   * @param update 原始 ACP session/update 负载
+   */
+  const syncSessionResetId = (update: Record<string, unknown>): void => {
+    if (update.sessionUpdate !== 'session_info_update') return
+    const meta = update._meta as Record<string, unknown> | undefined
+    if (meta?.['codebuddy.ai/sessionReset'] !== true) return
+    const newId = meta['codebuddy.ai/newSessionId']
+    if (typeof newId === 'string' && newId) {
+      activeSessionId.value = newId
+      conversation.value.sessionTitle = undefined
+    }
+  }
   const historyLoading = ref(false)
   const connecting = ref(false)
   const sending = ref(false)
@@ -194,6 +212,7 @@ export function useStoryAgentSession() {
               }
               const update = p.update
               frame.push(() => {
+                syncSessionResetId(update)
                 applySessionUpdate(conversation.value, update, { isReplay: isReplayUpdate })
               })
             }
@@ -266,6 +285,7 @@ export function useStoryAgentSession() {
               const update = p.update
               const sessionId = p.sessionId
               notifyFrame.push(() => {
+                syncSessionResetId(update)
                 applySessionUpdate(conversation.value, update)
                 // 收到自动标题更新时同步左侧列表
                 if (
@@ -599,6 +619,36 @@ export function useStoryAgentSession() {
 
     let targetSessionId = activeSessionId.value
     let optimisticCreated = false
+    // 本轮乐观插入的助手占位消息 id：compact 等内部消息会插到数组末尾，
+    // 收尾时必须按 id 精确定位，不能只取 messages 最后一条。
+    let optimisticAssistantId = ''
+
+    /**
+     * 收尾本轮遗留的 streaming 助手消息。
+     * - 优先按乐观占位消息 id 精确定位：compact 等内部消息会插到数组末尾，
+     *   仅取最后一条会漏掉真正的占位消息，导致「准备中/生成中」卡住。
+     * - 再兜底收尾最后一条 streaming 消息，兼容服务端直接流式生成内容、
+     *   前端用 ensureAssistantMessage 创建消息的场景。
+     */
+    const finalizeStreamingAssistant = (
+      status: 'done' | 'cancelled' | 'error',
+      errorMessage?: string,
+    ): void => {
+      const messages = conversation.value.messages
+      const targetIds = new Set<string>()
+      const optimistic = optimisticAssistantId
+        ? messages.find((m) => m.id === optimisticAssistantId && m.status === 'streaming')
+        : undefined
+      if (optimistic) targetIds.add(optimistic.id)
+      const last = messages[messages.length - 1]
+      if (last && last.role === 'assistant' && last.status === 'streaming') targetIds.add(last.id)
+      for (const msg of messages) {
+        if (targetIds.has(msg.id)) {
+          msg.status = status
+          if (status === 'error' && errorMessage) msg.errorMessage = errorMessage
+        }
+      }
+    }
 
     try {
       const connectionId = await ensureAcpConnection(storyId)
@@ -621,6 +671,7 @@ export function useStoryAgentSession() {
 
       // 立即落入本地消息流，保证用户点击发送即见气泡与流式 Thinking
       const now = Date.now()
+      optimisticAssistantId = `local-assistant-${now}`
       conversation.value.messages.push(
         {
           id: `local-user-${now}`,
@@ -661,24 +712,21 @@ export function useStoryAgentSession() {
         { signal: controller.signal },
       )
 
-      const last = conversation.value.messages[conversation.value.messages.length - 1]
-      if (last && last.role === 'assistant' && last.status === 'streaming') {
-        const stopReason =
-          result && typeof result === 'object' && 'stopReason' in result
-            ? (result as { stopReason?: unknown }).stopReason
-            : undefined
-        if (stopReason === 'cancelled') last.status = 'cancelled'
-        else if (stopReason === 'refusal') {
-          last.status = 'error'
-          last.errorMessage =
-            result &&
-            typeof result === 'object' &&
-            typeof (result as { errorMessage?: unknown }).errorMessage === 'string'
-              ? (result as { errorMessage: string }).errorMessage
-              : '模型拒绝执行该请求'
-        } else {
-          last.status = 'done'
-        }
+      const stopReason =
+        result && typeof result === 'object' && 'stopReason' in result
+          ? (result as { stopReason?: unknown }).stopReason
+          : undefined
+      if (stopReason === 'cancelled') finalizeStreamingAssistant('cancelled')
+      else if (stopReason === 'refusal') {
+        const errorMessage =
+          result &&
+          typeof result === 'object' &&
+          typeof (result as { errorMessage?: unknown }).errorMessage === 'string'
+            ? (result as { errorMessage: string }).errorMessage
+            : '模型拒绝执行该请求'
+        finalizeStreamingAssistant('error', errorMessage)
+      } else {
+        finalizeStreamingAssistant('done')
       }
 
       if (targetSessionId) {
@@ -690,20 +738,13 @@ export function useStoryAgentSession() {
       return true
     } catch (cause) {
       if (controller.signal.aborted) {
-        const last = conversation.value.messages[conversation.value.messages.length - 1]
-        if (last && last.role === 'assistant' && last.status === 'streaming') {
-          last.status = 'cancelled'
-        }
+        finalizeStreamingAssistant('cancelled')
         return false
       }
       const message = cause instanceof Error ? cause.message : '发送消息失败。'
       actionError.value = message
       if (optimisticCreated) {
-        const last = conversation.value.messages[conversation.value.messages.length - 1]
-        if (last && last.role === 'assistant' && last.status === 'streaming') {
-          last.status = 'error'
-          last.errorMessage = message
-        }
+        finalizeStreamingAssistant('error', message)
       }
       return false
     } finally {

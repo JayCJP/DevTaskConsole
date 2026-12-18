@@ -506,14 +506,24 @@ describe('cron control API', () => {
     expect(body.warnings.join('')).toContain('已忽略')
     // 不再解析当前活会话/最近会话
     expect(client.resolveSessionId).not.toHaveBeenCalled()
-    // ACP 通道：connect → initialize → session/new（带 cwd 与 mcpServers: []）→ DELETE 断开
+    // ACP 通道：connect → initialize → session/new（带 cwd 与 mcpServers: []）→ DELETE 断开；
+    // 随后再 connect → initialize → session/resume → session/prompt 写初始化消息 → DELETE 断开
     expect(api.request).toHaveBeenCalledWith(servicePort, '/api/v1/acp/connect', 'POST', {})
-    expect(acpPosts.map((post) => post.method)).toEqual(['initialize', 'session/new'])
+    expect(acpPosts.map((post) => post.method)).toEqual([
+      'initialize',
+      'session/new',
+      'initialize',
+      'session/resume',
+      'session/prompt',
+    ])
     expect(acpPosts[1]).toMatchObject({
       method: 'session/new',
       params: { cwd: 'C:/workspaces/work-one/repo-a', mcpServers: [] },
     })
-    expect(disconnects).toEqual([{ path: '/api/v1/acp', method: 'DELETE' }])
+    expect(disconnects).toEqual([
+      { path: '/api/v1/acp', method: 'DELETE' },
+      { path: '/api/v1/acp', method: 'DELETE' },
+    ])
     // 上游创建任务用专属会话作为 owner
     expect(client.create).toHaveBeenCalledWith(
       servicePort,

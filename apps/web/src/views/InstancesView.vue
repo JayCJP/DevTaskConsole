@@ -24,6 +24,8 @@ import type { CodeBuddySession, Requirement } from '@devtask/shared'
 import { apiRequest } from '../api/client'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { useStoryAgentSession } from '../composables/useStoryAgentSession'
+import { useStoryUpload } from '../composables/useStoryUpload'
+import { extractPastedFiles } from '../utils/paste-files'
 import {
   mapAcpToolCallsToThoughtItems,
   type AcpChatMessage,
@@ -99,8 +101,34 @@ const {
   crons,
 } = ctx
 
+/** 工作区名称/Story 标题的搜索关键词（本地视图状态，不污染共享筛选） */
+const instanceKeyword = ref('')
+/**
+ * 可见分组：在共享状态已按服务状态筛选的基础上，再按名称/路径/项目/Story 标题过滤。
+ * 运行中分组已由 buildInstanceGroups 排在最前，这里只做投影不改变顺序。
+ * @returns 关键词命中的实例分组
+ */
+const visibleInstanceGroups = computed(() => {
+  const keyword = instanceKeyword.value.trim().toLocaleLowerCase()
+  if (!keyword) return instanceGroups.value
+  return instanceGroups.value.filter((group) => {
+    const haystack = [
+      group.name,
+      group.path,
+      group.project?.name ?? '',
+      group.project?.branch ?? '',
+      ...group.stories.map((story) => `${story.title} ${story.storyId}`),
+    ]
+      .join(' ')
+      .toLocaleLowerCase()
+    return haystack.includes(keyword)
+  })
+})
+
 const route = useRoute()
 const agent = useStoryAgentSession()
+/** 附件上传：复用 Story 上传封装，统一点击选择与粘贴两条入口 */
+const { uploading: attachmentUploading, uploadImage } = useStoryUpload()
 
 /**
  * 按路由查询参数打开指定 Story 的专属会话（从定时页跳转而来）。
@@ -148,7 +176,6 @@ const fileSearching = ref(false)
 let fileSearchTimer: ReturnType<typeof setTimeout> | undefined
 /** 文件搜索请求序号：忽略过期响应，避免快速输入时旧结果覆盖新结果 */
 let fileSearchSeq = 0
-const uploading = ref(false)
 /** 正在重命名的会话 */
 const renamingSessionId = ref<string | null>(null)
 const renameDraft = ref('')
@@ -223,9 +250,20 @@ function cronTasksOfSession(sessionId: string): string[] {
     .filter((cron) => (cron.ownerSessionId ?? cron.sessionId) === sessionId)
     .map((cron) => cron.id)
 }
-/** 是否存在把该会话当专属会话的定时任务 */
-function isCronOwner(sessionId: string): boolean {
-  return isCronOwnerSessionId(sessionId) || cronTasksOfSession(sessionId).length > 0
+/**
+ * 判断某会话是否为定时任务专属会话。
+ * 专属会话会被重命名为 cron-{taskId}，但会话 ID 仍是 UUID，
+ * 因此除 ID 前缀外还要按会话名识别，否则副标题承诺的「定时任务徽标」永不出现。
+ * @param sessionId 会话 ID
+ * @param sessionName 会话显示名
+ * @returns 命中返回 true
+ */
+function isCronOwner(sessionId: string, sessionName?: string): boolean {
+  return (
+    isCronOwnerSessionId(sessionId) ||
+    Boolean(sessionName?.startsWith('cron-')) ||
+    cronTasksOfSession(sessionId).length > 0
+  )
 }
 
 function isSessionActive(storyId: string, sessionId: string): boolean {
@@ -593,26 +631,44 @@ function applyTemplate(story: Requirement, mode: 'run' | 'fixbugs'): void {
   composerText.value = promptTemplateOf(story, mode)
 }
 
-async function onFileChange(file: UploadFile): Promise<void> {
+/**
+ * 把一个文件上传到当前 Story，并把 Markdown 引用追加到输入框草稿。
+ * 点击选择与粘贴两条入口共用此逻辑，避免上传行为分叉。
+ *
+ * @param file 待上传的文件
+ * @returns 无返回值；失败时把错误写入 agent.actionError
+ */
+async function uploadAttachment(file: File): Promise<void> {
   const storyId = selectedStoryId.value
-  if (!file.raw || !storyId) return
-  uploading.value = true
+  if (!storyId) return
   try {
-    const form = new FormData()
-    form.append('file', file.raw)
-    const result = await apiRequest<{ relativePath: string; mimeType?: string; name: string }>(
-      `/api/v1/stories/${encodeURIComponent(storyId)}/uploads`,
-      { method: 'POST', body: form },
-    )
+    const result = await uploadImage(storyId, file)
+    const name = result.originalName || result.name
     const ref = result.mimeType?.startsWith('image/')
-      ? `![${result.name}](${result.relativePath})`
-      : `[${result.name}](${result.relativePath})`
+      ? `![${name}](${result.relativePath})`
+      : `[${name}](${result.relativePath})`
     composerText.value = composerText.value ? `${composerText.value}\n${ref}` : ref
   } catch (cause) {
     agent.actionError.value = cause instanceof Error ? cause.message : '上传文件失败。'
-  } finally {
-    uploading.value = false
   }
+}
+
+/** 点击「附件」选择文件后的回调（el-upload on-change） */
+function onFileChange(file: UploadFile): void {
+  if (file.raw) void uploadAttachment(file.raw)
+}
+
+/**
+ * 输入框粘贴事件：剪贴板含文件时拦截默认文本粘贴并逐个上传附件；
+ * 纯文本（含截图外的普通拷贝）不拦截，保持原有粘贴行为。
+ *
+ * @param event 粘贴事件
+ */
+function onComposerPaste(event: ClipboardEvent): void {
+  const files = extractPastedFiles(event.clipboardData)
+  if (files.length === 0) return
+  event.preventDefault()
+  for (const file of files) void uploadAttachment(file)
 }
 
 /** 会话操作菜单命令 */
@@ -749,13 +805,24 @@ watch(
         </div>
       </div>
       <div class="instance-filter">
+        <el-input
+          v-model="instanceKeyword"
+          size="small"
+          clearable
+          placeholder="搜索工作区 / Story"
+          aria-label="搜索工作区或 Story"
+          class="instance-search"
+        />
         <el-select v-model="jobStateFilter" size="small" aria-label="筛选 Story 服务状态">
           <el-option label="全部" value="all" />
           <el-option label="运行中" value="running" />
           <el-option label="非运行中" value="other" />
         </el-select>
       </div>
-      <div v-for="group in instanceGroups" :key="group.key" class="workspace-block">
+      <p v-if="instanceKeyword && !visibleInstanceGroups.length" class="instance-no-match">
+        没有匹配「{{ instanceKeyword }}」的工作区或 Story。
+      </p>
+      <div v-for="group in visibleInstanceGroups" :key="group.key" class="workspace-block">
         <div class="workspace-block-head">
           <div class="workspace-main">
             <strong>{{ group.name }}</strong><small
@@ -785,6 +852,7 @@ watch(
               <InstanceStoryCard
                 :story-id="requirement.storyId"
                 :title="requirement.title"
+                :workspace-name="group.name"
                 :workspace-path="requirement.workspacePath"
                 :service="storyServices[requirement.storyId]"
                 :session-count="sessionsOf(requirement.storyId).length"
@@ -860,13 +928,12 @@ watch(
                         }"
                       />
                       <span class="ac-session-name">{{ session.name }}</span>
-                      <small
-                        v-if="isCronOwner(session.id)"
-                        class="ac-cron-badge"
-                        title="定时任务的专属会话"
-                        >定时任务</small
-                      >
-                      <small class="ac-session-meta tabular"
+                      <small class="ac-session-meta tabular">
+                        <span
+                          v-if="isCronOwner(session.id, session.name)"
+                          class="ac-cron-badge"
+                          title="定时任务的专属会话"
+                          >定时任务 · </span
                         >{{ session.messageCount }} 条 ·
                         {{ formatSessionTime(session.updatedAt) }}</small
                       >
@@ -912,7 +979,7 @@ watch(
                     class="ac-delete-confirm"
                     role="alert"
                   >
-                    <span v-if="isCronOwner(session.id)"
+                    <span v-if="isCronOwner(session.id, session.name)"
                       >该会话是
                       {{ cronTasksOfSession(session.id).length || 1 }}
                       个定时任务的专属会话，删除后任务将在下次操作自动重建专属会话；仍删除？</span
@@ -1356,9 +1423,10 @@ watch(
                 type="textarea"
                 :autosize="{ minRows: 2, maxRows: 8 }"
                 resize="none"
-                placeholder="输入消息，Enter 发送，Shift+Enter 换行（输入 / 斜杠命令、@ 引用文件）"
+                placeholder="输入消息，Enter 发送，Shift+Enter 换行（输入 / 斜杠命令、@ 引用文件，可粘贴图片/文件）"
                 aria-label="对话输入框"
                 @keydown="onComposerKeydown"
+                @paste="onComposerPaste"
                 @input="onComposerInput"
                 @click="onComposerCursorMove"
                 @keyup="onComposerCursorMove"
@@ -1367,7 +1435,7 @@ watch(
             <div class="ac-composer-actions">
               <div class="ac-composer-left">
                 <el-upload :auto-upload="false" :show-file-list="false" :on-change="onFileChange">
-                  <el-button size="small" :loading="uploading">附件</el-button>
+                  <el-button size="small" :loading="attachmentUploading">附件</el-button>
                 </el-upload>
                 <el-button size="small" text @click="applyTemplate(currentStory, 'run')"
                   >需求开发模板</el-button
@@ -1465,7 +1533,7 @@ watch(
 .ac-session-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 6px;
   padding: 6px 8px 8px;
   border-top: 1px solid var(--line-subtle);
   background: var(--bg-surface);
@@ -1551,8 +1619,8 @@ watch(
 .ac-session-meta {
   grid-area: meta;
   overflow: hidden;
-  color: var(--text-faint);
-  font-size: var(--text-2xs);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1563,30 +1631,37 @@ watch(
 .ac-job-row:hover {
   background: var(--surface-hover);
 }
+/* 「更多」常驻可见（低透明度），不必等指针悬停才能发现会话有操作 */
 .ac-session-actions {
-  display: none;
+  display: inline-flex;
   gap: 2px;
   padding-right: 4px;
   align-items: center;
 }
 .ac-session-more {
   color: var(--text-faint);
+  opacity: 0.5;
+  transition:
+    opacity 0.15s ease,
+    color 0.15s ease;
 }
 .ac-session-item:hover .ac-session-more,
 .ac-session-item:focus-within .ac-session-more,
 .ac-session-item.is-active .ac-session-more {
   color: var(--text-muted);
+  opacity: 1;
+}
+/* 定时任务专属会话徽标：常驻可见的次级标签，兑现副标题「定时任务专属会话带徽标」的承诺 */
+/* 定时任务标记：与会话元信息同行的纯文本，不额外占一行、不加边框 */
+.ac-cron-badge {
+  color: var(--brand);
+  font-weight: 600;
 }
 .ac-dropdown-danger {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   color: var(--danger);
-}
-.ac-session-item:hover .ac-session-actions,
-.ac-session-item:focus-within .ac-session-actions,
-.ac-session-item.is-active .ac-session-actions {
-  display: inline-flex;
 }
 .ac-icon-btn {
   display: inline-grid;
@@ -1863,6 +1938,7 @@ watch(
 .ac-compact {
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 10px;
   width: 100%;
   margin: 4px 0;

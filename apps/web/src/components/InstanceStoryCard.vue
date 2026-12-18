@@ -7,6 +7,8 @@ const props = defineProps<{
   storyId: string
   /** Story 标题 */
   title: string
+  /** 所属工作区名称；与 Story 标题相同时上层已展示，这里去重 */
+  workspaceName?: string
   /** 工作区相对路径，仅作悬停提示，不占列表空间 */
   workspacePath?: string
   /** 服务登记；未登记时缺省 */
@@ -53,15 +55,23 @@ const statusClass = computed(() => {
   return 'tag-warning'
 })
 
-/** 副标题：端口与会话数，窄屏下保持一行（超出省略），完整路径收进 title 悬停提示 */
-const subtitle = computed(() => {
-  const port = props.service?.port ? `端口 ${props.service.port}` : '端口未分配'
-  return `${port} · ${props.sessionCount} 会话`
-})
+/** 是否运行中：用于给当前可操作实例加焦点态（非运行中保持弱化） */
+const isRunning = computed(() => props.service?.status === 'running')
 
-/** 悬停提示：完整 Story 与工作区路径 */
-const tooltip = computed(
-  () => `${props.storyId}${props.workspacePath ? ` · ${props.workspacePath}` : ''}`,
+/**
+ * 展示标题：Story 标题与工作区名重复时留空，避免同一字符串在层级里读两遍。
+ * 此时用 Story ID 作为区分线索，工作区名由上层分组标题承担。
+ */
+const displayTitle = computed(() =>
+  props.workspaceName && props.title === props.workspaceName ? '' : props.title,
+)
+
+/** 副标题：仅端口；会话数为 0 时不再重复显示「0 会话」噪声 */
+const subtitle = computed(() => (props.service?.port ? `端口 ${props.service.port}` : '端口未分配'))
+
+/** 悬停提示：人类可读标题优先，补全 Story ID 与工作区路径（标题被省略时可 recovery） */
+const tooltip = computed(() =>
+  [props.title, props.storyId, props.workspacePath].filter(Boolean).join(' · '),
 )
 </script>
 
@@ -72,6 +82,7 @@ const tooltip = computed(
       'is-current': props.active,
       'has-current-child': props.containsActive,
       'has-sessions': props.sessionCount > 0,
+      'is-running': isRunning,
     }"
   >
     <button
@@ -85,8 +96,11 @@ const tooltip = computed(
       <span class="status-dot" :class="dotClass" :aria-label="`服务状态：${statusLabel}`" />
       <span class="instance-story-text">
         <span class="instance-story-title">
+          <strong v-if="displayTitle">{{ displayTitle }}</strong>
+          <code v-else class="instance-story-storyshort" :title="props.storyId">{{
+            props.storyId
+          }}</code>
           <span class="session-kind">主会话</span>
-          <strong>{{ props.title }}</strong>
         </span>
       </span>
       <span class="tag" :class="statusClass">{{ statusLabel }}</span>

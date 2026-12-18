@@ -1511,8 +1511,8 @@
   color: var(--text);
 }
 .project-head code {
-  color: var(--faint);
-  font-size: 10px;
+  color: var(--text-muted);
+  font-size: 11px;
 }
 .project-head .muted {
   margin-left: auto;
@@ -1772,6 +1772,19 @@
   padding: 0;
   min-width: 0;
   min-height: 0;
+}
+/* 上下文压缩提示占据整行：让承载它的助手侧气泡撑满列表宽度，
+   使两侧的引导线对称、标签相对整个会话区真正水平居中。 */
+.job-output-bubble-list .elx-bubble:has(.ac-compact) {
+  width: 100%;
+}
+.job-output-bubble-list .elx-bubble:has(.ac-compact) .elx-bubble__avatar {
+  display: none;
+}
+.job-output-bubble-list .elx-bubble:has(.ac-compact) .elx-bubble__content {
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: none;
 }
 .job-output-avatar {
   display: inline-grid;
@@ -3439,17 +3452,31 @@
   align-items: center;
   gap: 7px;
 }
+/* Story 标题允许两行，完整中文标题可读，不再因省略号被迫靠记忆辨认工作区 */
 .instance-story-text strong {
+  display: -webkit-box;
   overflow: hidden;
   color: var(--text);
   font-size: 13px;
+  line-height: 1.4;
   text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 .instance-story-text small {
   color: var(--faint);
   font-size: 11px;
 }
+/* 工作区名已表达 Story 标题时，用 Story ID 作区分线索（等宽、次级色） */
+.instance-story-storyshort {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 「主会话」是说明性术语而非决策信息，默认隐藏，悬停/选中时才出现，给标题让出宽度 */
 .session-kind {
   flex: 0 0 auto;
   padding: 0 5px;
@@ -3459,6 +3486,14 @@
   font-size: 10px;
   font-weight: 600;
   line-height: 18px;
+  opacity: 0.55;
+  transition: opacity 0.15s ease;
+}
+.instance-story-button:hover .session-kind,
+.instance-story-button:focus-visible .session-kind,
+.instance-story.is-current .session-kind,
+.instance-story.has-current-child .session-kind {
+  opacity: 1;
 }
 .instance-story.is-current .session-kind,
 .instance-story.has-current-child .session-kind {
@@ -3630,8 +3665,20 @@
 .instance-filter .el-select {
   width: 140px;
 }
+.instance-filter .instance-search {
+  flex: 1 1 180px;
+  min-width: 120px;
+}
 .instance-filter .muted {
   font-size: 11px;
+}
+.instance-no-match {
+  margin: 10px 2px;
+  padding: 12px;
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  font-size: 12px;
 }
 .job-detail {
   display: grid;
@@ -4616,8 +4663,8 @@
   letter-spacing: -0.01em;
 }
 .workspace-block-head .workspace-main > small code {
-  color: var(--text-faint);
-  font-size: 10.5px;
+  color: var(--text-muted);
+  font-size: 11px;
 }
 /* 定时页：Story 服务未启动时，在工作区标题右侧提示并禁用该组任务操作 */
 .cron-service-warning {
@@ -4657,6 +4704,15 @@
 .story-group:has(.instance-story.is-current) {
   border-color: var(--brand);
 }
+/* 可操作焦点：运行中的 Story 用 1px 仪表蓝环 + 轻微提亮，让「现在能做」的实例从停止项里浮出 */
+.story-group:has(.instance-story.is-running) {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 1px var(--brand-soft);
+}
+/* 非运行中的 Story 整体降一档对比：状态已由文字标签表达，视觉上不再与运行中争抢注意力 */
+.story-group:not(:has(.instance-story.is-running)) .instance-story-button {
+  background: var(--bg-surface);
+}
 .story-group .instance-story {
   margin: 0;
 }
@@ -4671,7 +4727,7 @@
 /* 选中 Story：淡蓝底 + 2px 左侧指示条，而不是整卡填色 */
 .story-group .instance-story.is-current .instance-story-button {
   background: var(--story-selected-bg);
-  /* box-shadow: inset 2px 0 0 var(--brand); */
+  box-shadow: inset 2px 0 0 var(--brand);
 }
 /* 子 Job 被查看时，父级只保留弱归属：淡底但无指示条，层级仍由底色区分 */
 .story-group .instance-story.has-current-child:not(.is-current) .instance-story-button {
@@ -4691,7 +4747,7 @@
 }
 .story-group .instance-job-row.is-selected {
   background: var(--story-selected-bg);
-  /* box-shadow: inset 2px 0 0 var(--brand); */
+  box-shadow: inset 2px 0 0 var(--brand);
 }
 .story-group .instance-job-row::before {
   left: 19px;
@@ -4751,8 +4807,8 @@
   grid-area: subtitle;
   min-width: 0;
   overflow: hidden;
-  color: var(--text-faint);
-  font-size: var(--text-2xs);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
   text-overflow: ellipsis;
   white-space: nowrap;
 }

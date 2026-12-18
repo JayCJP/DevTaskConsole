@@ -1786,7 +1786,13 @@ describe('Bear Agent in-process devtask MCP server & safety gates', () => {
       expect(result.ownerSessionId).toBe('cron-owner-from-mcp')
       expect(result.warnings.join('')).toContain('ownerSessionId')
       expect(result.warnings.join('')).toContain('已忽略')
-      expect(acpPosts.map((post) => post.method)).toEqual(['initialize', 'session/new'])
+      expect(acpPosts.map((post) => post.method)).toEqual([
+        'initialize',
+        'session/new',
+        'initialize',
+        'session/resume',
+        'session/prompt',
+      ])
       expect(acpPosts[1]).toMatchObject({
         method: 'session/new',
         params: { cwd: join(workspacesRoot, 'ws-demo'), mcpServers: [] },
