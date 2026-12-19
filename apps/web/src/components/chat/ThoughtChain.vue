@@ -4,8 +4,9 @@
  *
  * - Thinking 部分：状态触发器（图标随状态变化、可展开/折叠、结束时按 autoCollapse 收起）
  *   加一个内容区，内容区承载 ThoughtChain 时间线。
- * - ThoughtChain 部分：基于 element-plus 的 Timeline/Collapse 展示可折叠的工具调用步骤，
- *   节点圆点颜色由 dotColors 映射，支持 loading/success/error 三种状态。
+ * - ThoughtChain 部分：零 Element UI 的原生时间线（细轨道 + 状态点 + 可折叠工具节点），
+ *   视觉与交互对齐 SessionThoughtChain.vue。节点圆点颜色由 dotColors 映射，
+ *   支持 loading/success/error 三种状态。
  *   v2 增强：每个节点可选展示语义图标（icon）、动作摘要（action）、耗时（durationMs）与风险标签（riskTag），
  *   均为新增子元素，不替换既有 DOM 结构 / 类名。
  * - `loading` 变体用于消息为空时的占位（不可点击）。
@@ -13,23 +14,7 @@
  * 本组件只接收通用结构化 props，不绑定任何页面的业务类型，供两个页面直接复用。
  */
 import { computed, ref, watch } from 'vue'
-import {
-  ArrowUpBold,
-  Check,
-  CircleCloseFilled,
-  Close,
-  Loading,
-  Opportunity,
-  SuccessFilled,
-} from '@element-plus/icons-vue'
-import {
-  ElButton,
-  ElCollapse,
-  ElCollapseItem,
-  ElIcon,
-  ElTimeline,
-  ElTimelineItem,
-} from 'element-plus'
+import { Check, ChevronDown, ChevronUp, CircleX, LoaderCircle, type LucideIcon } from '@lucide/vue'
 import {
   resolveThinkingStatusVisual,
   resolveThoughtStatusVisual,
@@ -135,6 +120,25 @@ function dotColor(item: ThoughtItem): string {
   return props.dotColors[dotStatus(item)]
 }
 
+/**
+ * 节点状态图标：加载中转圈 / 成功对勾 / 失败叉号。
+ * @param item 思考链节点
+ * @returns lucide 图标组件
+ */
+function statusIconOf(item: ThoughtItem): LucideIcon {
+  return dotStatus(item) === 'error' ? CircleX : Check
+}
+
+/**
+ * 切换单个可展开节点的展开态。
+ * @param id 节点 id
+ */
+function toggleNode(id: string): void {
+  const index = activeNames.value.indexOf(id)
+  if (index >= 0) activeNames.value.splice(index, 1)
+  else activeNames.value.push(id)
+}
+
 /** 默认展开节点的 name 集合（复刻 ThoughtChain 的 isDefaultExpand） */
 const defaultActiveNames = computed(() =>
   props.items.filter((item) => item.isCanExpand && item.isDefaultExpand).map((item) => item.id),
@@ -172,126 +176,133 @@ const rootStyle = computed(() => ({
       @click="toggleExpand"
     >
       <span class="elx-thinking__status-icon">
-        <el-icon
+        <LoaderCircle
           v-if="visual.icon === 'loading'"
           class="elx-thinking__icon-center is-loading"
           :class="{ 'is-spinning': visual.spinning }"
-        >
-          <Loading />
-        </el-icon>
-        <el-icon
+          :size="14"
+        />
+        <Check
           v-else-if="visual.icon === 'success'"
           class="elx-thinking__icon-center elx-thinking__end-color"
-        >
-          <SuccessFilled />
-        </el-icon>
-        <el-icon
+          :size="14"
+        />
+        <CircleX
           v-else-if="visual.icon === 'error'"
           class="elx-thinking__icon-center elx-thinking__error-color"
-        >
-          <CircleCloseFilled />
-        </el-icon>
-        <el-icon v-else class="elx-thinking__icon-center elx-thinking__start-color">
-          <Opportunity />
-        </el-icon>
+          :size="14"
+        />
+        <span v-else class="elx-thinking__icon-center elx-thinking__start-color" aria-hidden="true">
+          ●
+        </span>
       </span>
       <span class="elx-thinking__label">
         <slot name="label" :status="summary?.status">{{ triggerLabel }}</slot>
       </span>
-      <el-icon
-        v-if="!loading"
+      <ChevronUp
+        v-if="!loading && isExpanded"
         class="elx-thinking__arrow elx-thinking__icon-center"
-        :class="{ 'elx-thinking__arrow--expanded': isExpanded }"
-      >
-        <ArrowUpBold />
-      </el-icon>
+        :size="12"
+      />
+      <ChevronDown
+        v-else-if="!loading"
+        class="elx-thinking__arrow elx-thinking__icon-center"
+        :size="12"
+      />
     </button>
 
     <div v-if="showContent" :class="bare ? undefined : 'elx-thinking__content-wrapper'">
       <div :class="bare ? undefined : 'elx-thinking__content'">
         <slot name="content">
           <div class="elx-thought-chain">
-            <el-timeline class="va-thought-chain-timeline">
-              <el-timeline-item
-                v-for="item in items"
-                :key="item.id"
-                :timestamp="item.title"
-                placement="top"
-              >
-                <template #dot>
-                  <div class="elx-thought-chain__item-dot">
-                    <el-button
-                      class="va-thought-dot"
-                      circle
-                      size="small"
-                      :loading="item.status === 'loading'"
-                      :style="{
-                        backgroundColor: dotColor(item),
-                        borderColor: dotColor(item),
-                        '--custom-background-color': dotColor(item),
-                        '--custom-border-color': dotColor(item),
-                      }"
+            <div class="elx-thought-chain__list">
+              <div v-for="item in items" :key="item.id" class="elx-thought-chain__item">
+                <div class="elx-thought-chain__rail" aria-hidden="true">
+                  <span
+                    class="elx-thought-chain__item-dot"
+                    :style="{ '--dot-color': dotColor(item) }"
+                  >
+                    <LoaderCircle
+                      v-if="item.status === 'loading'"
+                      class="elx-thought-chain__dot-icon is-spinning"
+                      :size="10"
+                    />
+                    <component
+                      :is="statusIconOf(item)"
+                      v-else
+                      class="elx-thought-chain__dot-icon"
+                      :size="10"
+                    />
+                  </span>
+                </div>
+                <div class="elx-thought-chain__body">
+                  <div class="elx-thought-chain__timestamp">{{ item.title }}</div>
+                  <div
+                    v-if="!item.isCanExpand"
+                    class="elx-thought-chain__content elx-thought-chain__content--row"
+                  >
+                    <component
+                      :is="iconOf(item)"
+                      class="elx-thought-chain__kind-icon"
+                      :size="13"
+                      aria-hidden="true"
+                    />
+                    <span class="elx-thought-chain__main-text">{{ item.thinkTitle }}</span>
+                    <span
+                      v-if="item.action"
+                      class="elx-thought-chain__action"
+                      :title="item.action"
+                      >{{ item.action }}</span
                     >
-                      <template #icon>
-                        <el-icon v-if="item.status !== 'loading'">
-                          <Close v-if="item.status === 'error'" />
-                          <Check v-else />
-                        </el-icon>
-                      </template>
-                    </el-button>
+                    <span v-if="item.riskTag" class="elx-thought-chain__risk-tag">{{
+                      item.riskTag
+                    }}</span>
+                    <span v-if="durationOf(item)" class="elx-thought-chain__duration tabular">{{
+                      durationOf(item)
+                    }}</span>
                   </div>
-                </template>
-                <div
-                  v-if="!item.isCanExpand"
-                  class="elx-thought-chain__content elx-thought-chain__content--row"
-                >
-                  <component
-                    :is="iconOf(item)"
-                    class="elx-thought-chain__kind-icon"
-                    aria-hidden="true"
-                  />
-                  <span class="elx-thought-chain__main-text">{{ item.thinkTitle }}</span>
-                  <span v-if="item.action" class="elx-thought-chain__action" :title="item.action">{{
-                    item.action
-                  }}</span>
-                  <span v-if="item.riskTag" class="elx-thought-chain__risk-tag">{{
-                    item.riskTag
-                  }}</span>
-                  <span v-if="durationOf(item)" class="elx-thought-chain__duration tabular">{{
-                    durationOf(item)
-                  }}</span>
+                  <div v-else class="elx-thought-chain__expandable">
+                    <button
+                      type="button"
+                      class="elx-thought-chain__toggle"
+                      :aria-expanded="activeNames.includes(item.id)"
+                      @click="toggleNode(item.id)"
+                    >
+                      <span class="elx-thought-chain__header">
+                        <component
+                          :is="iconOf(item)"
+                          class="elx-thought-chain__kind-icon"
+                          :size="13"
+                          aria-hidden="true"
+                        />
+                        <span class="elx-thought-chain__main-text">{{ item.thinkTitle }}</span>
+                        <span
+                          v-if="item.action"
+                          class="elx-thought-chain__action"
+                          :title="item.action"
+                          >{{ item.action }}</span
+                        >
+                        <span v-if="item.riskTag" class="elx-thought-chain__risk-tag">{{
+                          item.riskTag
+                        }}</span>
+                        <span v-if="durationOf(item)" class="elx-thought-chain__duration tabular">{{
+                          durationOf(item)
+                        }}</span>
+                      </span>
+                      <ChevronUp
+                        v-if="activeNames.includes(item.id)"
+                        class="elx-thought-chain__arrow"
+                        :size="12"
+                      />
+                      <ChevronDown v-else class="elx-thought-chain__arrow" :size="12" />
+                    </button>
+                    <div v-if="activeNames.includes(item.id)" class="elx-thought-chain__content">
+                      {{ item.thinkContent }}
+                    </div>
+                  </div>
                 </div>
-                <div v-else class="elx-thought-chain__expandable">
-                  <el-collapse v-model="activeNames">
-                    <el-collapse-item :name="item.id">
-                      <template #title>
-                        <span class="elx-thought-chain__header">
-                          <component
-                            :is="iconOf(item)"
-                            class="elx-thought-chain__kind-icon"
-                            aria-hidden="true"
-                          />
-                          <span class="elx-thought-chain__main-text">{{ item.thinkTitle }}</span>
-                          <span
-                            v-if="item.action"
-                            class="elx-thought-chain__action"
-                            :title="item.action"
-                            >{{ item.action }}</span
-                          >
-                          <span v-if="item.riskTag" class="elx-thought-chain__risk-tag">{{
-                            item.riskTag
-                          }}</span>
-                        </span>
-                      </template>
-                      <div class="elx-thought-chain__content">{{ item.thinkContent }}</div>
-                    </el-collapse-item>
-                  </el-collapse>
-                  <span v-if="durationOf(item)" class="elx-thought-chain__duration tabular">{{
-                    durationOf(item)
-                  }}</span>
-                </div>
-              </el-timeline-item>
-            </el-timeline>
+              </div>
+            </div>
           </div>
         </slot>
       </div>
@@ -332,9 +343,8 @@ const rootStyle = computed(() => ({
   cursor: not-allowed;
 }
 .elx-thinking__icon-center {
-  height: 100%;
-  display: flex;
-  align-items: center;
+  flex: 0 0 auto;
+  display: block;
 }
 .elx-thinking__start-color {
   color: var(--warning);
@@ -362,10 +372,8 @@ const rootStyle = computed(() => ({
 }
 .elx-thinking__arrow {
   margin-left: auto;
+  color: var(--text-faint);
   transition: transform 0.2s;
-}
-.elx-thinking__arrow--expanded {
-  transform: rotate(180deg);
 }
 .elx-thinking__content-wrapper {
   box-sizing: border-box;
@@ -378,57 +386,80 @@ const rootStyle = computed(() => ({
   background: var(--bg-inset);
 }
 
-/* ThoughtChain 时间线（复刻 elx-thought-chain 基础样式 + 外部覆盖） */
+/* ThoughtChain 时间线：细轨道 + 状态点 + 类型图标（原生实现，对齐 SessionThoughtChain） */
 .elx-thought-chain {
   font-family: var(--font-sans);
+  padding: 2px 0 0;
+}
+.elx-thought-chain__list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.elx-thought-chain__item {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+/* 轨道列：状态点固定 16px，竖线贯穿相邻节点 */
+.elx-thought-chain__rail {
+  position: relative;
+  flex: 0 0 16px;
+  width: 16px;
+  display: flex;
+  justify-content: center;
+  align-self: stretch;
+  padding-top: 4px;
+}
+.elx-thought-chain__rail::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+  background: var(--line-subtle);
+}
+.elx-thought-chain__item:first-child .elx-thought-chain__rail::before {
+  top: 12px;
+}
+.elx-thought-chain__item:last-child .elx-thought-chain__rail::before {
+  bottom: calc(100% - 12px);
+}
+.elx-thought-chain__item:only-child .elx-thought-chain__rail::before {
+  display: none;
 }
 .elx-thought-chain__item-dot {
-  margin: -4px 0 0 -7px;
   position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  border: 1px solid var(--dot-color);
+  color: var(--dot-color);
 }
-.elx-thought-chain__item-dot :deep(.el-button) {
-  cursor: default;
+.elx-thought-chain__dot-icon {
+  display: block;
+  flex-shrink: 0;
 }
-.elx-thought-chain__item-dot :deep(.el-button:active),
-.elx-thought-chain__item-dot :deep(.el-button:hover) {
-  background-color: var(--custom-background-color) !important;
-  border-color: var(--custom-border-color) !important;
+.elx-thought-chain__body {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 1px 0;
 }
-.elx-thought-chain__item-dot :deep(.el-button .el-icon svg path) {
-  fill: #fff;
-}
-.elx-thought-chain :deep(.el-collapse .el-collapse-item__content) {
-  color: var(--text-muted);
-  padding: 0;
-}
-.va-thought-chain-timeline {
-  padding: 4px 0 0 6px;
-}
-.va-thought-chain-timeline :deep(.el-timeline-item) {
-  padding-bottom: 10px;
-}
-.va-thought-chain-timeline :deep(.el-timeline-item:last-child) {
-  padding-bottom: 0;
-}
-.va-thought-chain-timeline :deep(.el-timeline-item__tail) {
-  border-left-color: var(--line);
-}
-.va-thought-chain-timeline :deep(.el-timeline-item__timestamp) {
+/* 时间戳保留为节点正文上方的次级小字 */
+.elx-thought-chain__timestamp {
   font-size: var(--text-xs);
-  font-weight: 600;
-  color: var(--text-strong);
-  margin-bottom: 3px;
-}
-.va-thought-chain-timeline :deep(.el-collapse-item__header) {
-  height: auto;
-  min-height: 24px;
+  color: var(--text-faint);
   line-height: 1.45;
-  font-size: var(--text-xs);
-  color: var(--text-muted);
-  text-align: left;
-  white-space: normal;
+  margin-bottom: 2px;
 }
-/* 节点标题行（图标 + 标题 + 动作摘要 + 风险标签）：新增子元素，不改变既有 .elx-thought-chain__content 类名 */
+/* 节点标题行（图标 + 标题 + 动作摘要 + 风险标签）：自有类名，不依赖 el-* 覆盖 */
 .elx-thought-chain__header {
   display: inline-flex;
   align-items: center;
@@ -494,29 +525,43 @@ const rootStyle = computed(() => ({
   font-size: var(--text-2xs);
   white-space: nowrap;
 }
-/* 可展开节点的标题行（el-collapse 内）：图标/标题/动作摘要与右侧耗时同一行 */
-.elx-thought-chain__header {
-  flex: 1 1 auto;
-  padding-right: 4px;
-}
+/* 可展开节点：原生 button 触发器 + 裸文字详情，去掉 collapse 边框与背景盒 */
 .elx-thought-chain__expandable {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px 6px;
   min-width: 0;
   max-width: 100%;
 }
-.elx-thought-chain__expandable :deep(.el-collapse) {
-  flex: 1 1 auto;
+.elx-thought-chain__toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: auto;
   min-width: 0;
+  min-height: 22px;
+  padding: 0;
   border: 0;
-}
-.elx-thought-chain__expandable :deep(.el-collapse-item__wrap) {
-  border-bottom: 0;
-}
-.elx-thought-chain__expandable :deep(.el-collapse-item__header) {
   background: transparent;
-  padding-right: 0;
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  color: var(--text);
+  border-radius: var(--radius-xs);
+}
+.elx-thought-chain__toggle:hover {
+  color: var(--text-strong);
+}
+.elx-thought-chain__toggle:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+.elx-thought-chain__arrow {
+  flex: 0 0 auto;
+  color: var(--text-faint);
 }
 @media (prefers-reduced-motion: reduce) {
   .is-spinning {
@@ -539,6 +584,7 @@ const rootStyle = computed(() => ({
   max-height: 220px;
   overflow: auto;
   white-space: pre-wrap;
+  flex: 1 1 100%;
 }
 
 @keyframes va-thinking-spin {

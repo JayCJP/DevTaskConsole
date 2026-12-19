@@ -4042,33 +4042,6 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
-.va-thought-chain :deep(.el-timeline) {
-  padding: 4px 0 0 6px;
-}
-.va-thought-chain :deep(.el-timeline-item) {
-  padding-bottom: 10px;
-}
-.va-thought-chain :deep(.el-timeline-item:last-child) {
-  padding-bottom: 0;
-}
-.va-thought-chain :deep(.el-timeline-item__tail) {
-  border-left-color: var(--line);
-}
-.va-thought-chain :deep(.el-timeline-item__timestamp) {
-  font-size: var(--text-xs);
-  font-weight: 600;
-  color: var(--text-strong);
-  margin-bottom: 3px;
-}
-.va-thought-chain :deep(.el-collapse-item__header) {
-  height: auto;
-  min-height: 24px;
-  line-height: 1.45;
-  font-size: var(--text-xs);
-  color: var(--text-muted);
-  text-align: left;
-  white-space: normal;
-}
 .va-thought-chain :deep(.elx-thought-chain__content) {
   margin-top: 4px;
   padding: 8px 10px;
