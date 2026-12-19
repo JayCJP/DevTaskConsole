@@ -23,7 +23,7 @@
     },
     "Text": {
       "signature": "Text(content: string)",
-      "description": "纯文本段落，用于展示一段叙述性说明文字。"
+      "description": "Markdown 文本段落，支持标题、列表、加粗、表格与代码块等 Markdown 格式。"
     }
   },
   "schema": {
@@ -178,7 +178,7 @@
         },
         "required": ["content"],
         "additionalProperties": false,
-        "description": "纯文本段落，用于展示一段叙述性说明文字。"
+        "description": "Markdown 文本段落，支持标题、列表、加粗、表格与代码块等 Markdown 格式。"
       }
     }
   }

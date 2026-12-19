@@ -9,27 +9,22 @@
  * - `StoryCard` 一个组件两用：本白名单渲染器负责模型生成场景，
  *   与 `@` 选择器 / 消息附着区直接调用的 `AgentStoryCard.vue` 共用同一数据契约。
  * - `ApprovalCard` 的确认 / 拒绝通过 OpenUI action 回传，前端仍走既有审批通道。
- * - 渲染器只依赖 `vue` 的 `h()`，**不导入 `.vue` 单文件组件**，
- *   以保证 esbuild 能无插件打包本入口；富渲染在后续 ticket 的 Renderer 接线中完成。
+ * - 渲染器只依赖 `vue` 的 `h()` / `defineComponent`，**不导入 `.vue` 单文件组件**，
+ *   以保证 esbuild 能无插件打包本入口。
+ * - `Text` 按 Markdown 渲染（复用 `renderMarkdown`），保证模型/工具产出的正文具备
+ *   标题、列表、加粗、代码块等格式，而不是把 Markdown 原文裸露成纯文本。
  */
-import { h, type VNode } from 'vue'
+import { defineComponent as defineVueComponent, h, type PropType, type VNode } from 'vue'
 import { z } from 'zod/v4'
-import { createLibrary, defineComponent, type ComponentRenderProps } from '@openuidev/vue-lang'
-
-/**
- * 创建一个只渲染指定文本子节点的最小 Vue 渲染器。
- *
- * @param tag 包裹子节点的 HTML 标签名
- * @param className 可选的 class 名
- * @returns 接收 ComponentRenderProps 的渲染函数
- */
-function simpleBoxRenderer(
-  tag: string,
-  className?: string,
-): (renderProps: ComponentRenderProps<{ content: string }>) => VNode {
-  /** 把 props.content 作为纯文本子节点渲染 */
-  return (renderProps) => h(tag, { class: className }, [renderProps.props.content])
-}
+import {
+  componentRenderProps,
+  createLibrary,
+  defineComponent,
+  useIsStreaming,
+  useTriggerAction,
+  type ComponentRenderProps,
+} from '@openuidev/vue-lang'
+import { renderMarkdown } from '../../utils/markdown'
 
 /** `Stack` 的 props：垂直 / 水平布局容器。 */
 const stackPropsSchema = z.object({
@@ -87,9 +82,9 @@ const tablePropsSchema = z.object({
   rows: z.array(z.record(z.string(), z.union([z.string(), z.number()]))).default([]),
 })
 
-/** `Text` 的 props：纯文本段落。 */
+/** `Text` 的 props：Markdown 文本段落。 */
 const textPropsSchema = z.object({
-  /** 文本内容 */
+  /** Markdown 文本内容 */
   content: z.string(),
 })
 
@@ -116,35 +111,124 @@ const Stack = defineComponent({
 
 /**
  * 需求上下文卡：展示单条需求的 TAPD 信息、工作区与阶段摘要。
- * 富渲染（复用 `AgentStoryCard.vue`）在 Renderer 接线 ticket 中完成。
+ * 富渲染在 Renderer 接线中以内联 `h()` 实现（不依赖 `.vue` 单文件组件），
+ * 覆盖 cardId / title / status / tapdStoryId / workspaceName / phase 全部字段。
  */
 const StoryCard = defineComponent({
   name: 'StoryCard',
   props: storyCardPropsSchema,
   description: '需求上下文卡，展示一条需求的标题、状态、TAPD ID、工作区与阶段摘要。',
-  /** 以简洁清单渲染需求卡摘要 */
-  component: (renderProps: ComponentRenderProps<z.infer<typeof storyCardPropsSchema>>) =>
-    h('div', { class: 'openui-story-card' }, [
-      h('strong', renderProps.props.title),
-      h('span', renderProps.props.status ?? ''),
-    ]),
+  /** 渲染需求卡头部（ID/标题/状态）与元信息行（TAPD/工作区/阶段） */
+  component: (renderProps: ComponentRenderProps<z.infer<typeof storyCardPropsSchema>>) => {
+    const card = renderProps.props
+    const metaItems: VNode[] = []
+    if (card.tapdStoryId) {
+      metaItems.push(
+        h('span', { class: 'openui-story-card__meta-item' }, `TAPD ${card.tapdStoryId}`),
+      )
+    }
+    if (card.workspaceName) {
+      metaItems.push(
+        h('span', { class: 'openui-story-card__meta-item' }, `工作区 ${card.workspaceName}`),
+      )
+    }
+    if (card.phase) {
+      metaItems.push(h('span', { class: 'openui-story-card__meta-item' }, card.phase))
+    }
+    return h('div', { class: 'openui-story-card' }, [
+      h('div', { class: 'openui-story-card__head' }, [
+        h('span', { class: 'openui-story-card__id' }, card.cardId),
+        h('strong', { class: 'openui-story-card__title' }, card.title),
+        card.status ? h('span', { class: 'openui-story-card__status' }, card.status) : null,
+      ]),
+      metaItems.length > 0 ? h('div', { class: 'openui-story-card__meta' }, metaItems) : null,
+    ])
+  },
 })
 
 /**
  * 权限确认卡：展示待确认的高风险操作，并由确认 / 拒绝动作回传审批决策。
- * 前端收到动作后仍走既有 `submitApprovalDecision` → `resolveApproval` 通道。
+ *
+ * 按钮点击通过 `useTriggerAction` 触发 Renderer 的 `action` 事件（`params.decision` 取
+ * `approve` / `reject`，并携带 `approvalId`）；前端 `AgentView.handleOpenUiAction` 收到后
+ * 复用既有 `submitApprovalDecision` → `resolveApproval` 通道，后端审批链路零改动。
  */
 const ApprovalCard = defineComponent({
   name: 'ApprovalCard',
   props: approvalCardPropsSchema,
   description: '权限确认卡，展示待确认操作与风险级别，用户确认或拒绝后通过动作回传审批决策。',
-  /** 渲染审批说明与风险文案 */
-  component: (renderProps: ComponentRenderProps<z.infer<typeof approvalCardPropsSchema>>) =>
-    h('div', { class: 'openui-approval-card' }, [
-      h('strong', renderProps.props.title),
-      h('p', renderProps.props.description),
-      h('span', renderProps.props.risk),
-    ]),
+  /** 渲染审批卡并绑定确认 / 拒绝动作 */
+  component: defineVueComponent({
+    props: {
+      ...componentRenderProps,
+      props: {
+        type: Object as PropType<z.infer<typeof approvalCardPropsSchema>>,
+        required: true as const,
+      },
+    },
+    setup: (renderProps) => {
+      const triggerAction = useTriggerAction()
+      const isStreaming = useIsStreaming()
+      /** 读取当前审批卡 props（Vue 运行时 props 为响应式对象，每次渲染/点击时再读取） */
+      const cardProps = (): z.infer<typeof approvalCardPropsSchema> =>
+        renderProps.props as z.infer<typeof approvalCardPropsSchema>
+
+      /**
+       * 触发审批决策动作（流式期间由 UI 禁用按钮，同时由 Renderer 侧忽略动作）。
+       * @param decision 审批决策：approve 确认 / reject 拒绝
+       */
+      const fireDecision = (decision: 'approve' | 'reject'): void => {
+        const approvalId = cardProps().approvalId
+        void triggerAction(
+          decision === 'approve' ? '确认执行该操作' : '拒绝执行该操作',
+          undefined,
+          {
+            type: decision === 'approve' ? 'approval_approve' : 'approval_reject',
+            params: {
+              decision,
+              ...(approvalId ? { approvalId } : {}),
+            },
+          },
+        ).catch(() => {
+          // 动作分发失败时不阻断 UI（Renderer 侧会记录错误）
+        })
+      }
+
+      return () => {
+        const card = cardProps()
+        const disabled = isStreaming.value
+        return h('div', { class: 'openui-approval-card' }, [
+          h('div', { class: 'openui-approval-card__head' }, [
+            h('strong', { class: 'openui-approval-card__title' }, card.title),
+            h('span', { class: `openui-approval-card__risk is-${card.risk}` }, card.risk),
+          ]),
+          h('p', { class: 'openui-approval-card__desc' }, card.description),
+          h('div', { class: 'openui-approval-card__actions' }, [
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'openui-approval-card__btn is-reject',
+                disabled,
+                onClick: () => fireDecision('reject'),
+              },
+              '拒绝',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'openui-approval-card__btn is-approve',
+                disabled,
+                onClick: () => fireDecision('approve'),
+              },
+              '确认',
+            ),
+          ]),
+        ])
+      }
+    },
+  }),
 })
 
 /** 指标：展示一个名称 / 数值 / 单位三元组。 */
@@ -153,12 +237,14 @@ const Metric = defineComponent({
   props: metricPropsSchema,
   description: '指标展示，包含一个名称、数值与可选单位说明。',
   /** 渲染指标名称、值与提示 */
-  component: (renderProps: ComponentRenderProps<z.infer<typeof metricPropsSchema>>) =>
-    h('div', { class: 'openui-metric' }, [
-      h('span', renderProps.props.label),
-      h('strong', String(renderProps.props.value)),
-      h('span', renderProps.props.hint ?? ''),
-    ]),
+  component: (renderProps: ComponentRenderProps<z.infer<typeof metricPropsSchema>>) => {
+    const metric = renderProps.props
+    return h('div', { class: 'openui-metric' }, [
+      h('span', { class: 'openui-metric__label' }, metric.label),
+      h('strong', { class: 'openui-metric__value' }, String(metric.value)),
+      metric.hint ? h('span', { class: 'openui-metric__hint' }, metric.hint) : null,
+    ])
+  },
 })
 
 /**
@@ -210,12 +296,23 @@ const Table = defineComponent({
     ]),
 })
 
-/** 文本：纯文本段落，用于叙述性补充说明。 */
+/**
+ * 文本：按 Markdown 渲染的文本段落。
+ *
+ * 模型输出 `root = Text("# 标题\n- 列表")` 或工具兜底正文时，渲染为格式化 HTML
+ * （标题 / 列表 / 加粗 / 表格 / 代码块），不再把 Markdown 原文裸露为纯文本。
+ * `renderMarkdown` 已关闭原始 HTML，并对链接做 `noopener` 加固。
+ */
 const Text = defineComponent({
   name: 'Text',
   props: textPropsSchema,
-  description: '纯文本段落，用于展示一段叙述性说明文字。',
-  component: simpleBoxRenderer('p', 'openui-text'),
+  description: 'Markdown 文本段落，支持标题、列表、加粗、表格与代码块等 Markdown 格式。',
+  /** 渲染 Markdown 文本为 HTML */
+  component: (renderProps: ComponentRenderProps<z.infer<typeof textPropsSchema>>) =>
+    h('div', {
+      class: 'openui-text',
+      innerHTML: renderMarkdown(renderProps.props.content),
+    }),
 })
 
 /**

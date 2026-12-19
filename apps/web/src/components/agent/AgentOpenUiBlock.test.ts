@@ -97,4 +97,85 @@ describe('AgentOpenUiBlock 挂载', () => {
       }),
     ).not.toThrow()
   })
+
+  it('Text 按 Markdown 渲染（标题 / 列表 / 加粗 / 代码块），不再裸露 Markdown 原文', () => {
+    const wrapper = mount(AgentOpenUiBlock, {
+      props: {
+        text: 'root = Text("# 只读查询总结\\n\\n- **总数：107 张**\\n- 第二项\\n\\n```json\\n{\\"a\\":1}\\n```")',
+        isStreaming: false,
+      },
+    })
+    const text = wrapper.find('.openui-text')
+    expect(text.exists()).toBe(true)
+    expect(text.find('h1').text()).toBe('只读查询总结')
+    expect(text.find('strong').text()).toBe('总数：107 张')
+    expect(text.findAll('li')).toHaveLength(2)
+    expect(text.find('pre code').text()).toContain('"a":1')
+    // 不再展示 Markdown 语法原文
+    expect(text.text()).not.toContain('# 只读查询总结')
+    expect(text.text()).not.toContain('**总数')
+  })
+
+  it('StoryCard 完整展示 cardId / 标题 / 状态 / TAPD / 工作区 / 阶段（Stack 多卡）', () => {
+    const wrapper = mount(AgentOpenUiBlock, {
+      props: {
+        text: 'root = Stack("vertical", 8, [card0, card1])\ncard0 = StoryCard("tapd:1", "弱网重连优化", "已发布", "1138260062001029062", "supply-cs", "run · Phase 0")\ncard1 = StoryCard("ws:agent-group", "agent-group")',
+        isStreaming: false,
+      },
+    })
+    const cards = wrapper.findAll('.openui-story-card')
+    expect(cards).toHaveLength(2)
+    const first = cards[0]!
+    expect(first.find('.openui-story-card__id').text()).toBe('tapd:1')
+    expect(first.find('.openui-story-card__title').text()).toBe('弱网重连优化')
+    expect(first.find('.openui-story-card__status').text()).toBe('已发布')
+    const meta = first.find('.openui-story-card__meta').text()
+    expect(meta).toContain('TAPD 1138260062001029062')
+    expect(meta).toContain('工作区 supply-cs')
+    expect(meta).toContain('run · Phase 0')
+    // 第二张卡未传可选字段时不渲染空元信息行
+    expect(cards[1]!.find('.openui-story-card__meta').exists()).toBe(false)
+  })
+
+  it('ApprovalCard 渲染确认 / 拒绝按钮，点击拒绝触发 approval_reject action 并携带 approvalId', async () => {
+    const wrapper = mount(AgentOpenUiBlock, {
+      props: {
+        text: 'root = ApprovalCard("高风险操作", "删除工作区", "high", "appr-9")',
+        isStreaming: false,
+      },
+    })
+    const rejectBtn = wrapper.find('.openui-approval-card__btn.is-reject')
+    const approveBtn = wrapper.find('.openui-approval-card__btn.is-approve')
+    expect(rejectBtn.exists()).toBe(true)
+    expect(approveBtn.exists()).toBe(true)
+    expect(rejectBtn.text()).toBe('拒绝')
+    expect(approveBtn.text()).toBe('确认')
+    expect(wrapper.find('.openui-approval-card__risk.is-high').text()).toBe('high')
+
+    await rejectBtn.trigger('click')
+    await Promise.resolve()
+    const emitted = wrapper.emitted('action')
+    expect(emitted).toBeTruthy()
+    const event = emitted![0]![0] as {
+      type: string
+      params: Record<string, unknown>
+    }
+    expect(event.type).toBe('approval_reject')
+    expect(event.params).toMatchObject({ decision: 'reject', approvalId: 'appr-9' })
+  })
+
+  it('ApprovalCard 流式期间禁用确认 / 拒绝按钮', () => {
+    const wrapper = mount(AgentOpenUiBlock, {
+      props: {
+        text: 'root = ApprovalCard("高风险操作", "删除工作区", "high", "appr-9")',
+        isStreaming: true,
+      },
+    })
+    expect(
+      wrapper.find('.openui-approval-card__btn.is-approve').attributes('disabled'),
+    ).toBeDefined()
+    expect(
+      wrapper.find('.openui-approval-card__btn.is-reject').attributes('disabled'),
+    ).toBeDefined()
+  })
 })

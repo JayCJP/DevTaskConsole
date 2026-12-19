@@ -50,7 +50,6 @@ import {
   buildOpenUiLangForToolResult,
   extractAskQuestions,
   formatParamsPreview,
-  formatToolResultPreview,
   isDisplayTool,
   normalizeAskAnswers,
   truncatePreview,
@@ -198,11 +197,18 @@ function extractImageSource(
 /** 把 `tool_result.content` 解析为「文本预览 + 内嵌图片」两部分 */
 function extractToolResultContent(content: ToolResultContentBlock['content']): {
   preview: string
+  text: string
   images: AgentImagePart['source'][]
   imagesWithType: Array<Pick<AgentImagePart, 'mediaType' | 'source'>>
 } {
   if (typeof content === 'string' || !Array.isArray(content)) {
-    return { preview: formatToolResultPreview(content), images: [], imagesWithType: [] }
+    const rawText = typeof content === 'string' ? content : ''
+    return {
+      preview: truncatePreview(rawText),
+      text: rawText,
+      images: [],
+      imagesWithType: [],
+    }
   }
   const textParts: string[] = []
   const imagesWithType: Array<Pick<AgentImagePart, 'mediaType' | 'source'>> = []
@@ -221,6 +227,7 @@ function extractToolResultContent(content: ToolResultContentBlock['content']): {
   const joined = textParts.join('\n')
   return {
     preview: truncatePreview(joined),
+    text: joined,
     images: imagesWithType.map((item) => item.source),
     imagesWithType,
   }
@@ -2629,9 +2636,11 @@ export class AgentOrchestrator {
 
     await this.persistParts(activeTurn)
 
-    // 展示类工具只读产出追加 openui 片段，替代旧的 content_block 事件
+    // 展示类工具只读产出追加 openui 片段，替代旧的 content_block 事件。
+    // 使用未截断的 `extracted.text` 生成结构化 OpenUI（StoryCard / Table / Markdown Text），
+    // `resultPreview` 仍保留截断预览供工具详情展示。
     if (!block.is_error && isDisplayTool(toolCall.toolName)) {
-      const openUiText = buildOpenUiLangForToolResult(toolCall.toolName, resultPreview)
+      const openUiText = buildOpenUiLangForToolResult(toolCall.toolName, extracted.text)
       const openUiPart: AgentOpenUiPart = {
         type: 'openui',
         id: `tool:${block.tool_use_id}`,

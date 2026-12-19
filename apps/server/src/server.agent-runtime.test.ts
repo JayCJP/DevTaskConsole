@@ -2851,6 +2851,145 @@ describe('Bear Agent SSE parts (mixed stream)', () => {
       await app.close()
     }
   })
+
+  it('需求上下文卡展示工具产出 StoryCard 结构化 openui part（兼容 MCP content-block 外壳）', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const workspacesRoot = join(dataDirectory, 'workspaces')
+    const payload = {
+      cards: [
+        {
+          cardId: 'tapd:1138260062001029062',
+          kind: 'full_story',
+          tapd: {
+            tapdStoryId: '1138260062001029062',
+            title: '【客服】1v1客服支持分组和接待指定门店用户',
+            status: 'status_9',
+          },
+          story: { storyId: '1v1客服分组接待门店', mode: 'run', phase: 0, harnessActive: false },
+          workspace: {
+            name: 'supply-cs',
+            localPath: 'D:\\test-blanch\\supply-cs',
+            repos: [],
+            missingProjects: [],
+          },
+          crons: [],
+          snapshotAt: '2026-12-19T13:20:59.750Z',
+        },
+      ],
+      total: 107,
+      snapshotAt: '2026-12-19T13:20:59.750Z',
+    }
+    // 复刻 SDK 真实形态：tool_result.content 为 MCP content-block 数组的 JSON 字符串
+    const toolResultContent = JSON.stringify([{ type: 'text', text: JSON.stringify(payload) }])
+    const fakeRuntime: AgentSdkRuntime = {
+      startQuery(request): AgentSdkQueryHandle {
+        return {
+          async interrupt() {},
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: 'system',
+              subtype: 'init',
+              uuid: 'sys-cards',
+              session_id: 'sdk-cards',
+              tools: ['mcp__devtask__list_story_context_cards'],
+              model: request.model ?? 'claude-sonnet-4',
+              permissionMode: 'default',
+            }
+            const toolUseID = 'tc-story-cards'
+            await request.canUseTool(
+              'mcp__devtask__list_story_context_cards',
+              {},
+              { signal: request.abortController.signal, toolUseID },
+            )
+            yield {
+              type: 'user',
+              uuid: 'user-cards',
+              session_id: 'sdk-cards',
+              parent_tool_use_id: null,
+              message: {
+                role: 'user',
+                content: [
+                  { type: 'tool_result', tool_use_id: toolUseID, content: toolResultContent },
+                ],
+              },
+            }
+            yield {
+              type: 'result',
+              subtype: 'success',
+              uuid: 'res-cards',
+              session_id: 'sdk-cards',
+              duration_ms: 10,
+              duration_api_ms: 8,
+              is_error: false,
+              num_turns: 1,
+              result: '已完成',
+              total_cost_usd: 0,
+              usage: { input_tokens: 5, output_tokens: 3 },
+              permission_denials: [],
+            }
+          },
+        }
+      },
+    }
+    const app = buildServer({
+      token: TOKEN,
+      logger: false,
+      dataDirectory,
+      workspacesRoot,
+      agentRuntime: fakeRuntime,
+    })
+
+    try {
+      const baseUrl = await startLoopback(app)
+      const appSettings = new AppSettingsStore(dataDirectory)
+      await appSettings.set('agentApiKey', 'cb-cards-key')
+      const createdRes = await fetch(`${baseUrl}/api/v1/agent/sessions`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ title: '需求卡渲染测试' }),
+      })
+      const session = agentSessionSchema.parse(await createdRes.json())
+      const streamRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}/messages`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ content: '列一下需求卡' }),
+      })
+      expect(streamRes.status).toBe(200)
+      const events = await readSseEvents(streamRes)
+
+      const openUiPart = events
+        .filter(
+          (item): item is Extract<AgentSseEvent, { type: 'part' }> =>
+            item.type === 'part' && item.part.type === 'openui',
+        )
+        .map((item) => item.part)
+        .find((part) => part.type === 'openui')
+      expect(openUiPart).toBeDefined()
+      if (openUiPart && openUiPart.type === 'openui') {
+        expect(openUiPart.text).toContain('root = Stack(')
+        expect(openUiPart.text).toContain('= StoryCard("tapd:1138260062001029062"')
+        expect(openUiPart.text).toContain('已发布')
+        expect(openUiPart.text).toContain('共 107 张需求上下文卡')
+        expect(openUiPart.text).not.toContain('[{"type":"text"')
+      }
+
+      // 结构化 openui 文本随消息明细读回（持久化在 parts_json）
+      const detailRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}`, {
+        headers: authHeaders(),
+      })
+      const detail = agentSessionDetailSchema.parse(await detailRes.json())
+      const persisted = detail.messages
+        .flatMap((message) => message.parts)
+        .find((part) => part.type === 'openui')
+      expect(persisted?.type).toBe('openui')
+      if (persisted?.type === 'openui') {
+        expect(persisted.text).toContain('StoryCard(')
+      }
+    } finally {
+      await app.close()
+    }
+  })
 })
 
 describe('Bear Agent SDK 全类型输出与新 part 协议', () => {

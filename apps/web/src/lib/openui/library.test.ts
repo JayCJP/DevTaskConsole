@@ -14,4 +14,27 @@ describe('OpenUI 白名单库解析展示类内容块', () => {
     expect(program).toBeDefined()
     expect(JSON.stringify(program)).toContain('list_workspaces')
   })
+
+  it('解析 Stack + 多张 StoryCard 组合（需求卡列表）', () => {
+    const parser = createParser(openuiLibrary.toJSONSchema())
+    const program = parser.parse(
+      'root = Stack("vertical", 8, [card0, card1, note])\n' +
+        'card0 = StoryCard("tapd:1", "需求一", "已发布", "1138", "supply-cs", "run · Phase 0")\n' +
+        'card1 = StoryCard("ws:agent-group", "agent-group", "", "", "agent-group", "fixbugs · Phase 2")\n' +
+        'note = Text("共 2 张需求上下文卡")',
+    )
+    const serialized = JSON.stringify(program)
+    expect(serialized).toContain('"typeName":"Stack"')
+    expect(serialized).toContain('"typeName":"StoryCard"')
+    expect(serialized).toContain('"workspaceName":"supply-cs"')
+    expect((program as { meta?: { incomplete?: boolean } }).meta?.incomplete).toBe(false)
+  })
+
+  it('解析含 Markdown 换行的 Text 字符串', () => {
+    const parser = createParser(openuiLibrary.toJSONSchema())
+    const program = parser.parse('root = Text("# 标题\\n\\n- 项目 **加粗**")')
+    const serialized = JSON.stringify(program)
+    expect(serialized).toContain('"typeName":"Text"')
+    expect(serialized).toContain('# 标题')
+  })
 })
