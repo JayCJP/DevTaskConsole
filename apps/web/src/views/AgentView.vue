@@ -3572,9 +3572,10 @@ onBeforeUnmount(() => {
   color: var(--text);
   line-height: var(--el-font-line-height-primary, 1.5);
 }
+/* 首帧「深度思考中…」占位左对齐，与正文起点保持一致 */
 .va-bubble-list :deep(.elx-bubble__loading-wrap) {
   display: flex;
-  justify-content: center;
+  justify-content: flex-start;
   align-items: center;
   gap: 5px;
 }
@@ -3600,14 +3601,13 @@ onBeforeUnmount(() => {
   max-width: var(--elx-bubble-content-max-width, 90%);
 }
 
+/* 助手气泡去装饰：不要背景、边框、圆角与内边距，仅保留排版与文字色 */
 .va-bubble-list :deep(.elx-bubble--start .elx-bubble__content) {
-  --elx-bubble-bg: var(--bg-raised);
-  --elx-bubble-border-color: var(--line-subtle);
   --elx-bubble-text-color: var(--text);
-  --elx-bubble-radius: var(--radius-md);
-  padding: 14px 16px;
-  border: 1px solid var(--line-subtle);
-  border-radius: var(--radius-md) var(--radius-md) var(--radius-md) var(--radius-xs);
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
   min-width: min(320px, 100%);
   text-align: left;
 }
