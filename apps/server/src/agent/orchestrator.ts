@@ -2,9 +2,12 @@ import { randomUUID } from 'node:crypto'
 import type {
   CanUseTool,
   CanUseToolOptions,
+  ContentBlock,
   McpServerConfig,
   Message,
   PermissionResult,
+  TextContentBlock,
+  ThinkingConfig,
   ToolResultContentBlock,
   ToolUseContentBlock,
 } from '@tencent-ai/agent-sdk'
@@ -14,15 +17,25 @@ import type {
   AgentApprovalRecord,
   AgentAskAnswers,
   AgentCitedCard,
+  AgentImagePart,
   AgentMessage,
+  AgentMessagePart,
+  AgentNoticePart,
+  AgentOpenUiPart,
+  AgentReasoningPart,
   AgentSession,
   AgentSessionAbortResponse,
   AgentSessionUsage,
   AgentSseEvent,
+  AgentTaskPart,
+  AgentTaskPartStatus,
+  AgentTextPart,
   AgentToolCall,
+  AgentToolPart,
   AgentToolRiskLevel,
   StoryContextCard,
 } from '@devtask/shared'
+import { collectMessageToolCalls, collectMessageText } from '@devtask/shared'
 import type { AppSettingsStore } from '../settings/app-settings-store.js'
 import { resolveAgentConfig } from '../settings/agent-config.js'
 import {
@@ -49,6 +62,34 @@ export const DEFAULT_AGENT_APPROVAL_TIMEOUT_MS = 5 * 60 * 1000
 
 /** 当上下文占用达到或超过窗口上限的 60% 时自动触发上下文压缩 */
 export const AUTO_COMPACT_CONTEXT_RATIO = 0.6
+
+/** 后台任务片段合法状态集合（用于纠偏 SDK 上报的非法状态） */
+const TASK_PART_STATUSES: ReadonlySet<string> = new Set<AgentTaskPartStatus>([
+  'pending',
+  'running',
+  'paused',
+  'completed',
+  'failed',
+  'stopped',
+  'killed',
+])
+
+/** 后台任务片段终态集合 */
+const TASK_PART_TERMINAL_STATUSES: ReadonlySet<AgentTaskPartStatus> = new Set<AgentTaskPartStatus>([
+  'completed',
+  'failed',
+  'stopped',
+  'killed',
+])
+
+/** 上下文压缩提示片段的固定 id（同 id 复用，避免重复插入） */
+const COMPACTING_NOTICE_ID = 'notice:compacting'
+
+/** 上下文压缩提示文案：进行中 */
+const COMPACTING_TEXT_RUNNING = '正在压缩上下文…'
+
+/** 上下文压缩提示文案：完成 */
+const COMPACTING_TEXT_DONE = '已完成上下文压缩'
 
 /** 判断当前用量快照是否达到 60% 自动压缩阈值 */
 function shouldAutoCompactContext(
@@ -94,6 +135,95 @@ function clearCompactingFlag(usage: AgentSessionUsage | undefined): AgentSession
   const rest = { ...usage }
   delete rest.compacting
   return rest
+}
+
+/**
+ * 把后台任务状态归一化为合法枚举。
+ * SDK 偶尔上报非预期值（如 `patch.status` 非法），必须兜底避免整帧 SSE 校验失败。
+ * @param raw 原始状态值
+ * @param fallback 非法时的兜底状态
+ * @returns 合法的任务状态
+ */
+function normalizeTaskStatus(
+  raw: unknown,
+  fallback: AgentTaskPartStatus = 'failed',
+): AgentTaskPartStatus {
+  return typeof raw === 'string' && TASK_PART_STATUSES.has(raw)
+    ? (raw as AgentTaskPartStatus)
+    : fallback
+}
+
+/**
+ * 取单条 SDK 消息对应的 step message id；缺失时用后端自增 `step-${n}`。
+ * @param raw 原始候选 id
+ * @param nextSeq 自增序号生成函数
+ * @returns 稳定可用的 step 标识
+ */
+function resolveStepMessageId(raw: unknown, nextSeq: () => number): string {
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : `step-${nextSeq()}`
+}
+
+/**
+ * 从 SDK `image` 内容块提取可展示的图片来源（base64 或 url）。
+ * @param block 图片块（结构来自 SDK，字段宽松）
+ * @returns `{ mediaType, source }`；不支持的来源返回 undefined
+ */
+function extractImageSource(
+  block: unknown,
+): Pick<AgentImagePart, 'mediaType' | 'source'> | undefined {
+  if (!block || typeof block !== 'object') return undefined
+  const source = (block as { source?: unknown }).source
+  if (!source || typeof source !== 'object') return undefined
+  const src = source as { type?: unknown; data?: unknown; url?: unknown; media_type?: unknown }
+  const mediaType = src.media_type
+  const allowed = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'] as const
+  if (typeof mediaType !== 'string' || !(allowed as readonly string[]).includes(mediaType)) {
+    return undefined
+  }
+  if (src.type === 'base64' && typeof src.data === 'string') {
+    return {
+      mediaType: mediaType as AgentImagePart['mediaType'],
+      source: { type: 'base64', data: src.data },
+    }
+  }
+  if (src.type === 'url' && typeof src.url === 'string' && src.url) {
+    return {
+      mediaType: mediaType as AgentImagePart['mediaType'],
+      source: { type: 'url', url: src.url },
+    }
+  }
+  return undefined
+}
+
+/** 把 `tool_result.content` 解析为「文本预览 + 内嵌图片」两部分 */
+function extractToolResultContent(content: ToolResultContentBlock['content']): {
+  preview: string
+  images: AgentImagePart['source'][]
+  imagesWithType: Array<Pick<AgentImagePart, 'mediaType' | 'source'>>
+} {
+  if (typeof content === 'string' || !Array.isArray(content)) {
+    return { preview: formatToolResultPreview(content), images: [], imagesWithType: [] }
+  }
+  const textParts: string[] = []
+  const imagesWithType: Array<Pick<AgentImagePart, 'mediaType' | 'source'>> = []
+  for (const block of content) {
+    if (!block || typeof block !== 'object') continue
+    if (block.type === 'text' && typeof (block as TextContentBlock).text === 'string') {
+      textParts.push((block as TextContentBlock).text)
+    } else if (block.type === 'image') {
+      const extracted = extractImageSource(block)
+      if (extracted) imagesWithType.push(extracted)
+      else textParts.push('[image]')
+    } else {
+      textParts.push(`[${String(block.type ?? 'unknown')}]`)
+    }
+  }
+  const joined = textParts.join('\n')
+  return {
+    preview: truncatePreview(joined),
+    images: imagesWithType.map((item) => item.source),
+    imagesWithType,
+  }
 }
 
 /** `resume` 失效降级时最多注入 SQLite 中的最近消息条数 */
@@ -223,6 +353,8 @@ export interface PreparedAgentTurn {
   readonly apiKey: string
   readonly internetEnv: string
   readonly maxTurns: number
+  /** 深度思考配置（由 `agentThinkingMode` 推导），透传给 SDK */
+  readonly thinking?: ThinkingConfig
   readonly resumeSessionId?: string
   readonly priorUsage?: AgentSessionUsage
   readonly priorMessages: AgentMessage[]
@@ -230,15 +362,57 @@ export interface PreparedAgentTurn {
 }
 
 /** 单会话运行期内存状态 */
-interface ActiveTurnState {
+export interface ActiveTurnState {
   sessionId: string
   assistantMessageId: string
   abortController: AbortController
   handle?: AgentSdkQueryHandle
   aborted: boolean
   abortReason?: string
+  /** 已进入的轮次终态类型；一旦置位，本轮不再发送任何 `part` / `part_delta` 事件 */
+  terminalEvent?: 'turn_done' | 'turn_error' | 'turn_aborted'
+  /** 全量工具调用索引（运行期内存 Map，便于审批/恢复扫描） */
   toolCalls: Map<string, AgentToolCall>
-  toolStartEmitted: Set<string>
+  /** 有序消息片段（权威顺序；与落盘 `assistantMessage.parts` 一致） */
+  parts: AgentMessagePart[]
+  /** part id → 数组下标，用于 upsert 定位 */
+  partIndexById: Map<string, number>
+  /** 下一个可分配的顺序下标 */
+  nextPartIndex: number
+  /** 当前正在流式接收的 content block 缓冲（按 SDK index） */
+  blockBuffers: Map<
+    number,
+    {
+      kind: 'thinking' | 'text' | 'tool'
+      partId: string
+      raw: string
+      startedAt: number
+      /** 文本 part 是否已经发出 `part`（用于避免空片段） */
+      created: boolean
+      /** 工具输入 JSON 增量（仅 kind='tool'） */
+      partialJson: string
+      /** 对应的 toolUseId（仅 kind='tool'） */
+      toolUseId?: string
+    }
+  >
+  /** 已开启但未闭合的 reasoning（关闭时写 durationMs） */
+  openReasonings: Map<string, { startedAt: number }>
+  /** 当前 `stream_event` step 对应的 SDK message id（`message_start` 时写入，用于推导 part id） */
+  streamStepMessageId?: string
+  /**
+   * 最近一个经 `stream_event` 产出 reasoning 的 step 的流式标记（用于 assistant 回放去重，BUG-02）。
+   * `content_block_stop` / `message_stop` 后仍保留，直到被对应的 `assistant` 完整消息消费，
+   * 从而不依赖 `message_start` / `msg.message.id` 一定存在。
+   */
+  lastStreamedReasoningStep?: {
+    /** 该 step 各流式 thinking 片段 partId（thinking_delta 累积到 parts 的 text） */
+    thinkingPartIds: string[]
+    /** 该 step 是否流式产出了 redacted_thinking */
+    hasRedacted: boolean
+  }
+  /** 全局图像序号（超大 base64 替换为 notice 时使用） */
+  nextImageOmittedSeq: number
+  /** 本次轮次内的读取/写入延迟队列，便于终态统一落盘 */
   latestUsage?: AgentSessionUsage
   emit?: AgentSseEmitter
   donePromise: Promise<void>
@@ -352,11 +526,13 @@ function buildAgentPrompt(
         msg.citedCards.length > 0
           ? ` [引用卡片: ${msg.citedCards.map((item) => item.cardId).join(', ')}]`
           : ''
+      const toolCalls = collectMessageToolCalls(msg)
       const toolNote =
-        msg.toolCalls.length > 0
-          ? ` [工具: ${msg.toolCalls.map((tc) => `${tc.toolName}:${tc.status}`).join(', ')}]`
+        toolCalls.length > 0
+          ? ` [工具: ${toolCalls.map((tc) => `${tc.toolName}:${tc.status}`).join(', ')}]`
           : ''
-      return `- ${roleLabel}${cardNote}${toolNote}: ${truncatePreview(msg.content || '(空)', 300)}`
+      const text = collectMessageText(msg)
+      return `- ${roleLabel}${cardNote}${toolNote}: ${truncatePreview(text || '(空)', 300)}`
     })
     sections.push(
       `<recovered_conversation_summary>\n以下是该会话在数据库中的近期对话摘要（因底层 SDK 会话无法 resume，已自动开启新会话续接上下文）：\n${historyLines.join('\n')}\n</recovered_conversation_summary>`,
@@ -386,12 +562,21 @@ function isAbortError(error: unknown): boolean {
 }
 
 /**
+ * 把深度思考模式映射为 SDK `ThinkingConfig`。
+ * @param mode 配置的思考模式
+ * @returns SDK 可直接消费的 `ThinkingConfig`
+ */
+function toThinkingConfig(mode: 'adaptive' | 'disabled'): ThinkingConfig {
+  return mode === 'disabled' ? { type: 'disabled' } : { type: 'adaptive' }
+}
+
+/**
  * 小熊 Agent 会话执行编排器。
  *
  * 职责：
  * - 单会话串行防重入（跨会话互不阻塞）；
  * - 实时拉取引用卡片快照并落盘用户/助手消息；
- * - 桥接 SDK 消息流与 HTTP SSE 事件；
+ * - 桥接 SDK 消息流（16 种 Message / 6 种 ContentBlock / 6 种 stream_event）与 HTTP SSE 事件（6 类 part 协议）；
  * - 统一 `canUseTool` 分级权限与异步人工审批（含超时自动拒绝与中断取消）；
  * - 支持主动中断、删除运行中会话先中断再删除、热切换模型与 `resume` 失效自动降级。
  */
@@ -435,20 +620,7 @@ export class AgentOrchestrator {
       throw new AgentSessionBusyError(sessionId)
     }
 
-    let resolveDone!: () => void
-    const donePromise = new Promise<void>((resolve) => {
-      resolveDone = resolve
-    })
-    const activeTurn: ActiveTurnState = {
-      sessionId,
-      assistantMessageId: '',
-      abortController: new AbortController(),
-      aborted: false,
-      toolCalls: new Map(),
-      toolStartEmitted: new Set(),
-      donePromise,
-      resolveDone,
-    }
+    const activeTurn = this.createActiveTurnState(sessionId)
     this.activeTurns.set(sessionId, activeTurn)
 
     try {
@@ -457,7 +629,7 @@ export class AgentOrchestrator {
 
       const userMessage = await this.deps.sessions.appendMessage(sessionId, {
         role: 'user',
-        content: input.content,
+        parts: buildUserMessageParts(input.content, sessionId),
         citedCards: citedCards as AgentCitedCard[],
         status: 'done',
       })
@@ -474,7 +646,7 @@ export class AgentOrchestrator {
 
       const assistantMessage = await this.deps.sessions.appendMessage(sessionId, {
         role: 'assistant',
-        content: '',
+        parts: [],
         status: 'streaming',
       })
       activeTurn.assistantMessageId = assistantMessage.id
@@ -489,6 +661,7 @@ export class AgentOrchestrator {
         apiKey: config.apiKey,
         internetEnv: config.internetEnv,
         maxTurns: config.maxTurns,
+        thinking: toThinkingConfig(config.thinkingMode),
         ...(detail.sdkSessionId ? { resumeSessionId: detail.sdkSessionId } : {}),
         ...(detail.usage ? { priorUsage: detail.usage } : {}),
         priorMessages: detail.messages,
@@ -533,20 +706,7 @@ export class AgentOrchestrator {
       throw new AgentSessionBusyError(sessionId)
     }
 
-    let resolveDone!: () => void
-    const donePromise = new Promise<void>((resolve) => {
-      resolveDone = resolve
-    })
-    const activeTurn: ActiveTurnState = {
-      sessionId,
-      assistantMessageId: '',
-      abortController: new AbortController(),
-      aborted: false,
-      toolCalls: new Map(),
-      toolStartEmitted: new Set(),
-      donePromise,
-      resolveDone,
-    }
+    const activeTurn = this.createActiveTurnState(sessionId)
     this.activeTurns.set(sessionId, activeTurn)
 
     const trimmedInstructions = instructions?.trim()
@@ -555,14 +715,14 @@ export class AgentOrchestrator {
     try {
       const userMessage = await this.deps.sessions.appendMessage(sessionId, {
         role: 'user',
-        content: commandText,
+        parts: buildUserMessageParts(commandText, sessionId),
         citedCards: [],
         status: 'done',
       })
       await this.deps.sessions.updateSession(sessionId, { status: 'streaming' })
       const assistantMessage = await this.deps.sessions.appendMessage(sessionId, {
         role: 'assistant',
-        content: '',
+        parts: [],
         status: 'streaming',
       })
       activeTurn.assistantMessageId = assistantMessage.id
@@ -578,6 +738,7 @@ export class AgentOrchestrator {
         apiKey: config.apiKey,
         internetEnv: config.internetEnv,
         maxTurns: config.maxTurns,
+        thinking: toThinkingConfig(config.thinkingMode),
         resumeSessionId: detail.sdkSessionId,
         ...(detail.usage ? { priorUsage: detail.usage } : {}),
         priorMessages: detail.messages,
@@ -655,7 +816,7 @@ export class AgentOrchestrator {
           emit: safeEmit,
         })
         if (activeTurn.aborted) {
-          await this.finalizeAbortedTurn(activeTurn, assistantText, safeEmit)
+          await this.finalizeAbortedTurn(activeTurn, safeEmit)
           return
         }
         if (!preCompactOutcome.errorMessage) {
@@ -686,7 +847,7 @@ export class AgentOrchestrator {
         ? prepared.compactInstructions
           ? `/compact ${prepared.compactInstructions}`
           : '/compact'
-        : buildAgentPrompt(prepared.userMessage.content, prepared.citedCards)
+        : buildAgentPrompt(collectMessageText(prepared.userMessage), prepared.citedCards)
 
       let outcome = await this.executeQueryAttempt({
         prepared: effectivePrepared,
@@ -708,7 +869,7 @@ export class AgentOrchestrator {
       ) {
         await this.deps.sessions.updateSession(sessionId, { sdkSessionId: null })
         const fallbackPrompt = buildAgentPrompt(
-          prepared.userMessage.content,
+          collectMessageText(prepared.userMessage),
           prepared.citedCards,
           prepared.priorMessages,
         )
@@ -723,17 +884,16 @@ export class AgentOrchestrator {
       }
 
       if (activeTurn.aborted) {
-        await this.finalizeAbortedTurn(activeTurn, assistantText, safeEmit)
+        await this.finalizeAbortedTurn(activeTurn, safeEmit)
         return
       }
 
       let persistedUsage = clearCompactingFlag(outcome.usage ?? activeTurn.latestUsage)
 
       if (outcome.errorMessage) {
-        const persistedToolCalls = [...activeTurn.toolCalls.values()]
+        this.finalizeTurnPartsError(activeTurn)
         finalAssistantMessage = await this.deps.sessions.updateMessage(assistantMessage.id, {
-          content: assistantText,
-          toolCalls: persistedToolCalls,
+          parts: activeTurn.parts,
           status: 'aborted',
         })
         finalSession = await this.deps.sessions.updateSession(sessionId, {
@@ -741,13 +901,17 @@ export class AgentOrchestrator {
           ...(outcome.sdkSessionId ? { sdkSessionId: outcome.sdkSessionId } : {}),
           ...(persistedUsage ? { usage: persistedUsage } : {}),
         })
+        this.markTerminal(activeTurn, 'turn_error')
+        const finalizedAssistant =
+          finalAssistantMessage ??
+          (await this.buildAssistantSnapshot(activeTurn, assistantMessage, 'aborted'))
         safeEmit({
           type: 'turn_error',
           sessionId,
           messageId: assistantMessage.id,
           code: outcome.errorCode ?? 'AGENT_EXECUTION_ERROR',
           message: outcome.errorMessage,
-          ...(finalAssistantMessage ? { assistantMessage: finalAssistantMessage } : {}),
+          assistantMessage: finalizedAssistant,
           ...(finalSession ? { session: finalSession } : {}),
         })
         return
@@ -755,13 +919,9 @@ export class AgentOrchestrator {
 
       if (isCompact && !assistantText.trim()) {
         const preTokens = outcome.compactPreTokens ?? prepared.priorUsage?.contextUsed
-        assistantText = formatCompactSummaryText('已完成上下文压缩', preTokens, persistedUsage)
-        safeEmit({
-          type: 'text_delta',
-          sessionId,
-          messageId: assistantMessage.id,
-          delta: assistantText,
-        })
+        const summary = formatCompactSummaryText('已完成上下文压缩', preTokens, persistedUsage)
+        assistantText = summary
+        this.emitTextPartAppend(activeTurn, summary, safeEmit)
       }
 
       // 轮次结束后阈值检测：若本轮对话后上下文占用达到 >= 60%，立即自动压缩，避免下一轮再超限
@@ -790,7 +950,7 @@ export class AgentOrchestrator {
           emit: safeEmit,
         })
         if (activeTurn.aborted) {
-          await this.finalizeAbortedTurn(activeTurn, assistantText, safeEmit)
+          await this.finalizeAbortedTurn(activeTurn, safeEmit)
           return
         }
         if (!postCompactOutcome.errorMessage) {
@@ -815,12 +975,7 @@ export class AgentOrchestrator {
           )
           const appended = assistantText.trim() ? `\n\n---\n_${autoNotice}_` : autoNotice
           assistantText += appended
-          safeEmit({
-            type: 'text_delta',
-            sessionId,
-            messageId: assistantMessage.id,
-            delta: appended,
-          })
+          this.emitTextPartAppend(activeTurn, appended, safeEmit)
         } else if (persistedUsage) {
           persistedUsage = clearCompactingFlag(persistedUsage)
           if (persistedUsage) {
@@ -835,17 +990,8 @@ export class AgentOrchestrator {
         }
       }
 
-      const persistedToolCalls = [...activeTurn.toolCalls.values()]
-      finalAssistantMessage = (await this.deps.sessions.updateMessage(assistantMessage.id, {
-        content: assistantText,
-        toolCalls: persistedToolCalls,
-        status: 'done',
-      })) ?? {
-        ...assistantMessage,
-        content: assistantText,
-        toolCalls: persistedToolCalls,
-        status: 'done',
-      }
+      // 终态闭合：所有未完成片段先收敛为 done/终态，再落盘，最后才发 turn_done
+      finalAssistantMessage = await this.finalizeTurnDone(activeTurn, assistantMessage, safeEmit)
       finalSession =
         (await this.deps.sessions.updateSession(sessionId, {
           status: 'idle',
@@ -854,6 +1000,7 @@ export class AgentOrchestrator {
         })) ?? (await this.deps.sessions.getSession(sessionId))
 
       if (finalSession) {
+        this.markTerminal(activeTurn, 'turn_done')
         safeEmit({
           type: 'turn_done',
           sessionId,
@@ -864,26 +1011,27 @@ export class AgentOrchestrator {
       }
     } catch (error) {
       if (activeTurn.aborted) {
-        await this.finalizeAbortedTurn(activeTurn, assistantText, safeEmit)
+        await this.finalizeAbortedTurn(activeTurn, safeEmit)
       } else {
         const message = error instanceof Error ? error.message : String(error)
-        const persistedToolCalls = [...activeTurn.toolCalls.values()]
-        const updatedMsg = await this.deps.sessions.updateMessage(assistantMessage.id, {
-          content: assistantText,
-          toolCalls: persistedToolCalls,
-          status: 'aborted',
-        })
+        this.finalizeTurnPartsError(activeTurn)
+        const updatedMsg =
+          (await this.deps.sessions.updateMessage(assistantMessage.id, {
+            parts: activeTurn.parts,
+            status: 'aborted',
+          })) ?? (await this.buildAssistantSnapshot(activeTurn, assistantMessage, 'aborted'))
         const updatedSession = await this.deps.sessions.updateSession(sessionId, {
           status: 'idle',
           ...(activeTurn.latestUsage ? { usage: activeTurn.latestUsage } : {}),
         })
+        this.markTerminal(activeTurn, 'turn_error')
         safeEmit({
           type: 'turn_error',
           sessionId,
           messageId: assistantMessage.id,
           code: 'AGENT_RUNTIME_ERROR',
           message,
-          ...(updatedMsg ? { assistantMessage: updatedMsg } : {}),
+          assistantMessage: updatedMsg,
           ...(updatedSession ? { session: updatedSession } : {}),
         })
       }
@@ -1071,6 +1219,36 @@ export class AgentOrchestrator {
     }
   }
 
+  /** 创建单会话运行期状态（初始化 parts / 缓冲等新协议字段） */
+  private createActiveTurnState(sessionId: string): ActiveTurnState {
+    let resolveDone!: () => void
+    const donePromise = new Promise<void>((resolve) => {
+      resolveDone = resolve
+    })
+    return {
+      sessionId,
+      assistantMessageId: '',
+      abortController: new AbortController(),
+      aborted: false,
+      toolCalls: new Map(),
+      parts: [],
+      partIndexById: new Map(),
+      nextPartIndex: 0,
+      blockBuffers: new Map(),
+      openReasonings: new Map(),
+      nextImageOmittedSeq: 0,
+      donePromise,
+      resolveDone,
+    }
+  }
+
+  /** 将轮次标记为已进入终态：此后禁止再发送任何 `part` / `part_delta` 事件 */
+  private markTerminal(activeTurn: ActiveTurnState, kind: ActiveTurnState['terminalEvent']): void {
+    if (!activeTurn.terminalEvent) {
+      activeTurn.terminalEvent = kind
+    }
+  }
+
   /**
    * 执行单次 SDK `startQuery` 尝试并消费其异步消息流。
    */
@@ -1100,18 +1278,26 @@ export class AgentOrchestrator {
         messageId: assistantMessage.id,
         usage: initialSnapshot,
       })
+      // 上下文压缩开始：插入/更新 compacting notice 片段
+      this.setCompactingNotice(activeTurn, true, emit)
     }
 
     let assistantText = ''
     let stepStreamedText = ''
     let currentStreamMessageId: string | undefined
     let lastAssistantStepText = ''
+    let stepSeq = 0
     const emittedTextByMessageId = new Map<string, string>()
     let hasProducedOutput = false
     let capturedSdkSessionId: string | undefined
     let compactPreTokens: number | undefined
     let errorCode: string | undefined
     let errorMessage: string | undefined
+
+    const nextStepSeq = (): number => {
+      stepSeq += 1
+      return stepSeq
+    }
 
     const canUseTool: CanUseTool = async (
       toolName: string,
@@ -1139,6 +1325,7 @@ export class AgentOrchestrator {
         ...(resolvedMcpServers && Object.keys(resolvedMcpServers).length > 0
           ? { mcpServers: resolvedMcpServers }
           : {}),
+        ...(prepared.thinking ? { thinking: prepared.thinking } : {}),
         canUseTool,
         abortController: activeTurn.abortController,
       })
@@ -1175,115 +1362,135 @@ export class AgentOrchestrator {
           })
         }
 
-        if (
-          msg.type === 'system' &&
-          'subtype' in msg &&
-          msg.subtype === 'compact_boundary' &&
-          'compact_metadata' in msg &&
-          msg.compact_metadata &&
-          typeof msg.compact_metadata === 'object'
-        ) {
-          hasProducedOutput = true
-          const preTokens = (msg.compact_metadata as { pre_tokens?: unknown }).pre_tokens
-          if (typeof preTokens === 'number' && Number.isFinite(preTokens) && preTokens >= 0) {
-            compactPreTokens = Math.trunc(preTokens)
+        if (msg.type === 'stream_event') {
+          const textDelta = this.handleStreamEvent(activeTurn, msg.event, {
+            nextStepSeq,
+            emit,
+            onStepStart: (stepMsgId) => {
+              currentStreamMessageId = stepMsgId
+              stepStreamedText = ''
+            },
+          })
+          if (textDelta) {
+            hasProducedOutput = true
+            stepStreamedText += textDelta
+            assistantText += textDelta
+            if (currentStreamMessageId) {
+              emittedTextByMessageId.set(currentStreamMessageId, stepStreamedText)
+            }
           }
           continue
         }
 
-        if (msg.type === 'stream_event') {
-          if (msg.event.type === 'message_start') {
-            stepStreamedText = ''
-            const startMsg = (msg.event as { message?: { id?: string } }).message
-            currentStreamMessageId =
-              typeof startMsg?.id === 'string' && startMsg.id ? startMsg.id : undefined
-          } else if (
-            msg.event.type === 'content_block_delta' &&
-            msg.event.delta.type === 'text_delta'
-          ) {
-            const delta = msg.event.delta.text
-            if (delta) {
-              hasProducedOutput = true
-              stepStreamedText += delta
-              if (currentStreamMessageId) {
-                emittedTextByMessageId.set(currentStreamMessageId, stepStreamedText)
-              }
-              assistantText += delta
-              emit({
-                type: 'text_delta',
-                sessionId,
-                messageId: assistantMessage.id,
-                delta,
-              })
-            }
-          } else if (
-            msg.event.type === 'content_block_start' &&
-            msg.event.content_block.type === 'tool_use'
-          ) {
+        if (msg.type === 'system') {
+          if (msg.subtype === 'compact_boundary') {
             hasProducedOutput = true
-            await this.recordToolUseStart(activeTurn, msg.event.content_block)
+            const preTokens = (msg as { compact_metadata?: { pre_tokens?: unknown } })
+              .compact_metadata?.pre_tokens
+            if (typeof preTokens === 'number' && Number.isFinite(preTokens) && preTokens >= 0) {
+              compactPreTokens = Math.trunc(preTokens)
+            }
+            // 压缩边界到达：收起 compacting 提示
+            this.setCompactingNotice(activeTurn, false, emit, COMPACTING_TEXT_DONE)
+            continue
           }
+          if (msg.subtype === 'status') {
+            const status = (msg as { status?: unknown }).status
+            if (status === 'compacting') {
+              hasProducedOutput = true
+              this.setCompactingNotice(activeTurn, true, emit)
+            } else if (status === null || status === undefined) {
+              this.setCompactingNotice(activeTurn, false, emit, COMPACTING_TEXT_DONE)
+            }
+            continue
+          }
+          if (msg.subtype === 'task_started') {
+            hasProducedOutput = true
+            this.handleTaskStarted(activeTurn, msg as unknown as SystemTaskMessage, emit)
+            continue
+          }
+          if (msg.subtype === 'task_progress') {
+            hasProducedOutput = true
+            this.handleTaskProgress(activeTurn, msg as unknown as SystemTaskMessage, emit)
+            continue
+          }
+          if (msg.subtype === 'task_updated') {
+            hasProducedOutput = true
+            this.handleTaskUpdated(activeTurn, msg as unknown as SystemTaskMessage, emit)
+            continue
+          }
+          if (msg.subtype === 'task_notification') {
+            hasProducedOutput = true
+            this.handleTaskNotification(activeTurn, msg as unknown as SystemTaskMessage, emit)
+            continue
+          }
+          // init / 未知 subtype：忽略（不产生 UI）
           continue
         }
 
         if (msg.type === 'assistant') {
-          let fullBlockText = ''
-          for (const block of msg.message.content) {
-            if (block.type === 'text') {
-              fullBlockText += block.text
-            } else if (block.type === 'tool_use') {
-              hasProducedOutput = true
-              await this.recordToolUseStart(activeTurn, block)
-            }
+          const processed = await this.handleAssistantMessage(activeTurn, msg, {
+            lastAssistantStepText,
+            emittedTextByMessageId,
+            stepStreamedText,
+            emit,
+          })
+          assistantText += processed.deltaText
+          if (processed.fullBlockText) {
+            lastAssistantStepText = processed.fullBlockText
           }
-          if (fullBlockText) {
-            const msgId =
-              typeof (msg.message as { id?: string }).id === 'string'
-                ? (msg.message as { id?: string }).id
-                : undefined
-            const alreadyForMsg = msgId ? (emittedTextByMessageId.get(msgId) ?? '') : ''
-            let deltaToEmit = ''
-
-            if (alreadyForMsg) {
-              if (fullBlockText.startsWith(alreadyForMsg)) {
-                deltaToEmit = fullBlockText.slice(alreadyForMsg.length)
-              }
-            } else if (stepStreamedText.length > 0) {
-              if (fullBlockText.startsWith(stepStreamedText)) {
-                deltaToEmit = fullBlockText.slice(stepStreamedText.length)
-              } else if (!stepStreamedText.includes(fullBlockText)) {
-                deltaToEmit = fullBlockText
-              }
-            } else if (fullBlockText !== lastAssistantStepText) {
-              deltaToEmit = fullBlockText
-            }
-
-            if (deltaToEmit) {
-              hasProducedOutput = true
-              assistantText += deltaToEmit
-              emit({
-                type: 'text_delta',
-                sessionId,
-                messageId: assistantMessage.id,
-                delta: deltaToEmit,
-              })
-            }
-            if (msgId) emittedTextByMessageId.set(msgId, fullBlockText)
-            lastAssistantStepText = fullBlockText
-          }
+          if (processed.deltaText) hasProducedOutput = true
           stepStreamedText = ''
           currentStreamMessageId = undefined
           continue
         }
 
-        if (msg.type === 'user' && Array.isArray(msg.message.content)) {
+        if (msg.type === 'user') {
           lastAssistantStepText = ''
           stepStreamedText = ''
           currentStreamMessageId = undefined
-          for (const block of msg.message.content) {
-            if (block.type === 'tool_result') {
-              hasProducedOutput = true
-              await this.recordToolResult(activeTurn, block)
+          if (Array.isArray(msg.message.content)) {
+            for (const block of msg.message.content) {
+              if (block.type === 'tool_result') {
+                hasProducedOutput = true
+                await this.recordToolResult(activeTurn, block, emit)
+              } else if (block.type === 'image') {
+                const extracted = extractImageSource(block)
+                if (extracted) {
+                  hasProducedOutput = true
+                  this.appendImagePart(
+                    activeTurn,
+                    `img:user:${activeTurn.nextPartIndex + 1}`,
+                    extracted.mediaType,
+                    extracted.source,
+                    emit,
+                  )
+                }
+              }
+            }
+          }
+          continue
+        }
+
+        if (msg.type === 'tool_progress') {
+          const progressMsg = msg as unknown as {
+            tool_use_id?: unknown
+            elapsed_time_seconds?: unknown
+          }
+          const toolUseId =
+            typeof progressMsg.tool_use_id === 'string' ? progressMsg.tool_use_id : ''
+          const elapsed = progressMsg.elapsed_time_seconds
+          if (
+            toolUseId &&
+            typeof elapsed === 'number' &&
+            Number.isFinite(elapsed) &&
+            elapsed >= 0
+          ) {
+            const toolCall = activeTurn.toolCalls.get(toolUseId)
+            if (toolCall) {
+              toolCall.elapsedSeconds = elapsed
+              this.upsertToolPart(activeTurn, toolCall, emit)
+              await this.persistParts(activeTurn)
             }
           }
           continue
@@ -1300,14 +1507,11 @@ export class AgentOrchestrator {
             if (!assistantText && msg.result) {
               hasProducedOutput = true
               assistantText = msg.result
-              emit({
-                type: 'text_delta',
-                sessionId,
-                messageId: assistantMessage.id,
-                delta: msg.result,
-              })
+              this.emitTextPartAppend(activeTurn, msg.result, emit)
             }
+            this.setCompactingNotice(activeTurn, false, emit, COMPACTING_TEXT_DONE)
           } else {
+            this.setCompactingNotice(activeTurn, false, emit, '上下文压缩未完成')
             errorCode = `AGENT_RESULT_${msg.subtype.toUpperCase()}`
             errorMessage =
               ('errors' in msg && msg.errors && msg.errors.length > 0
@@ -1337,6 +1541,747 @@ export class AgentOrchestrator {
       hasProducedOutput,
       assistantText,
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // parts 组装：upsertPart / emitPartDelta / closeReasoning 及各类 SDK 消息处理
+  // ---------------------------------------------------------------------------
+
+  /**
+   * 全量 upsert 片段：按 `part.id` 命中则原位替换（保持原 index，不重排）；否则追加并分配新 index。
+   * `{ emit: true }` 时在当前轮次尚未进入终态时发出 `part` 事件。
+   */
+  private upsertPart(
+    activeTurn: ActiveTurnState,
+    part: AgentMessagePart,
+    options: { emit?: AgentSseEmitter } = {},
+  ): number {
+    const existingIndex = activeTurn.partIndexById.get(part.id)
+    let index: number
+    if (existingIndex !== undefined) {
+      activeTurn.parts[existingIndex] = part
+      index = existingIndex
+    } else {
+      index = activeTurn.nextPartIndex
+      activeTurn.nextPartIndex += 1
+      activeTurn.partIndexById.set(part.id, index)
+      activeTurn.parts.push(part)
+    }
+    if (options.emit && !activeTurn.terminalEvent) {
+      options.emit({
+        type: 'part',
+        sessionId: activeTurn.sessionId,
+        messageId: activeTurn.assistantMessageId,
+        index,
+        part,
+      })
+    }
+    return index
+  }
+
+  /**
+   * 发送 `part_delta` 事件并同步更新内存 `part.text`。
+   * 服务端保证同一 `partId` 的 `part` 创建事件先于其 `part_delta` 发出（调用方先按需 upsert）。
+   */
+  private emitPartDelta(
+    activeTurn: ActiveTurnState,
+    partId: string,
+    delta: string,
+    options: { emit: AgentSseEmitter },
+  ): void {
+    if (!delta) return
+    if (activeTurn.terminalEvent) return
+    const index = activeTurn.partIndexById.get(partId)
+    if (index !== undefined) {
+      const part = activeTurn.parts[index]
+      if (part && 'text' in part && typeof part.text === 'string') {
+        activeTurn.parts[index] = { ...part, text: part.text + delta } as AgentMessagePart
+      }
+    }
+    options.emit({
+      type: 'part_delta',
+      sessionId: activeTurn.sessionId,
+      messageId: activeTurn.assistantMessageId,
+      partId,
+      delta,
+    })
+  }
+
+  /**
+   * 关闭一个 reasoning 片段：写 `status` / `finishedAt` / `durationMs` 并 upsert + emit。
+   * @param status 终态：done / error / aborted
+   */
+  private closeReasoning(
+    activeTurn: ActiveTurnState,
+    partId: string,
+    status: AgentReasoningPart['status'],
+    emit: AgentSseEmitter,
+  ): void {
+    const index = activeTurn.partIndexById.get(partId)
+    if (index === undefined) return
+    const existing = activeTurn.parts[index]
+    if (!existing || existing.type !== 'reasoning') return
+    if (existing.status !== 'streaming') {
+      activeTurn.openReasonings.delete(partId)
+      return
+    }
+    const openInfo = activeTurn.openReasonings.get(partId)
+    const now = Date.now()
+    const startedAtMs = openInfo?.startedAt ?? Date.parse(existing.startedAt)
+    const durationMs = Number.isFinite(startedAtMs) ? Math.max(0, now - startedAtMs) : undefined
+    const finishedAt = new Date(now).toISOString()
+    const closed: AgentReasoningPart = {
+      ...existing,
+      status,
+      finishedAt,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    }
+    activeTurn.openReasonings.delete(partId)
+    this.upsertPart(activeTurn, closed, { emit })
+  }
+
+  /**
+   * 处理 SDK `stream_event`（6 种事件 × 4 种 delta）。
+   * @returns 是否产生了流式文本增量（用于调用方更新去重映射）
+   */
+  private handleStreamEvent(
+    activeTurn: ActiveTurnState,
+    event: unknown,
+    ctx: {
+      nextStepSeq: () => number
+      emit: AgentSseEmitter
+      onStepStart: (stepMsgId: string) => void
+    },
+  ): string | undefined {
+    const { emit } = ctx
+    const evt = (event ?? {}) as { type?: string; [key: string]: unknown }
+
+    if (evt.type === 'message_start') {
+      const startMessage = (evt as { message?: { id?: unknown } }).message
+      const stepMsgId = resolveStepMessageId(startMessage?.id, ctx.nextStepSeq)
+      activeTurn.blockBuffers.clear()
+      activeTurn.openReasonings.clear()
+      // 记录当前 step 的 SDK message id，供后续 content_block_* 推导 part id
+      activeTurn.streamStepMessageId = stepMsgId
+      // 进入新 step：重置该 step 的流式 reasoning 标记
+      activeTurn.lastStreamedReasoningStep = undefined
+      ctx.onStepStart(stepMsgId)
+      return undefined
+    }
+
+    if (evt.type === 'content_block_start') {
+      const index = typeof evt.index === 'number' ? evt.index : 0
+      const block = (evt.content_block ?? {}) as { type?: string; [key: string]: unknown }
+      const stepMsgId =
+        activeTurn.streamStepMessageId ?? resolveStepMessageId(undefined, ctx.nextStepSeq)
+      activeTurn.streamStepMessageId = stepMsgId
+      const startedAt = Date.now()
+      const startedAtIso = new Date(startedAt).toISOString()
+
+      if (block.type === 'text') {
+        const partId = `t:${stepMsgId}:${index}`
+        activeTurn.blockBuffers.set(index, {
+          kind: 'text',
+          partId,
+          raw: '',
+          startedAt,
+          created: false,
+          partialJson: '',
+        })
+        // 暂不发事件，等首个 text_delta 时再创建（避免空片段）
+        return undefined
+      }
+
+      if (block.type === 'thinking' || block.type === 'redacted_thinking') {
+        const isRedacted = block.type === 'redacted_thinking'
+        const partId = `r:${stepMsgId}:${index}`
+        const reasoning: AgentReasoningPart = {
+          type: 'reasoning',
+          id: partId,
+          text: '',
+          status: 'streaming',
+          ...(isRedacted ? { redacted: true } : {}),
+          startedAt: startedAtIso,
+        }
+        this.upsertPart(activeTurn, reasoning, { emit })
+        activeTurn.openReasonings.set(partId, { startedAt })
+        // 记录本 step 已通过流式产出 reasoning，供后续 assistant 回放去重（BUG-02）
+        if (!activeTurn.lastStreamedReasoningStep) {
+          activeTurn.lastStreamedReasoningStep = { thinkingPartIds: [], hasRedacted: false }
+        }
+        if (isRedacted) {
+          activeTurn.lastStreamedReasoningStep.hasRedacted = true
+        } else {
+          activeTurn.lastStreamedReasoningStep.thinkingPartIds.push(partId)
+        }
+        activeTurn.blockBuffers.set(index, {
+          kind: 'thinking',
+          partId,
+          raw: '',
+          startedAt,
+          created: true,
+          partialJson: '',
+        })
+        return undefined
+      }
+
+      if (block.type === 'tool_use') {
+        // tool_use 的 content_block_stop 需要补全 paramsPreview，因此通过异步 tick 延后登记，
+        // 与 recordToolUseStart 的异步去重合并语义保持一致（并行会话互不干扰）。
+        const toolBlock = block as unknown as ToolUseContentBlock
+        const toolUseId = String(toolBlock.id)
+        activeTurn.blockBuffers.set(index, {
+          kind: 'tool',
+          partId: toolUseId,
+          raw: '',
+          startedAt,
+          created: true,
+          partialJson: '',
+          toolUseId,
+        })
+        queueMicrotask(() => {
+          void this.recordToolUseStart(activeTurn, {
+            id: toolUseId,
+            name: String(toolBlock.name),
+            input: (toolBlock.input as Record<string, unknown>) ?? {},
+          })
+        })
+        return undefined
+      }
+
+      return undefined
+    }
+
+    if (evt.type === 'content_block_delta') {
+      const index = typeof evt.index === 'number' ? evt.index : 0
+      const delta = (evt.delta ?? {}) as { type?: string; [key: string]: unknown }
+      const buffer = activeTurn.blockBuffers.get(index)
+
+      if (delta.type === 'text_delta') {
+        const text = typeof delta.text === 'string' ? delta.text : ''
+        if (!text) return undefined
+        const stepMsgId = activeTurn.streamStepMessageId ?? 'step-0'
+        const partId = buffer?.partId ?? `t:${stepMsgId}:${index}`
+        if (!buffer) {
+          activeTurn.blockBuffers.set(index, {
+            kind: 'text',
+            partId,
+            raw: '',
+            startedAt: Date.now(),
+            created: false,
+            partialJson: '',
+          })
+        }
+        const activeBuffer = activeTurn.blockBuffers.get(index)
+        if (!activeBuffer) return undefined
+        if (!activeBuffer.created) {
+          const part: AgentTextPart = { type: 'text', id: partId, text: '' }
+          this.upsertPart(activeTurn, part, { emit })
+          activeBuffer.created = true
+        }
+        this.emitPartDelta(activeTurn, partId, text, { emit })
+        return text
+      }
+
+      if (delta.type === 'thinking_delta') {
+        const thinking = typeof delta.thinking === 'string' ? delta.thinking : ''
+        if (!thinking || !buffer) return undefined
+        // emitPartDelta 已同步把 delta 累积到 reasoning part 的 text 上（去重时可与 assistant.thinking 比对）
+        this.emitPartDelta(activeTurn, buffer.partId, thinking, { emit })
+        return undefined
+      }
+
+      if (delta.type === 'signature_delta') {
+        // 签名不展示、不落盘
+        return undefined
+      }
+
+      if (delta.type === 'input_json_delta') {
+        if (!buffer) return undefined
+        const partial = typeof delta.partial_json === 'string' ? delta.partial_json : ''
+        if (partial) buffer.partialJson += partial
+        // 不逐片发事件，等待 content_block_stop 解析后补全 toolCall
+        return undefined
+      }
+
+      return undefined
+    }
+
+    if (evt.type === 'content_block_stop') {
+      const index = typeof evt.index === 'number' ? evt.index : 0
+      const buffer = activeTurn.blockBuffers.get(index)
+      if (!buffer) return undefined
+      if (buffer.kind === 'thinking') {
+        this.closeReasoning(activeTurn, buffer.partId, 'done', emit)
+      } else if (buffer.kind === 'tool') {
+        const toolUseId = buffer.toolUseId ?? buffer.partId
+        if (buffer.partialJson.trim()) {
+          const parsed = this.tryParseToolInput(buffer.partialJson)
+          if (parsed) {
+            const toolCall = activeTurn.toolCalls.get(toolUseId)
+            if (toolCall) {
+              const paramsPreview = formatParamsPreview(parsed)
+              if (paramsPreview !== '{}' || toolCall.paramsPreview === '{}') {
+                toolCall.paramsPreview = paramsPreview
+              }
+              this.upsertToolPart(activeTurn, toolCall, emit)
+            }
+          }
+        }
+      }
+      activeTurn.blockBuffers.delete(index)
+      return undefined
+    }
+
+    if (evt.type === 'message_stop') {
+      // 结束当前 step：未闭合的 reasoning 按 done 关闭
+      for (const partId of [...activeTurn.openReasonings.keys()]) {
+        this.closeReasoning(activeTurn, partId, 'done', emit)
+      }
+      activeTurn.blockBuffers.clear()
+      activeTurn.streamStepMessageId = undefined
+      return undefined
+    }
+
+    // message_delta 等其他事件不产生 UI
+    return undefined
+  }
+
+  /**
+   * 尝试解析累积的 `input_json_delta` 文本为工具入参对象。
+   * 空串返回 undefined；半成品/非法 JSON 返回 undefined，不阻断流程。
+   */
+  private tryParseToolInput(partialJson: string): Record<string, unknown> | undefined {
+    const trimmed = partialJson.trim()
+    if (!trimmed) return undefined
+    try {
+      const parsed = JSON.parse(trimmed) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>
+      }
+      return undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * 完整处理 SDK `assistant` 消息的全部内容块（text 去重、tool_use 补建、thinking/redacted_thinking/image）。
+   */
+  private async handleAssistantMessage(
+    activeTurn: ActiveTurnState,
+    msg: Extract<Message, { type: 'assistant' }>,
+    ctx: {
+      lastAssistantStepText: string
+      emittedTextByMessageId: Map<string, string>
+      stepStreamedText: string
+      emit: AgentSseEmitter
+    },
+  ): Promise<{ deltaText: string; fullBlockText: string }> {
+    const { emit } = ctx
+    const contentId =
+      typeof (msg.message as { id?: unknown }).id === 'string'
+        ? (msg.message as { id?: string }).id
+        : undefined
+    const stepMsgId = contentId ?? 'assistant'
+    let fullBlockText = ''
+    let deltaText = ''
+
+    const blocks = Array.isArray(msg.message.content) ? msg.message.content : []
+    let imageSeq = 0
+    // BUG-02 去重：同一 step 已通过 stream_event 产出 reasoning 时，assistant 回放不得再补发副本。
+    // 以「当前最近一次流式 step 的标记」为准（不依赖 message_start/msg.message.id 是否存在），
+    // 且每个块只消费一次匹配，支持同一步多个 thinking / redacted 片段。
+    const streamedStep = activeTurn.lastStreamedReasoningStep
+    const consumedThinkingIds = new Set<string>()
+    for (const block of blocks) {
+      if (!block || typeof block !== 'object') continue
+      if (block.type === 'text') {
+        fullBlockText += (block as TextContentBlock).text
+      } else if (block.type === 'tool_use') {
+        await this.recordToolUseStart(activeTurn, block as ToolUseContentBlock)
+      } else if (block.type === 'thinking') {
+        const thinking = (block as { thinking?: string }).thinking ?? ''
+        if (this.consumeStreamedThinking(activeTurn, streamedStep, thinking, consumedThinkingIds)) {
+          // 命中的流式 reasoning 片段已由 stream_event 产出：跳过非流式补发
+          continue
+        }
+        this.emitNonStreamingReasoning(activeTurn, thinking, false, emit)
+      } else if (block.type === 'redacted_thinking') {
+        if (this.consumeStreamedRedacted(activeTurn, streamedStep)) {
+          continue
+        }
+        this.emitNonStreamingReasoning(activeTurn, '', true, emit)
+      } else if (block.type === 'image') {
+        const extracted = extractImageSource(block)
+        if (extracted) {
+          // 同一 assistant 消息内可能有多张图片：使用独立递增序号，保证 part id 唯一
+          this.appendImagePart(
+            activeTurn,
+            `img:${stepMsgId}:${imageSeq}`,
+            extracted.mediaType,
+            extracted.source,
+            emit,
+          )
+          imageSeq += 1
+        }
+      }
+    }
+
+    if (fullBlockText) {
+      const alreadyForMsg = contentId ? (ctx.emittedTextByMessageId.get(contentId) ?? '') : ''
+      let deltaToEmit = ''
+      if (alreadyForMsg) {
+        if (fullBlockText.startsWith(alreadyForMsg)) {
+          deltaToEmit = fullBlockText.slice(alreadyForMsg.length)
+        }
+      } else if (ctx.stepStreamedText.length > 0) {
+        if (fullBlockText.startsWith(ctx.stepStreamedText)) {
+          deltaToEmit = fullBlockText.slice(ctx.stepStreamedText.length)
+        } else if (!ctx.stepStreamedText.includes(fullBlockText)) {
+          deltaToEmit = fullBlockText
+        }
+      } else if (fullBlockText !== ctx.lastAssistantStepText) {
+        deltaToEmit = fullBlockText
+      }
+
+      if (deltaToEmit) {
+        deltaText += deltaToEmit
+        this.emitTextPartAppend(activeTurn, deltaToEmit, emit)
+      }
+      if (contentId) ctx.emittedTextByMessageId.set(contentId, fullBlockText)
+    }
+
+    // 本 step 的流式 reasoning 标记已被本次 assistant 回放消费，清除以免影响后续 step
+    if (streamedStep) {
+      activeTurn.lastStreamedReasoningStep = undefined
+    }
+
+    return { deltaText, fullBlockText }
+  }
+
+  /**
+   * BUG-02 去重：判断 assistant 回放的 `thinking` 块是否已由流式阶段产出对应 reasoning 片段。
+   * 先按文本精确匹配（已经 emitPartDelta 累积到 reasoning.text）；文本无法比对时（例如只收到
+   * content_block_start 无 delta）按顺序消费流式 thinking 片段。匹配成功则记录该流式片段已被消费。
+   * @param activeTurn 当前轮次状态
+   * @param streamedStep 最近一次流式 step 的 reasoning 标记（可能为 undefined）
+   * @param thinking assistant 回放块里的思考文本
+   * @param consumed 本次 assistant 回放已消费的流式片段 id 集合
+   * @returns 流式阶段已产出对应 reasoning 则返回 true（跳过补发）
+   */
+  private consumeStreamedThinking(
+    activeTurn: ActiveTurnState,
+    streamedStep: ActiveTurnState['lastStreamedReasoningStep'],
+    thinking: string,
+    consumed: Set<string>,
+  ): boolean {
+    if (!streamedStep || streamedStep.thinkingPartIds.length === 0) return false
+    const candidates = streamedStep.thinkingPartIds.filter((id) => !consumed.has(id))
+    if (candidates.length === 0) return false
+
+    const textOf = (partId: string): string | undefined => {
+      const index = activeTurn.partIndexById.get(partId)
+      const part = index === undefined ? undefined : activeTurn.parts[index]
+      return part && part.type === 'reasoning' ? part.text : undefined
+    }
+
+    // 1) 文本精确匹配（同一思考文本可能重复内容，按顺序取首个未消费匹配）
+    const trimmedThinking = thinking.trim()
+    if (trimmedThinking) {
+      const exact = candidates.find((id) => {
+        const text = textOf(id)
+        return text !== undefined && text === thinking
+      })
+      if (exact) {
+        consumed.add(exact)
+        return true
+      }
+      const trimmedMatch = candidates.find((id) => {
+        const text = textOf(id)
+        return text !== undefined && text.trim() === trimmedThinking
+      })
+      if (trimmedMatch) {
+        consumed.add(trimmedMatch)
+        return true
+      }
+    }
+
+    // 2) 流式片段尚未收到任何 delta（text 为空）：按顺序消费占位
+    const empty = candidates.find((id) => {
+      const text = textOf(id)
+      return text === undefined || text === ''
+    })
+    if (empty) {
+      consumed.add(empty)
+      return true
+    }
+    return false
+  }
+
+  /**
+   * BUG-02 去重：判断 assistant 回放的 `redacted_thinking` 块是否已由流式阶段产出。
+   * @param activeTurn 当前轮次状态
+   * @param streamedStep 最近一次流式 step 的 reasoning 标记
+   * @returns 流式阶段已产出 redacted reasoning 则返回 true（跳过补发）
+   */
+  private consumeStreamedRedacted(
+    activeTurn: ActiveTurnState,
+    streamedStep: ActiveTurnState['lastStreamedReasoningStep'],
+  ): boolean {
+    if (!streamedStep?.hasRedacted) return false
+    streamedStep.hasRedacted = false
+    return true
+  }
+
+  /**
+   * 非流式 `assistant.thinking` / `redacted_thinking` 块：一步到位生成并关闭 thinking 片段。
+   */
+  private emitNonStreamingReasoning(
+    activeTurn: ActiveTurnState,
+    thinkingText: string,
+    redacted: boolean,
+    emit: AgentSseEmitter,
+  ): void {
+    const stepSeq = activeTurn.nextPartIndex
+    const partId = `r:assistant:${stepSeq}:${randomUUID().slice(0, 8)}`
+    const startedAt = Date.now()
+    const startedAtIso = new Date(startedAt).toISOString()
+    const reasoning: AgentReasoningPart = {
+      type: 'reasoning',
+      id: partId,
+      text: '',
+      status: 'streaming',
+      ...(redacted ? { redacted: true } : {}),
+      startedAt: startedAtIso,
+    }
+    this.upsertPart(activeTurn, reasoning, { emit })
+    if (!redacted && thinkingText) {
+      this.emitPartDelta(activeTurn, partId, thinkingText, { emit })
+    }
+    activeTurn.openReasonings.set(partId, { startedAt })
+    this.closeReasoning(activeTurn, partId, 'done', emit)
+  }
+
+  /**
+   * 追加文本到当前“主文本片段”（用于 compact 摘要、result 文本兜底等无 partId 场景）。
+   * 复用消息内最后一个 text 片段；不存在时新建 `t:aux:<n>` 片段并创建后发 delta。
+   */
+  private emitTextPartAppend(
+    activeTurn: ActiveTurnState,
+    text: string,
+    emit: AgentSseEmitter,
+  ): void {
+    if (!text) return
+    // 找到最后一个 text 片段
+    let targetId: string | undefined
+    for (let idx = activeTurn.parts.length - 1; idx >= 0; idx -= 1) {
+      const part = activeTurn.parts[idx]
+      if (part && part.type === 'text') {
+        targetId = part.id
+        break
+      }
+    }
+    if (!targetId) {
+      const seq = auxTextSeq.next()
+      targetId = `t:aux:${seq}`
+      this.upsertPart(activeTurn, { type: 'text', id: targetId, text: '' }, { emit })
+    }
+    this.emitPartDelta(activeTurn, targetId, text, { emit })
+  }
+
+  /**
+   * 设置/更新上下文压缩提示片段 `notice:compacting`。
+   */
+  private setCompactingNotice(
+    activeTurn: ActiveTurnState,
+    running: boolean,
+    emit: AgentSseEmitter,
+    text?: string,
+  ): void {
+    const existingIndex = activeTurn.partIndexById.get(COMPACTING_NOTICE_ID)
+    if (!running && existingIndex === undefined) return
+    const notice: AgentNoticePart = {
+      type: 'notice',
+      id: COMPACTING_NOTICE_ID,
+      kind: 'compacting',
+      text: running ? COMPACTING_TEXT_RUNNING : (text ?? COMPACTING_TEXT_DONE),
+      status: running ? 'running' : 'done',
+    }
+    this.upsertPart(activeTurn, notice, { emit })
+  }
+
+  /**
+   * 处理 `system/task_started`：创建 running 的 task 片段。
+   */
+  private handleTaskStarted(
+    activeTurn: ActiveTurnState,
+    msg: SystemTaskMessage,
+    emit: AgentSseEmitter,
+  ): void {
+    const taskId =
+      typeof msg.task_id === 'string' && msg.task_id
+        ? msg.task_id
+        : `task-${activeTurn.nextPartIndex + 1}`
+    const part: AgentTaskPart = {
+      type: 'task',
+      id: `task:${taskId}`,
+      taskId,
+      title: typeof msg.description === 'string' && msg.description ? msg.description : taskId,
+      status: 'running',
+    }
+    this.upsertPart(activeTurn, part, { emit })
+  }
+
+  /**
+   * 处理 `system/task_progress`：更新 task 片段的运行详情，保持 running。
+   */
+  private handleTaskProgress(
+    activeTurn: ActiveTurnState,
+    msg: SystemTaskMessage,
+    emit: AgentSseEmitter,
+  ): void {
+    const taskId = typeof msg.task_id === 'string' && msg.task_id ? msg.task_id : ''
+    if (!taskId) return
+    const existing = this.findTaskPart(activeTurn, taskId)
+    const detailParts: string[] = []
+    const lastTool = typeof msg.last_tool_name === 'string' ? msg.last_tool_name : undefined
+    if (lastTool) detailParts.push(`最近工具：${lastTool}`)
+    const usage = msg.usage as { tool_uses?: number; total_tokens?: number } | undefined
+    if (usage && typeof usage.tool_uses === 'number')
+      detailParts.push(`工具调用 ${usage.tool_uses} 次`)
+    if (usage && typeof usage.total_tokens === 'number')
+      detailParts.push(`已用 ${usage.total_tokens} tokens`)
+    const workflowProgress = msg.workflow_progress
+    if (Array.isArray(workflowProgress) && workflowProgress.length > 0) {
+      detailParts.push(`工作流阶段 ${workflowProgress.length} 项`)
+    }
+    const detail = detailParts.join(' | ')
+    if (existing) {
+      if (existing.status !== 'running' && TASK_PART_TERMINAL_STATUSES.has(existing.status)) {
+        // 已终态不再回退
+        return
+      }
+      const updated: AgentTaskPart = {
+        ...existing,
+        status: 'running',
+        ...(detail ? { detail } : {}),
+      }
+      this.upsertPart(activeTurn, updated, { emit })
+    } else {
+      const title =
+        typeof msg.description === 'string' && msg.description ? msg.description : taskId
+      this.upsertPart(
+        activeTurn,
+        {
+          type: 'task',
+          id: `task:${taskId}`,
+          taskId,
+          title,
+          status: 'running',
+          ...(detail ? { detail } : {}),
+        },
+        { emit },
+      )
+    }
+  }
+
+  /**
+   * 处理 `system/task_updated`：更新 task 状态（非法 `patch.status` 兜底 failed）。
+   */
+  private handleTaskUpdated(
+    activeTurn: ActiveTurnState,
+    msg: SystemTaskMessage,
+    emit: AgentSseEmitter,
+  ): void {
+    const taskId = typeof msg.task_id === 'string' && msg.task_id ? msg.task_id : ''
+    if (!taskId) return
+    const patch = (msg.patch ?? {}) as { status?: unknown }
+    const rawStatus = msg.status ?? patch.status
+    const status = normalizeTaskStatus(rawStatus, 'failed')
+    const existing = this.findTaskPart(activeTurn, taskId)
+    const detail = this.extractTaskDetailFromPatch(patch)
+    const updated: AgentTaskPart = existing
+      ? { ...existing, status, ...(detail ? { detail } : {}) }
+      : {
+          type: 'task',
+          id: `task:${taskId}`,
+          taskId,
+          title: taskId,
+          status,
+          ...(detail ? { detail } : {}),
+        }
+    this.upsertPart(activeTurn, updated, { emit })
+  }
+
+  /**
+   * 处理 `system/task_notification`：更新 task 终态并记录 summary。
+   */
+  private handleTaskNotification(
+    activeTurn: ActiveTurnState,
+    msg: SystemTaskMessage,
+    emit: AgentSseEmitter,
+  ): void {
+    const taskId = typeof msg.task_id === 'string' && msg.task_id ? msg.task_id : ''
+    if (!taskId) return
+    const status = normalizeTaskStatus(msg.status, 'completed')
+    const summary = typeof msg.summary === 'string' ? msg.summary : undefined
+    const existing = this.findTaskPart(activeTurn, taskId)
+    const updated: AgentTaskPart = existing
+      ? { ...existing, status, ...(summary ? { detail: summary } : {}) }
+      : {
+          type: 'task',
+          id: `task:${taskId}`,
+          taskId,
+          title: taskId,
+          status,
+          ...(summary ? { detail: summary } : {}),
+        }
+    this.upsertPart(activeTurn, updated, { emit })
+  }
+
+  /** 在 parts 中查找指定 taskId 的 task 片段 */
+  private findTaskPart(activeTurn: ActiveTurnState, taskId: string): AgentTaskPart | undefined {
+    const index = activeTurn.partIndexById.get(`task:${taskId}`)
+    if (index === undefined) return undefined
+    const part = activeTurn.parts[index]
+    return part && part.type === 'task' ? part : undefined
+  }
+
+  /** 从 task_updated 的 patch 中提取可展示的 detail 文本 */
+  private extractTaskDetailFromPatch(patch: { status?: unknown }): string | undefined {
+    const detailParts: string[] = []
+    const status = (patch as { status?: unknown }).status
+    if (typeof status === 'string' && status) detailParts.push(`状态：${status}`)
+    const error = (patch as { error?: unknown }).error
+    if (typeof error === 'string' && error) detailParts.push(`错误：${error}`)
+    return detailParts.length > 0 ? detailParts.join(' | ') : undefined
+  }
+
+  /** 追加图片片段（base64 / url）并 emit `part` */
+  private appendImagePart(
+    activeTurn: ActiveTurnState,
+    partId: string,
+    mediaType: AgentImagePart['mediaType'],
+    source: AgentImagePart['source'],
+    emit: AgentSseEmitter,
+  ): void {
+    const imagePart: AgentImagePart = { type: 'image', id: partId, mediaType, source }
+    this.upsertPart(activeTurn, imagePart, { emit })
+  }
+
+  /** 新增或原位更新 tool 片段（id = toolCall.id）并 emit `part` */
+  private upsertToolPart(
+    activeTurn: ActiveTurnState,
+    toolCall: AgentToolCall,
+    emit: AgentSseEmitter,
+  ): void {
+    const part: AgentToolPart = {
+      type: 'tool',
+      id: toolCall.id,
+      toolCall: { ...toolCall },
+    }
+    this.upsertPart(activeTurn, part, { emit })
   }
 
   /**
@@ -1377,8 +2322,8 @@ export class AgentOrchestrator {
 
     if (!classification.requiresApproval) {
       toolCall.status = 'running'
-      this.emitToolStartOnce(activeTurn, toolCall)
-      await this.persistToolCalls(activeTurn)
+      this.upsertToolPart(activeTurn, toolCall, (event) => activeTurn.emit?.(event))
+      await this.persistParts(activeTurn)
       return {
         behavior: 'allow',
         updatedInput: input,
@@ -1389,7 +2334,8 @@ export class AgentOrchestrator {
     if (activeTurn.aborted || activeTurn.abortController.signal.aborted || options.signal.aborted) {
       toolCall.status = 'aborted'
       toolCall.finishedAt = now
-      await this.persistToolCalls(activeTurn)
+      this.upsertToolPart(activeTurn, toolCall, (event) => activeTurn.emit?.(event))
+      await this.persistParts(activeTurn)
       return {
         behavior: 'deny',
         message: '用户已停止生成，操作已取消。',
@@ -1419,21 +2365,15 @@ export class AgentOrchestrator {
     toolCall.approval = approvalRecord
 
     await this.deps.sessions.updateMessage(activeTurn.assistantMessageId, {
-      toolCalls: [...activeTurn.toolCalls.values()],
+      parts: activeTurn.parts,
       status: 'awaiting_approval',
     })
     await this.deps.sessions.updateSession(activeTurn.sessionId, {
       status: 'awaiting_approval',
     })
 
-    this.emitToolStartOnce(activeTurn, toolCall)
-    activeTurn.emit?.({
-      type: 'approval_required',
-      sessionId: activeTurn.sessionId,
-      messageId: activeTurn.assistantMessageId,
-      toolCall: { ...toolCall },
-      approval: { ...approvalRecord },
-    })
+    // 审批挂起通过更新 tool part 表达，不再发独立 approval_required 事件
+    this.upsertToolPart(activeTurn, toolCall, (event) => activeTurn.emit?.(event))
 
     return new Promise<PermissionResult>((resolvePermission) => {
       const entry: PendingApprovalEntry = {
@@ -1497,7 +2437,7 @@ export class AgentOrchestrator {
   }
 
   /**
-   * 结算一条挂起中的审批并推送 `approval_resolved` 事件，释放挂起的 `canUseTool` Promise。
+   * 结算一条挂起中的审批并通过 `part` 快照更新 tool 片段，释放挂起的 `canUseTool` Promise。
    */
   private settleApprovalEntry(
     entry: PendingApprovalEntry,
@@ -1522,14 +2462,9 @@ export class AgentOrchestrator {
         toolCall.status = outcome.toolCallStatus
         toolCall.approval = resolvedRecord
         if (outcome.finishedAt) toolCall.finishedAt = outcome.finishedAt
+        // 审批结果通过 tool part 快照表达，不再单独发 approval_resolved 事件
+        this.upsertToolPart(activeTurn, toolCall, (event) => activeTurn.emit?.(event))
       }
-      activeTurn.emit?.({
-        type: 'approval_resolved',
-        sessionId: entry.sessionId,
-        messageId: entry.messageId,
-        toolCallId: entry.toolCallId,
-        approval: { ...resolvedRecord },
-      })
     }
 
     entry.resolvePermission(outcome.permissionResult)
@@ -1570,20 +2505,21 @@ export class AgentOrchestrator {
   ): Promise<void> {
     const activeTurn = this.activeTurns.get(sessionId)
     if (!activeTurn || activeTurn.aborted) return
+    if (activeTurn.terminalEvent) return
 
     const stillHasPending = [...this.pendingApprovals.values()].some(
       (item) => item.sessionId === sessionId && !item.settled,
     )
     const nextStatus = stillHasPending ? 'awaiting_approval' : 'streaming'
     await this.deps.sessions.updateMessage(messageId, {
-      toolCalls: [...activeTurn.toolCalls.values()],
+      parts: activeTurn.parts,
       status: nextStatus,
     })
     await this.deps.sessions.updateSession(sessionId, { status: nextStatus })
   }
 
   /**
-   * 记录工具调用开始（由 `stream_event` 或 `AssistantMessage` 触发，与 `canUseTool` 去重合并）。
+   * 记录工具调用开始（由 `stream_event`、`assistant` 或 `canUseTool` 触发，与 `canUseTool` 去重合并）。
    */
   private async recordToolUseStart(
     activeTurn: ActiveTurnState,
@@ -1599,8 +2535,8 @@ export class AgentOrchestrator {
         existing.paramsPreview = paramsPreview
       }
       if (targetLabel && !existing.targetLabel) existing.targetLabel = targetLabel
-      this.emitToolStartOnce(activeTurn, existing)
-      await this.persistToolCalls(activeTurn)
+      this.upsertToolPart(activeTurn, existing, (event) => activeTurn.emit?.(event))
+      await this.persistParts(activeTurn)
       return
     }
 
@@ -1615,19 +2551,21 @@ export class AgentOrchestrator {
       startedAt: new Date().toISOString(),
     }
     activeTurn.toolCalls.set(block.id, toolCall)
-    this.emitToolStartOnce(activeTurn, toolCall)
-    await this.persistToolCalls(activeTurn)
+    this.upsertToolPart(activeTurn, toolCall, (event) => activeTurn.emit?.(event))
+    await this.persistParts(activeTurn)
   }
 
   /**
-   * 记录工具执行结果并推送 `tool_result` 事件。
+   * 记录工具执行结果并更新 tool 片段；展示类工具额外追加 openui 片段。
    */
   private async recordToolResult(
     activeTurn: ActiveTurnState,
     block: ToolResultContentBlock,
+    emit: AgentSseEmitter,
   ): Promise<void> {
     const now = new Date().toISOString()
-    const resultPreview = formatToolResultPreview(block.content)
+    const extracted = extractToolResultContent(block.content)
+    const resultPreview = extracted.preview
     let toolCall = activeTurn.toolCalls.get(block.tool_use_id)
     if (!toolCall) {
       toolCall = {
@@ -1642,77 +2580,279 @@ export class AgentOrchestrator {
       activeTurn.toolCalls.set(block.tool_use_id, toolCall)
     }
 
+    // BUG-04 判定须在改写 status 之前采样：工具是否处于「等待人工审批」挂起态
+    const wasAwaitingApproval = toolCall.status === 'awaiting_approval'
     if (toolCall.status !== 'rejected' && toolCall.status !== 'aborted') {
-      toolCall.status = 'done'
+      toolCall.status = block.is_error ? 'rejected' : 'done'
     }
-    toolCall.resultPreview = resultPreview
-    if (block.is_error && resultPreview) {
-      toolCall.error = resultPreview
+    // BUG-04：审批被用户拒绝（或审批超时/取消）的工具，其 is_error 回执文案
+    // （如「用户拒绝执行该操作：<reason>」）只写入 `error` 供展开详情展示，不写入 `resultPreview`，
+    // 避免前端节点标题以拒绝文案代替动作摘要。
+    // 判定依据（两类路径都覆盖）：
+    //  a) 审批结算时已把 toolCall.status 由 awaiting_approval 置为 rejected（settleApprovalEntry）；
+    //  b) 审批挂起态下直接收到 is_error 回执。
+    // 同时排除「审批已通过但工具本身执行报错」（approval.status === 'approved'）。
+    const isApprovalRejectedOutcome =
+      block.is_error === true &&
+      toolCall.status === 'rejected' &&
+      (wasAwaitingApproval ||
+        toolCall.approval?.status === 'rejected' ||
+        toolCall.approval?.status === 'timed_out' ||
+        toolCall.approval?.status === 'aborted') &&
+      toolCall.approval?.status !== 'approved'
+    if (isApprovalRejectedOutcome) {
+      // 拒绝回执不作为结果预览；清空可能残留的旧 resultPreview
+      delete toolCall.resultPreview
+      if (resultPreview) {
+        toolCall.error = resultPreview
+      }
+    } else {
+      toolCall.resultPreview = resultPreview
+      if (block.is_error && resultPreview) {
+        toolCall.error = resultPreview
+      }
     }
     toolCall.finishedAt = now
 
-    await this.persistToolCalls(activeTurn)
-    activeTurn.emit?.({
-      type: 'tool_result',
-      sessionId: activeTurn.sessionId,
-      messageId: activeTurn.assistantMessageId,
-      toolCall: { ...toolCall },
+    this.upsertToolPart(activeTurn, toolCall, emit)
+
+    // tool_result 内联图片：追加 image 片段
+    extracted.imagesWithType.forEach((image, idx) => {
+      this.appendImagePart(
+        activeTurn,
+        `img:${block.tool_use_id}:${idx}`,
+        image.mediaType,
+        image.source,
+        emit,
+      )
     })
 
-    // 展示 / 交互类工具的只读产出额外发射 openui-lang 内容块供前端结构化渲染；
-    // 叙述段仍由 text_delta 承载 Markdown 正文，不在此重复发射。
+    await this.persistParts(activeTurn)
+
+    // 展示类工具只读产出追加 openui 片段，替代旧的 content_block 事件
     if (!block.is_error && isDisplayTool(toolCall.toolName)) {
       const openUiText = buildOpenUiLangForToolResult(toolCall.toolName, resultPreview)
-      activeTurn.emit?.({
-        type: 'content_block',
-        sessionId: activeTurn.sessionId,
-        messageId: activeTurn.assistantMessageId,
-        blockId: `tool:${block.tool_use_id}`,
-        kind: 'openui-lang',
+      const openUiPart: AgentOpenUiPart = {
+        type: 'openui',
+        id: `tool:${block.tool_use_id}`,
         text: openUiText,
-      })
+        status: 'done',
+      }
+      this.upsertPart(activeTurn, openUiPart, { emit })
+      await this.persistParts(activeTurn)
     }
   }
 
-  /** 确保同一 `toolCall.id` 仅推送一次 `tool_start` 事件 */
-  private emitToolStartOnce(activeTurn: ActiveTurnState, toolCall: AgentToolCall): void {
-    if (activeTurn.toolStartEmitted.has(toolCall.id)) return
-    activeTurn.toolStartEmitted.add(toolCall.id)
-    activeTurn.emit?.({
-      type: 'tool_start',
-      sessionId: activeTurn.sessionId,
-      messageId: activeTurn.assistantMessageId,
-      toolCall: { ...toolCall },
+  /** 将当前 parts 同步落盘到 SQLite 助手消息（不改变消息 status） */
+  private async persistParts(activeTurn: ActiveTurnState): Promise<void> {
+    await this.deps.sessions.updateMessage(activeTurn.assistantMessageId, {
+      parts: activeTurn.parts,
     })
   }
 
-  /** 将当前工具调用集合同步落盘到 SQLite 助手消息 */
-  private async persistToolCalls(activeTurn: ActiveTurnState): Promise<void> {
-    await this.deps.sessions.updateMessage(activeTurn.assistantMessageId, {
-      toolCalls: [...activeTurn.toolCalls.values()],
+  /**
+   * 终态 done：收敛未完成片段（streaming→done、running→done、pending→completed 等），落盘后返回权威 assistantMessage。
+   */
+  private async finalizeTurnDone(
+    activeTurn: ActiveTurnState,
+    assistantMessage: AgentMessage,
+    emit: AgentSseEmitter,
+  ): Promise<AgentMessage> {
+    const now = new Date().toISOString()
+    this.closeAllOpenReasonings(activeTurn, 'done', emit)
+    this.finalizeToolParts(activeTurn, 'done', now, emit)
+    this.finalizeTaskParts(activeTurn, 'completed')
+    this.finalizeOpenUiParts(activeTurn, 'done')
+
+    // 未收到任何片段的极端情况：给一个空文本片段，保证 assistantMessage.parts 仍合法
+    if (activeTurn.parts.length === 0) {
+      const fallback: AgentTextPart = {
+        type: 'text',
+        id: `t:fallback:${auxTextSeq.next()}`,
+        text: '',
+      }
+      this.upsertPart(activeTurn, fallback, { emit })
+    }
+
+    const persisted = await this.deps.sessions.updateMessage(assistantMessage.id, {
+      parts: activeTurn.parts,
+      status: 'done',
     })
+    return persisted ?? (await this.buildAssistantSnapshot(activeTurn, assistantMessage, 'done'))
+  }
+
+  /** 轮次终态 error / aborted 前的片段闭合：未完成工具/任务/思考统一收敛 */
+  private finalizeTurnPartsError(activeTurn: ActiveTurnState): void {
+    const now = new Date().toISOString()
+    this.closeAllOpenReasonings(activeTurn, 'error')
+    this.finalizeToolParts(activeTurn, 'aborted', now)
+    this.finalizeTaskParts(activeTurn, 'failed')
+    this.finalizeOpenUiParts(activeTurn, 'error')
+  }
+
+  /** 闭合所有仍 streaming 的 reasoning 片段（不发事件，仅更新内存状态；就地替换以保持 partIndexById 同步） */
+  private closeAllOpenReasonings(
+    activeTurn: ActiveTurnState,
+    status: AgentReasoningPart['status'],
+    emit?: AgentSseEmitter,
+  ): void {
+    const now = new Date().toISOString()
+    for (let idx = 0; idx < activeTurn.parts.length; idx += 1) {
+      const part = activeTurn.parts[idx]
+      if (!part || part.type !== 'reasoning' || part.status !== 'streaming') continue
+      const openInfo = activeTurn.openReasonings.get(part.id)
+      const startedAtMs = openInfo?.startedAt ?? Date.parse(part.startedAt)
+      const durationMs = Number.isFinite(startedAtMs)
+        ? Math.max(0, Date.now() - startedAtMs)
+        : undefined
+      const closed: AgentReasoningPart = {
+        ...part,
+        status,
+        finishedAt: now,
+        ...(durationMs !== undefined ? { durationMs } : {}),
+      }
+      activeTurn.parts[idx] = closed
+      if (emit && !activeTurn.terminalEvent) {
+        const index = activeTurn.partIndexById.get(part.id)
+        if (index !== undefined) {
+          emit({
+            type: 'part',
+            sessionId: activeTurn.sessionId,
+            messageId: activeTurn.assistantMessageId,
+            index,
+            part: closed,
+          })
+        }
+      }
+    }
+    activeTurn.openReasonings.clear()
+  }
+
+  /** 闭合运行中/待审批工具调用：done 维持 running→done；error/aborted 将 running/awaiting_approval 置 aborted */
+  private finalizeToolParts(
+    activeTurn: ActiveTurnState,
+    targetStatus: 'done' | 'aborted',
+    now: string,
+    emit?: AgentSseEmitter,
+  ): void {
+    for (const toolCall of activeTurn.toolCalls.values()) {
+      if (toolCall.status === 'running' || toolCall.status === 'awaiting_approval') {
+        toolCall.status = targetStatus
+        if (!toolCall.finishedAt) toolCall.finishedAt = now
+      }
+      if (toolCall.approval && toolCall.approval.status === 'pending') {
+        toolCall.approval = {
+          ...toolCall.approval,
+          status: targetStatus === 'done' ? 'approved' : 'aborted',
+          decidedAt: toolCall.approval.decidedAt ?? now,
+        }
+      }
+      const index = activeTurn.partIndexById.get(toolCall.id)
+      if (index !== undefined) {
+        const existing = activeTurn.parts[index]
+        if (existing && existing.type === 'tool') {
+          const updated: AgentToolPart = { ...existing, toolCall: { ...toolCall } }
+          activeTurn.parts[index] = updated
+          if (emit && !activeTurn.terminalEvent) {
+            emit({
+              type: 'part',
+              sessionId: activeTurn.sessionId,
+              messageId: activeTurn.assistantMessageId,
+              index,
+              part: updated,
+            })
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * BUG-03：把本轮 reasoning 片段统一收敛为 `aborted`。
+   * 规则：`streaming` 与已提前闭合的 `done` 均改为 `aborted`（补 finishedAt，durationMs 由 startedAt 计算）；
+   * 已为 `aborted` / `error` 的保持不变。就地替换以保持 partIndexById 同步。
+   * @param activeTurn 当前轮次状态
+   * @param now 中断时刻 ISO 时间
+   */
+  private abortTurnReasonings(activeTurn: ActiveTurnState, now: string): void {
+    const nowMs = Date.parse(now)
+    for (let idx = 0; idx < activeTurn.parts.length; idx += 1) {
+      const part = activeTurn.parts[idx]
+      if (!part || part.type !== 'reasoning') continue
+      if (part.status !== 'streaming' && part.status !== 'done') continue
+      const openInfo = activeTurn.openReasonings.get(part.id)
+      const startedAtMs = openInfo?.startedAt ?? Date.parse(part.startedAt)
+      const durationMs = Number.isFinite(startedAtMs)
+        ? Math.max(0, (Number.isFinite(nowMs) ? nowMs : Date.now()) - startedAtMs)
+        : undefined
+      activeTurn.parts[idx] = {
+        ...part,
+        status: 'aborted',
+        finishedAt: part.finishedAt ?? now,
+        ...(durationMs !== undefined ? { durationMs } : {}),
+      }
+    }
+    activeTurn.openReasonings.clear()
+    activeTurn.lastStreamedReasoningStep = undefined
+  }
+
+  /** 闭合运行中/待定 task 片段：终态映射（就地替换以保持 partIndexById 同步） */
+  private finalizeTaskParts(
+    activeTurn: ActiveTurnState,
+    status: Extract<AgentTaskPartStatus, 'completed' | 'failed' | 'stopped'>,
+  ): void {
+    for (let idx = 0; idx < activeTurn.parts.length; idx += 1) {
+      const part = activeTurn.parts[idx]
+      if (!part || part.type !== 'task') continue
+      if (TASK_PART_TERMINAL_STATUSES.has(part.status)) continue
+      activeTurn.parts[idx] = { ...part, status }
+    }
+  }
+
+  /** 闭合 streaming 的 openui 片段（就地替换以保持 partIndexById 同步） */
+  private finalizeOpenUiParts(
+    activeTurn: ActiveTurnState,
+    status: 'done' | 'error' | 'aborted',
+  ): void {
+    for (let idx = 0; idx < activeTurn.parts.length; idx += 1) {
+      const part = activeTurn.parts[idx]
+      if (!part || part.type !== 'openui' || part.status !== 'streaming') continue
+      activeTurn.parts[idx] = { ...part, status }
+    }
+  }
+
+  /** 组装权威 assistantMessage 快照（DB 更新失败或缺失时兜底，parts 使用内存中的最新闭合结果） */
+  private async buildAssistantSnapshot(
+    activeTurn: ActiveTurnState,
+    assistantMessage: AgentMessage,
+    status: AgentMessage['status'],
+  ): Promise<AgentMessage> {
+    return {
+      ...assistantMessage,
+      parts: [...activeTurn.parts],
+      status,
+    }
   }
 
   /** 将被主动中断的轮次统一落盘为 `aborted` 并推送 `turn_aborted` 事件 */
   private async finalizeAbortedTurn(
     activeTurn: ActiveTurnState,
-    assistantText: string,
     emit: AgentSseEmitter,
   ): Promise<void> {
+    if (activeTurn.terminalEvent) return
     const now = new Date().toISOString()
     const reason = activeTurn.abortReason ?? '用户已停止生成'
     this.cancelSessionPendingApprovals(activeTurn.sessionId, reason)
 
-    for (const toolCall of activeTurn.toolCalls.values()) {
-      if (toolCall.status === 'running' || toolCall.status === 'awaiting_approval') {
-        toolCall.status = 'aborted'
-        toolCall.finishedAt = now
-      }
-    }
+    // BUG-03：中途停止的回合，本轮所有 reasoning 均视为「被中断」——包括已先于停止通过
+    // `content_block_stop`/`message_stop` 闭合为 `done` 的片段（否则前端仍显示「已深度思考 N 秒」）。
+    this.abortTurnReasonings(activeTurn, now)
+    this.finalizeToolParts(activeTurn, 'aborted', now)
+    this.finalizeTaskParts(activeTurn, 'stopped')
+    this.finalizeOpenUiParts(activeTurn, 'aborted')
 
     const updatedMsg = await this.deps.sessions.updateMessage(activeTurn.assistantMessageId, {
-      content: assistantText,
-      toolCalls: [...activeTurn.toolCalls.values()],
+      parts: activeTurn.parts,
       status: 'aborted',
     })
     const updatedSession = await this.deps.sessions.updateSession(activeTurn.sessionId, {
@@ -1720,12 +2860,23 @@ export class AgentOrchestrator {
       ...(activeTurn.latestUsage ? { usage: activeTurn.latestUsage } : {}),
     })
 
+    const fallbackMsg: AgentMessage = {
+      id: activeTurn.assistantMessageId,
+      sessionId: activeTurn.sessionId,
+      role: 'assistant',
+      parts: activeTurn.parts,
+      citedCards: [],
+      status: 'aborted',
+      createdAt: now,
+    }
+
+    this.markTerminal(activeTurn, 'turn_aborted')
     emit({
       type: 'turn_aborted',
       sessionId: activeTurn.sessionId,
       messageId: activeTurn.assistantMessageId,
       reason,
-      ...(updatedMsg ? { assistantMessage: updatedMsg } : {}),
+      assistantMessage: updatedMsg ?? fallbackMsg,
       ...(updatedSession ? { session: updatedSession } : {}),
     })
   }
@@ -1747,3 +2898,38 @@ export class AgentOrchestrator {
     }
   }
 }
+
+/** 辅助文本片段的自增序号生成器 */
+const auxTextSeq = (() => {
+  let seq = 0
+  return {
+    next: (): number => {
+      seq += 1
+      return seq
+    },
+  }
+})()
+
+/** `system/task_*` 消息的宽松结构 */
+interface SystemTaskMessage {
+  task_id?: unknown
+  description?: unknown
+  status?: unknown
+  summary?: unknown
+  last_tool_name?: unknown
+  usage?: { tool_uses?: number; total_tokens?: number }
+  workflow_progress?: unknown[]
+  patch?: { status?: unknown; error?: unknown; [key: string]: unknown }
+}
+
+/**
+ * 构造用户消息的有序片段：单文本片段。
+ * @param content 用户输入文本
+ * @returns 单 text 片段数组
+ */
+function buildUserMessageParts(content: string, sessionId: string): AgentMessagePart[] {
+  return [{ type: 'text', id: `u:${sessionId}:${randomUUID().slice(0, 8)}`, text: content }]
+}
+
+/** 类型检查占位：确保 ContentBlock 类型被引用（避免 noUnused 报错） */
+export type { AgentTextPart, ContentBlock, AgentOpenUiPart }

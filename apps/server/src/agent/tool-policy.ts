@@ -9,15 +9,25 @@ import type {
 /** 进程内 `devtask` MCP 服务器在 SDK 工具名中的标准前缀 */
 export const DEVTASK_MCP_PREFIX = 'mcp__devtask__'
 
-/** 自动放行的原生只读工具白名单 */
-const NATIVE_READ_AUTO_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS'])
+/** 自动放行的原生只读工具白名单（含网络只读 WebFetch） */
+const NATIVE_READ_AUTO_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'WebFetch'])
+
+/**
+ * 自动放行的原生本地写/执行工具白名单。
+ * 这些工具在本地工作目录内运行，按配置无需人工确认即放行（风险标记为 local_low）。
+ * 其余未列举的原生工具继续走 fail-closed，落到 native_confirm 挂起审批。
+ */
+const NATIVE_LOCAL_AUTO_TOOLS = new Set(['Bash', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit'])
 
 /**
  * 进程内 `devtask` MCP 工具的权威风险分级映射（短名 → 风险等级）。
  *
  * 与 `classifyAgentTool` 协作：
- * - `read_auto` / `local_low` 自动放行；
+ * - `read_auto` / `local_low` 自动放行（原生只读 Read/Glob/Grep/LS/WebFetch 按 `read_auto`，Bash/Write/Edit/MultiEdit/NotebookEdit 按 `local_low`，见下方白名单）；
  * - `confirm_required` 经 `canUseTool` 挂起人工确认卡片后方可执行。
+ *
+ * 注意：此表只覆盖 `devtask` MCP 前缀的业务工具；原生工具的放行由
+ * `NATIVE_READ_AUTO_TOOLS` 与 `NATIVE_LOCAL_AUTO_TOOLS` 决定。
  */
 export const DEVTASK_MCP_TOOL_RISKS: Readonly<Record<string, AgentToolRiskLevel>> = Object.freeze({
   // 需求上下文卡 & 数据刷新
@@ -161,9 +171,11 @@ export function classifyAgentTool(
       : customRisks && Object.hasOwn(customRisks, shortName)
         ? customRisks[shortName]
         : undefined
+  const isNativeAutoTool =
+    NATIVE_READ_AUTO_TOOLS.has(toolName) || NATIVE_LOCAL_AUTO_TOOLS.has(toolName)
   if (customRisk) {
     const source: AgentToolSource =
-      hasDevtaskPrefix || (customRisk !== 'native_confirm' && !NATIVE_READ_AUTO_TOOLS.has(toolName))
+      hasDevtaskPrefix || (customRisk !== 'native_confirm' && !isNativeAutoTool)
         ? 'devtask_mcp'
         : 'native'
     return {
@@ -175,6 +187,10 @@ export function classifyAgentTool(
 
   if (NATIVE_READ_AUTO_TOOLS.has(toolName)) {
     return { source: 'native', risk: 'read_auto', requiresApproval: false }
+  }
+
+  if (NATIVE_LOCAL_AUTO_TOOLS.has(toolName)) {
+    return { source: 'native', risk: 'local_low', requiresApproval: false }
   }
 
   const devtaskRisk = Object.hasOwn(DEVTASK_MCP_TOOL_RISKS, shortName)

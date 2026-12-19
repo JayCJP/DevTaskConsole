@@ -142,9 +142,8 @@ describe('database adapter', () => {
       'id',
       'session_id',
       'role',
-      'content',
+      'parts_json',
       'cited_cards_json',
-      'tool_calls_json',
       'status',
       'created_at',
     ])
@@ -169,7 +168,7 @@ describe('database adapter', () => {
     ).toThrow()
     expect(() =>
       firstDb.exec(
-        "INSERT INTO agent_messages (id, session_id, role, content, status, created_at) VALUES ('m-bad', 's1', 'system', 'hi', 'done', '2026-01-01T00:00:00.000Z')",
+        "INSERT INTO agent_messages (id, session_id, role, parts_json, status, created_at) VALUES ('m-bad', 's1', 'system', '[]', 'done', '2026-01-01T00:00:00.000Z')",
       ),
     ).toThrow()
   })

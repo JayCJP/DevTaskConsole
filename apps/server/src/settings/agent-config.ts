@@ -11,7 +11,26 @@ export const AGENT_SETTING_KEYS = {
   internetEnv: 'agentInternetEnv',
   model: 'agentModel',
   maxTurns: 'agentMaxTurns',
+  thinkingMode: 'agentThinkingMode',
 } as const
+
+/** 小熊 Agent 深度思考（extended thinking）配置模式：adaptive 自适应 / disabled 关闭 */
+export type AgentThinkingMode = 'adaptive' | 'disabled'
+
+/** 默认深度思考模式：开启 adaptive，模型不支持时不产出思考块自然退化 */
+export const defaultAgentThinkingMode: AgentThinkingMode = 'adaptive'
+
+/**
+ * 解析深度思考模式字符串。
+ * 仅接受 `'adaptive'` / `'disabled'`，其余一律返回 undefined 以便上层回退默认。
+ * @param raw 原始配置值
+ * @returns 归一化后的模式；非法时返回 undefined
+ */
+function parseThinkingMode(raw: string | undefined): AgentThinkingMode | undefined {
+  if (!raw) return undefined
+  const normalized = raw.trim().toLowerCase()
+  return normalized === 'adaptive' || normalized === 'disabled' ? normalized : undefined
+}
 
 /** 解析后的小熊 Agent 运行时配置（包含内部使用的 apiKey，切勿直接序列化返给前端） */
 export interface ResolvedAgentConfig {
@@ -31,6 +50,8 @@ export interface ResolvedAgentConfig {
   maxTurns: number
   /** 配置表中显式保存的最大轮数（未配置或非法时为 undefined） */
   storedMaxTurns?: number
+  /** 生效的深度思考模式：配置表优先，未配置回退 CODEBUDDY_AGENT_THINKING，再默认 adaptive */
+  thinkingMode: AgentThinkingMode
 }
 
 /**
@@ -73,11 +94,12 @@ export async function resolveAgentConfig(
   store: AppSettingsStore = new AppSettingsStore(),
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<ResolvedAgentConfig> {
-  const [rawApiKey, rawInternetEnv, rawModel, rawMaxTurns] = await Promise.all([
+  const [rawApiKey, rawInternetEnv, rawModel, rawMaxTurns, rawThinkingMode] = await Promise.all([
     store.get(AGENT_SETTING_KEYS.apiKey),
     store.get(AGENT_SETTING_KEYS.internetEnv),
     store.get(AGENT_SETTING_KEYS.model),
     store.get(AGENT_SETTING_KEYS.maxTurns),
+    store.get(AGENT_SETTING_KEYS.thinkingMode),
   ])
 
   // CodeBuddykey 只读配置表，不回退进程环境变量，避免误用宿主机凭证
@@ -102,6 +124,12 @@ export async function resolveAgentConfig(
   const envMaxTurns = parseMaxTurns(env.CODEBUDDY_MAX_TURNS)
   const maxTurns = storedMaxTurns ?? envMaxTurns ?? defaultAgentMaxTurns
 
+  // 深度思考模式：配置表优先，未配置或非法时回退 CODEBUDDY_AGENT_THINKING，再默认 adaptive
+  const thinkingMode =
+    parseThinkingMode(rawThinkingMode) ??
+    parseThinkingMode(env.CODEBUDDY_AGENT_THINKING) ??
+    defaultAgentThinkingMode
+
   return {
     ...(apiKey ? { apiKey, apiKeyMask: maskApiKey(apiKey) } : {}),
     hasApiKey: Boolean(apiKey),
@@ -110,5 +138,6 @@ export async function resolveAgentConfig(
     ...(model ? { model } : {}),
     maxTurns,
     ...(storedMaxTurns !== undefined ? { storedMaxTurns } : {}),
+    thinkingMode,
   }
 }

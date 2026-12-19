@@ -1766,6 +1766,8 @@ export const agentToolCallSchema = z.object({
   approval: agentApprovalRecordSchema.optional(),
   startedAt: z.string().datetime().optional(),
   finishedAt: z.string().datetime().optional(),
+  /** 运行耗时（来自 SDK tool_progress 上报，单位秒；运行中可由 startedAt 本地兜底） */
+  elapsedSeconds: z.number().nonnegative().optional(),
 })
 
 /**
@@ -1843,34 +1845,109 @@ export const agentCitedCardSchema = z
   })
   .passthrough()
 
-/** 小熊 Agent 内容块种类：markdown 叙述段 / openui-lang 结构化段 */
-export const agentContentBlockKindSchema = z.enum(['markdown', 'openui-lang'])
+/** 片段在流式 / 终态下的通用状态 */
+export const agentPartStatusSchema = z.enum(['streaming', 'done', 'error', 'aborted'])
 
-/** 小熊 Agent 单条消息内的内容块（按 blockId 流式累积，可选以便兼容历史消息） */
-export const agentContentBlockSchema = z.object({
-  /** 同一消息内内容块的稳定标识，同块的分片按此合并 */
-  blockId: z.string().min(1),
-  /** 内容块种类：markdown 叙述段或 openui-lang 结构化段 */
-  kind: agentContentBlockKindSchema,
-  /** 内容块累积文本（流式分片按 blockId 追加） */
+/** 深度思考片段（来自 SDK thinking / redacted_thinking 块） */
+export const agentReasoningPartSchema = z.object({
+  type: z.literal('reasoning'),
+  /** 片段稳定标识 */
+  id: z.string().min(1),
+  /** 思考正文（redacted 时恒为空串） */
+  text: z.string(),
+  status: agentPartStatusSchema,
+  /** redacted_thinking：加密思考，UI 仅提示不可展示 */
+  redacted: z.boolean().optional(),
+  startedAt: z.string().datetime(),
+  finishedAt: z.string().datetime().optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+})
+
+/** Markdown 文本片段 */
+export const agentTextPartSchema = z.object({
+  type: z.literal('text'),
+  id: z.string().min(1),
   text: z.string(),
 })
+
+/** 工具调用片段：完整 toolCall 内嵌，审批 / 审计 / 恢复同一数据源 */
+export const agentToolPartSchema = z.object({
+  type: z.literal('tool'),
+  /** 片段 id，固定等于 toolCall.id（SDK tool_use.id） */
+  id: z.string().min(1),
+  toolCall: agentToolCallSchema,
+})
+
+/** OpenUI Lang 结构化片段 */
+export const agentOpenUiPartSchema = z.object({
+  type: z.literal('openui'),
+  id: z.string().min(1),
+  text: z.string(),
+  status: agentPartStatusSchema,
+})
+
+/** 图片片段 */
+export const agentImagePartSchema = z.object({
+  type: z.literal('image'),
+  id: z.string().min(1),
+  mediaType: z.enum(['image/jpeg', 'image/png', 'image/gif', 'image/webp']),
+  source: z.discriminatedUnion('type', [
+    z.object({ type: z.literal('url'), url: z.string().min(1) }),
+    z.object({ type: z.literal('base64'), data: z.string() }),
+  ]),
+})
+
+/** 后台 / 子代理任务片段状态 */
+export const agentTaskPartStatusSchema = z.enum([
+  'pending',
+  'running',
+  'paused',
+  'completed',
+  'failed',
+  'stopped',
+  'killed',
+])
+
+/** 后台 / 子代理任务片段（SDK system/task_*） */
+export const agentTaskPartSchema = z.object({
+  type: z.literal('task'),
+  id: z.string().min(1),
+  taskId: z.string().min(1),
+  title: z.string(),
+  status: agentTaskPartStatusSchema,
+  detail: z.string().optional(),
+})
+
+/** 提示片段（上下文压缩、状态等非工具类系统提示） */
+export const agentNoticePartSchema = z.object({
+  type: z.literal('notice'),
+  id: z.string().min(1),
+  kind: z.enum(['compacting', 'status', 'info']),
+  text: z.string(),
+  status: z.enum(['pending', 'running', 'done', 'error']).optional(),
+})
+
+/** 小熊 Agent 消息的有序片段联合 */
+export const agentMessagePartSchema = z.discriminatedUnion('type', [
+  agentReasoningPartSchema,
+  agentTextPartSchema,
+  agentToolPartSchema,
+  agentOpenUiPartSchema,
+  agentImagePartSchema,
+  agentTaskPartSchema,
+  agentNoticePartSchema,
+])
 
 /** 小熊 Agent 单条持久化消息 */
 export const agentMessageSchema = z.object({
   id: z.string().min(1),
   sessionId: z.string().min(1),
   role: agentMessageRoleSchema,
-  content: z.string(),
+  /** 消息内容的唯一有序载体 */
+  parts: z.array(agentMessagePartSchema),
   citedCards: z.array(agentCitedCardSchema),
-  toolCalls: z.array(agentToolCallSchema),
   status: agentMessageStatusSchema,
   createdAt: z.string().datetime(),
-  /**
-   * 混合流内容块：可选字段，缺省视为空数组，历史消息无此字段仍可解析。
-   * 当前为会话内流式 UI 增强，叙述正文仍由 `content` 持久化承载。
-   */
-  contentBlocks: z.array(agentContentBlockSchema).optional(),
 })
 
 /** 小熊 Agent 上下文 5 类目细拆（守恒：五项之和等于 contextUsed） */
@@ -2015,72 +2092,31 @@ export const agentSessionCompactRequestSchema = z.object({
 
 /** 小熊 Agent SSE 事件名枚举 */
 export const agentSseEventTypeSchema = z.enum([
-  'text_delta',
-  'content_block',
-  'tool_start',
-  'tool_result',
-  'approval_required',
-  'approval_resolved',
+  'part',
+  'part_delta',
   'usage_update',
   'turn_done',
   'turn_error',
   'turn_aborted',
 ])
 
-/** SSE 事件：助手文本增量 */
-export const agentSseTextDeltaEventSchema = z.object({
-  type: z.literal('text_delta'),
+/** SSE 事件：片段全量 upsert（新增或状态变更；按 part.id 幂等覆盖，index 首次创建后不变） */
+export const agentSsePartEventSchema = z.object({
+  type: z.literal('part'),
   sessionId: z.string().min(1),
   messageId: z.string().min(1),
+  /** 片段在消息内的顺序下标（服务端从 0 递增生成） */
+  index: z.number().int().nonnegative(),
+  part: agentMessagePartSchema,
+})
+
+/** SSE 事件：片段文本增量（仅 text / reasoning / openui 使用，按 partId 追加到 text） */
+export const agentSsePartDeltaEventSchema = z.object({
+  type: z.literal('part_delta'),
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1),
+  partId: z.string().min(1),
   delta: z.string(),
-})
-
-/**
- * SSE 事件：叙述段或展示/交互类工具产出的内容块。
- * `blockId` 相同代表同一块，`text` 可按分片追加；
- * `kind=markdown` 为叙述段，`kind=openui-lang` 为受白名单约束的结构化段。
- */
-export const agentSseContentBlockEventSchema = z.object({
-  type: z.literal('content_block'),
-  sessionId: z.string().min(1),
-  messageId: z.string().min(1).optional(),
-  blockId: z.string().min(1),
-  kind: agentContentBlockKindSchema,
-  text: z.string(),
-})
-
-/** SSE 事件：工具调用开始 */
-export const agentSseToolStartEventSchema = z.object({
-  type: z.literal('tool_start'),
-  sessionId: z.string().min(1),
-  messageId: z.string().min(1),
-  toolCall: agentToolCallSchema,
-})
-
-/** SSE 事件：工具调用完成或返回错误 */
-export const agentSseToolResultEventSchema = z.object({
-  type: z.literal('tool_result'),
-  sessionId: z.string().min(1),
-  messageId: z.string().min(1),
-  toolCall: agentToolCallSchema,
-})
-
-/** SSE 事件：高风险工具挂起等待人工审批 */
-export const agentSseApprovalRequiredEventSchema = z.object({
-  type: z.literal('approval_required'),
-  sessionId: z.string().min(1),
-  messageId: z.string().min(1),
-  toolCall: agentToolCallSchema,
-  approval: agentApprovalRecordSchema,
-})
-
-/** SSE 事件：审批已完成（批准、拒绝、超时或中断取消） */
-export const agentSseApprovalResolvedEventSchema = z.object({
-  type: z.literal('approval_resolved'),
-  sessionId: z.string().min(1),
-  messageId: z.string().min(1),
-  toolCallId: z.string().min(1),
-  approval: agentApprovalRecordSchema,
 })
 
 /** SSE 事件：会话上下文占用或积分消耗实时更新 */
@@ -2091,7 +2127,7 @@ export const agentSseUsageUpdateEventSchema = z.object({
   usage: agentSessionUsageSchema,
 })
 
-/** SSE 事件：本轮对话正常结束并完成落盘 */
+/** SSE 事件：本轮对话正常结束并完成落盘（assistantMessage.parts 为权威终态） */
 export const agentSseTurnDoneEventSchema = z.object({
   type: z.literal('turn_done'),
   sessionId: z.string().min(1),
@@ -2100,35 +2136,31 @@ export const agentSseTurnDoneEventSchema = z.object({
   session: agentSessionSchema,
 })
 
-/** SSE 事件：本轮对话发生未恢复错误 */
+/** SSE 事件：本轮对话发生未恢复错误（assistantMessage 必填：已闭合未完成片段并落盘） */
 export const agentSseTurnErrorEventSchema = z.object({
   type: z.literal('turn_error'),
   sessionId: z.string().min(1),
-  messageId: z.string().min(1).optional(),
+  messageId: z.string().min(1),
   code: z.string().min(1),
   message: z.string(),
-  assistantMessage: agentMessageSchema.optional(),
+  assistantMessage: agentMessageSchema,
   session: agentSessionSchema.optional(),
 })
 
-/** SSE 事件：本轮对话已被主动中断 */
+/** SSE 事件：本轮对话已被主动中断（assistantMessage 必填：已闭合未完成片段并落盘） */
 export const agentSseTurnAbortedEventSchema = z.object({
   type: z.literal('turn_aborted'),
   sessionId: z.string().min(1),
-  messageId: z.string().min(1).optional(),
+  messageId: z.string().min(1),
   reason: z.string().optional(),
-  assistantMessage: agentMessageSchema.optional(),
+  assistantMessage: agentMessageSchema,
   session: agentSessionSchema.optional(),
 })
 
 /** 小熊 Agent SSE 事件联合契约 */
 export const agentSseEventSchema = z.discriminatedUnion('type', [
-  agentSseTextDeltaEventSchema,
-  agentSseContentBlockEventSchema,
-  agentSseToolStartEventSchema,
-  agentSseToolResultEventSchema,
-  agentSseApprovalRequiredEventSchema,
-  agentSseApprovalResolvedEventSchema,
+  agentSsePartEventSchema,
+  agentSsePartDeltaEventSchema,
   agentSseUsageUpdateEventSchema,
   agentSseTurnDoneEventSchema,
   agentSseTurnErrorEventSchema,
@@ -2167,19 +2199,46 @@ export type AgentSessionAbortResponse = z.infer<typeof agentSessionAbortResponse
 export type AgentSessionClearResponse = z.infer<typeof agentSessionClearResponseSchema>
 export type AgentSessionCompactRequest = z.infer<typeof agentSessionCompactRequestSchema>
 export type AgentSseEventType = z.infer<typeof agentSseEventTypeSchema>
-export type AgentContentBlockKind = z.infer<typeof agentContentBlockKindSchema>
-export type AgentContentBlock = z.infer<typeof agentContentBlockSchema>
-export type AgentSseTextDeltaEvent = z.infer<typeof agentSseTextDeltaEventSchema>
-export type AgentSseContentBlockEvent = z.infer<typeof agentSseContentBlockEventSchema>
-export type AgentSseToolStartEvent = z.infer<typeof agentSseToolStartEventSchema>
-export type AgentSseToolResultEvent = z.infer<typeof agentSseToolResultEventSchema>
-export type AgentSseApprovalRequiredEvent = z.infer<typeof agentSseApprovalRequiredEventSchema>
-export type AgentSseApprovalResolvedEvent = z.infer<typeof agentSseApprovalResolvedEventSchema>
+export type AgentPartStatus = z.infer<typeof agentPartStatusSchema>
+export type AgentReasoningPart = z.infer<typeof agentReasoningPartSchema>
+export type AgentTextPart = z.infer<typeof agentTextPartSchema>
+export type AgentToolPart = z.infer<typeof agentToolPartSchema>
+export type AgentOpenUiPart = z.infer<typeof agentOpenUiPartSchema>
+export type AgentImagePart = z.infer<typeof agentImagePartSchema>
+export type AgentTaskPartStatus = z.infer<typeof agentTaskPartStatusSchema>
+export type AgentTaskPart = z.infer<typeof agentTaskPartSchema>
+export type AgentNoticePart = z.infer<typeof agentNoticePartSchema>
+export type AgentMessagePart = z.infer<typeof agentMessagePartSchema>
+export type AgentSsePartEvent = z.infer<typeof agentSsePartEventSchema>
+export type AgentSsePartDeltaEvent = z.infer<typeof agentSsePartDeltaEventSchema>
 export type AgentSseUsageUpdateEvent = z.infer<typeof agentSseUsageUpdateEventSchema>
 export type AgentSseTurnDoneEvent = z.infer<typeof agentSseTurnDoneEventSchema>
 export type AgentSseTurnErrorEvent = z.infer<typeof agentSseTurnErrorEventSchema>
 export type AgentSseTurnAbortedEvent = z.infer<typeof agentSseTurnAbortedEventSchema>
 export type AgentSseEvent = z.infer<typeof agentSseEventSchema>
+
+/**
+ * 提取消息中全部工具调用（按 parts 出现顺序）。
+ * 工具数据唯一来源是 `tool` 片段，供审批、审计与页面渲染统一读取。
+ * @param message 小熊 Agent 消息
+ * @returns 工具调用数组（顺序与消息片段一致）
+ */
+export function collectMessageToolCalls(message: AgentMessage): AgentToolCall[] {
+  return message.parts.flatMap((part) => (part.type === 'tool' ? [part.toolCall] : []))
+}
+
+/**
+ * 提取消息中的纯文本内容（所有 `text` 片段按顺序拼接）。
+ * 用于复制、预览、日志与标题等不再持久化冗余 `content` 字段的场景。
+ * @param message 小熊 Agent 消息
+ * @returns 文本片段拼接结果（无文本片段时返回空串）
+ */
+export function collectMessageText(message: AgentMessage): string {
+  return message.parts
+    .filter((part): part is AgentTextPart => part.type === 'text')
+    .map((part) => part.text)
+    .join('\n\n')
+}
 
 /** 小熊 Agent 进程内 MCP 工具所属领域分组 */
 export const agentToolCategorySchema = z.enum([

@@ -6,6 +6,8 @@
  *   加一个内容区，内容区承载 ThoughtChain 时间线。
  * - ThoughtChain 部分：基于 element-plus 的 Timeline/Collapse 展示可折叠的工具调用步骤，
  *   节点圆点颜色由 dotColors 映射，支持 loading/success/error 三种状态。
+ *   v2 增强：每个节点可选展示语义图标（icon）、动作摘要（action）、耗时（durationMs）与风险标签（riskTag），
+ *   均为新增子元素，不替换既有 DOM 结构 / 类名。
  * - `loading` 变体用于消息为空时的占位（不可点击）。
  *
  * 本组件只接收通用结构化 props，不绑定任何页面的业务类型，供两个页面直接复用。
@@ -35,6 +37,25 @@ import {
   type ThoughtItem,
   type ThoughtSummary,
 } from '../../utils/chat-view-model'
+import { resolveToolIconComponent, type AgentToolIconKey } from '../../utils/agent-tool-icon'
+import { formatDuration } from '../../utils/format-time'
+
+/** 图标键 → lucide 组件（未知键由 resolveToolIconComponent 兜底 Wrench） */
+function iconOf(item: ThoughtItem) {
+  return resolveToolIconComponent(item.icon as AgentToolIconKey | undefined)
+}
+
+/**
+ * 节点耗时文案：仅非运行中且有有效耗时（>= 0）时展示，运行中不显示。
+ * @param item 时间线节点
+ * @returns 时长文案；不展示时返回空串
+ */
+function durationOf(item: ThoughtItem): string {
+  if (item.status === 'loading') return ''
+  if (item.durationMs === undefined || item.durationMs === null) return ''
+  if (!Number.isFinite(item.durationMs) || item.durationMs < 0) return ''
+  return formatDuration(item.durationMs)
+}
 
 /** 圆点颜色映射：键为节点状态，值为 CSS 颜色 */
 export interface ThoughtDotColors {
@@ -63,6 +84,8 @@ const props = withDefaults(
 
 /** 触发器缺省文案（外部 slot 会覆盖） */
 const visual = computed(() => resolveThinkingStatusVisual(props.summary?.status ?? 'start'))
+/** 触发器默认展示文案：优先使用业务传入的 `summary.label`（如「正在执行：读取文件」「已执行 2 项工具 · 4 秒」），空串回退状态默认文案 */
+const triggerLabel = computed(() => props.summary?.label?.trim() || visual.value.defaultLabel)
 /** 错误态用固定文案替代正文，复刻 Thinking 的 displayedContent 行为 */
 const displayedContent = computed(() =>
   props.summary?.status === 'error' ? '思考过程中出现错误' : (props.summary?.content ?? ''),
@@ -173,7 +196,7 @@ const rootStyle = computed(() => ({
         </el-icon>
       </span>
       <span class="elx-thinking__label">
-        <slot name="label" :status="summary?.status">{{ visual.defaultLabel }}</slot>
+        <slot name="label" :status="summary?.status">{{ triggerLabel }}</slot>
       </span>
       <el-icon
         v-if="!loading"
@@ -218,14 +241,55 @@ const rootStyle = computed(() => ({
                     </el-button>
                   </div>
                 </template>
-                <div v-if="!item.isCanExpand" class="elx-thought-chain__content">
-                  {{ item.thinkTitle }}
+                <div
+                  v-if="!item.isCanExpand"
+                  class="elx-thought-chain__content elx-thought-chain__content--row"
+                >
+                  <component
+                    :is="iconOf(item)"
+                    class="elx-thought-chain__kind-icon"
+                    aria-hidden="true"
+                  />
+                  <span class="elx-thought-chain__main-text">{{ item.thinkTitle }}</span>
+                  <span v-if="item.action" class="elx-thought-chain__action" :title="item.action">{{
+                    item.action
+                  }}</span>
+                  <span v-if="item.riskTag" class="elx-thought-chain__risk-tag">{{
+                    item.riskTag
+                  }}</span>
+                  <span v-if="durationOf(item)" class="elx-thought-chain__duration tabular">{{
+                    durationOf(item)
+                  }}</span>
                 </div>
-                <el-collapse v-else v-model="activeNames">
-                  <el-collapse-item :title="item.thinkTitle" :name="item.id">
-                    <div class="elx-thought-chain__content">{{ item.thinkContent }}</div>
-                  </el-collapse-item>
-                </el-collapse>
+                <div v-else class="elx-thought-chain__expandable">
+                  <el-collapse v-model="activeNames">
+                    <el-collapse-item :name="item.id">
+                      <template #title>
+                        <span class="elx-thought-chain__header">
+                          <component
+                            :is="iconOf(item)"
+                            class="elx-thought-chain__kind-icon"
+                            aria-hidden="true"
+                          />
+                          <span class="elx-thought-chain__main-text">{{ item.thinkTitle }}</span>
+                          <span
+                            v-if="item.action"
+                            class="elx-thought-chain__action"
+                            :title="item.action"
+                            >{{ item.action }}</span
+                          >
+                          <span v-if="item.riskTag" class="elx-thought-chain__risk-tag">{{
+                            item.riskTag
+                          }}</span>
+                        </span>
+                      </template>
+                      <div class="elx-thought-chain__content">{{ item.thinkContent }}</div>
+                    </el-collapse-item>
+                  </el-collapse>
+                  <span v-if="durationOf(item)" class="elx-thought-chain__duration tabular">{{
+                    durationOf(item)
+                  }}</span>
+                </div>
               </el-timeline-item>
             </el-timeline>
           </div>
@@ -363,6 +427,104 @@ const rootStyle = computed(() => ({
   color: var(--text-muted);
   text-align: left;
   white-space: normal;
+}
+/* 节点标题行（图标 + 标题 + 动作摘要 + 风险标签）：新增子元素，不改变既有 .elx-thought-chain__content 类名 */
+.elx-thought-chain__header {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 auto;
+  padding-right: 8px;
+}
+.elx-thought-chain__content--row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-family: var(--font-sans);
+  line-height: 1.5;
+  max-height: none;
+  overflow: visible;
+  white-space: normal;
+}
+.elx-thought-chain__kind-icon {
+  flex: 0 0 auto;
+  display: block;
+  color: var(--text-muted);
+}
+.elx-thought-chain__main-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+.elx-thought-chain__action {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+}
+.elx-thought-chain__risk-tag {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--warning);
+  color: var(--warning);
+  font-size: var(--text-2xs);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.elx-thought-chain__duration {
+  flex: 0 0 auto;
+  margin-left: auto;
+  color: var(--text-faint);
+  font-size: var(--text-2xs);
+  white-space: nowrap;
+}
+/* 可展开节点的标题行（el-collapse 内）：图标/标题/动作摘要与右侧耗时同一行 */
+.elx-thought-chain__header {
+  flex: 1 1 auto;
+  padding-right: 4px;
+}
+.elx-thought-chain__expandable {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.elx-thought-chain__expandable :deep(.el-collapse) {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+}
+.elx-thought-chain__expandable :deep(.el-collapse-item__wrap) {
+  border-bottom: 0;
+}
+.elx-thought-chain__expandable :deep(.el-collapse-item__header) {
+  background: transparent;
+  padding-right: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .is-spinning {
+    animation: none;
+  }
+  .elx-thinking__arrow {
+    transition: none;
+  }
 }
 .elx-thought-chain__content {
   margin-top: 4px;

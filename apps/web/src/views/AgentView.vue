@@ -27,22 +27,21 @@ import {
   WarningFilled,
 } from '@element-plus/icons-vue'
 import type { ActionEvent } from '@openuidev/vue-lang'
-import type {
-  AgentAskAnswers,
-  AgentAskQuestion,
-  AgentContentBlock,
-  AgentMessage,
-  AgentPromptTemplate,
-  AgentSession,
-  AgentToolCall,
-  AgentToolCatalogItem,
+import {
+  collectMessageText,
+  defaultAgentModel,
+  type AgentAskAnswers,
+  type AgentAskQuestion,
+  type AgentMessage,
+  type AgentPromptTemplate,
+  type AgentSession,
+  type AgentToolCall,
+  type AgentToolCatalogItem,
 } from '@devtask/shared'
-import { defaultAgentModel } from '@devtask/shared'
 import AgentApprovalCard from '../components/agent/AgentApprovalCard.vue'
-import AgentOpenUiBlock from '../components/agent/AgentOpenUiBlock.vue'
-import AgentResultBlock from '../components/agent/AgentResultBlock.vue'
+import AgentMessageParts from '../components/agent/AgentMessageParts.vue'
 import AgentStoryCard from '../components/agent/AgentStoryCard.vue'
-import AgentThoughtChain from '../components/agent/AgentThoughtChain.vue'
+import ReasoningBlock from '../components/chat/ReasoningBlock.vue'
 import TapdStatusPill from '../components/TapdStatusPill.vue'
 import AgentMcpPickerPopover from '../components/AgentMcpPickerPopover.vue'
 import AgentModelPickerPopover from '../components/AgentModelPickerPopover.vue'
@@ -53,7 +52,6 @@ import { CHANNELS_UPDATED_EVENT, useChannelStatus } from '../composables/useChan
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { formatAgentChannelSummary } from '../utils/channels'
 import { resolveOpenUiApprovalDecision } from '../utils/openui-actions'
-import { looksLikeOpenUiLangProgram } from '../utils/openui-result'
 import {
   findFirstPlaceholderRange,
   formatMcpToolReference,
@@ -65,6 +63,7 @@ import {
   resolveToolDisplayName,
   type AgentSlashCommandItem,
 } from '../utils/agent-catalog'
+import { partitionToolCalls, toolCallsOf } from '../utils/agent-parts'
 import {
   cardKindLabel,
   cardShortId,
@@ -78,14 +77,7 @@ import {
   type AgentPreattachQuery,
   type DisplayableContextCard,
 } from '../utils/agent-cards'
-import {
-  buildThinkingSummary,
-  mapMessagesToBubbleItems,
-  mapStagedCardsToAttachmentItems,
-  mapToolCallsToThoughtItems,
-  partitionMessageToolCalls,
-  type AgentThinkingSummary,
-} from '../utils/agent-elx'
+import { mapMessagesToBubbleItems, mapStagedCardsToAttachmentItems } from '../utils/agent-elx'
 
 const route = useRoute()
 const router = useRouter()
@@ -697,39 +689,8 @@ async function submitApprovalDecision(
 }
 
 /**
- * 取消息的结构化内容块，并对被误标为 markdown 的完整 OpenUI Lang 正文做兜底纠正。
- *
- * 后端只对展示类只读工具结果发射 `content_block(openui-lang)`；若模型自行输出了
- * OpenUI Lang 叙述文本，它可能作为 `kind:'markdown'` 块下发。这里在前端渲染前把它改判为
- * `openui-lang`，让模板走 Renderer 而非 Markdown，避免语法原文泄漏。
- *
- * @param message 助手消息
- * @returns 供模板分流渲染的内容块数组（可能为空）
- */
-function resultBlocksOf(message: AgentMessage): AgentContentBlock[] {
-  const blocks = message.contentBlocks ?? []
-  return blocks.map((block) => {
-    if (block.kind === 'markdown' && looksLikeOpenUiLangProgram(block.text)) {
-      return { ...block, kind: 'openui-lang' as const }
-    }
-    return block
-  })
-}
-
-/**
- * 判定消息兜底正文（无内容块时）是否为完整 OpenUI Lang 程序。
- * 把多条件判断收敛到 helper，供模板以单一布尔分流，避免 template 内超过 2 个条件。
- *
- * @param message 助手消息
- * @returns 正文是完整 OpenUI Lang 程序返回 true，否则 false
- */
-function isFallbackContentOpenUi(message: AgentMessage): boolean {
-  return looksLikeOpenUiLangProgram(message.content)
-}
-
-/**
  * 处理 OpenUI Renderer 抛出的组件动作。
- * 审批类动作按 approvalId 找到对应工具调用后，复用既有 `submitApprovalDecision` 链路，
+ * 审批类动作按 approvalId 在消息 `parts` 的工具片段中找到对应工具调用后，复用既有 `submitApprovalDecision` 链路，
  * 后端审批逻辑零改动。
  *
  * @param event Renderer 动作事件
@@ -743,44 +704,75 @@ function handleOpenUiAction(event: ActionEvent, message: AgentMessage): void {
   const decision = resolveOpenUiApprovalDecision(event.type, params)
   if (!decision) return
 
+  const toolCalls = toolCallsOf(message.parts)
   const target =
-    (approvalId && message.toolCalls.find((tc) => getApprovalId(tc) === approvalId)) ||
-    message.toolCalls.find((tc) => tc.status === 'awaiting_approval')
+    (approvalId && toolCalls.find((tc) => getApprovalId(tc) === approvalId)) ||
+    toolCalls.find((tc) => tc.status === 'awaiting_approval')
   if (!target) return
   void submitApprovalDecision(target, decision)
 }
-
-const thoughtDotColors = {
-  loading: '#409eff',
-  success: '#67c23a',
-  error: '#f56c6c',
-} as const
 
 const bubbleListItems = computed(() => mapMessagesToBubbleItems(agent.activeMessages.value))
 const stagedAttachmentItems = computed(() =>
   mapStagedCardsToAttachmentItems(agent.stagedCards.value),
 )
 
-function getMessageToolView(msg: AgentMessage) {
-  const { timelineTools, interactiveTools } = partitionMessageToolCalls(msg.toolCalls)
-  return {
-    thinkingSummary: buildThinkingSummary(timelineTools, msg.status, agent.catalogTools.value),
-    thoughtItems: mapToolCallsToThoughtItems(
-      timelineTools,
-      agent.catalogTools.value,
-      toolStatusLabel,
-    ),
-    interactiveTools,
-  }
+/**
+ * 判定消息是否处于流式输出态（用于 OpenUI 片段禁用交互）。
+ * @param msg 小熊 Agent 消息
+ * @returns 流式中返回 true
+ */
+function isEntryStreaming(msg: AgentMessage): boolean {
+  return msg.status === 'streaming'
 }
 
-/** 消息思考中、正文与工具链均为空时的加载占位摘要 */
-const loadingThinkingSummary: AgentThinkingSummary = {
-  status: 'thinking',
-  label: '小熊正在结合实时需求快照思考…',
-  content: '',
-  defaultExpanded: false,
-  autoCollapse: false,
+/**
+ * 取消息中需要以 `AgentApprovalCard` 渲染的交互工具（awaiting_approval / AskUserQuestion / 超时审批）。
+ * 时间线工具由 `AgentMessageParts` 内部渲染；审批卡保持在本页消息底部。
+ * @param msg 小熊 Agent 消息
+ * @returns 交互工具数组
+ */
+function interactiveToolsOf(msg: AgentMessage): AgentToolCall[] {
+  return partitionToolCalls(toolCallsOf(msg.parts)).interactiveTools
+}
+
+/**
+ * 消息体内是否存在工具片段（用于气泡 `has-tools` 装饰类与滚动锚定）。
+ * @param msg 小熊 Agent 消息
+ * @returns 存在任意工具片段返回 true
+ */
+function hasMessageTools(msg: AgentMessage): boolean {
+  return toolCallsOf(msg.parts).length > 0
+}
+
+/**
+ * 消息纯文本（由 `collectMessageText` 从 text 片段拼接，用于复制按钮与用户气泡文本）。
+ * @param msg 小熊 Agent 消息
+ * @returns 纯文本内容；无文本片段返回空串
+ */
+function messageTextOf(msg: AgentMessage): string {
+  return collectMessageText(msg)
+}
+
+/**
+ * 消息是否需要渲染加载占位：流式中且尚无任何片段（首帧「深度思考中…」占位）。
+ * @param msg 小熊 Agent 消息
+ * @returns 需要占位返回 true
+ */
+function isMessageAwaitingFirstPart(msg: AgentMessage): boolean {
+  return msg.status === 'streaming' && msg.parts.length === 0
+}
+
+/**
+ * 在消息引用卡片展开状态之外，`has-tools` / `has-cards` 等装饰类收敛为计算属性，避免模板多条件。
+ * @param msg 小熊 Agent 消息
+ * @returns 气泡 body 类名对象
+ */
+function bubbleBodyDecorClass(msg: AgentMessage): Record<string, boolean> {
+  return {
+    'has-tools': hasMessageTools(msg),
+    'has-cards': msg.citedCards.length > 0,
+  }
 }
 
 /**
@@ -1365,16 +1357,21 @@ watch(
 )
 
 // 流式增量或新消息到达时，仅在用户停留在底部附近时自动贴底
-watch(
-  () => {
-    const msgs = agent.activeMessages.value
-    const last = msgs[msgs.length - 1]
-    return `${agent.activeSessionId.value}:${msgs.length}:${last?.content.length ?? 0}:${last?.toolCalls.length ?? 0}`
-  },
-  () => {
-    scrollStreamToBottom(false)
-  },
-)
+// 滚动信号由 parts 决定：总文本长度 + 片段数 + 工具数（等价于原 content.length / toolCalls.length）
+const streamScrollSignal = computed(() => {
+  const msgs = agent.activeMessages.value
+  const last = msgs[msgs.length - 1]
+  const textLength = last ? collectMessageText(last).length : 0
+  return {
+    key: `${agent.activeSessionId.value}:${msgs.length}`,
+    textLength,
+    partCount: last?.parts.length ?? 0,
+    toolCount: last ? toolCallsOf(last.parts).length : 0,
+  }
+})
+watch(streamScrollSignal, () => {
+  scrollStreamToBottom(false)
+})
 
 onMounted(async () => {
   narrowMql = window.matchMedia('(max-width: 1360px)')
@@ -1913,7 +1910,7 @@ onBeforeUnmount(() => {
                     </div>
                     <div class="va-msg-meta-actions">
                       <button
-                        v-if="entry.message.content"
+                        v-if="messageTextOf(entry.message)"
                         type="button"
                         class="va-msg-action-btn"
                         :title="
@@ -1921,7 +1918,7 @@ onBeforeUnmount(() => {
                             ? '已复制回复内容'
                             : '复制整条回复'
                         "
-                        @click="copyText(`msg-${entry.message.id}`, entry.message.content)"
+                        @click="copyText(`msg-${entry.message.id}`, messageTextOf(entry.message))"
                       >
                         <el-icon>
                           <Check v-if="copiedKey === `msg-${entry.message.id}`" />
@@ -1942,7 +1939,7 @@ onBeforeUnmount(() => {
                   <div class="va-msg-head is-user">
                     <div class="va-msg-meta-actions">
                       <button
-                        v-if="entry.message.content"
+                        v-if="messageTextOf(entry.message)"
                         type="button"
                         class="va-msg-action-btn is-user-copy"
                         :class="{ 'is-copied': copiedKey === `msg-${entry.message.id}` }"
@@ -1956,7 +1953,7 @@ onBeforeUnmount(() => {
                             ? '已复制指令内容'
                             : '复制此条指令'
                         "
-                        @click="copyText(`msg-${entry.message.id}`, entry.message.content)"
+                        @click="copyText(`msg-${entry.message.id}`, messageTextOf(entry.message))"
                       >
                         <el-icon>
                           <Check v-if="copiedKey === `msg-${entry.message.id}`" />
@@ -1978,28 +1975,22 @@ onBeforeUnmount(() => {
                     { 'va-bubble-body-loading': entry.loading },
                   ]"
                 >
-                  <div v-if="entry.loading" class="elx-bubble__loading-wrap">
-                    <AgentThoughtChain
-                      :summary="loadingThinkingSummary"
-                      :items="[]"
-                      :dot-colors="thoughtDotColors"
-                      :loading="true"
-                      variant-class="va-thinking-loading"
-                    >
-                      <template #label><span>小熊正在结合实时需求快照思考…</span></template>
-                    </AgentThoughtChain>
+                  <div
+                    v-if="isMessageAwaitingFirstPart(entry.message)"
+                    class="elx-bubble__loading-wrap"
+                  >
+                    <ReasoningBlock
+                      status="streaming"
+                      content=""
+                      :auto-collapse="false"
+                      :default-expanded="false"
+                    />
                   </div>
 
                   <div
                     v-else
                     class="va-bubble-body"
-                    :class="[
-                      `is-${entry.message.role}`,
-                      {
-                        'has-tools': entry.message.toolCalls.length > 0,
-                        'has-cards': entry.message.citedCards.length > 0,
-                      },
-                    ]"
+                    :class="[`is-${entry.message.role}`, bubbleBodyDecorClass(entry.message)]"
                   >
                     <!-- 发送时固化的需求上下文卡摘要 -->
                     <div v-if="entry.message.citedCards.length > 0" class="va-cited-stack">
@@ -2042,50 +2033,21 @@ onBeforeUnmount(() => {
                     </div>
 
                     <div v-if="entry.message.role === 'user'" class="va-msg-text">
-                      {{ entry.message.content }}
+                      {{ messageTextOf(entry.message) }}
                     </div>
-                    <template v-else-if="resultBlocksOf(entry.message).length > 0">
-                      <template
-                        v-for="block in resultBlocksOf(entry.message)"
-                        :key="`${entry.message.id}-${block.blockId}`"
-                      >
-                        <AgentResultBlock v-if="block.kind === 'markdown'" :content="block.text" />
-                        <AgentOpenUiBlock
-                          v-else
-                          :text="block.text"
-                          :is-streaming="entry.message.status === 'streaming'"
-                          @action="handleOpenUiAction($event, entry.message)"
-                        />
-                      </template>
-                    </template>
-                    <AgentOpenUiBlock
-                      v-else-if="isFallbackContentOpenUi(entry.message)"
-                      :text="entry.message.content"
-                      :is-streaming="entry.message.status === 'streaming'"
-                      @action="handleOpenUiAction($event, entry.message)"
-                    />
-                    <AgentResultBlock
-                      v-else-if="entry.message.content"
-                      :content="entry.message.content"
+                    <!-- 助手消息体：按 parts 顺序渲染深度思考 / 工具轨迹 / 正文 / OpenUI / 图片 / 任务 / 提示 -->
+                    <AgentMessageParts
+                      v-else
+                      :message="entry.message"
+                      :is-streaming="isEntryStreaming(entry.message)"
+                      :catalog-tools="agent.catalogTools.value"
+                      @openui-action="handleOpenUiAction($event, entry.message)"
                     />
 
-                    <!-- 工具调用时间线与高风险交互审批卡片 -->
-                    <div v-if="entry.message.toolCalls.length > 0" class="va-tools">
-                      <AgentThoughtChain
-                        v-if="getMessageToolView(entry.message).thinkingSummary"
-                        :summary="getMessageToolView(entry.message).thinkingSummary!"
-                        :items="getMessageToolView(entry.message).thoughtItems"
-                        :dot-colors="thoughtDotColors"
-                      >
-                        <template #label>
-                          <span>{{
-                            getMessageToolView(entry.message).thinkingSummary!.label
-                          }}</span>
-                        </template>
-                      </AgentThoughtChain>
-
+                    <!-- 高风险交互审批卡片（保留在消息底部；时间线工具已在 AgentMessageParts 内渲染） -->
+                    <div v-if="interactiveToolsOf(entry.message).length > 0" class="va-tools">
                       <AgentApprovalCard
-                        v-for="tc in getMessageToolView(entry.message).interactiveTools"
+                        v-for="tc in interactiveToolsOf(entry.message)"
                         :key="tc.id"
                         v-bind="buildApprovalCardView(tc)"
                         @toggle="toggleToolCard(tc)"

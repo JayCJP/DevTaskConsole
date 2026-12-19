@@ -168,15 +168,15 @@ const SCHEMA_STATEMENTS = [
   'CREATE INDEX IF NOT EXISTS idx_agent_sessions_updated_at ON agent_sessions(updated_at DESC)',
 
   // 小熊 Agent 消息：强从属 agent_sessions（删除会话时事务内显式级联清理）；
+  // 内容唯一有序载体为 parts_json（片段联合：reasoning/text/tool/openui/image/task/notice）；
   // cited_cards_json 中仅存 tapdStoryId / storyId / workspaceName 逻辑关联，不建跨业务表物理外键（ADR-0004）
   `CREATE TABLE IF NOT EXISTS agent_messages (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
     role TEXT NOT NULL CHECK (role IN ('user','assistant')),
-    content TEXT NOT NULL,
+    parts_json TEXT NOT NULL DEFAULT '[]',
     cited_cards_json TEXT NOT NULL DEFAULT '[]',
-    tool_calls_json TEXT NOT NULL DEFAULT '[]',
-    status TEXT NOT NULL DEFAULT 'done' CHECK (status IN ('done','streaming','awaiting_approval','aborted')),
+    status TEXT NOT NULL DEFAULT 'done' CHECK (status IN ('streaming','awaiting_approval','aborted','done')),
     created_at TEXT NOT NULL
   )`,
   'CREATE INDEX IF NOT EXISTS idx_agent_messages_session_created ON agent_messages(session_id, created_at)',
@@ -266,6 +266,47 @@ export function ensureCronMappingsOwnerSessionNameColumn(database: DatabaseSync)
 }
 
 /**
+ * 检测 `agent_messages` 表是否仍为旧结构（含 `content` / `tool_calls_json` 或缺少 `parts_json`）。
+ * @param database 已打开的数据库实例
+ * @returns 是否为需要重建的旧表结构；表不存在时返回 false
+ */
+function isLegacyAgentMessagesTable(database: DatabaseSync): boolean {
+  const columns = database
+    .prepare("SELECT name FROM pragma_table_info('agent_messages')")
+    .all() as Array<{
+    name: string
+  }>
+  if (columns.length === 0) return false
+  const names = new Set(columns.map((column) => column.name))
+  return names.has('content') || names.has('tool_calls_json') || !names.has('parts_json')
+}
+
+/**
+ * 迁移 `agent_messages` 到 `parts_json` 单一内容模型（幂等）。
+ *
+ * 按需求不兼容历史消息数据：检测到旧列（`content` / `tool_calls_json`）或缺 `parts_json` 时，
+ * 直接 DROP 旧表并按新 DDL 重建，旧会话的消息历史将不可回放（`agent_sessions` 表不受影响）。
+ * 重复执行安全：新表结构下不触发重建。
+ * @param database 已打开、已建表的数据库实例
+ */
+export function ensureAgentMessagesPartsSchema(database: DatabaseSync): void {
+  if (!isLegacyAgentMessagesTable(database)) return
+  database.exec('DROP TABLE IF EXISTS agent_messages')
+  database.exec(`CREATE TABLE agent_messages (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('user','assistant')),
+    parts_json TEXT NOT NULL DEFAULT '[]',
+    cited_cards_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'done' CHECK (status IN ('streaming','awaiting_approval','aborted','done')),
+    created_at TEXT NOT NULL
+  )`)
+  database.exec(
+    'CREATE INDEX IF NOT EXISTS idx_agent_messages_session_created ON agent_messages(session_id, created_at)',
+  )
+}
+
+/**
  * 返回数据目录对应的数据库单例，首次调用时打开文件并幂等建表。
  *
  * 这是全工程唯一 import `node:sqlite` 的模块；替换驱动只需改这一个文件。
@@ -296,6 +337,8 @@ export function getDatabase(dataDirectory = getDataDirectory()): DatabaseSync {
     // 旧库 cron_mappings 表缺 owner_origin/owner_session_name 时补列，存量行默认 legacy
     ensureCronMappingsOwnerOriginColumn(database)
     ensureCronMappingsOwnerSessionNameColumn(database)
+    // 旧库 agent_messages 表为 content/tool_calls_json 结构时重建为 parts_json（不兼容历史数据，丢弃旧消息）
+    ensureAgentMessagesPartsSchema(database)
   } catch (error) {
     database.close()
     throw error

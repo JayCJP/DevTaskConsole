@@ -29,7 +29,7 @@ const props = withDefaults(
 
 /** 业务摘要适配为通用摘要（字段同构，仅做类型收敛） */
 const genericSummary = computed<ThoughtSummary | null>(() => props.summary)
-/** 业务节点适配为通用节点（字段同构，丢弃业务专属的 toolCall 字段） */
+/** 业务节点适配为通用节点（字段同构，丢弃业务专属的 toolCall 字段；透传 icon/action/durationMs/riskTag） */
 const genericItems = computed<ThoughtItem[]>(() =>
   props.items.map((item) => ({
     id: item.id,
@@ -39,6 +39,10 @@ const genericItems = computed<ThoughtItem[]>(() =>
     status: item.status,
     isCanExpand: item.isCanExpand,
     isDefaultExpand: item.isDefaultExpand,
+    ...(item.icon ? { icon: item.icon } : {}),
+    ...(item.action ? { action: item.action } : {}),
+    ...(item.durationMs !== undefined ? { durationMs: item.durationMs } : {}),
+    ...(item.riskTag ? { riskTag: item.riskTag } : {}),
   })),
 )
 </script>

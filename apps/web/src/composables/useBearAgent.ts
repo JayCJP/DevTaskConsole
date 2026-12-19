@@ -13,11 +13,12 @@ import {
   type AgentApprovalDecision,
   type AgentAskAnswers,
   type AgentCitedCard,
-  type AgentContentBlock,
   type AgentMessage,
+  type AgentMessagePart,
   type AgentModelCapability,
   type AgentPromptTemplate,
   type AgentSession,
+  type AgentSessionStatus,
   type AgentSseEvent,
   type AgentToolCall,
   type AgentToolCatalogItem,
@@ -32,6 +33,17 @@ import {
   type AgentModelOption,
   type AgentPreattachQuery,
 } from '../utils/agent-cards'
+import {
+  appendPartDelta,
+  finalizeLocallyAbortedTurn,
+  toolCallsOf,
+  upsertPart,
+} from '../utils/agent-parts'
+
+/** 判断 SSE 事件是否为本轮终态事件（turn_done / turn_error / turn_aborted） */
+function isTerminalSseEvent(event: AgentSseEvent): boolean {
+  return event.type === 'turn_done' || event.type === 'turn_error' || event.type === 'turn_aborted'
+}
 
 /** 从非 2xx JSON 错误响应中提取可读文案 */
 function extractHttpErrorMessage(payload: unknown, fallback: string): string {
@@ -46,27 +58,6 @@ function extractHttpErrorMessage(payload: unknown, fallback: string): string {
   return fallback
 }
 
-/**
- * 按 blockId 把流式内容块分片累积到消息的内容块数组中。
- * 同 blockId 的分片追加到既有文本的末尾；不同 blockId 追加为新块。
- *
- * @param blocks 当前消息已有的内容块（可能为空或未定义，兼容历史消息）
- * @param block 本次 SSE 事件携带的内容块分片
- * @returns 累积后的新内容块数组（不修改入参）
- */
-function accumulateContentBlock(
-  blocks: AgentContentBlock[] | undefined,
-  block: AgentContentBlock,
-): AgentContentBlock[] {
-  const current = blocks ?? []
-  const index = current.findIndex((item) => item.blockId === block.blockId)
-  if (index < 0) return [...current, { ...block }]
-  const next = [...current]
-  const existing = next[index]!
-  next[index] = { ...existing, text: existing.text + block.text }
-  return next
-}
-
 /** 将审批状态映射为对应工具调用状态 */
 function mapApprovalStatusToToolStatus(
   status: 'pending' | 'approved' | 'rejected' | 'timed_out' | 'aborted',
@@ -75,6 +66,106 @@ function mapApprovalStatusToToolStatus(
   if (status === 'approved') return 'approved'
   if (status === 'aborted') return 'aborted'
   return 'rejected'
+}
+
+/**
+ * 依据消息片段里的工具调用状态推导本轮消息/会话状态（`recomputeMessageTurnStatus` 的核心）：
+ * - 存在 `awaiting_approval` 的工具 → `awaiting_approval`；
+ * - 当前为 `awaiting_approval` 且已无待审批工具 → 回落 `streaming`（非终态）；
+ * - 其它状态保持原样（终态由 `turn_*` 事件直接设置，不走此推导）。
+ *
+ * @param parts 消息片段列表
+ * @param current 当前消息状态
+ * @returns 推导后的消息状态
+ */
+export function recomputeMessageTurnStatus(
+  parts: readonly AgentMessagePart[],
+  current: AgentMessage['status'],
+): AgentMessage['status'] {
+  const toolCalls = toolCallsOf(parts)
+  const hasAwaiting = toolCalls.some((tc) => tc.status === 'awaiting_approval')
+  if (hasAwaiting) return 'awaiting_approval'
+  if (current === 'awaiting_approval') return 'streaming'
+  return current
+}
+
+/**
+ * 将一次审批决策乐观回写到消息 `parts` 中匹配的 `tool` 片段（按 approvalId / toolCallId 匹配）：
+ * 更新 `toolCall.status`、`toolCall.approval` 终态字段；未命中任何片段时返回原数组引用。
+ *
+ * @param parts 当前消息片段列表（不修改入参）
+ * @param match 审批匹配条件
+ * @param patch 审批决策结果（状态、决策、时间、原因、答复）
+ * @returns 更新后的新片段列表
+ */
+function applyApprovalDecisionToParts(
+  parts: readonly AgentMessagePart[],
+  match: { toolCallId: string; approvalId: string },
+  patch: {
+    status: AgentApprovalDecisionResponseStatus
+    decision: AgentApprovalDecision
+    decidedAt: string
+    reason?: string
+  },
+): AgentMessagePart[] {
+  const nextToolStatus = mapApprovalStatusToToolStatus(patch.status)
+  let changed = false
+  const nextParts = parts.map((part): AgentMessagePart => {
+    if (part.type !== 'tool') return part
+    const tc = part.toolCall
+    const matched =
+      tc.id === match.toolCallId ||
+      tc.approvalId === match.approvalId ||
+      tc.approval?.approvalId === match.approvalId
+    if (!matched) return part
+    changed = true
+    return {
+      ...part,
+      toolCall: {
+        ...tc,
+        status: nextToolStatus,
+        approval: tc.approval
+          ? {
+              ...tc.approval,
+              status: patch.status,
+              decision: patch.decision,
+              decidedAt: patch.decidedAt,
+              ...(patch.reason ? { reason: patch.reason } : {}),
+            }
+          : tc.approval,
+      },
+    }
+  })
+  return changed ? nextParts : [...parts]
+}
+
+/**
+ * 审批乐观回写后推导会话级状态：会话下任一消息仍存在待审批工具 → `awaiting_approval`，否则 `streaming`。
+ * @param messages 目标会话的最新消息列表
+ * @param _justResolvedApprovalId 刚处理的审批 id（保留参数便于调试与扩展）
+ * @returns 推导后的会话状态
+ */
+function resolveSessionStatusAfterApproval(
+  messages: readonly AgentMessage[],
+  _justResolvedApprovalId: string,
+): AgentSessionStatus {
+  const hasAwaiting = messages.some((msg) =>
+    toolCallsOf(msg.parts).some((tc) => tc.status === 'awaiting_approval'),
+  )
+  return hasAwaiting ? 'awaiting_approval' : 'streaming'
+}
+
+/** 审批决策响应中的状态枚举（与 `agentApprovalDecisionResponseSchema.status` 一致） */
+type AgentApprovalDecisionResponseStatus =
+  'pending' | 'approved' | 'rejected' | 'timed_out' | 'aborted'
+
+/**
+ * 判断指定状态是否仍属于"运行中"（用于流结束时兜底判断是否需要轮询 / 闭合）。
+ * @param status 会话或消息状态
+ * @returns 运行中（streaming / awaiting_approval）返回 true
+ */
+function isRunningStatus(status: AgentSessionStatus | AgentMessage['status'] | undefined): boolean {
+  return status === 'streaming' || status === 'awaiting_approval'
 }
 
 /**
@@ -266,7 +357,7 @@ export function useBearAgent() {
   const pendingApprovals = computed<Array<{ messageId: string; toolCall: AgentToolCall }>>(() => {
     const list: Array<{ messageId: string; toolCall: AgentToolCall }> = []
     for (const msg of activeMessages.value) {
-      for (const tc of msg.toolCalls) {
+      for (const tc of toolCallsOf(msg.parts)) {
         if (tc.status === 'awaiting_approval') {
           list.push({ messageId: msg.id, toolCall: tc })
         }
@@ -337,7 +428,12 @@ export function useBearAgent() {
     }
   }
 
-  /** 更新单条会话内的流式占位助手消息 */
+  /**
+   * 更新单条会话内的流式占位助手消息（按 `assistantIdRef.current` 定位；updater 可返回新消息 id）。
+   * @param sessionId 目标会话 ID
+   * @param assistantIdRef 当前占位助手消息 id 的引用（事件 `messageId` 变化时会被改写）
+   * @param updater 纯函数：接收当前消息返回新消息
+   */
   function updateAssistantMessage(
     sessionId: string,
     assistantIdRef: { current: string },
@@ -353,15 +449,6 @@ export function useBearAgent() {
     setSessionMessages(sessionId, next)
   }
 
-  /** 在工具调用列表中按 id 原地更新或追加 */
-  function upsertToolCall(list: AgentToolCall[], incoming: AgentToolCall): AgentToolCall[] {
-    const index = list.findIndex((item) => item.id === incoming.id)
-    if (index < 0) return [...list, incoming]
-    const next = [...list]
-    next[index] = incoming
-    return next
-  }
-
   /** 标记/清除会话本地忙态 */
   function setSessionLocalBusy(sessionId: string, busy: boolean): void {
     if (busy) {
@@ -373,92 +460,60 @@ export function useBearAgent() {
     }
   }
 
-  /** 将单条服务端 SSE 事件归并到目标会话消息与状态中 */
+  /**
+   * 将单条服务端 SSE 事件（6 类新协议）归并到目标会话消息与状态中：
+   * - `part`：按 `part.id` upsert；tool 片段更新后按 `awaiting_approval` 推导消息/session 状态；
+   * - `part_delta`：按 `partId` 追加文本（含占位兜底）；
+   * - `usage_update`：更新会话 usage；
+   * - `turn_done` / `turn_error` / `turn_aborted`：以服务端 `assistantMessage.parts` 权威覆盖本地消息，并置终态标记。
+   * 本轮已处理终态事件后，迟到的 `part` / `part_delta` / `usage_update` 一律忽略。
+   *
+   * @param sessionId 目标会话 ID
+   * @param userIdRef 优化占位用户消息 id 的引用
+   * @param assistantIdRef 优化占位助手消息 id 的引用
+   * @param event 已通过 schema 校验的 SSE 事件
+   * @param stateRef 本轮终态标记（原地读写，跨事件共享）
+   */
   function applySseEvent(
     sessionId: string,
     userIdRef: { current: string },
     assistantIdRef: { current: string },
     event: AgentSseEvent,
+    stateRef: { terminalProcessed: boolean } = { terminalProcessed: false },
   ): void {
-    if (event.type === 'text_delta') {
-      updateAssistantMessage(sessionId, assistantIdRef, (msg) => ({
-        ...msg,
-        id: event.messageId || msg.id,
-        content: msg.content + event.delta,
-        status: 'streaming',
-      }))
-      patchLocalSession(sessionId, { status: 'streaming' })
-      return
-    }
+    if (stateRef.terminalProcessed && !isTerminalSseEvent(event)) return
 
-    if (event.type === 'content_block') {
-      updateAssistantMessage(sessionId, assistantIdRef, (msg) => ({
-        ...msg,
-        id: event.messageId || msg.id,
-        contentBlocks: accumulateContentBlock(msg.contentBlocks, {
-          blockId: event.blockId,
-          kind: event.kind,
-          text: event.text,
-        }),
-        status: 'streaming',
-      }))
-      patchLocalSession(sessionId, { status: 'streaming' })
-      return
-    }
-
-    if (event.type === 'tool_start' || event.type === 'tool_result') {
-      updateAssistantMessage(sessionId, assistantIdRef, (msg) => ({
-        ...msg,
-        id: event.messageId || msg.id,
-        toolCalls: upsertToolCall(msg.toolCalls, event.toolCall),
-      }))
-      return
-    }
-
-    if (event.type === 'approval_required') {
-      const enrichedToolCall: AgentToolCall = {
-        ...event.toolCall,
-        status: 'awaiting_approval',
-        approvalId: event.approval.approvalId,
-        approval: event.approval,
-      }
-      updateAssistantMessage(sessionId, assistantIdRef, (msg) => ({
-        ...msg,
-        id: event.messageId || msg.id,
-        status: 'awaiting_approval',
-        toolCalls: upsertToolCall(msg.toolCalls, enrichedToolCall),
-      }))
-      patchLocalSession(sessionId, { status: 'awaiting_approval' })
-      return
-    }
-
-    if (event.type === 'approval_resolved') {
-      let hasPending = false
+    if (event.type === 'part') {
       updateAssistantMessage(sessionId, assistantIdRef, (msg) => {
-        const nextToolCalls = msg.toolCalls.map((tc) => {
-          if (
-            tc.id === event.toolCallId ||
-            tc.approvalId === event.approval.approvalId ||
-            tc.approval?.approvalId === event.approval.approvalId
-          ) {
-            return {
-              ...tc,
-              status: mapApprovalStatusToToolStatus(event.approval.status),
-              approvalId: event.approval.approvalId,
-              approval: event.approval,
-            }
-          }
-          return tc
-        })
-        hasPending = nextToolCalls.some((tc) => tc.status === 'awaiting_approval')
-        return {
-          ...msg,
-          id: event.messageId || msg.id,
-          toolCalls: nextToolCalls,
-          status: hasPending ? 'awaiting_approval' : 'streaming',
-        }
+        const parts = upsertPart(msg.parts, event.index, event.part)
+        // 非 tool 片段不改变消息状态；tool 片段按待审批语义统一推导（recomputeMessageTurnStatus）
+        const nextStatus =
+          event.part.type === 'tool' ? recomputeMessageTurnStatus(parts, msg.status) : msg.status
+        return { ...msg, id: event.messageId || msg.id, parts, status: nextStatus }
       })
-      patchLocalSession(sessionId, { status: hasPending ? 'awaiting_approval' : 'streaming' })
+      // 状态同步：仅 tool 片段影响会话级 awaiting_approval / streaming 状态
+      if (event.part.type === 'tool') {
+        const message = (messagesBySession.value[sessionId] ?? []).find(
+          (item) => item.id === assistantIdRef.current,
+        )
+        if (message?.status === 'awaiting_approval') {
+          patchLocalSession(sessionId, { status: 'awaiting_approval' })
+        } else {
+          patchLocalSession(sessionId, { status: 'streaming' })
+        }
+      }
+      return
+    }
+
+    if (event.type === 'part_delta') {
+      const nowIso = new Date().toISOString()
+      updateAssistantMessage(sessionId, assistantIdRef, (msg) => ({
+        ...msg,
+        id: event.messageId || msg.id,
+        parts: appendPartDelta(msg.parts, event.partId, event.delta, nowIso),
+        status: msg.status === 'awaiting_approval' ? 'awaiting_approval' : 'streaming',
+      }))
+      patchLocalSession(sessionId, { status: 'streaming' })
       return
     }
 
@@ -468,16 +523,13 @@ export function useBearAgent() {
     }
 
     if (event.type === 'turn_done') {
+      stateRef.terminalProcessed = true
       const list = messagesBySession.value[sessionId] ?? []
       const next = list.map((msg) => {
         if (msg.id === userIdRef.current) return event.userMessage
         if (msg.id === assistantIdRef.current || msg.id === event.assistantMessage.id) {
-          // 服务端持久化的消息不含 contentBlocks；保留本地流式累积的结构化块，
-          // 避免 turn_done 替换消息时丢失本轮生成的 OpenUI Lang 内容块。
-          return {
-            ...event.assistantMessage,
-            contentBlocks: msg.contentBlocks ?? event.assistantMessage.contentBlocks,
-          }
+          // 终态以服务端落盘的 assistantMessage.parts 为权威，不再保留本地 contentBlocks
+          return event.assistantMessage
         }
         return msg
       })
@@ -490,34 +542,17 @@ export function useBearAgent() {
     }
 
     if (event.type === 'turn_error') {
+      stateRef.terminalProcessed = true
       error.value = event.message
-      if (event.assistantMessage) {
-        updateAssistantMessage(sessionId, assistantIdRef, () => event.assistantMessage!)
-      } else {
-        updateAssistantMessage(sessionId, assistantIdRef, (msg) => ({
-          ...msg,
-          status: 'aborted',
-        }))
-      }
+      updateAssistantMessage(sessionId, assistantIdRef, () => event.assistantMessage)
       if (event.session) upsertSession(event.session)
       else patchLocalSession(sessionId, { status: 'idle' })
       return
     }
 
     if (event.type === 'turn_aborted') {
-      if (event.assistantMessage) {
-        updateAssistantMessage(sessionId, assistantIdRef, () => event.assistantMessage!)
-      } else {
-        updateAssistantMessage(sessionId, assistantIdRef, (msg) => ({
-          ...msg,
-          status: 'aborted',
-          toolCalls: msg.toolCalls.map((tc) =>
-            tc.status === 'running' || tc.status === 'awaiting_approval'
-              ? { ...tc, status: 'aborted' }
-              : tc,
-          ),
-        }))
-      }
+      stateRef.terminalProcessed = true
+      updateAssistantMessage(sessionId, assistantIdRef, () => event.assistantMessage)
       if (event.session) upsertSession(event.session)
       else patchLocalSession(sessionId, { status: 'aborted' })
       void flushPendingModel(sessionId)
@@ -867,9 +902,8 @@ export function useBearAgent() {
       id: tempUserId,
       sessionId: targetSessionId,
       role: 'user',
-      content: optimisticUserContent,
+      parts: [{ type: 'text', id: `u:${tempUserId}`, text: optimisticUserContent }],
       citedCards: citedSnapshots,
-      toolCalls: [],
       status: 'done',
       createdAt: nowIso,
     }
@@ -877,11 +911,9 @@ export function useBearAgent() {
       id: tempAssistantId,
       sessionId: targetSessionId,
       role: 'assistant',
-      content: '',
+      parts: [],
       citedCards: [],
-      toolCalls: [],
       status: 'streaming',
-      contentBlocks: [],
       createdAt: nowIso,
     }
 
@@ -901,7 +933,19 @@ export function useBearAgent() {
 
     const controller = new AbortController()
     streamControllers.set(targetSessionId, controller)
+    /** 本轮终态标记：收到任一 turn_* 终态事件后置 true，后续迟到 part/part_delta 由 applySseEvent 忽略 */
+    const turnState = { terminalProcessed: false }
     let receivedTerminalEvent = false
+
+    /** 无终态事件时本地闭合助手消息（将 streaming 片段与运行中工具置为中断态并写回本地消息） */
+    const finalizeLocally = (): void => {
+      const nowIsoFinal = new Date().toISOString()
+      updateAssistantMessage(targetSessionId, assistantIdRef, (msg) => ({
+        ...msg,
+        parts: finalizeLocallyAbortedTurn(msg.parts, nowIsoFinal),
+        status: 'aborted',
+      }))
+    }
 
     const rollbackOptimistic = (message: string): void => {
       setSessionMessages(targetSessionId, previousMessages)
@@ -964,14 +1008,8 @@ export function useBearAgent() {
           const { events, rest } = extractAgentSseEvents(buffer)
           buffer = rest
           for (const event of events) {
-            if (
-              event.type === 'turn_done' ||
-              event.type === 'turn_error' ||
-              event.type === 'turn_aborted'
-            ) {
-              receivedTerminalEvent = true
-            }
-            applySseEvent(targetSessionId, userIdRef, assistantIdRef, event)
+            if (isTerminalSseEvent(event)) receivedTerminalEvent = true
+            applySseEvent(targetSessionId, userIdRef, assistantIdRef, event, turnState)
           }
         }
         const tail = decoder.decode()
@@ -979,14 +1017,8 @@ export function useBearAgent() {
         if (buffer.trim()) {
           const { events } = extractAgentSseEvents(`${buffer}\n\n`)
           for (const event of events) {
-            if (
-              event.type === 'turn_done' ||
-              event.type === 'turn_error' ||
-              event.type === 'turn_aborted'
-            ) {
-              receivedTerminalEvent = true
-            }
-            applySseEvent(targetSessionId, userIdRef, assistantIdRef, event)
+            if (isTerminalSseEvent(event)) receivedTerminalEvent = true
+            applySseEvent(targetSessionId, userIdRef, assistantIdRef, event, turnState)
           }
         }
       } finally {
@@ -994,8 +1026,10 @@ export function useBearAgent() {
       }
 
       if (!receivedTerminalEvent) {
+        // 流正常结束但未收到终态事件：本地闭合 streaming 片段 / 运行中工具，会话置 idle 并进入轮询兜底
+        finalizeLocally()
         const current = sessions.value.find((item) => item.id === targetSessionId)
-        if (current && (current.status === 'streaming' || current.status === 'awaiting_approval')) {
+        if (current && isRunningStatus(current.status)) {
           patchLocalSession(targetSessionId, { status: 'idle' })
         }
         ensureSessionPolling(targetSessionId, 400)
@@ -1003,11 +1037,10 @@ export function useBearAgent() {
       return true
     } catch (cause) {
       if (controller.signal.aborted) {
+        // 主动停止 / 连接被取消且未收到服务端终态：本地闭合片段与状态（不再合成 SSE 事件）
         if (!disposed && !receivedTerminalEvent) {
-          applySseEvent(targetSessionId, userIdRef, assistantIdRef, {
-            type: 'turn_aborted',
-            sessionId: targetSessionId,
-          })
+          finalizeLocally()
+          patchLocalSession(targetSessionId, { status: 'aborted' })
         }
         return false
       }
@@ -1166,43 +1199,28 @@ export function useBearAgent() {
       const resolved = agentApprovalDecisionResponseSchema.parse(raw)
       const list = messagesBySession.value[resolved.sessionId]
       if (list) {
-        const nextStatus = mapApprovalStatusToToolStatus(resolved.status)
-        let stillPending = false
         const updatedList = list.map((msg) => {
-          let touched = false
-          const nextToolCalls = msg.toolCalls.map((tc) => {
-            if (tc.id === resolved.toolCallId || tc.approvalId === resolved.approvalId) {
-              touched = true
-              return {
-                ...tc,
-                status: nextStatus,
-                approval: tc.approval
-                  ? {
-                      ...tc.approval,
-                      status: resolved.status,
-                      decision: resolved.decision,
-                      decidedAt: resolved.decidedAt,
-                      ...(resolved.reason ? { reason: resolved.reason } : {}),
-                      ...(resolved.answers ? { answers: resolved.answers } : {}),
-                    }
-                  : tc.approval,
-              }
-            }
-            return tc
-          })
-          if (nextToolCalls.some((tc) => tc.status === 'awaiting_approval')) {
-            stillPending = true
-          }
-          if (!touched) return msg
+          const nextParts = applyApprovalDecisionToParts(
+            msg.parts,
+            { toolCallId: resolved.toolCallId, approvalId: resolved.approvalId },
+            {
+              status: resolved.status,
+              decision: resolved.decision,
+              decidedAt: resolved.decidedAt,
+              ...(resolved.reason ? { reason: resolved.reason } : {}),
+            },
+          )
+          if (nextParts === msg.parts) return msg
+          // 乐观回写后统一按 parts 推导消息状态（后续服务端 part 快照到达时以服务端为准覆盖）
           return {
             ...msg,
-            toolCalls: nextToolCalls,
-            status: stillPending ? ('awaiting_approval' as const) : ('streaming' as const),
+            parts: nextParts,
+            status: recomputeMessageTurnStatus(nextParts, msg.status),
           }
         })
         setSessionMessages(resolved.sessionId, updatedList)
         patchLocalSession(resolved.sessionId, {
-          status: stillPending ? 'awaiting_approval' : 'streaming',
+          status: resolveSessionStatusAfterApproval(updatedList, resolved.approvalId),
         })
       }
       if (!streamControllers.has(resolved.sessionId)) {

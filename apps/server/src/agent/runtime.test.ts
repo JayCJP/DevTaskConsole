@@ -59,6 +59,33 @@ describe('createDefaultAgentSdkRuntime', () => {
     // 保留原生文件/Shell 工具（不得限制 tools 或设置 disallowedTools）
     expect(opts?.tools).toBeUndefined()
     expect(opts?.disallowedTools).toBeUndefined()
+    // 未传 thinking 时不显式写入 Options.thinking（沿用 SDK 默认）
+    expect(opts?.thinking).toBeUndefined()
+  })
+
+  it('forwards thinking config to SDK Options.thinking when provided', () => {
+    const captured: Array<{ prompt?: string; options?: Options }> = []
+    const runtime = createDefaultAgentSdkRuntime((params) => {
+      captured.push(params)
+      return {
+        async interrupt() {},
+        async setModel() {},
+        async *[Symbol.asyncIterator]() {},
+      }
+    })
+
+    runtime.startQuery({
+      prompt: 'hello',
+      cwd: 'D:/worktrees',
+      apiKey: 'cb-thinking-key',
+      internetEnv: 'internal',
+      maxTurns: 10,
+      thinking: { type: 'adaptive' },
+      canUseTool: async () => ({ behavior: 'allow' }),
+      abortController: new AbortController(),
+    })
+
+    expect(captured[0]?.options?.thinking).toEqual({ type: 'adaptive' })
   })
 
   it('passes empty CODEBUDDY_INTERNET_ENVIRONMENT explicitly when cleared for overseas mode', () => {

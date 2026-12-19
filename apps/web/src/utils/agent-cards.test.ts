@@ -198,23 +198,23 @@ describe('agent-cards 工具函数', () => {
     expect(resolveLiveContextCard(deletedCard, sampleCards)).toBe(deletedCard)
   })
 
-  it('跨分片边界解析 SSE 帧（支持 CRLF 与不完整尾部保留）并校验契约', () => {
+  it('跨分片边界解析 SSE 帧（支持 CRLF 与不完整尾部保留）并按新契约校验', () => {
     const frame1 =
-      'event: text_delta\r\ndata: {"type":"text_delta","sessionId":"s1","messageId":"m1","delta":"你好"}\r\n\r\n'
+      'event: part_delta\r\ndata: {"type":"part_delta","sessionId":"s1","messageId":"m1","partId":"t:1","delta":"你好"}\r\n\r\n'
     const frame2PartA =
-      'event: text_delta\ndata: {"type":"text_delta","sessionId":"s1","messageId":"m1",'
+      'event: part_delta\ndata: {"type":"part_delta","sessionId":"s1","messageId":"m1","partId":"t:1",'
     const frame2PartB = '"delta":"小熊"}\n\n'
     const invalidFrame = 'event: unknown\ndata: {"type":"bogus"}\n\n'
 
     const first = extractAgentSseEvents(frame1 + invalidFrame + frame2PartA)
     expect(first.events).toEqual([
-      { type: 'text_delta', sessionId: 's1', messageId: 'm1', delta: '你好' },
+      { type: 'part_delta', sessionId: 's1', messageId: 'm1', partId: 't:1', delta: '你好' },
     ])
     expect(first.rest).toBe(frame2PartA)
 
     const second = extractAgentSseEvents(first.rest + frame2PartB)
     expect(second.events).toEqual([
-      { type: 'text_delta', sessionId: 's1', messageId: 'm1', delta: '小熊' },
+      { type: 'part_delta', sessionId: 's1', messageId: 'm1', partId: 't:1', delta: '小熊' },
     ])
     expect(second.rest).toBe('')
   })

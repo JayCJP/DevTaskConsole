@@ -116,4 +116,30 @@ describe('resolveAgentConfig', () => {
     expect(resolved.apiKey).toBeUndefined()
     expect(resolved.apiKeySource).toBe('none')
   })
+
+  it('defaults thinkingMode to adaptive, falls back to CODEBUDDY_AGENT_THINKING, and prioritizes app_settings.agentThinkingMode', async () => {
+    const store = await createStore()
+
+    // 默认 adaptive
+    const defaultResolved = await resolveAgentConfig(store, {})
+    expect(defaultResolved.thinkingMode).toBe('adaptive')
+
+    // 仅环境变量生效
+    const envResolved = await resolveAgentConfig(store, {
+      CODEBUDDY_AGENT_THINKING: 'disabled',
+    })
+    expect(envResolved.thinkingMode).toBe('disabled')
+
+    // 配置表优先于环境变量
+    await store.set('agentThinkingMode', 'adaptive')
+    const settingsResolved = await resolveAgentConfig(store, {
+      CODEBUDDY_AGENT_THINKING: 'disabled',
+    })
+    expect(settingsResolved.thinkingMode).toBe('adaptive')
+
+    // 非法值回退默认 adaptive
+    await store.set('agentThinkingMode', 'not-a-mode')
+    const invalidResolved = await resolveAgentConfig(store, {})
+    expect(invalidResolved.thinkingMode).toBe('adaptive')
+  })
 })

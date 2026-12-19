@@ -1,11 +1,16 @@
 import { randomUUID } from 'node:crypto'
 import {
+  agentMessagePartSchema,
   agentSessionUsageSchema,
+  collectMessageToolCalls,
   defaultAgentSessionTitle,
   type AgentCitedCard,
+  type AgentImagePart,
   type AgentMessage,
+  type AgentMessagePart,
   type AgentMessageRole,
   type AgentMessageStatus,
+  type AgentNoticePart,
   type AgentSession,
   type AgentSessionDetail,
   type AgentSessionStatus,
@@ -36,20 +41,28 @@ interface AgentSessionRow {
   updated_at: string
 }
 
-/** `agent_messages` 表的数据库行 */
+/** `agent_messages` 表的数据库行（parts_json 单一内容载体） */
 interface AgentMessageRow {
   id: string
   session_id: string
   role: AgentMessageRole
-  content: string
+  parts_json: string
   cited_cards_json: string
-  tool_calls_json: string
   status: AgentMessageStatus
   created_at: string
 }
 
 /** 服务重启恢复扫描时追加给未完成消息与挂起审批的可追溯原因 */
 const RESTART_INTERRUPTED_REASON = '因服务重启已中断'
+
+/** `persistParts` 单条消息 parts JSON 的体积上限（字节，按 UTF-8） */
+export const MAX_PARTS_JSON_BYTES = 512 * 1024
+
+/** `persistParts` 截断过长的 reasoning 文本时，单个 reasoning 允许保留的最大字符数 */
+const MAX_REASONING_TEXT_CHARS = 8_000
+
+/** `persistParts` 截断 reasoning 时保留的首部与尾部字符数（中间插入省略标记） */
+const REASONING_HEAD_CHARS = 4_000
 
 /** 重启恢复扫描的结果摘要 */
 export interface AgentSessionRecoveryResult {
@@ -79,11 +92,10 @@ export interface UpdateAgentSessionPatch {
   usage?: AgentSessionUsage | null
 }
 
-/** 更新小熊 Agent 消息的可选字段 */
+/** 更新小熊 Agent 消息的可选字段（parts 为唯一有序内容载体） */
 export interface UpdateAgentMessagePatch {
-  content?: string
+  parts?: AgentMessagePart[]
   citedCards?: AgentCitedCard[]
-  toolCalls?: AgentToolCall[]
   status?: AgentMessageStatus
 }
 
@@ -91,9 +103,8 @@ export interface UpdateAgentMessagePatch {
 export interface AppendAgentMessageInput {
   id?: string
   role: AgentMessageRole
-  content: string
+  parts: AgentMessagePart[]
   citedCards?: AgentCitedCard[]
-  toolCalls?: AgentToolCall[]
   status?: AgentMessageStatus
   createdAt?: string
 }
@@ -110,6 +121,21 @@ function parseJsonArray<T>(raw: string): T[] {
   } catch {
     return []
   }
+}
+
+/**
+ * 反序列化并校验 `parts_json` 列：逐项走 `agentMessagePartSchema` 过滤非法片段。
+ * @param raw 数据库 JSON 文本
+ * @returns 合法的片段数组
+ */
+function parsePartsJson(raw: string): AgentMessagePart[] {
+  const rawArray = parseJsonArray<unknown>(raw)
+  const parts: AgentMessagePart[] = []
+  for (const item of rawArray) {
+    const parsed = agentMessagePartSchema.safeParse(item)
+    if (parsed.success) parts.push(parsed.data)
+  }
+  return parts
 }
 
 /**
@@ -148,14 +174,23 @@ function rowToSession(row: AgentSessionRow): AgentSession {
 }
 
 /**
- * 为因服务重启被中断的未完成消息附加可追溯说明，同时完整保留已生成的正文。
- * @param content 原有消息文本
- * @returns 带重启中断说明的文本
+ * 为因服务重启被中断的未完成消息追加可追溯说明（消息级 notice 片段），同时完整保留已生成内容。
+ * 若已存在重启中断说明则原样返回（幂等）。
+ * @param parts 原有序片段
+ * @returns 带重启中断提示的片段数组
  */
-function appendRestartInterruptionNote(content: string): string {
-  if (content.includes(RESTART_INTERRUPTED_REASON)) return content
-  const trimmed = content.trimEnd()
-  return trimmed ? `${trimmed}\n\n[${RESTART_INTERRUPTED_REASON}]` : RESTART_INTERRUPTED_REASON
+function appendRestartInterruptionNote(parts: readonly AgentMessagePart[]): AgentMessagePart[] {
+  const alreadyNoted = parts.some(
+    (part) => part.type === 'notice' && part.text.includes(RESTART_INTERRUPTED_REASON),
+  )
+  if (alreadyNoted) return [...parts]
+  const notice: AgentNoticePart = {
+    type: 'notice',
+    id: `notice:restart-interrupted`,
+    kind: 'info',
+    text: `[${RESTART_INTERRUPTED_REASON}]`,
+  }
+  return [...parts, notice]
 }
 
 /**
@@ -187,6 +222,44 @@ function abortPendingToolCalls(toolCalls: AgentToolCall[], now: string): AgentTo
 }
 
 /**
+ * 恢复扫描时把消息中未完成的 tool / task / reasoning / openui 片段统一收敛为终态，
+ * 同时为挂起审批的工具调用回写 aborted 状态与审批记录。
+ * @param parts 原始有序片段
+ * @param now 当前 ISO 时间
+ * @param pendingToolIds 需要按「运行中/待审批」收敛的 toolCall id 集合（来自 `collectMessageToolCalls`）
+ * @returns 清理后的片段数组
+ */
+function abortPendingParts(
+  parts: readonly AgentMessagePart[],
+  now: string,
+  pendingToolIds: ReadonlySet<string>,
+): AgentMessagePart[] {
+  return parts.map((part) => {
+    if (part.type === 'tool') {
+      if (!pendingToolIds.has(part.toolCall.id) && part.toolCall.approval?.status !== 'pending') {
+        return part
+      }
+      const [nextTool] = abortPendingToolCalls([part.toolCall], now)
+      if (!nextTool) return part
+      return { ...part, toolCall: nextTool }
+    }
+    if (part.type === 'reasoning' && part.status === 'streaming') {
+      return { ...part, status: 'aborted' as const, finishedAt: part.finishedAt ?? now }
+    }
+    if (part.type === 'task') {
+      if (part.status === 'pending' || part.status === 'running' || part.status === 'paused') {
+        return { ...part, status: 'stopped' as const }
+      }
+      return part
+    }
+    if (part.type === 'openui' && part.status === 'streaming') {
+      return { ...part, status: 'aborted' as const }
+    }
+    return part
+  })
+}
+
+/**
  * 把 `agent_messages` 数据库行映射为领域对象。
  * @param row 数据库行
  * @returns 小熊 Agent 消息对象
@@ -196,18 +269,116 @@ function rowToMessage(row: AgentMessageRow): AgentMessage {
     id: row.id,
     sessionId: row.session_id,
     role: row.role,
-    content: row.content,
+    parts: parsePartsJson(row.parts_json),
     citedCards: parseJsonArray<AgentCitedCard>(row.cited_cards_json),
-    toolCalls: parseJsonArray<AgentToolCall>(row.tool_calls_json),
     status: row.status,
     createdAt: row.created_at,
   }
 }
 
 /**
+ * 估算字符串按 UTF-8 编码后的字节数。
+ * @param value 文本
+ * @returns 字节数
+ */
+function byteLengthOf(value: string): number {
+  return Buffer.byteLength(value, 'utf8')
+}
+
+/**
+ * 构造超长 reasoning 的截断文本：保留首尾并插入省略标记。
+ * @param text 原始思考文本
+ * @returns 截断后的文本
+ */
+function truncateReasoningText(text: string): string {
+  if (text.length <= MAX_REASONING_TEXT_CHARS) return text
+  const head = text.slice(0, REASONING_HEAD_CHARS)
+  const tail = text.slice(-(MAX_REASONING_TEXT_CHARS - REASONING_HEAD_CHARS))
+  const omitted = text.length - head.length - tail.length
+  return `${head}\n…(已截断 ${omitted} 字符)…\n${tail}`
+}
+
+/**
+ * 将超大的 base64 图片片段替换为低强调的 notice 提示片段，保证消息仍可回放且不撑爆存储。
+ * @param part 原始 image 片段
+ * @param seq 序号（用于生成稳定的 notice id）
+ * @returns 替换后的 notice 片段
+ */
+function replaceOmittedImagePart(part: AgentImagePart, seq: number): AgentNoticePart {
+  return {
+    type: 'notice',
+    id: `notice:image-omitted:${seq}`,
+    kind: 'info',
+    text: `图片过大已省略（${part.mediaType}）`,
+  }
+}
+
+/**
+ * `persistParts` 体积保护：
+ * 1. 优先截断过长的 reasoning.text（保留首尾 + 省略标记）；
+ * 2. 仍超限时依次丢弃超大 base64 图片片段并替换为 notice（`notice:image-omitted:<seq>`）；
+ * 3. 仍超限时继续丢弃低优先级 notice 片段。
+ * `tool` / `openui` / `task` 等结构化数据优先保留，不被丢弃。
+ * @param parts 原始片段数组
+ * @returns 受体积保护后的片段数组（保证 JSON 体积尽量不超过上限）
+ */
+export function protectPartsForPersistence(parts: readonly AgentMessagePart[]): AgentMessagePart[] {
+  const serializedSize = (value: readonly AgentMessagePart[]): number =>
+    byteLengthOf(JSON.stringify(value))
+
+  let working: AgentMessagePart[] = parts.map((part) => {
+    if (part.type === 'reasoning' && part.text.length > MAX_REASONING_TEXT_CHARS) {
+      return { ...part, text: truncateReasoningText(part.text) }
+    }
+    return part
+  })
+  if (serializedSize(working) <= MAX_PARTS_JSON_BYTES) return working
+
+  // 丢弃超大 base64 图片：逐个判定，若该片段本身字节数超过上限的 1/8 即视为“超大”
+  let omittedSeq = 0
+  const replacedImages = new Set<number>()
+  working = working.map((part, idx) => {
+    if (part.type === 'image' && part.source.type === 'base64') {
+      const imageSize = byteLengthOf(JSON.stringify(part))
+      if (imageSize > MAX_PARTS_JSON_BYTES / 8) {
+        omittedSeq += 1
+        replacedImages.add(idx)
+        return replaceOmittedImagePart(part, omittedSeq)
+      }
+    }
+    return part
+  })
+  // 兜底：即使单个片段未超阈值，整体仍超限时继续丢弃 base64 图片（从最大者优先）
+  while (serializedSize(working) > MAX_PARTS_JSON_BYTES) {
+    let largestIdx = -1
+    let largestSize = -1
+    for (let idx = 0; idx < working.length; idx += 1) {
+      const part = working[idx]
+      if (!part || part.type !== 'image' || part.source.type !== 'base64') continue
+      if (replacedImages.has(idx)) continue
+      const size = byteLengthOf(JSON.stringify(part))
+      if (size > largestSize) {
+        largestSize = size
+        largestIdx = idx
+      }
+    }
+    if (largestIdx === -1) break
+    omittedSeq += 1
+    replacedImages.add(largestIdx)
+    working[largestIdx] = replaceOmittedImagePart(working[largestIdx] as AgentImagePart, omittedSeq)
+  }
+  if (serializedSize(working) <= MAX_PARTS_JSON_BYTES) return working
+
+  // 仍超限：丢弃低优先级的 notice 片段（保留 tool / openui / task / reasoning / text / image）
+  working = working.filter((part) => part.type !== 'notice')
+  return working
+}
+
+/**
  * 小熊 Agent 会话与消息的 SQLite 持久化层。
  *
  * 依托共享 `devtask.db` 的 `agent_sessions` 与 `agent_messages` 两张表；
+ * `agent_messages` 以 `parts_json` 作为消息内容的唯一有序载体。
  * 所有写操作均走 `withTransaction`，通过注入 `dataDirectory` 支持测试隔离。
  */
 export class AgentSessionStore {
@@ -304,7 +475,7 @@ export class AgentSessionStore {
 
     const messageRows = getDatabase(this.dataDirectory)
       .prepare(
-        `SELECT id, session_id, role, content, cited_cards_json, tool_calls_json, status, created_at
+        `SELECT id, session_id, role, parts_json, cited_cards_json, status, created_at
          FROM agent_messages
          WHERE session_id = ?
          ORDER BY created_at ASC, rowid ASC`,
@@ -319,15 +490,16 @@ export class AgentSessionStore {
 
   /**
    * 向指定会话追加一条消息，并同步刷新会话 `updated_at`。
+   * 写入前执行 `persistParts` 体积保护。
    * @param sessionId 会话 ID
-   * @param input 消息内容、固化卡片快照与工具调用记录
+   * @param input 消息片段、固化卡片快照与状态
    * @returns 落库后的消息对象
    * @throws AgentSessionNotFoundError 会话不存在
    */
   async appendMessage(sessionId: string, input: AppendAgentMessageInput): Promise<AgentMessage> {
     const id = input.id?.trim() || randomUUID()
     const citedCards = input.citedCards ?? []
-    const toolCalls = input.toolCalls ?? []
+    const parts = protectPartsForPersistence(input.parts ?? [])
     const status: AgentMessageStatus = input.status ?? 'done'
     const createdAt = input.createdAt ?? new Date().toISOString()
     const now = new Date().toISOString()
@@ -341,16 +513,15 @@ export class AgentSessionStore {
       database
         .prepare(
           `INSERT INTO agent_messages (
-             id, session_id, role, content, cited_cards_json, tool_calls_json, status, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+             id, session_id, role, parts_json, cited_cards_json, status, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
           sessionId,
           input.role,
-          input.content,
+          JSON.stringify(parts),
           JSON.stringify(citedCards),
-          JSON.stringify(toolCalls),
           status,
           createdAt,
         )
@@ -362,9 +533,8 @@ export class AgentSessionStore {
       id,
       sessionId,
       role: input.role,
-      content: input.content,
+      parts,
       citedCards,
-      toolCalls,
       status,
       createdAt,
     }
@@ -439,7 +609,8 @@ export class AgentSessionStore {
   }
 
   /**
-   * 更新指定消息的内容、工具调用或状态，并刷新所属会话 `updated_at`。
+   * 更新指定消息的片段、卡片或状态，并刷新所属会话 `updated_at`。
+   * 写入 `parts` 时执行 `persistParts` 体积保护。
    * @param messageId 消息 ID
    * @param patch 待更新字段
    * @returns 更新后的消息；不存在时返回 undefined
@@ -452,29 +623,30 @@ export class AgentSessionStore {
     return withTransaction((database) => {
       const existing = database
         .prepare(
-          `SELECT id, session_id, role, content, cited_cards_json, tool_calls_json, status, created_at
+          `SELECT id, session_id, role, parts_json, cited_cards_json, status, created_at
            FROM agent_messages
            WHERE id = ?`,
         )
         .get(messageId) as unknown as AgentMessageRow | undefined
       if (!existing) return undefined
 
-      const nextContent = patch.content ?? existing.content
+      const nextPartsJson =
+        patch.parts !== undefined
+          ? JSON.stringify(protectPartsForPersistence(patch.parts))
+          : existing.parts_json
       const nextCitedCardsJson =
         patch.citedCards !== undefined
           ? JSON.stringify(patch.citedCards)
           : existing.cited_cards_json
-      const nextToolCallsJson =
-        patch.toolCalls !== undefined ? JSON.stringify(patch.toolCalls) : existing.tool_calls_json
       const nextStatus = patch.status ?? existing.status
 
       database
         .prepare(
           `UPDATE agent_messages
-           SET content = ?, cited_cards_json = ?, tool_calls_json = ?, status = ?
+           SET parts_json = ?, cited_cards_json = ?, status = ?
            WHERE id = ?`,
         )
-        .run(nextContent, nextCitedCardsJson, nextToolCallsJson, nextStatus, messageId)
+        .run(nextPartsJson, nextCitedCardsJson, nextStatus, messageId)
 
       database
         .prepare('UPDATE agent_sessions SET updated_at = ? WHERE id = ?')
@@ -482,9 +654,8 @@ export class AgentSessionStore {
 
       return rowToMessage({
         ...existing,
-        content: nextContent,
+        parts_json: nextPartsJson,
         cited_cards_json: nextCitedCardsJson,
-        tool_calls_json: nextToolCallsJson,
         status: nextStatus,
       })
     }, this.dataDirectory)
@@ -553,6 +724,7 @@ export class AgentSessionStore {
   /**
    * 服务端启动恢复扫描：将上次重启遗留为 `streaming` 或 `awaiting_approval` 的会话、
    * 未完成消息以及其中的运行中/挂起审批工具调用统一标记为 `aborted`，释放幽灵锁并保留追溯记录。
+   * 恢复扫描基于 `collectMessageToolCalls` 识别运行中工具调用并写回 `parts_json`。
    * 幂等：没有残留记录时不做任何写入。
    * @returns 本次恢复的会话 ID 与消息 ID 列表
    */
@@ -565,7 +737,7 @@ export class AgentSessionStore {
 
       const pendingMessages = database
         .prepare(
-          `SELECT id, session_id, role, content, cited_cards_json, tool_calls_json, status, created_at
+          `SELECT id, session_id, role, parts_json, cited_cards_json, status, created_at
            FROM agent_messages
            WHERE status IN ('streaming', 'awaiting_approval')`,
         )
@@ -583,15 +755,24 @@ export class AgentSessionStore {
       }
 
       const updateMessageStmt = database.prepare(
-        `UPDATE agent_messages SET content = ?, tool_calls_json = ?, status = 'aborted' WHERE id = ?`,
+        `UPDATE agent_messages SET parts_json = ?, status = 'aborted' WHERE id = ?`,
       )
       for (const message of pendingMessages) {
-        const nextContent = appendRestartInterruptionNote(message.content)
-        const nextToolCalls = abortPendingToolCalls(
-          parseJsonArray<AgentToolCall>(message.tool_calls_json),
-          now,
+        const msg = rowToMessage(message)
+        // 基于 collectMessageToolCalls 判定运行中/待审批工具，并统一收敛 tool/reasoning/task/openui 片段
+        const hasPendingTools = collectMessageToolCalls(msg).some(
+          (toolCall) => toolCall.status === 'running' || toolCall.status === 'awaiting_approval',
         )
-        updateMessageStmt.run(nextContent, JSON.stringify(nextToolCalls), message.id)
+        const pendingToolIds = new Set(
+          hasPendingTools
+            ? collectMessageToolCalls(msg)
+                .filter((tc) => tc.status === 'running' || tc.status === 'awaiting_approval')
+                .map((tc) => tc.id)
+            : [],
+        )
+        let parts = abortPendingParts(msg.parts, now, pendingToolIds)
+        parts = appendRestartInterruptionNote(parts)
+        updateMessageStmt.run(JSON.stringify(protectPartsForPersistence(parts)), message.id)
       }
 
       return {

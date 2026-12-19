@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import { mount } from '@vue/test-utils'
-import ElementPlus from 'element-plus'
 import SessionThoughtChain from './SessionThoughtChain.vue'
 import type { AcpThoughtChainItem } from '../../utils/acp-events'
 
@@ -27,10 +26,6 @@ function buildItem(overrides: Partial<AcpThoughtChainItem> = {}): AcpThoughtChai
   }
 }
 
-/** element-plus 全局注册，使 el-timeline / el-collapse 等内部组件真实渲染 */
-const mountOptions = {
-  global: { plugins: [ElementPlus] },
-}
 const dotColors = { loading: '#aaa', success: '#0f0', error: '#f00' }
 
 /**
@@ -40,7 +35,6 @@ describe('SessionThoughtChain 挂载', () => {
   it('按 status 渲染触发器状态类与缺省标签', () => {
     const wrapper = mount(SessionThoughtChain, {
       props: { status: 'thinking', content: '正在检索', items: [buildItem()], dotColors },
-      ...mountOptions,
     })
     const trigger = wrapper.find('.ac-thinking__trigger')
     expect(trigger.classes()).toContain('ac-thinking__trigger--thinking')
@@ -56,7 +50,6 @@ describe('SessionThoughtChain 挂载', () => {
         items: [],
         dotColors,
       },
-      ...mountOptions,
     })
     expect(wrapper.find('.ac-thinking__content-wrapper').exists()).toBe(true)
     expect(wrapper.text()).toContain('已完成推理')
@@ -71,7 +64,6 @@ describe('SessionThoughtChain 挂载', () => {
         dotColors,
         bare: true,
       },
-      ...mountOptions,
     })
     expect(wrapper.text()).toContain('Read')
     expect(wrapper.find('.ac-thought-chain__item-dot').exists()).toBe(true)
@@ -81,7 +73,6 @@ describe('SessionThoughtChain 挂载', () => {
     const longTitle = '读取需求文档并分析其中的接口定义与字段约束说明，确认每个模块的职责边界'
     const wrapper = mount(SessionThoughtChain, {
       props: { status: null, items: [buildItem({ thinkTitle: longTitle })], dotColors, bare: true },
-      ...mountOptions,
     })
     const title = wrapper.find('.ac-thought-chain__title')
     expect(title.text()).toBe(`${longTitle.slice(0, 20)}…`)
@@ -89,7 +80,6 @@ describe('SessionThoughtChain 挂载', () => {
 
     const shortWrapper = mount(SessionThoughtChain, {
       props: { status: null, items: [buildItem({ thinkTitle: '短标题' })], dotColors, bare: true },
-      ...mountOptions,
     })
     expect(shortWrapper.find('.ac-thought-chain__title').text()).toBe('短标题')
   })
@@ -110,7 +100,6 @@ describe('SessionThoughtChain 挂载', () => {
         dotColors,
         bare: true,
       },
-      ...mountOptions,
     })
     const action = wrapper.find('.ac-thought-chain__action')
     expect(action.exists()).toBe(true)
@@ -132,7 +121,6 @@ describe('SessionThoughtChain 挂载', () => {
         dotColors,
         bare: true,
       },
-      ...mountOptions,
     })
     expect(inputWrapper.find('.ac-thought-chain__action').text()).toBe('git status --short')
   })
@@ -178,7 +166,6 @@ describe('SessionThoughtChain 挂载', () => {
         dotColors,
         bare: true,
       },
-      ...mountOptions,
     })
     const actions = wrapper.findAll('.ac-thought-chain__action').map((n) => n.text())
     expect(actions).toEqual([
@@ -196,7 +183,6 @@ describe('SessionThoughtChain 挂载', () => {
   it('执行内容为空时不渲染摘要节点', () => {
     const wrapper = mount(SessionThoughtChain, {
       props: { status: null, items: [buildItem()], dotColors, bare: true },
-      ...mountOptions,
     })
     expect(wrapper.find('.ac-thought-chain__action').exists()).toBe(false)
   })
@@ -204,7 +190,6 @@ describe('SessionThoughtChain 挂载', () => {
   it('点击触发器切换展开态，loading 占位禁用交互', async () => {
     const wrapper = mount(SessionThoughtChain, {
       props: { status: 'end', content: '正文', items: [], dotColors },
-      ...mountOptions,
     })
     const trigger = wrapper.find('.ac-thinking__trigger')
     await trigger.trigger('click')
@@ -219,7 +204,6 @@ describe('SessionThoughtChain 挂载', () => {
   it('bare 模式仅渲染 ACP 工具时间线，无 Thinking 触发器', () => {
     const wrapper = mount(SessionThoughtChain, {
       props: { status: null, items: [buildItem()], dotColors, bare: true },
-      ...mountOptions,
     })
     expect(wrapper.find('.ac-thinking__trigger').exists()).toBe(false)
     expect(wrapper.classes()).toContain('ac-thought-chain-root')
@@ -229,7 +213,6 @@ describe('SessionThoughtChain 挂载', () => {
   it('error 状态显示错误状态类与缺省文案', () => {
     const wrapper = mount(SessionThoughtChain, {
       props: { status: 'error', content: '原始报错', items: [], dotColors },
-      ...mountOptions,
     })
     const trigger = wrapper.find('.ac-thinking__trigger')
     expect(trigger.classes()).toContain('ac-thinking__trigger--error')

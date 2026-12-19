@@ -9,6 +9,7 @@ import {
   type RawLanguageModel,
   type Session,
   type SessionOptions,
+  type ThinkingConfig,
 } from '@tencent-ai/agent-sdk'
 
 /** 活跃 SDK 查询句柄（对 `@tencent-ai/agent-sdk` `Query` 的最小抽象，便于测试注入替身） */
@@ -41,6 +42,8 @@ export interface AgentSdkQueryRequest {
   mcpServers?: Record<string, McpServerConfig>
   /** 统一工具权限判定与人工审批桥 */
   canUseTool: CanUseTool
+  /** 深度思考配置（透传到 SDK `Options.thinking`；缺省时不显式传，沿用 SDK 行为） */
+  thinking?: ThinkingConfig
   /** 用于取消/清理本次查询的 AbortController */
   abortController: AbortController
 }
@@ -138,6 +141,7 @@ export function createDefaultAgentSdkRuntime(
           ? { mcpServers: request.mcpServers }
           : {}),
         canUseTool: request.canUseTool,
+        ...(request.thinking ? { thinking: request.thinking } : {}),
         abortController: request.abortController,
         includePartialMessages: true,
         permissionMode: 'default',

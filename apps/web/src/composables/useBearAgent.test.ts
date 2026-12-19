@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { collectMessageText, type AgentMessage, type AgentMessagePart } from '@devtask/shared'
 import type {
-  AgentMessage,
   AgentSession,
   AgentSessionDetail,
   AgentSseEvent,
@@ -15,12 +15,104 @@ vi.mock('../api/client', () => ({
 }))
 
 import { apiRequest, readConsoleToken } from '../api/client'
-import { useBearAgent } from './useBearAgent'
+import { recomputeMessageTurnStatus, useBearAgent } from './useBearAgent'
+import { toolCallsOf } from '../utils/agent-parts'
 
 const mockedApiRequest = vi.mocked(apiRequest)
 const mockedReadToken = vi.mocked(readConsoleToken)
 
 const nowIso = '2026-12-10T10:00:00.000Z'
+
+/**
+ * 构造用户消息（单个 text 片段，按方案统一约定 `u:<messageId>`）。
+ * @param id 消息 id
+ * @param sessionId 会话 id
+ * @param text 用户输入文本
+ * @param overrides 可选覆盖字段
+ * @returns 用户消息对象
+ */
+function makeUserMessage(
+  id: string,
+  sessionId: string,
+  text: string,
+  overrides: Partial<AgentMessage> = {},
+): AgentMessage {
+  return {
+    id,
+    sessionId,
+    role: 'user',
+    parts: [{ type: 'text', id: `u:${id}`, text }],
+    citedCards: [],
+    status: 'done',
+    createdAt: nowIso,
+    ...overrides,
+  }
+}
+
+/**
+ * 构造助手消息（默认空 parts，可传入片段列表）。
+ * @param id 消息 id
+ * @param sessionId 会话 id
+ * @param parts 消息片段
+ * @param overrides 可选覆盖字段
+ * @returns 助手消息对象
+ */
+function makeAssistantMessage(
+  id: string,
+  sessionId: string,
+  parts: AgentMessagePart[],
+  overrides: Partial<AgentMessage> = {},
+): AgentMessage {
+  return {
+    id,
+    sessionId,
+    role: 'assistant',
+    parts,
+    citedCards: [],
+    status: 'done',
+    createdAt: nowIso,
+    ...overrides,
+  }
+}
+
+/**
+ * 构造文本片段。
+ * @param id 片段 id
+ * @param text 文本内容
+ * @returns 文本片段
+ */
+function textPart(id: string, text = ''): AgentMessagePart {
+  return { type: 'text', id, text }
+}
+
+/**
+ * 构造工具片段。
+ * @param toolCall 工具调用
+ * @returns 工具片段
+ */
+function toolPart(toolCall: AgentToolCall): AgentMessagePart {
+  return { type: 'tool', id: toolCall.id, toolCall }
+}
+
+/**
+ * 构造推理思考片段（默认流式中，可覆盖）。
+ * @param id 片段 id
+ * @param overrides 可选覆盖字段
+ * @returns 推理片段
+ */
+function reasoningPart(
+  id: string,
+  overrides: Partial<Extract<AgentMessagePart, { type: 'reasoning' }>> = {},
+): AgentMessagePart {
+  return {
+    type: 'reasoning',
+    id,
+    text: '',
+    status: 'streaming',
+    startedAt: nowIso,
+    ...overrides,
+  }
+}
 
 function makeCard(overrides?: Partial<StoryContextCard>): StoryContextCard {
   return {
@@ -186,7 +278,7 @@ function encodeSseEvent(event: AgentSseEvent): string {
 }
 
 describe('useBearAgent — SSE 流式对话与错误回滚', () => {
-  it('携带 x-devtask-token 发送消息并归并 text_delta、tool_start、tool_result 与 turn_done', async () => {
+  it('携带 x-devtask-token 发送消息并归并 part、part_delta、tool 快照与 turn_done', async () => {
     const card = makeCard()
     const sess = makeSession({ pinnedCardIds: [] })
     mockedApiRequest.mockImplementation(async (path: string) => {
@@ -210,26 +302,13 @@ describe('useBearAgent — SSE 流式对话与错误回滚', () => {
       status: 'done',
       resultPreview: '已获取 1 张最新卡片',
     }
-    const persistedUser: AgentMessage = {
-      id: 'msg-u1',
-      sessionId: 'sess-1',
-      role: 'user',
-      content: '检查状态',
-      citedCards: [card],
-      toolCalls: [],
-      status: 'done',
-      createdAt: nowIso,
-    }
-    const persistedAssistant: AgentMessage = {
-      id: 'msg-a1',
-      sessionId: 'sess-1',
-      role: 'assistant',
-      content: '已完成检查，实例运行正常。',
-      citedCards: [],
-      toolCalls: [doneTool],
-      status: 'done',
-      createdAt: nowIso,
-    }
+    const persistedUser = makeUserMessage('msg-u1', 'sess-1', '检查状态', { citedCards: [card] })
+    const persistedAssistant = makeAssistantMessage(
+      'msg-a1',
+      'sess-1',
+      [textPart('t:step-1:1', '已完成检查，实例运行正常。'), toolPart(doneTool)],
+      { status: 'done' },
+    )
     const updatedSession: AgentSession = {
       ...sess,
       pinnedCardIds: [card.cardId],
@@ -239,27 +318,52 @@ describe('useBearAgent — SSE 流式对话与错误回滚', () => {
 
     const ssePayload =
       encodeSseEvent({
-        type: 'text_delta',
+        type: 'part',
         sessionId: 'sess-1',
         messageId: 'msg-a1',
+        index: 0,
+        part: reasoningPart('r:step-1:0', { status: 'streaming' }),
+      }) +
+      encodeSseEvent({
+        type: 'part_delta',
+        sessionId: 'sess-1',
+        messageId: 'msg-a1',
+        partId: 'r:step-1:0',
+        delta: '先确认工具结果',
+      }) +
+      encodeSseEvent({
+        type: 'part',
+        sessionId: 'sess-1',
+        messageId: 'msg-a1',
+        index: 1,
+        part: toolPart(runningTool),
+      }) +
+      encodeSseEvent({
+        type: 'part',
+        sessionId: 'sess-1',
+        messageId: 'msg-a1',
+        index: 1,
+        part: toolPart(doneTool),
+      }) +
+      encodeSseEvent({
+        type: 'part',
+        sessionId: 'sess-1',
+        messageId: 'msg-a1',
+        index: 2,
+        part: textPart('t:step-1:1', ''),
+      }) +
+      encodeSseEvent({
+        type: 'part_delta',
+        sessionId: 'sess-1',
+        messageId: 'msg-a1',
+        partId: 't:step-1:1',
         delta: '已完成检查，',
       }) +
       encodeSseEvent({
-        type: 'tool_start',
+        type: 'part_delta',
         sessionId: 'sess-1',
         messageId: 'msg-a1',
-        toolCall: runningTool,
-      }) +
-      encodeSseEvent({
-        type: 'tool_result',
-        sessionId: 'sess-1',
-        messageId: 'msg-a1',
-        toolCall: doneTool,
-      }) +
-      encodeSseEvent({
-        type: 'text_delta',
-        sessionId: 'sess-1',
-        messageId: 'msg-a1',
+        partId: 't:step-1:1',
         delta: '实例运行正常。',
       }) +
       encodeSseEvent({
@@ -301,16 +405,15 @@ describe('useBearAgent — SSE 流式对话与错误回滚', () => {
     expect(agent.activeMessages.value).toHaveLength(2)
     expect(agent.activeMessages.value[0]?.id).toBe('msg-u1')
     expect(agent.activeMessages.value[0]?.citedCards).toHaveLength(1)
-    expect(agent.activeMessages.value[1]).toMatchObject({
-      id: 'msg-a1',
-      content: '已完成检查，实例运行正常。',
-      status: 'done',
-    })
-    expect(agent.activeMessages.value[1]?.toolCalls[0]?.status).toBe('done')
+    expect(agent.activeMessages.value[1]?.id).toBe('msg-a1')
+    expect(agent.activeMessages.value[1]?.status).toBe('done')
+    expect(collectMessageText(agent.activeMessages.value[1]!)).toBe('已完成检查，实例运行正常。')
+    // 终态以服务端 assistantMessage.parts 为准（包含 done 的工具快照）
+    expect(toolCallsOf(agent.activeMessages.value[1]!.parts)[0]?.status).toBe('done')
     expect(agent.activeSession.value?.pinnedCardIds).toEqual([card.cardId])
   })
 
-  it('按 blockId 累积 content_block 分块，按 kind 区分叙述段与结构化段，并在 turn_done 后保留', async () => {
+  it('part/part_delta 流式累积推理与文本片段、按 part.id 幂等覆盖，turn_done 后采用服务端 parts', async () => {
     const sess = makeSession({ pinnedCardIds: [] })
     mockedApiRequest.mockImplementation(async (path: string) => {
       if (path === '/api/v1/agent/cards') return { cards: [], snapshotAt: nowIso }
@@ -319,62 +422,90 @@ describe('useBearAgent — SSE 流式对话与错误回滚', () => {
       throw new Error(`Unexpected path: ${path}`)
     })
 
-    const persistedAssistant: AgentMessage = {
-      id: 'msg-cb',
-      sessionId: 'sess-1',
-      role: 'assistant',
-      content: '这是叙述段。',
-      citedCards: [],
-      toolCalls: [],
-      status: 'done',
-      createdAt: nowIso,
-    }
+    const persistedAssistant = makeAssistantMessage(
+      'msg-cb',
+      'sess-1',
+      [
+        reasoningPart('r:step-1:0', {
+          text: '先想一想',
+          status: 'done',
+          durationMs: 1200,
+          finishedAt: nowIso,
+        }),
+        textPart('t:step-1:1', '这是叙述段。'),
+        { type: 'openui', id: 'tool:tc-ui', text: 'root = Metric("实例数", 3)', status: 'done' },
+      ],
+      { status: 'done' },
+    )
     const ssePayload =
       encodeSseEvent({
-        type: 'content_block',
+        type: 'part',
         sessionId: 'sess-1',
         messageId: 'msg-cb',
-        blockId: 'b-md',
-        kind: 'markdown',
-        text: '这是叙述',
+        index: 0,
+        part: reasoningPart('r:step-1:0'),
       }) +
       encodeSseEvent({
-        type: 'content_block',
+        type: 'part_delta',
         sessionId: 'sess-1',
         messageId: 'msg-cb',
-        blockId: 'b-md',
-        kind: 'markdown',
-        text: '段。',
+        partId: 'r:step-1:0',
+        delta: '先想',
       }) +
       encodeSseEvent({
-        type: 'content_block',
+        type: 'part_delta',
         sessionId: 'sess-1',
         messageId: 'msg-cb',
-        blockId: 'b-ui',
-        kind: 'openui-lang',
-        text: 'root = ',
+        partId: 'r:step-1:0',
+        delta: '一想',
+      }) +
+      // 迟到短快照（status=done）不应覆盖已累积的更长的推理文本
+      encodeSseEvent({
+        type: 'part',
+        sessionId: 'sess-1',
+        messageId: 'msg-cb',
+        index: 0,
+        part: reasoningPart('r:step-1:0', { status: 'done', text: '先想' }),
       }) +
       encodeSseEvent({
-        type: 'content_block',
+        type: 'part',
         sessionId: 'sess-1',
         messageId: 'msg-cb',
-        blockId: 'b-ui',
-        kind: 'openui-lang',
-        text: 'Metric("实例数", 3)',
+        index: 1,
+        part: textPart('t:step-1:1', ''),
+      }) +
+      encodeSseEvent({
+        type: 'part_delta',
+        sessionId: 'sess-1',
+        messageId: 'msg-cb',
+        partId: 't:step-1:1',
+        delta: '这是叙述',
+      }) +
+      encodeSseEvent({
+        type: 'part_delta',
+        sessionId: 'sess-1',
+        messageId: 'msg-cb',
+        partId: 't:step-1:1',
+        delta: '段。',
+      }) +
+      encodeSseEvent({
+        type: 'part',
+        sessionId: 'sess-1',
+        messageId: 'msg-cb',
+        index: 2,
+        part: { type: 'openui', id: 'tool:tc-ui', text: 'root = ', status: 'streaming' },
+      }) +
+      encodeSseEvent({
+        type: 'part_delta',
+        sessionId: 'sess-1',
+        messageId: 'msg-cb',
+        partId: 'tool:tc-ui',
+        delta: 'Metric("实例数", 3)',
       }) +
       encodeSseEvent({
         type: 'turn_done',
         sessionId: 'sess-1',
-        userMessage: {
-          id: 'msg-u-cb',
-          sessionId: 'sess-1',
-          role: 'user',
-          content: '展示指标',
-          citedCards: [],
-          toolCalls: [],
-          status: 'done',
-          createdAt: nowIso,
-        },
+        userMessage: makeUserMessage('msg-u-cb', 'sess-1', '展示指标'),
         assistantMessage: persistedAssistant,
         session: { ...sess, status: 'idle' },
       })
@@ -389,11 +520,87 @@ describe('useBearAgent — SSE 流式对话与错误回滚', () => {
     await agent.sendMessage()
 
     const assistant = agent.activeMessages.value[1]
-    expect(assistant?.contentBlocks).toEqual([
-      { blockId: 'b-md', kind: 'markdown', text: '这是叙述段。' },
-      { blockId: 'b-ui', kind: 'openui-lang', text: 'root = Metric("实例数", 3)' },
-    ])
     expect(assistant?.status).toBe('done')
+    expect(assistant?.parts).toEqual(persistedAssistant.parts)
+    expect(assistant?.parts.map((p) => p.id)).toEqual(['r:step-1:0', 't:step-1:1', 'tool:tc-ui'])
+  })
+
+  it('流式过程中实时累积 parts（part_delta 占位兜底、乱序 index 排序），且不等待 turn_done', async () => {
+    const sess = makeSession({ pinnedCardIds: [] })
+    mockedApiRequest.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/agent/cards') return { cards: [], snapshotAt: nowIso }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
+      if (path === '/api/v1/agent/sessions/sess-1') return { ...sess, messages: [] }
+      throw new Error(`Unexpected path: ${path}`)
+    })
+    const sse = createControllableSseStream()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => sse.response),
+    )
+    const agent = useBearAgent()
+    await agent.initialize()
+    const sendPromise = agent.sendMessage('流式检查')
+    await flushMicrotasks()
+
+    // 乐观占位：用户消息为单 text 片段，助手消息 parts 为空且 streaming
+    expect(agent.activeMessages.value).toHaveLength(2)
+    expect(agent.activeMessages.value[0]?.parts).toEqual([
+      { type: 'text', id: `u:${agent.activeMessages.value[0]!.id}`, text: '流式检查' },
+    ])
+    expect(agent.activeMessages.value[1]?.parts).toEqual([])
+    expect(agent.activeMessages.value[1]?.status).toBe('streaming')
+
+    // delta 先于 part 到达：按前缀建占位片段（r: → reasoning streaming，startedAt=now）
+    sse.push({
+      type: 'part_delta',
+      sessionId: 'sess-1',
+      messageId: 'msg-live',
+      partId: 'r:step-1:0',
+      delta: '思考中',
+    })
+    await flushMicrotasks()
+    const liveAssistant = agent.activeMessages.value[1]!
+    expect(liveAssistant.parts).toHaveLength(1)
+    expect(liveAssistant.parts[0]).toMatchObject({
+      type: 'reasoning',
+      id: 'r:step-1:0',
+      text: '思考中',
+      status: 'streaming',
+    })
+    expect(liveAssistant.status).toBe('streaming')
+
+    // 文本片段：index=1 新建，随后 delta 追加
+    sse.push({
+      type: 'part',
+      sessionId: 'sess-1',
+      messageId: 'msg-live',
+      index: 1,
+      part: textPart('t:step-1:1', ''),
+    })
+    sse.push({
+      type: 'part_delta',
+      sessionId: 'sess-1',
+      messageId: 'msg-live',
+      partId: 't:step-1:1',
+      delta: '你好',
+    })
+    await flushMicrotasks()
+    expect(collectMessageText(agent.activeMessages.value[1]!)).toBe('你好')
+
+    sse.push({
+      type: 'turn_done',
+      sessionId: 'sess-1',
+      userMessage: makeUserMessage('msg-u', 'sess-1', '流式检查'),
+      assistantMessage: makeAssistantMessage('msg-live', 'sess-1', [
+        reasoningPart('r:step-1:0', { text: '思考中', status: 'done' }),
+        textPart('t:step-1:1', '你好'),
+      ]),
+      session: { ...sess, status: 'idle' },
+    })
+    sse.close()
+    await sendPromise
+    expect(agent.activeSession.value?.status).toBe('idle')
   })
 
   it('发送被接受后清空 stagedCardIds 避免后续轮次重复附着，切换或新建会话时也清空 stagedCardIds', async () => {
@@ -426,26 +633,15 @@ describe('useBearAgent — SSE 流式对话与错误回滚', () => {
         encodeSseEvent({
           type: 'turn_done',
           sessionId: 'sess-1',
-          userMessage: {
-            id: `u-${fetchBodies.length}`,
-            sessionId: 'sess-1',
-            role: 'user',
-            content: body.content,
+          userMessage: makeUserMessage(`u-${fetchBodies.length}`, 'sess-1', body.content, {
             citedCards: body.cardIds.length > 0 ? [card] : [],
-            toolCalls: [],
-            status: 'done',
-            createdAt: nowIso,
-          },
-          assistantMessage: {
-            id: `a-${fetchBodies.length}`,
-            sessionId: 'sess-1',
-            role: 'assistant',
-            content: '已处理',
-            citedCards: [],
-            toolCalls: [],
-            status: 'done',
-            createdAt: nowIso,
-          },
+          }),
+          assistantMessage: makeAssistantMessage(
+            `a-${fetchBodies.length}`,
+            'sess-1',
+            [textPart(`t:${fetchBodies.length}`, '已处理')],
+            { status: 'done' },
+          ),
           session: { ...sess1, pinnedCardIds: [card.cardId], status: 'idle' },
         }),
       ])
@@ -590,10 +786,11 @@ describe('useBearAgent — 审批、中断与单会话串行保护', () => {
       expiresAt: '2026-12-10T10:05:00.000Z',
     }
     sse.push({
-      type: 'approval_required',
+      type: 'part',
       sessionId: 'sess-1',
       messageId: 'msg-a1',
-      toolCall: {
+      index: 0,
+      part: toolPart({
         id: 'tc-bash',
         toolName: 'Bash',
         source: 'native',
@@ -602,8 +799,8 @@ describe('useBearAgent — 审批、中断与单会话串行保护', () => {
         summary: '查看工作区改动',
         paramsPreview: 'git status -sb',
         approvalId: 'appr-1',
-      },
-      approval: approvalRecord,
+        approval: approvalRecord,
+      }),
     })
     await flushMicrotasks()
 
@@ -618,43 +815,48 @@ describe('useBearAgent — 审批、中断与单会话串行保护', () => {
     await agent.sendMessage('重复发送的消息')
     expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1)
 
-    const ok = await agent.resolveApproval('appr-1', 'approve')
+    // resolveApproval 提交前先验证：审批通过后本地乐观回写（parts 中 toolCall.status → approved）
+    const approvePromise = agent.resolveApproval('appr-1', 'approve')
+    const ok = await approvePromise
     expect(ok).toBe(true)
     expect(agent.pendingApprovals.value).toHaveLength(0)
+    const locallyApproved = toolCallsOf(agent.activeMessages.value[1]!.parts)[0]
+    expect(locallyApproved?.status).toBe('approved')
+    expect(locallyApproved?.approval?.status).toBe('approved')
+    expect(agent.activeMessages.value[1]?.status).toBe('streaming')
+    expect(agent.activeSession.value?.status).toBe('streaming')
 
+    // 服务端随后推送的 part 快照以服务端为准覆盖乐观回写（这里服务端给出 done + 结果预览）
     sse.push({
-      type: 'approval_resolved',
+      type: 'part',
       sessionId: 'sess-1',
       messageId: 'msg-a1',
-      toolCallId: 'tc-bash',
-      approval: {
-        ...approvalRecord,
-        status: 'approved',
-        decision: 'approve',
-        decidedAt: nowIso,
-      },
+      index: 0,
+      part: toolPart({
+        id: 'tc-bash',
+        toolName: 'Bash',
+        source: 'native',
+        risk: 'native_confirm',
+        status: 'done',
+        paramsPreview: 'git status -sb',
+        resultPreview: 'nothing to commit',
+        approvalId: 'appr-1',
+      }),
     })
+    await flushMicrotasks()
+    const serverOverridden = toolCallsOf(agent.activeMessages.value[1]!.parts)[0]
+    expect(serverOverridden?.status).toBe('done')
+    expect(serverOverridden?.resultPreview).toBe('nothing to commit')
+
     sse.push({
       type: 'turn_done',
       sessionId: 'sess-1',
-      userMessage: {
-        id: 'msg-u1',
-        sessionId: 'sess-1',
-        role: 'user',
-        content: '帮我执行 git status',
-        citedCards: [],
-        toolCalls: [],
-        status: 'done',
-        createdAt: nowIso,
-      },
-      assistantMessage: {
-        id: 'msg-a1',
-        sessionId: 'sess-1',
-        role: 'assistant',
-        content: '工作区干净。',
-        citedCards: [],
-        toolCalls: [
-          {
+      userMessage: makeUserMessage('msg-u1', 'sess-1', '帮我执行 git status'),
+      assistantMessage: makeAssistantMessage(
+        'msg-a1',
+        'sess-1',
+        [
+          toolPart({
             id: 'tc-bash',
             toolName: 'Bash',
             source: 'native',
@@ -663,11 +865,11 @@ describe('useBearAgent — 审批、中断与单会话串行保护', () => {
             paramsPreview: 'git status -sb',
             resultPreview: 'nothing to commit',
             approvalId: 'appr-1',
-          },
+          }),
+          textPart('t:step-1:1', '工作区干净。'),
         ],
-        status: 'done',
-        createdAt: nowIso,
-      },
+        { status: 'done' },
+      ),
       session: { ...sess, status: 'idle' },
     })
     sse.close()
@@ -675,7 +877,148 @@ describe('useBearAgent — 审批、中断与单会话串行保护', () => {
 
     expect(agent.isBusy.value).toBe(false)
     expect(agent.activeSession.value?.status).toBe('idle')
-    expect(agent.activeMessages.value[1]?.content).toBe('工作区干净。')
+    expect(collectMessageText(agent.activeMessages.value[1]!)).toBe('工作区干净。')
+  })
+
+  it('part(tool running) 不改变消息状态；part(tool awaiting_approval) 推导消息与会话为 awaiting_approval；回落快照收敛回 streaming', async () => {
+    const sess = makeSession({ pinnedCardIds: [] })
+    mockedApiRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/v1/agent/cards') return { cards: [], snapshotAt: nowIso }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
+      if (path === '/api/v1/agent/sessions/sess-1') return { ...sess, messages: [] }
+      if (path === '/api/v1/agent/approvals/appr-sync' && init?.method === 'POST') {
+        return {
+          approvalId: 'appr-sync',
+          sessionId: 'sess-1',
+          toolCallId: 'tc-write',
+          decision: 'reject',
+          status: 'rejected',
+          decidedAt: nowIso,
+        }
+      }
+      throw new Error(`Unexpected ${init?.method ?? 'GET'} ${path}`)
+    })
+    const sse = createControllableSseStream()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => sse.response),
+    )
+    const agent = useBearAgent()
+    await agent.initialize()
+    const sendPromise = agent.sendMessage('写个文件')
+    await flushMicrotasks()
+
+    // 1) tool running：消息与会话保持 streaming
+    sse.push({
+      type: 'part',
+      sessionId: 'sess-1',
+      messageId: 'msg-sync',
+      index: 0,
+      part: toolPart({
+        id: 'tc-write',
+        toolName: 'Write',
+        source: 'native',
+        risk: 'native_confirm',
+        status: 'running',
+        paramsPreview: '{}',
+      }),
+    })
+    await flushMicrotasks()
+    expect(agent.activeMessages.value[1]?.status).toBe('streaming')
+    expect(agent.activeSession.value?.status).toBe('streaming')
+    expect(agent.pendingApprovals.value).toHaveLength(0)
+
+    // 2) tool awaiting_approval：消息与会话推导为 awaiting_approval
+    const approvalRecord = {
+      approvalId: 'appr-sync',
+      toolCallId: 'tc-write',
+      toolName: 'Write',
+      risk: 'native_confirm' as const,
+      status: 'pending' as const,
+      paramsPreview: '{}',
+      requestedAt: nowIso,
+      expiresAt: '2026-12-10T10:05:00.000Z',
+    }
+    sse.push({
+      type: 'part',
+      sessionId: 'sess-1',
+      messageId: 'msg-sync',
+      index: 0,
+      part: toolPart({
+        id: 'tc-write',
+        toolName: 'Write',
+        source: 'native',
+        risk: 'native_confirm',
+        status: 'awaiting_approval',
+        paramsPreview: '{}',
+        approvalId: 'appr-sync',
+        approval: approvalRecord,
+      }),
+    })
+    await flushMicrotasks()
+    expect(agent.activeMessages.value[1]?.status).toBe('awaiting_approval')
+    expect(agent.activeSession.value?.status).toBe('awaiting_approval')
+    expect(agent.pendingApprovals.value).toHaveLength(1)
+    expect(agent.isBusy.value).toBe(true)
+
+    // 3) 审批被拒后服务端推送 rejected 快照：消息与会话从 awaiting_approval 回落 streaming
+    sse.push({
+      type: 'part',
+      sessionId: 'sess-1',
+      messageId: 'msg-sync',
+      index: 0,
+      part: toolPart({
+        id: 'tc-write',
+        toolName: 'Write',
+        source: 'native',
+        risk: 'native_confirm',
+        status: 'rejected',
+        paramsPreview: '{}',
+        approvalId: 'appr-sync',
+        approval: { ...approvalRecord, status: 'rejected', decision: 'reject', decidedAt: nowIso },
+      }),
+    })
+    await flushMicrotasks()
+    expect(agent.activeMessages.value[1]?.status).toBe('streaming')
+    expect(agent.activeSession.value?.status).toBe('streaming')
+    expect(agent.pendingApprovals.value).toHaveLength(0)
+
+    // 4) 终态后迟到的 part / part_delta 一律忽略
+    sse.push({
+      type: 'turn_aborted',
+      sessionId: 'sess-1',
+      messageId: 'msg-sync',
+      reason: '用户主动停止',
+      assistantMessage: makeAssistantMessage(
+        'msg-sync',
+        'sess-1',
+        [textPart('t:final', '已放弃写入')],
+        { status: 'aborted' },
+      ),
+      session: { ...sess, status: 'aborted' },
+    })
+    sse.push({
+      type: 'part',
+      sessionId: 'sess-1',
+      messageId: 'msg-sync',
+      index: 5,
+      part: textPart('t:late', '迟到片段'),
+    })
+    sse.push({
+      type: 'part_delta',
+      sessionId: 'sess-1',
+      messageId: 'msg-sync',
+      partId: 't:final',
+      delta: '迟到增量',
+    })
+    sse.close()
+    await sendPromise
+
+    expect(agent.activeSession.value?.status).toBe('aborted')
+    const finalMsg = agent.activeMessages.value[1]!
+    expect(finalMsg.status).toBe('aborted')
+    expect(finalMsg.parts.map((p) => p.id)).toEqual(['t:final'])
+    expect(collectMessageText(finalMsg)).toBe('已放弃写入')
   })
 
   it('提交 AskUserQuestion 答复时携带 answers 并写回本地审批记录', async () => {
@@ -714,10 +1057,11 @@ describe('useBearAgent — 审批、中断与单会话串行保护', () => {
     await flushMicrotasks()
 
     sse.push({
-      type: 'approval_required',
+      type: 'part',
       sessionId: 'sess-1',
       messageId: 'msg-a1',
-      toolCall: {
+      index: 0,
+      part: toolPart({
         id: 'tc-ask',
         toolName: 'AskUserQuestion',
         source: 'native',
@@ -725,24 +1069,24 @@ describe('useBearAgent — 审批、中断与单会话串行保护', () => {
         status: 'awaiting_approval',
         paramsPreview: '{}',
         approvalId: 'appr-ask',
-      },
-      approval: {
-        approvalId: 'appr-ask',
-        toolCallId: 'tc-ask',
-        toolName: 'AskUserQuestion',
-        risk: 'native_confirm',
-        status: 'pending',
-        paramsPreview: '{}',
-        questions: [
-          {
-            question: '构建哪个应用？',
-            header: '构建应用',
-            multiSelect: false,
-            options: [{ label: 'customerservice', description: '客服系统' }],
-          },
-        ],
-        requestedAt: nowIso,
-      },
+        approval: {
+          approvalId: 'appr-ask',
+          toolCallId: 'tc-ask',
+          toolName: 'AskUserQuestion',
+          risk: 'native_confirm',
+          status: 'pending',
+          paramsPreview: '{}',
+          questions: [
+            {
+              question: '构建哪个应用？',
+              header: '构建应用',
+              multiSelect: false,
+              options: [{ label: 'customerservice', description: '客服系统' }],
+            },
+          ],
+          requestedAt: nowIso,
+        },
+      }),
     })
     await flushMicrotasks()
 
@@ -750,9 +1094,11 @@ describe('useBearAgent — 审批、中断与单会话串行保护', () => {
       '构建哪个应用？': 'customerservice',
     })
     expect(ok).toBe(true)
-    expect(agent.activeMessages.value[1]?.toolCalls[0]?.approval?.answers).toEqual({
-      '构建哪个应用？': 'customerservice',
-    })
+    // 乐观回写：parts 中匹配 tool 片段更新为 approved + approval 终态（answers 由服务端快照携带）
+    const askTool = toolCallsOf(agent.activeMessages.value[1]!.parts)[0]
+    expect(askTool?.status).toBe('approved')
+    expect(askTool?.approval?.status).toBe('approved')
+    expect(askTool?.approval?.decision).toBe('approve')
 
     sse.close()
     await sendPromise
@@ -798,7 +1144,7 @@ describe('useBearAgent — 审批、中断与单会话串行保护', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(agent.isBusy.value).toBe(true)
 
-    // 切回会话 1 并主动停止生成
+    // 切回会话 1 并主动停止生成（服务端推送完整 turn_aborted，assistantMessage 必填）
     await agent.selectSession('sess-1')
     expect(agent.isBusy.value).toBe(true)
     const aborted = await agent.abortCurrentTurn('sess-1')
@@ -806,7 +1152,14 @@ describe('useBearAgent — 审批、中断与单会话串行保护', () => {
     sse1.push({
       type: 'turn_aborted',
       sessionId: 'sess-1',
+      messageId: 'msg-a1',
       reason: '用户主动停止',
+      assistantMessage: makeAssistantMessage(
+        'msg-a1',
+        'sess-1',
+        [reasoningPart('r:step-1:0', { text: '思考到一半', status: 'aborted', durationMs: 500 })],
+        { status: 'aborted' },
+      ),
       session: { ...sess1, status: 'aborted' },
     })
     sse1.close()
@@ -819,26 +1172,8 @@ describe('useBearAgent — 审批、中断与单会话串行保护', () => {
     sse2.push({
       type: 'turn_done',
       sessionId: 'sess-2',
-      userMessage: {
-        id: 'u2',
-        sessionId: 'sess-2',
-        role: 'user',
-        content: '在会话 2 提问',
-        citedCards: [],
-        toolCalls: [],
-        status: 'done',
-        createdAt: nowIso,
-      },
-      assistantMessage: {
-        id: 'a2',
-        sessionId: 'sess-2',
-        role: 'assistant',
-        content: '会话 2 回复完成',
-        citedCards: [],
-        toolCalls: [],
-        status: 'done',
-        createdAt: nowIso,
-      },
+      userMessage: makeUserMessage('u2', 'sess-2', '在会话 2 提问'),
+      assistantMessage: makeAssistantMessage('a2', 'sess-2', [textPart('t:2', '会话 2 回复完成')]),
       session: { ...sess2, status: 'idle' },
     })
     sse2.close()
@@ -847,21 +1182,146 @@ describe('useBearAgent — 审批、中断与单会话串行保护', () => {
     expect(agent.isSessionBusy('sess-2')).toBe(false)
   })
 
-  it('收到 approval_resolved(timed_out) 与 turn_error 时正确更新工具状态与错误提示', async () => {
+  it('本地停止且未收到终态事件时以 finalizeLocallyAbortedTurn 闭合片段与状态，不再合成 SSE 事件', async () => {
+    const sess = makeSession({ pinnedCardIds: [] })
+    mockedApiRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/v1/agent/cards') return { cards: [], snapshotAt: nowIso }
+      if (path === '/api/v1/agent/catalog') return { tools: [], templates: [] }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
+      if (path === '/api/v1/agent/sessions/sess-1') return { ...sess, messages: [] }
+      if (path === '/api/v1/agent/sessions/sess-1/abort' && init?.method === 'POST') {
+        return { sessionId: 'sess-1', aborted: true, status: 'aborted' }
+      }
+      throw new Error(`Unexpected ${init?.method ?? 'GET'} ${path}`)
+    })
+    // 可被中断的 SSE 流：推完 part 后挂起；服务端未能在 1.5s 内发出终态事件时本地 abort 兜底
+    const encoder = new TextEncoder()
+    let streamController!: ReadableStreamDefaultController<Uint8Array>
+    let abortSignal: AbortSignal | undefined
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller
+      },
+    })
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      abortSignal = init?.signal ?? undefined
+      return new Response(stream, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const agent = useBearAgent()
+    await agent.initialize()
+    const sendPromise = agent.sendMessage('执行长任务')
+    await flushMicrotasks()
+
+    // 监听 signal 的 abort：真实 fetch 在 abort 时会以 AbortError 拒绝 Reader
+    abortSignal?.addEventListener('abort', () => {
+      streamController.error(new DOMException('The operation was aborted.', 'AbortError'))
+    })
+
+    streamController.enqueue(
+      encoder.encode(
+        encodeSseEvent({
+          type: 'part',
+          sessionId: 'sess-1',
+          messageId: 'msg-local',
+          index: 0,
+          part: reasoningPart('r:step-1:0', { text: '推理到一半', status: 'streaming' }),
+        }) +
+          encodeSseEvent({
+            type: 'part',
+            sessionId: 'sess-1',
+            messageId: 'msg-local',
+            index: 1,
+            part: toolPart({
+              id: 'tc-run',
+              toolName: 'Bash',
+              source: 'native',
+              risk: 'native_confirm',
+              status: 'running',
+              paramsPreview: '{}',
+            }),
+          }) +
+          encodeSseEvent({
+            type: 'part',
+            sessionId: 'sess-1',
+            messageId: 'msg-local',
+            index: 2,
+            part: { type: 'task', id: 'task:t1', taskId: 't1', title: '子任务', status: 'running' },
+          }),
+      ),
+    )
+    await flushMicrotasks()
+
+    vi.useFakeTimers()
+    try {
+      // 停止生成：/abort 返回 aborted=true 时延迟 1.5s 兜底 abort；期间服务端未发出终态事件
+      await agent.abortCurrentTurn('sess-1')
+      await vi.advanceTimersByTimeAsync(1_500)
+      await sendPromise
+    } finally {
+      vi.useRealTimers()
+    }
+
+    const assistant = agent.activeMessages.value[1]!
+    expect(assistant.status).toBe('aborted')
+    expect(assistant.parts[0]).toMatchObject({ type: 'reasoning', status: 'aborted' })
+    expect((assistant.parts[0] as { finishedAt?: string }).finishedAt).toBeTruthy()
+    expect((assistant.parts[1] as { toolCall: { status: string } }).toolCall.status).toBe('aborted')
+    expect((assistant.parts[2] as { status: string }).status).toBe('stopped')
+    expect(agent.activeSession.value?.status).toBe('aborted')
+    expect(agent.isBusy.value).toBe(false)
+    expect(agent.error.value).toBe('')
+    agent.dispose()
+  })
+
+  it('part(tool) 推送超时终态快照与 turn_error（assistantMessage 必填）时正确更新工具状态与错误提示', async () => {
     const sess = makeSession({ pinnedCardIds: [] })
     mockedApiRequest.mockImplementation(async (path: string) => {
       if (path === '/api/v1/agent/cards') return { cards: [], snapshotAt: nowIso }
       if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
       if (path === '/api/v1/agent/sessions/sess-1') return { ...sess, messages: [] }
-      throw new Error(`Unexpected ${path}`)
+      throw new Error(`Unexpected path: ${path}`)
     })
 
+    const approvalRecord = {
+      approvalId: 'appr-timeout',
+      toolCallId: 'tc-deploy',
+      toolName: 'devtask.deploy_multiple',
+      risk: 'confirm_required' as const,
+      status: 'pending' as const,
+      paramsPreview: '{"env":"pre"}',
+      requestedAt: nowIso,
+      expiresAt: nowIso,
+    }
+    const timedOutTool: AgentToolCall = {
+      id: 'tc-deploy',
+      toolName: 'devtask.deploy_multiple',
+      source: 'devtask_mcp',
+      risk: 'confirm_required',
+      status: 'rejected',
+      paramsPreview: '{"env":"pre"}',
+      approvalId: 'appr-timeout',
+      approval: {
+        ...approvalRecord,
+        status: 'timed_out',
+        decidedAt: nowIso,
+        reason: '审批超时自动拒绝',
+      },
+    }
+    const errorAssistant = makeAssistantMessage('msg-a1', 'sess-1', [toolPart(timedOutTool)], {
+      status: 'aborted',
+    })
     const ssePayload =
       encodeSseEvent({
-        type: 'approval_required',
+        type: 'part',
         sessionId: 'sess-1',
         messageId: 'msg-a1',
-        toolCall: {
+        index: 0,
+        part: toolPart({
           id: 'tc-deploy',
           toolName: 'devtask.deploy_multiple',
           source: 'devtask_mcp',
@@ -869,34 +1329,15 @@ describe('useBearAgent — 审批、中断与单会话串行保护', () => {
           status: 'awaiting_approval',
           paramsPreview: '{"env":"pre"}',
           approvalId: 'appr-timeout',
-        },
-        approval: {
-          approvalId: 'appr-timeout',
-          toolCallId: 'tc-deploy',
-          toolName: 'devtask.deploy_multiple',
-          risk: 'confirm_required',
-          status: 'pending',
-          paramsPreview: '{"env":"pre"}',
-          requestedAt: nowIso,
-          expiresAt: nowIso,
-        },
+          approval: approvalRecord,
+        }),
       }) +
       encodeSseEvent({
-        type: 'approval_resolved',
+        type: 'part',
         sessionId: 'sess-1',
         messageId: 'msg-a1',
-        toolCallId: 'tc-deploy',
-        approval: {
-          approvalId: 'appr-timeout',
-          toolCallId: 'tc-deploy',
-          toolName: 'devtask.deploy_multiple',
-          risk: 'confirm_required',
-          status: 'timed_out',
-          paramsPreview: '{"env":"pre"}',
-          requestedAt: nowIso,
-          decidedAt: nowIso,
-          reason: '审批超时自动拒绝',
-        },
+        index: 0,
+        part: toolPart(timedOutTool),
       }) +
       encodeSseEvent({
         type: 'turn_error',
@@ -904,6 +1345,7 @@ describe('useBearAgent — 审批、中断与单会话串行保护', () => {
         messageId: 'msg-a1',
         code: 'AGENT_EXECUTION_ERROR',
         message: '模型调用超时',
+        assistantMessage: errorAssistant,
         session: { ...sess, status: 'idle' },
       })
 
@@ -918,10 +1360,43 @@ describe('useBearAgent — 审批、中断与单会话串行保护', () => {
 
     expect(agent.error.value).toBe('模型调用超时')
     expect(agent.activeSession.value?.status).toBe('idle')
-    const tc = agent.activeMessages.value[1]?.toolCalls[0]
+    const tc = toolCallsOf(agent.activeMessages.value[1]!.parts)[0]
     expect(tc?.status).toBe('rejected')
     expect(tc?.approval?.status).toBe('timed_out')
+    expect(agent.activeMessages.value[1]?.status).toBe('aborted')
     expect(agent.pendingApprovals.value).toHaveLength(0)
+  })
+})
+
+describe('recomputeMessageTurnStatus 状态推导', () => {
+  it('存在 awaiting_approval 工具 → awaiting_approval；否则从 awaiting_approval 回落 streaming；终态不改变', () => {
+    const awaitingParts: AgentMessagePart[] = [
+      toolPart({
+        id: 'tc-1',
+        toolName: 'Bash',
+        source: 'native',
+        risk: 'native_confirm',
+        status: 'awaiting_approval',
+        paramsPreview: '{}',
+      }),
+    ]
+    expect(recomputeMessageTurnStatus(awaitingParts, 'streaming')).toBe('awaiting_approval')
+    expect(recomputeMessageTurnStatus(awaitingParts, 'awaiting_approval')).toBe('awaiting_approval')
+
+    const resolvedParts: AgentMessagePart[] = [
+      toolPart({
+        id: 'tc-1',
+        toolName: 'Bash',
+        source: 'native',
+        risk: 'native_confirm',
+        status: 'done',
+        paramsPreview: '{}',
+      }),
+    ]
+    expect(recomputeMessageTurnStatus(resolvedParts, 'awaiting_approval')).toBe('streaming')
+    expect(recomputeMessageTurnStatus(resolvedParts, 'streaming')).toBe('streaming')
+    expect(recomputeMessageTurnStatus(resolvedParts, 'aborted')).toBe('aborted')
+    expect(recomputeMessageTurnStatus(resolvedParts, 'done')).toBe('done')
   })
 })
 
@@ -1052,16 +1527,9 @@ describe('useBearAgent — 按会话草稿隔离、加载态与目录错误重�
           return {
             ...sessDone,
             messages: [
-              {
-                id: 'msg-final',
-                sessionId: 'sess-live',
-                role: 'assistant',
-                content: '后台轮次已完成',
-                citedCards: [],
-                toolCalls: [],
-                status: 'done',
-                createdAt: nowIso,
-              },
+              makeAssistantMessage('msg-final', 'sess-live', [
+                textPart('t:final', '后台轮次已完成'),
+              ]),
             ],
           }
         }
@@ -1077,7 +1545,7 @@ describe('useBearAgent — 按会话草稿隔离、加载态与目录错误重�
       await vi.advanceTimersByTimeAsync(1_600)
       expect(detailCalls).toBe(2)
       expect(agent.activeSession.value?.status).toBe('idle')
-      expect(agent.activeMessages.value[0]?.content).toBe('后台轮次已完成')
+      expect(collectMessageText(agent.activeMessages.value[0]!)).toBe('后台轮次已完成')
 
       // 再推进 5s 不再触发多余请求
       await vi.advanceTimersByTimeAsync(5_000)
@@ -1209,26 +1677,10 @@ describe('useBearAgent — 按会话草稿隔离、加载态与目录错误重�
       `event: turn_done\ndata: ${JSON.stringify({
         type: 'turn_done',
         sessionId: 'sess-usage',
-        userMessage: {
-          id: 'user-1',
-          sessionId: 'sess-usage',
-          role: 'user',
-          content: '检查状态',
-          citedCards: [],
-          toolCalls: [],
-          status: 'done',
-          createdAt: nowIso,
-        },
-        assistantMessage: {
-          id: 'asst-1',
-          sessionId: 'sess-usage',
-          role: 'assistant',
-          content: '已完成',
-          citedCards: [],
-          toolCalls: [],
-          status: 'done',
-          createdAt: nowIso,
-        },
+        userMessage: makeUserMessage('user-1', 'sess-usage', '检查状态'),
+        assistantMessage: makeAssistantMessage('asst-1', 'sess-usage', [
+          textPart('t:usage', '已完成'),
+        ]),
         session: {
           ...sess,
           usage: {
@@ -1301,18 +1753,7 @@ describe('useBearAgent — 按会话草稿隔离、加载态与目录错误重�
       if (path === '/api/v1/agent/sessions/sess-1') {
         return {
           ...sess,
-          messages: [
-            {
-              id: 'm1',
-              sessionId: 'sess-1',
-              role: 'user',
-              content: 'hello',
-              citedCards: [],
-              toolCalls: [],
-              status: 'done',
-              createdAt: nowIso,
-            },
-          ],
+          messages: [makeUserMessage('m1', 'sess-1', 'hello')],
         }
       }
       if (path === '/api/v1/agent/sessions/sess-1/clear' && init?.method === 'POST') {
@@ -1331,26 +1772,10 @@ describe('useBearAgent — 按会话草稿隔离、加载态与目录错误重�
     const compactDoneEvent: AgentSseEvent = {
       type: 'turn_done',
       sessionId: 'sess-1',
-      userMessage: {
-        id: 'u-cmp',
-        sessionId: 'sess-1',
-        role: 'user',
-        content: '/compact 保留关键报错',
-        citedCards: [],
-        toolCalls: [],
-        status: 'done',
-        createdAt: nowIso,
-      },
-      assistantMessage: {
-        id: 'a-cmp',
-        sessionId: 'sess-1',
-        role: 'assistant',
-        content: '已完成上下文压缩（95,000 → 12,000 tokens）。',
-        citedCards: [],
-        toolCalls: [],
-        status: 'done',
-        createdAt: nowIso,
-      },
+      userMessage: makeUserMessage('u-cmp', 'sess-1', '/compact 保留关键报错'),
+      assistantMessage: makeAssistantMessage('a-cmp', 'sess-1', [
+        textPart('t:cmp', '已完成上下文压缩（95,000 → 12,000 tokens）。'),
+      ]),
       session: {
         ...sess,
         usage: {

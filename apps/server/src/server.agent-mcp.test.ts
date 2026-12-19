@@ -316,8 +316,15 @@ describe('Bear Agent in-process devtask MCP server & safety gates', () => {
       expect(sseRes.status).toBe(200)
       const events = await readSseEvents(sseRes)
 
-      // No approval prompt for read_auto / local_low
-      expect(events.some((event) => event.type === 'approval_required')).toBe(false)
+      // No approval prompt for read_auto / local_low（新协议下审批挂起通过 tool part 的 status 表达）
+      expect(
+        events.some(
+          (event) =>
+            event.type === 'part' &&
+            event.part.type === 'tool' &&
+            event.part.toolCall.status === 'awaiting_approval',
+        ),
+      ).toBe(false)
       expect(events.some((event) => event.type === 'turn_done')).toBe(true)
 
       // Verify core tools registered and out-of-scope tools absent
@@ -502,36 +509,47 @@ describe('Bear Agent in-process devtask MCP server & safety gates', () => {
 
       const approvalsSeen: Array<{ toolName: string; risk: string; targetLabel?: string }> = []
       const toolSourcesSeen: Array<{ toolName: string; source: string; risk: string }> = []
+      const seenToolIds = new Set<string>()
+      const seenAwaitingIds = new Set<string>()
       const events = await readSseEvents(sseRes, async (event) => {
-        if (event.type === 'tool_start') {
+        if (event.type !== 'part' || event.part.type !== 'tool') return
+        const toolCall = event.part.toolCall
+        // 等价于原 tool_start 断言：每个 tool 首次出现时记录其来源与风险
+        if (!seenToolIds.has(toolCall.id)) {
+          seenToolIds.add(toolCall.id)
           toolSourcesSeen.push({
-            toolName: event.toolCall.toolName,
-            source: event.toolCall.source,
-            risk: event.toolCall.risk,
+            toolName: toolCall.toolName,
+            source: toolCall.source,
+            risk: toolCall.risk,
           })
-          return
         }
-        if (event.type !== 'approval_required') return
-        approvalsSeen.push({
-          toolName: event.approval.toolName,
-          risk: event.approval.risk,
-          ...(event.approval.targetLabel ? { targetLabel: event.approval.targetLabel } : {}),
-        })
-        const decision = event.approval.toolName.includes('create_workspace_merge_requests')
-          ? 'approve'
-          : 'reject'
-        const decideRes = await fetch(
-          `${baseUrl}/api/v1/agent/approvals/${event.approval.approvalId}`,
-          {
-            method: 'POST',
-            headers: authHeaders({ 'content-type': 'application/json' }),
-            body: JSON.stringify({
-              decision,
-              ...(decision === 'reject' ? { reason: '暂不触发构建' } : {}),
-            }),
-          },
-        )
-        expect(decideRes.status).toBe(200)
+        if (toolCall.status === 'awaiting_approval' && toolCall.approval?.status === 'pending') {
+          // 同一 tool 可能多次收到 part 快照，只处理首次挂起
+          if (seenAwaitingIds.has(toolCall.id)) return
+          seenAwaitingIds.add(toolCall.id)
+          approvalsSeen.push({
+            toolName: toolCall.approval.toolName,
+            risk: toolCall.approval.risk,
+            ...(toolCall.approval.targetLabel
+              ? { targetLabel: toolCall.approval.targetLabel }
+              : {}),
+          })
+          const decision = toolCall.approval.toolName.includes('create_workspace_merge_requests')
+            ? 'approve'
+            : 'reject'
+          const decideRes = await fetch(
+            `${baseUrl}/api/v1/agent/approvals/${toolCall.approval.approvalId}`,
+            {
+              method: 'POST',
+              headers: authHeaders({ 'content-type': 'application/json' }),
+              body: JSON.stringify({
+                decision,
+                ...(decision === 'reject' ? { reason: '暂不触发构建' } : {}),
+              }),
+            },
+          )
+          expect(decideRes.status).toBe(200)
+        }
       })
 
       expect(events.some((event) => event.type === 'turn_done')).toBe(true)

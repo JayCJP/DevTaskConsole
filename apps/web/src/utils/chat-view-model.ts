@@ -56,6 +56,14 @@ export interface ThoughtItem {
   status: string
   isCanExpand: boolean
   isDefaultExpand: boolean
+  /** 可选的语义图标键（由 resolveToolIconComponent 解析，未知键兜底 Wrench） */
+  icon?: string
+  /** 可选的动作摘要（标题后的次级 mono 文本，单行省略） */
+  action?: string
+  /** 可选的耗时（毫秒，运行中不传） */
+  durationMs?: number
+  /** 可选的风险提示标签（如「需确认」） */
+  riskTag?: string
 }
 
 /** 通用气泡来源消息：仅保留呈现层所需字段，与具体业务消息类型解耦 */
@@ -68,6 +76,8 @@ export interface ChatBubbleSource {
   status: string
   hasThought: boolean
   toolCallCount: number
+  /** 可选：消息片段总数；为 0 且 streaming 时由宿主决定是否显示 loading 占位 */
+  partCount?: number
 }
 
 /** 通用气泡项：placement 决定左右、variant 决定填充样式、loading 决定是否显示占位 */
@@ -96,16 +106,18 @@ export function resolveThoughtStatusVisual(status: string | undefined): ThoughtD
 /**
  * 把业务消息映射为自有气泡列表条目。
  * - 用户消息靠右（end）+ 填充（filled），助手靠左（start）+ 无边框（borderless）。
- * - 仅当助手处于 streaming 且正文、思考、工具链全为空时开启 loading 占位。
+ * - 仅当助手处于 streaming 且没有任何片段（或正文/思考/工具链全为空）时开启 loading 占位。
  * @param messages 结构化消息列表
  * @returns 气泡项列表
  */
 export function buildChatBubbleItems(messages: readonly ChatBubbleSource[]): ChatBubbleItem[] {
   return messages.map((msg) => {
     const isUser = msg.role === 'user'
+    const hasParts = msg.partCount === undefined ? true : msg.partCount > 0
     const loading =
       !isUser &&
       msg.status === 'streaming' &&
+      hasParts &&
       !msg.content &&
       !msg.hasThought &&
       msg.toolCallCount === 0

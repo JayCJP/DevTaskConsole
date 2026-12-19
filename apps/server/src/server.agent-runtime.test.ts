@@ -10,7 +10,11 @@ import {
   agentSessionDetailSchema,
   agentSessionSchema,
   agentSseEventSchema,
+  collectMessageText,
+  collectMessageToolCalls,
+  type AgentMessage,
   type AgentSseEvent,
+  type AgentToolCall,
   type StoryContextCard,
 } from '@devtask/shared'
 import type { AgentSdkQueryHandle, AgentSdkQueryRequest, AgentSdkRuntime } from './agent/runtime.js'
@@ -97,6 +101,56 @@ async function readSseEvents(
   return events
 }
 
+/** 从 SSE 事件序列里按 partId 拼接 text 片段的所有 part_delta 增量 */
+function collectPartDeltaText(events: readonly AgentSseEvent[], partId?: string): string {
+  return events
+    .filter(
+      (event): event is Extract<AgentSseEvent, { type: 'part_delta' }> =>
+        event.type === 'part_delta' && (partId === undefined || event.partId === partId),
+    )
+    .map((event) => event.delta)
+    .join('')
+}
+
+/** 从 SSE 事件序列里筛出指定 part 类型的所有 part 快照 */
+function toolPartsOf(
+  events: readonly AgentSseEvent[],
+): Array<Extract<AgentSseEvent, { type: 'part' }>> {
+  return events.filter(
+    (event): event is Extract<AgentSseEvent, { type: 'part' }> =>
+      event.type === 'part' && event.part.type === 'tool',
+  )
+}
+
+/** 在某条 assistant 消息中按 toolCall id 找到对应工具调用记录 */
+function findToolCall(
+  message: AgentMessage | undefined,
+  toolCallId: string,
+): AgentToolCall | undefined {
+  if (!message) return undefined
+  return collectMessageToolCalls(message).find((item) => item.id === toolCallId)
+}
+
+/** 判断 SSE 事件里是否出现过审批挂起（tool part 处于 awaiting_approval 且审批 pending） */
+function hasPendingApprovalPart(events: readonly AgentSseEvent[]): boolean {
+  return toolPartsOf(events).some(
+    (event) =>
+      event.part.type === 'tool' &&
+      event.part.toolCall.status === 'awaiting_approval' &&
+      event.part.toolCall.approval?.status === 'pending',
+  )
+}
+
+/** 判断 SSE 事件里是否出现过审批结算（tool part 带非 pending 审批状态） */
+function hasResolvedApprovalPart(events: readonly AgentSseEvent[], status?: string): boolean {
+  return toolPartsOf(events).some((event) => {
+    if (event.part.type !== 'tool') return false
+    const approval = event.part.toolCall.approval
+    if (!approval || approval.status === 'pending') return false
+    return status === undefined ? true : approval.status === status
+  })
+}
+
 function sampleCard(overrides: Partial<StoryContextCard> = {}): StoryContextCard {
   return {
     cardId: 'tapd:1138260062001098412',
@@ -146,7 +200,7 @@ function sampleCard(overrides: Partial<StoryContextCard> = {}): StoryContextCard
 }
 
 describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
-  it('returns clear error when API key is missing, and streams text_delta + turn_done with live StoryContextCard snapshot injection and SQLite persistence', async () => {
+  it('returns clear error when API key is missing, and streams part + part_delta + turn_done with live StoryContextCard snapshot injection and SQLite persistence', async () => {
     delete process.env.CODEBUDDY_API_KEY
     delete process.env.CODEBUDDY_INTERNET_ENVIRONMENT
 
@@ -288,18 +342,32 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
 
       const events = await readSseEvents(streamRes)
       const textDeltas = events
-        .filter((item) => item.type === 'text_delta')
+        .filter(
+          (item): item is Extract<AgentSseEvent, { type: 'part_delta' }> =>
+            item.type === 'part_delta',
+        )
         .map((item) => item.delta)
       expect(textDeltas).toEqual(['工作区已定位，', '分支状态正常。'])
 
-      const doneEvent = events.find((item) => item.type === 'turn_done')
+      // 单个 text part：`part` 创建先于 `part_delta`
+      const textParts = events.filter(
+        (item): item is Extract<AgentSseEvent, { type: 'part' }> =>
+          item.type === 'part' && item.part.type === 'text',
+      )
+      expect(textParts).toHaveLength(1)
+      // 未收到 message_start 时退化为 `step-0` 的稳定文本 part id
+      expect(textParts[0]?.part.id).toBe('t:step-0:0')
+      const firstPartEventIndex = events.findIndex((item) => item.type === 'part')
+      const firstDeltaEventIndex = events.findIndex((item) => item.type === 'part_delta')
+      expect(firstPartEventIndex).toBeGreaterThanOrEqual(0)
+      expect(firstPartEventIndex).toBeLessThan(firstDeltaEventIndex)
+
+      const doneEvent = events.find(
+        (item): item is Extract<AgentSseEvent, { type: 'turn_done' }> => item.type === 'turn_done',
+      )
       expect(doneEvent).toBeDefined()
-      expect(doneEvent?.type === 'turn_done' ? doneEvent.assistantMessage.content : '').toBe(
-        '工作区已定位，分支状态正常。',
-      )
-      expect(doneEvent?.type === 'turn_done' ? doneEvent.userMessage.citedCards : []).toHaveLength(
-        1,
-      )
+      expect(collectMessageText(doneEvent!.assistantMessage)).toBe('工作区已定位，分支状态正常。')
+      expect(doneEvent!.userMessage.citedCards).toHaveLength(1)
 
       // 校验实时拉取卡片并向 SDK 注入工作区绝对路径、配置参数
       expect(cardLoadCount).toBe(1)
@@ -327,7 +395,7 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
         'D:/worktrees/ws-live-reconnect',
       )
       expect(detail.messages[1]?.role).toBe('assistant')
-      expect(detail.messages[1]?.content).toBe('工作区已定位，分支状态正常。')
+      expect(collectMessageText(detail.messages[1]!)).toBe('工作区已定位，分支状态正常。')
       expect(detail.messages[1]?.status).toBe('done')
     } finally {
       await app.close()
@@ -352,17 +420,31 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
               subtype: 'init',
               uuid: 'sys-2',
               session_id: 'sdk-sess-appr',
-              tools: ['Read', 'Bash', 'Write'],
+              tools: [
+                'Read',
+                'Bash',
+                'Write',
+                'WebFetch',
+                'MultiEdit',
+                'NotebookEdit',
+                'UnknownTool',
+              ],
               model: request.model ?? 'claude-sonnet-4',
               permissionMode: 'default',
             }
 
-            // 1. 原生只读与业务只读/低风险本地工具自动放行
+            // 1. 原生只读、本地写/执行与业务只读/低风险工具自动放行
             for (const [idx, toolName] of [
               'Read',
               'Glob',
               'Grep',
               'LS',
+              'WebFetch',
+              'Bash',
+              'Write',
+              'Edit',
+              'MultiEdit',
+              'NotebookEdit',
               'mcp__devtask__list_workspaces',
               'mcp__devtask__start_instance',
             ].entries()) {
@@ -421,14 +503,14 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
               },
             }
 
-            // 3. 原生写/Shell 工具：挂起等待拒绝
+            // 3. 原生工具（未列入自动放行白名单）：挂起等待拒绝
             const bashPerm = await request.canUseTool(
-              'Bash',
-              { command: 'rm -rf dist' },
+              'UnknownTool',
+              { action: 'dangerous' },
               { signal: request.abortController.signal, toolUseID: 'tc-bash-1' },
             )
             permissionResults.push({
-              toolName: 'Bash',
+              toolName: 'UnknownTool',
               behavior: bashPerm.behavior,
               ...(bashPerm.behavior === 'deny' ? { message: bashPerm.message } : {}),
             })
@@ -505,12 +587,18 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
       expect(sseRes.status).toBe(200)
 
       const events = await readSseEvents(sseRes, async (event) => {
-        if (event.type !== 'approval_required') return
-        seenApprovalIds.push(event.approval.approvalId)
+        if (event.type !== 'part' || event.part.type !== 'tool') return
+        const toolCall = event.part.toolCall
+        // 审批挂起通过 tool part 快照表达：仅处理首条 pending 挂起快照
+        if (toolCall.status !== 'awaiting_approval' || toolCall.approval?.status !== 'pending') {
+          return
+        }
+        if (seenApprovalIds.includes(toolCall.approval.approvalId)) return
+        seenApprovalIds.push(toolCall.approval.approvalId)
 
-        if (event.toolCall.id === 'tc-deploy-1') {
+        if (toolCall.id === 'tc-deploy-1') {
           const approveRes = await fetch(
-            `${baseUrl}/api/v1/agent/approvals/${event.approval.approvalId}`,
+            `${baseUrl}/api/v1/agent/approvals/${toolCall.approval.approvalId}`,
             {
               method: 'POST',
               headers: authHeaders({ 'content-type': 'application/json' }),
@@ -523,7 +611,7 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
 
           // 重复提交同一审批返回 409
           const dupRes = await fetch(
-            `${baseUrl}/api/v1/agent/approvals/${event.approval.approvalId}`,
+            `${baseUrl}/api/v1/agent/approvals/${toolCall.approval.approvalId}`,
             {
               method: 'POST',
               headers: authHeaders({ 'content-type': 'application/json' }),
@@ -531,9 +619,9 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
             },
           )
           expect(dupRes.status).toBe(409)
-        } else if (event.toolCall.id === 'tc-bash-1') {
+        } else if (toolCall.id === 'tc-bash-1') {
           const rejectRes = await fetch(
-            `${baseUrl}/api/v1/agent/approvals/${event.approval.approvalId}`,
+            `${baseUrl}/api/v1/agent/approvals/${toolCall.approval.approvalId}`,
             {
               method: 'POST',
               headers: authHeaders({ 'content-type': 'application/json' }),
@@ -546,21 +634,23 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
         }
       })
 
-      // 仅对 2 个高风险工具发起审批，6 个只读/低风险工具全部自动放行
+      // 仅对 2 个高风险工具发起审批；12 个只读/低风险原生工具全部自动放行
       expect(seenApprovalIds).toHaveLength(2)
-      expect(permissionResults.slice(0, 6).every((item) => item.behavior === 'allow')).toBe(true)
-      expect(permissionResults[6]).toMatchObject({
+      expect(permissionResults.slice(0, 12).every((item) => item.behavior === 'allow')).toBe(true)
+      expect(permissionResults[12]).toMatchObject({
         toolName: 'mcp__devtask__devops_deploy_multiple',
         behavior: 'allow',
       })
-      expect(permissionResults[7]).toMatchObject({
-        toolName: 'Bash',
+      expect(permissionResults[13]).toMatchObject({
+        toolName: 'UnknownTool',
         behavior: 'deny',
       })
-      expect(permissionResults[7]?.message).toContain('不要删除 dist')
+      expect(permissionResults[13]?.message).toContain('不要删除 dist')
 
-      expect(events.filter((e) => e.type === 'approval_required')).toHaveLength(2)
-      expect(events.filter((e) => e.type === 'approval_resolved')).toHaveLength(2)
+      // 审批挂起/结算均通过 tool part 快照表达，不再发 approval_required / approval_resolved
+      expect(hasPendingApprovalPart(events)).toBe(true)
+      expect(hasResolvedApprovalPart(events, 'approved')).toBe(true)
+      expect(hasResolvedApprovalPart(events, 'rejected')).toBe(true)
       expect(events.some((e) => e.type === 'turn_done')).toBe(true)
 
       const detail = agentSessionDetailSchema.parse(
@@ -572,8 +662,8 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
       )
       const assistantMsg = detail.messages[1]
       expect(assistantMsg?.status).toBe('done')
-      const deployTool = assistantMsg?.toolCalls.find((item) => item.id === 'tc-deploy-1')
-      const bashTool = assistantMsg?.toolCalls.find((item) => item.id === 'tc-bash-1')
+      const deployTool = findToolCall(assistantMsg, 'tc-deploy-1')
+      const bashTool = findToolCall(assistantMsg, 'tc-bash-1')
       expect(deployTool?.status).toBe('done')
       expect(deployTool?.approval?.status).toBe('approved')
       expect(bashTool?.status).toBe('rejected')
@@ -598,8 +688,8 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
           async setModel() {},
           async *[Symbol.asyncIterator]() {
             const perm = await request.canUseTool(
-              'Write',
-              { file_path: 'D:/worktrees/ws-a/foo.ts', content: 'export const x = 1' },
+              'UnknownTool',
+              { action: 'dangerous' },
               { signal: request.abortController.signal, toolUseID: 'tc-write-timeout' },
             )
             bashDecision = {
@@ -652,17 +742,25 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
       })
       const events = await readSseEvents(sseRes)
 
-      const reqEvent = events.find((e) => e.type === 'approval_required')
-      const resEvent = events.find((e) => e.type === 'approval_resolved')
-      expect(reqEvent?.type).toBe('approval_required')
-      expect(resEvent?.type === 'approval_resolved' ? resEvent.approval.status : '').toBe(
-        'timed_out',
+      // 审批挂起：tool part 首次出现 awaiting_approval / pending 快照
+      const pendingPart = toolPartsOf(events).find(
+        (event) =>
+          event.part.type === 'tool' &&
+          event.part.toolCall.status === 'awaiting_approval' &&
+          event.part.toolCall.approval?.status === 'pending',
       )
+      expect(pendingPart).toBeDefined()
+      const approvalId =
+        pendingPart?.part.type === 'tool'
+          ? (pendingPart.part.toolCall.approval?.approvalId ?? '')
+          : ''
+      expect(approvalId).toBeTruthy()
+      // 审批结算：后续 tool part 快照带 timed_out 状态
+      expect(hasResolvedApprovalPart(events, 'timed_out')).toBe(true)
       expect(bashDecision?.behavior).toBe('deny')
       expect(bashDecision?.message).toContain('超时')
 
       // 超时后再提交审批应返回 409
-      const approvalId = reqEvent?.type === 'approval_required' ? reqEvent.approval.approvalId : ''
       const lateRes = await fetch(`${baseUrl}/api/v1/agent/approvals/${approvalId}`, {
         method: 'POST',
         headers: authHeaders({ 'content-type': 'application/json' }),
@@ -678,8 +776,9 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
         ).json(),
       )
       expect(detail.status).toBe('idle')
-      expect(detail.messages[1]?.toolCalls[0]?.approval?.status).toBe('timed_out')
-      expect(detail.messages[1]?.toolCalls[0]?.status).toBe('rejected')
+      const timeoutTool = findToolCall(detail.messages[1], 'tc-write-timeout')
+      expect(timeoutTool?.approval?.status).toBe('timed_out')
+      expect(timeoutTool?.status).toBe('rejected')
     } finally {
       await app.close()
     }
@@ -703,8 +802,8 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
           async *[Symbol.asyncIterator]() {
             if (isBlocking) {
               await request.canUseTool(
-                'Bash',
-                { command: 'git status' },
+                'UnknownTool',
+                { action: 'dangerous' },
                 { signal: request.abortController.signal, toolUseID: 'tc-lock-1' },
               )
               yield {
@@ -780,9 +879,18 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
 
       let conflictStatus = 0
       let sessionBText = ''
+      const handledApprovalIds = new Set<string>()
 
       const eventsA = await readSseEvents(sseResA, async (event) => {
-        if (event.type !== 'approval_required') return
+        if (event.type !== 'part' || event.part.type !== 'tool') return
+        const toolCall = event.part.toolCall
+        // 仅处理首次审批挂起快照：awaiting_approval + 审批 pending
+        if (toolCall.status !== 'awaiting_approval' || toolCall.approval?.status !== 'pending') {
+          return
+        }
+        const approvalId = toolCall.approval.approvalId
+        if (!approvalId || handledApprovalIds.has(approvalId)) return
+        handledApprovalIds.add(approvalId)
 
         // 1. 同一会话在等待审批时重入返回 409
         const dupRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${sessionA.id}/messages`, {
@@ -801,7 +909,7 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
         expect(sseResB.status).toBe(200)
         const eventsB = await readSseEvents(sseResB)
         const doneB = eventsB.find((item) => item.type === 'turn_done')
-        sessionBText = doneB?.type === 'turn_done' ? doneB.assistantMessage.content : ''
+        sessionBText = doneB?.type === 'turn_done' ? collectMessageText(doneB.assistantMessage) : ''
 
         // 3. 运行中 PATCH 模型会同步触发活跃 Query.setModel()
         const patchRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${sessionA.id}`, {
@@ -812,14 +920,11 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
         expect(patchRes.status).toBe(200)
 
         // 4. 放行会话 A 审批使其正常完成
-        const approveRes = await fetch(
-          `${baseUrl}/api/v1/agent/approvals/${event.approval.approvalId}`,
-          {
-            method: 'POST',
-            headers: authHeaders({ 'content-type': 'application/json' }),
-            body: JSON.stringify({ decision: 'approve' }),
-          },
-        )
+        const approveRes = await fetch(`${baseUrl}/api/v1/agent/approvals/${approvalId}`, {
+          method: 'POST',
+          headers: authHeaders({ 'content-type': 'application/json' }),
+          body: JSON.stringify({ decision: 'approve' }),
+        })
         expect(approveRes.status).toBe(200)
       })
 
@@ -869,8 +974,8 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
               },
             }
             const perm = await request.canUseTool(
-              'Bash',
-              { command: 'npm publish' },
+              'UnknownTool',
+              { action: 'dangerous' },
               { signal: request.abortController.signal, toolUseID: 'tc-abort-bash' },
             )
             if (perm.behavior === 'deny' && perm.interrupt) {
@@ -923,8 +1028,18 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
       })
 
       let abortResultStatus = ''
+      let abortedOnce = false
       const eventsA = await readSseEvents(sseResA, async (event) => {
-        if (event.type !== 'approval_required') return
+        if (event.type !== 'part' || event.part.type !== 'tool') return
+        const toolCall = event.part.toolCall
+        if (
+          abortedOnce ||
+          toolCall.status !== 'awaiting_approval' ||
+          toolCall.approval?.status !== 'pending'
+        ) {
+          return
+        }
+        abortedOnce = true
         const abortRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${sessionA.id}/abort`, {
           method: 'POST',
           headers: authHeaders(),
@@ -937,11 +1052,8 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
 
       expect(interruptCount).toBe(1)
       expect(abortResultStatus).toBe('aborted')
-      expect(
-        eventsA.some(
-          (item) => item.type === 'approval_resolved' && item.approval.status === 'aborted',
-        ),
-      ).toBe(true)
+      // 审批取消通过 tool part 快照表达（approval.status=aborted），不再发 approval_resolved
+      expect(hasResolvedApprovalPart(eventsA, 'aborted')).toBe(true)
       expect(eventsA.some((item) => item.type === 'turn_aborted')).toBe(true)
 
       const detailA = agentSessionDetailSchema.parse(
@@ -953,8 +1065,10 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
       )
       expect(detailA.status).toBe('aborted')
       expect(detailA.messages[1]?.status).toBe('aborted')
-      expect(detailA.messages[1]?.content).toContain('正在准备执行危险命令…')
-      expect(detailA.messages[1]?.toolCalls[0]?.approval?.status).toBe('aborted')
+      expect(collectMessageText(detailA.messages[1]!)).toContain('正在准备执行危险命令…')
+      const abortTool = findToolCall(detailA.messages[1], 'tc-abort-bash')
+      expect(abortTool?.approval?.status).toBe('aborted')
+      expect(abortTool?.status).toBe('aborted')
 
       // 场景 B：DELETE 运行中会话应先 interrupt 再删除
       const sessionB = agentSessionSchema.parse(
@@ -974,8 +1088,14 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
       })
 
       let deleteStatus = 0
+      let deleteTriggered = false
       await readSseEvents(sseResB, async (event) => {
-        if (event.type !== 'approval_required') return
+        if (deleteTriggered || event.type !== 'part' || event.part.type !== 'tool') return
+        const toolCall = event.part.toolCall
+        if (toolCall.status !== 'awaiting_approval' || toolCall.approval?.status !== 'pending') {
+          return
+        }
+        deleteTriggered = true
         const deleteRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${sessionB.id}`, {
           method: 'DELETE',
           headers: authHeaders(),
@@ -1096,9 +1216,9 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
 
       const doneEvent = secondEvents.find((item) => item.type === 'turn_done')
       expect(doneEvent).toBeDefined()
-      expect(doneEvent?.type === 'turn_done' ? doneEvent.assistantMessage.content : '').toBe(
-        '已基于历史摘要续接上下文并完成回答。',
-      )
+      expect(
+        doneEvent?.type === 'turn_done' ? collectMessageText(doneEvent.assistantMessage) : '',
+      ).toBe('已基于历史摘要续接上下文并完成回答。')
 
       const detail = agentSessionDetailSchema.parse(
         await (
@@ -1186,7 +1306,8 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
 
       expect(receivedMcpServers).toEqual({ devtask: fakeDevtaskMcp })
       expect(customReadAllowed).toBe(true)
-      expect(events.some((item) => item.type === 'approval_required')).toBe(false)
+      // 自定义只读工具自动放行：不应产生待审批挂起 part
+      expect(hasPendingApprovalPart(events)).toBe(false)
       expect(events.some((item) => item.type === 'turn_done')).toBe(true)
     } finally {
       await app.close()
@@ -1214,8 +1335,8 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
           async *[Symbol.asyncIterator]() {
             try {
               const perm = await request.canUseTool(
-                'Bash',
-                { command: 'git status' },
+                'UnknownTool',
+                { action: 'dangerous' },
                 { signal: request.abortController.signal, toolUseID: 'tc-disconnect-1' },
               )
               if (perm.behavior !== 'allow') {
@@ -1287,12 +1408,17 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
       expect(sseRes.status).toBe(200)
 
       let capturedApprovalId = ''
+      let abortTriggered = false
       try {
         await readSseEvents(sseRes, async (event) => {
-          if (event.type === 'approval_required') {
-            capturedApprovalId = event.approval.approvalId
-            clientAbort.abort()
+          if (abortTriggered || event.type !== 'part' || event.part.type !== 'tool') return
+          const toolCall = event.part.toolCall
+          if (toolCall.status !== 'awaiting_approval' || toolCall.approval?.status !== 'pending') {
+            return
           }
+          abortTriggered = true
+          capturedApprovalId = toolCall.approval.approvalId
+          clientAbort.abort()
         })
       } catch {
         // 客户端主动断开 SSE 连接会触发 AbortError，符合预期
@@ -1340,9 +1466,10 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
 
       expect(finalDetail.status).toBe('idle')
       expect(finalDetail.messages[1]?.status).toBe('done')
-      expect(finalDetail.messages[1]?.content).toBe('断线后审批通过并顺利完成。')
-      expect(finalDetail.messages[1]?.toolCalls[0]?.status).toBe('done')
-      expect(finalDetail.messages[1]?.toolCalls[0]?.approval?.status).toBe('approved')
+      expect(collectMessageText(finalDetail.messages[1]!)).toBe('断线后审批通过并顺利完成。')
+      const disconnectTool = findToolCall(finalDetail.messages[1], 'tc-disconnect-1')
+      expect(disconnectTool?.status).toBe('done')
+      expect(disconnectTool?.approval?.status).toBe('approved')
     } finally {
       await app.close()
     }
@@ -1476,10 +1603,14 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
         body: JSON.stringify({ content: '测试自动模型与去重' }),
       })
       const events = await readSseEvents(sseRes)
-      const streamedText = events
-        .filter((e): e is Extract<AgentSseEvent, { type: 'text_delta' }> => e.type === 'text_delta')
-        .map((e) => e.delta)
-        .join('')
+      // 新协议：文本增量走 part_delta（按 partId 聚合）
+      const streamedText = collectPartDeltaText(events)
+      const textPartIds = new Set(
+        events
+          .filter((e) => e.type === 'part' && e.part.type === 'text')
+          .map((e) => (e.type === 'part' ? e.part.id : '')),
+      )
+      expect(textPartIds.size).toBe(1)
 
       expect(receivedModel).toBeUndefined()
       expect(streamedText).toBe('当前共有 0 张卡片。')
@@ -1491,7 +1622,7 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
           })
         ).json(),
       )
-      expect(detail.messages[1]?.content).toBe('当前共有 0 张卡片。')
+      expect(collectMessageText(detail.messages[1]!)).toBe('当前共有 0 张卡片。')
     } finally {
       await app.close()
     }
@@ -1915,35 +2046,39 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
       })
 
       let rejectedEmptyStatus = 0
+      const handledApprovalIds = new Set<string>()
       const events = await readSseEvents(msgRes, async (event) => {
-        if (event.type !== 'approval_required') return
-        expect(event.approval.questions).toHaveLength(1)
-        expect(event.approval.questions?.[0]?.header).toBe('构建应用')
+        if (event.type !== 'part' || event.part.type !== 'tool') return
+        const toolCall = event.part.toolCall
+        const approval = toolCall.approval
+        if (toolCall.status !== 'awaiting_approval' || !approval || approval.status !== 'pending') {
+          return
+        }
+        if (handledApprovalIds.has(approval.approvalId)) return
+        handledApprovalIds.add(approval.approvalId)
+
+        // 审批挂起快照携带 AskUserQuestion 结构化问题
+        expect(approval.questions).toHaveLength(1)
+        expect(approval.questions?.[0]?.header).toBe('构建应用')
 
         // 不带 answers 直接放行应返回 400 且保持审批挂起
-        const emptyRes = await fetch(
-          `${baseUrl}/api/v1/agent/approvals/${event.approval.approvalId}`,
-          {
-            method: 'POST',
-            headers: authHeaders({ 'content-type': 'application/json' }),
-            body: JSON.stringify({ decision: 'approve' }),
-          },
-        )
+        const emptyRes = await fetch(`${baseUrl}/api/v1/agent/approvals/${approval.approvalId}`, {
+          method: 'POST',
+          headers: authHeaders({ 'content-type': 'application/json' }),
+          body: JSON.stringify({ decision: 'approve' }),
+        })
         rejectedEmptyStatus = emptyRes.status
 
-        const okRes = await fetch(
-          `${baseUrl}/api/v1/agent/approvals/${event.approval.approvalId}`,
-          {
-            method: 'POST',
-            headers: authHeaders({ 'content-type': 'application/json' }),
-            body: JSON.stringify({
-              decision: 'approve',
-              answers: {
-                'agent-group 工作区要构建哪些应用的 dev 制品？': 'customerservice, vzanlivemobile',
-              },
-            }),
-          },
-        )
+        const okRes = await fetch(`${baseUrl}/api/v1/agent/approvals/${approval.approvalId}`, {
+          method: 'POST',
+          headers: authHeaders({ 'content-type': 'application/json' }),
+          body: JSON.stringify({
+            decision: 'approve',
+            answers: {
+              'agent-group 工作区要构建哪些应用的 dev 制品？': 'customerservice, vzanlivemobile',
+            },
+          }),
+        })
         expect(okRes.status).toBe(200)
         const parsedDecision = agentApprovalDecisionResponseSchema.parse(await okRes.json())
         expect(parsedDecision.answers).toEqual({
@@ -1973,13 +2108,20 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
         },
       })
 
-      const resolvedEvent = events.find(
-        (e): e is Extract<AgentSseEvent, { type: 'approval_resolved' }> =>
-          e.type === 'approval_resolved',
+      // SDK 返回序列里带有 `tool_result` 块（非标准 assistant.content）：处理不报错、不必阻塞
+      // 审批结算通过 tool part 快照表达：带 answers 的 approved 快照
+      const approvedPart = toolPartsOf(events).find(
+        (event) =>
+          event.part.type === 'tool' &&
+          event.part.toolCall.approval?.status === 'approved' &&
+          event.part.toolCall.approval.answers !== undefined,
       )
-      expect(resolvedEvent?.approval.answers).toEqual({
-        'agent-group 工作区要构建哪些应用的 dev 制品？': 'customerservice, vzanlivemobile',
-      })
+      expect(approvedPart).toBeDefined()
+      if (approvedPart?.part.type === 'tool') {
+        expect(approvedPart.part.toolCall.approval?.answers).toEqual({
+          'agent-group 工作区要构建哪些应用的 dev 制品？': 'customerservice, vzanlivemobile',
+        })
+      }
 
       const detail = agentSessionDetailSchema.parse(
         await (
@@ -1989,7 +2131,8 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
         ).json(),
       )
       expect(detail.status).toBe('idle')
-      expect(detail.messages[1]?.toolCalls[0]?.approval?.answers).toEqual({
+      const askTool = findToolCall(detail.messages[1], 'tc-ask-1')
+      expect(askTool?.approval?.answers).toEqual({
         'agent-group 工作区要构建哪些应用的 dev 制品？': 'customerservice, vzanlivemobile',
       })
     } finally {
@@ -2210,9 +2353,10 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
       )
       expect(compactDone?.session.usage?.contextUsed).toBe(14_500)
       expect(compactDone?.session.usage?.compacting).toBeUndefined()
-      expect(compactDone?.assistantMessage.content).toContain('已完成上下文压缩')
-      expect(compactDone?.assistantMessage.content).toContain('120,000')
-      expect(compactDone?.assistantMessage.content).toContain('14,500')
+      const compactText = compactDone ? collectMessageText(compactDone.assistantMessage) : ''
+      expect(compactText).toContain('已完成上下文压缩')
+      expect(compactText).toContain('120,000')
+      expect(compactText).toContain('14,500')
 
       // 执行 /clear：删除消息并清空 sdkSessionId 与 usage，保留标题/模型/置顶卡
       const clearRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${created.id}/clear`, {
@@ -2416,9 +2560,10 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
       )
       expect(done?.session.usage?.contextUsed).toBe(18_000)
       expect(done?.session.usage?.compacting).toBeUndefined()
-      expect(done?.assistantMessage.content).toContain('本轮分析已完成。')
-      expect(done?.assistantMessage.content).toContain('上下文已达 60%，已自动压缩')
-      expect(done?.assistantMessage.content).toContain('130,000 → 18,000 tokens')
+      const doneText = done ? collectMessageText(done.assistantMessage) : ''
+      expect(doneText).toContain('本轮分析已完成。')
+      expect(doneText).toContain('上下文已达 60%，已自动压缩')
+      expect(doneText).toContain('130,000 → 18,000 tokens')
     } finally {
       await app.close()
     }
@@ -2522,46 +2667,50 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
   })
 })
 
-describe('Bear Agent SSE content blocks (mixed stream)', () => {
-  it('校验 content_block 事件 schema：保留 blockId/kind/text，并拒绝未知 kind', () => {
+describe('Bear Agent SSE parts (mixed stream)', () => {
+  it('校验 part 事件 schema：openui part 合法，未知 part 类型被拒绝', () => {
     const valid = agentSseEventSchema.safeParse({
-      type: 'content_block',
+      type: 'part',
       sessionId: 'sess-cb',
       messageId: 'msg-cb',
-      blockId: 'block-1',
-      kind: 'openui-lang',
-      text: 'root = Metric("实例数", 3, "个")',
+      index: 0,
+      part: {
+        type: 'openui',
+        id: 'tool:tc-list-ws',
+        text: 'root = Metric("实例数", 3, "个")',
+        status: 'done',
+      },
     })
     expect(valid.success).toBe(true)
-    if (valid.success) {
-      expect(valid.data).toMatchObject({
-        type: 'content_block',
-        blockId: 'block-1',
-        kind: 'openui-lang',
+    if (valid.success && valid.data.type === 'part') {
+      expect(valid.data.part).toMatchObject({
+        type: 'openui',
+        id: 'tool:tc-list-ws',
+        status: 'done',
         text: 'root = Metric("实例数", 3, "个")',
       })
     }
 
-    const markdownBlock = agentSseEventSchema.safeParse({
-      type: 'content_block',
+    const textPart = agentSseEventSchema.safeParse({
+      type: 'part',
       sessionId: 'sess-cb',
-      blockId: 'block-2',
-      kind: 'markdown',
-      text: '叙述段落',
+      messageId: 'msg-cb',
+      index: 1,
+      part: { type: 'text', id: 't:1', text: '叙述段落' },
     })
-    expect(markdownBlock.success).toBe(true)
+    expect(textPart.success).toBe(true)
 
     const invalid = agentSseEventSchema.safeParse({
-      type: 'content_block',
+      type: 'part',
       sessionId: 'sess-cb',
-      blockId: 'block-3',
-      kind: 'unknown-kind',
-      text: 'x',
+      messageId: 'msg-cb',
+      index: 2,
+      part: { type: 'unknown-kind', id: 'x:1', text: 'x' },
     })
     expect(invalid.success).toBe(false)
   })
 
-  it('展示类工具产出额外发射 kind=openui-lang 的 content_block，叙述仍走 text_delta', async () => {
+  it('展示类工具产出追加 openui part，叙述仍走 text part + part_delta', async () => {
     const dataDirectory = await createTempDataDirectory()
     const workspacesRoot = join(dataDirectory, 'workspaces')
     const fakeRuntime: AgentSdkRuntime = {
@@ -2656,20 +2805,1595 @@ describe('Bear Agent SSE content blocks (mixed stream)', () => {
       expect(streamRes.status).toBe(200)
       const events = await readSseEvents(streamRes)
 
-      const contentBlocks = events.filter(
-        (item): item is Extract<AgentSseEvent, { type: 'content_block' }> =>
-          item.type === 'content_block',
+      const openUiParts = events.filter(
+        (item): item is Extract<AgentSseEvent, { type: 'part' }> =>
+          item.type === 'part' && item.part.type === 'openui',
       )
-      expect(contentBlocks.length).toBeGreaterThan(0)
-      const openUiBlock = contentBlocks.find((block) => block.kind === 'openui-lang')
-      expect(openUiBlock).toBeDefined()
-      expect(openUiBlock?.text).toContain('root =')
-      expect(openUiBlock?.blockId).toBeTruthy()
+      expect(openUiParts.length).toBeGreaterThan(0)
+      const openUiPart = openUiParts[0]?.part
+      expect(openUiPart?.type).toBe('openui')
+      if (openUiPart?.type === 'openui') {
+        expect(openUiPart.id).toBe('tool:tc-list-ws')
+        expect(openUiPart.text).toContain('root =')
+        expect(openUiPart.status).toBe('done')
+      }
 
       const textDeltas = events
-        .filter((item) => item.type === 'text_delta')
+        .filter(
+          (item): item is Extract<AgentSseEvent, { type: 'part_delta' }> =>
+            item.type === 'part_delta',
+        )
         .map((item) => item.delta)
       expect(textDeltas).toContain('共 2 个工作区。')
+      // 每个 part id 对应唯一且创建后不变的 index（同一 id 的更新快照复用同一 index）
+      const partEvents = events.filter(
+        (item): item is Extract<AgentSseEvent, { type: 'part' }> =>
+          item.type === 'part' && item.part.type !== 'notice',
+      )
+      const indexByPartId = new Map<string, number>()
+      for (const item of partEvents) {
+        const existingIndex = indexByPartId.get(item.part.id)
+        if (existingIndex !== undefined) {
+          expect(item.index).toBe(existingIndex)
+        } else {
+          indexByPartId.set(item.part.id, item.index)
+        }
+      }
+      // 不同 part id 的 index 互不相同
+      expect(new Set(indexByPartId.values()).size).toBe(indexByPartId.size)
+      // tool 片段先创建，openui 片段追加在 tool 之后
+      const toolPartEvent = partEvents.find(
+        (item) => item.part.type === 'tool' && item.part.id === 'tc-list-ws',
+      )
+      expect(toolPartEvent).toBeDefined()
+      expect(openUiParts[0]?.index).toBeGreaterThan(toolPartEvent?.index ?? -1)
+    } finally {
+      await app.close()
+    }
+  })
+})
+
+describe('Bear Agent SDK 全类型输出与新 part 协议', () => {
+  /** 启动带 fake runtime 的 app，并在监听后返回 { app, baseUrl, createSession } */
+  async function bootApp(
+    dataDirectory: string,
+    fakeRuntime: AgentSdkRuntime,
+    extra: Record<string, unknown> = {},
+  ): Promise<{
+    app: ReturnType<typeof buildServer>
+    baseUrl: string
+    createSession: (title?: string) => Promise<{ id: string }>
+  }> {
+    const app = buildServer({
+      token: TOKEN,
+      logger: false,
+      dataDirectory,
+      agentRuntime: fakeRuntime,
+      ...extra,
+    })
+    const baseUrl = await startLoopback(app)
+    const createSession = async (title = '协议覆盖测试'): Promise<{ id: string }> => {
+      const res = await fetch(`${baseUrl}/api/v1/agent/sessions`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ title }),
+      })
+      expect(res.status).toBe(201)
+      return (await res.json()) as { id: string }
+    }
+    return { app, baseUrl, createSession }
+  }
+
+  /** 通过本地路由发消息并收集全部 SSE 事件 */
+  async function sendMessage(
+    baseUrl: string,
+    sessionId: string,
+    content: string,
+  ): Promise<AgentSseEvent[]> {
+    const res = await fetch(`${baseUrl}/api/v1/agent/sessions/${sessionId}/messages`, {
+      method: 'POST',
+      headers: authHeaders({ 'content-type': 'application/json' }),
+      body: JSON.stringify({ content }),
+    })
+    expect(res.status).toBe(200)
+    return readSseEvents(res)
+  }
+
+  it('thinking 透传：runtime 收到 ThinkingConfig（默认 adaptive），并输出 thinking_delta → reasoning part → durationMs 闭合', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const appSettings = new AppSettingsStore(dataDirectory)
+    await appSettings.set('agentApiKey', 'cb-thinking-key')
+
+    const capturedThinking: unknown[] = []
+    const fakeRuntime: AgentSdkRuntime = {
+      startQuery(request): AgentSdkQueryHandle {
+        capturedThinking.push(request.thinking)
+        return {
+          async interrupt() {},
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-ms',
+              session_id: 'sdk-think',
+              parent_tool_use_id: null,
+              event: {
+                type: 'message_start',
+                message: {
+                  id: 'msg-think-1',
+                  type: 'message',
+                  role: 'assistant',
+                  model: 'claude-sonnet-4',
+                  content: [],
+                  stop_reason: null,
+                  stop_sequence: null,
+                  usage: { input_tokens: 1, output_tokens: 0 },
+                },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-tb',
+              session_id: 'sdk-think',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_start',
+                index: 0,
+                content_block: { type: 'thinking', thinking: '', signature: '' },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-td-1',
+              session_id: 'sdk-think',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_delta',
+                index: 0,
+                delta: { type: 'thinking_delta', thinking: '先分析需求... ' },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-td-2',
+              session_id: 'sdk-think',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_delta',
+                index: 0,
+                delta: { type: 'thinking_delta', thinking: '再确认工作区。' },
+              },
+            }
+            // signature_delta 必须忽略、不落盘
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-sig',
+              session_id: 'sdk-think',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_delta',
+                index: 0,
+                delta: { type: 'signature_delta', signature: 'sig-abc' },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-tstop',
+              session_id: 'sdk-think',
+              parent_tool_use_id: null,
+              event: { type: 'content_block_stop', index: 0 },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-ts',
+              session_id: 'sdk-think',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_start',
+                index: 0,
+                content_block: { type: 'text', text: '' },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-tx',
+              session_id: 'sdk-think',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_delta',
+                index: 0,
+                delta: { type: 'text_delta', text: '结论：可以发布。' },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-ms-stop',
+              session_id: 'sdk-think',
+              parent_tool_use_id: null,
+              event: { type: 'message_stop' },
+            }
+            yield {
+              type: 'result',
+              subtype: 'success',
+              uuid: 'res-think',
+              session_id: 'sdk-think',
+              duration_ms: 20,
+              duration_api_ms: 10,
+              is_error: false,
+              num_turns: 1,
+              result: '结论：可以发布。',
+              total_cost_usd: 0,
+              usage: { input_tokens: 10, output_tokens: 10 },
+              permission_denials: [],
+            }
+          },
+        }
+      },
+    }
+
+    const { app, baseUrl, createSession } = await bootApp(dataDirectory, fakeRuntime)
+    try {
+      const session = await createSession('思考输出测试')
+      const events = await sendMessage(baseUrl, session.id, '分析下能不能发布')
+
+      // 默认 thinking = adaptive
+      expect(capturedThinking).toEqual([{ type: 'adaptive' }])
+
+      const reasoningParts = events.filter(
+        (e): e is Extract<AgentSseEvent, { type: 'part' }> =>
+          e.type === 'part' && e.part.type === 'reasoning',
+      )
+      expect(reasoningParts.length).toBeGreaterThanOrEqual(2)
+      const firstReasoning = reasoningParts[0]?.part
+      expect(firstReasoning?.type).toBe('reasoning')
+      expect(firstReasoning?.id).toBe('r:msg-think-1:0')
+      if (firstReasoning?.type === 'reasoning') {
+        expect(firstReasoning.status).toBe('streaming')
+        expect(firstReasoning.startedAt).toBeTruthy()
+      }
+
+      // thinking_delta → part_delta（同 partId）
+      const reasoningDeltas = events.filter(
+        (e): e is Extract<AgentSseEvent, { type: 'part_delta' }> =>
+          e.type === 'part_delta' && e.partId === 'r:msg-think-1:0',
+      )
+      expect(reasoningDeltas.map((e) => e.delta)).toEqual(['先分析需求... ', '再确认工作区。'])
+
+      // content_block_stop 后 reasoning 闭合为 done + durationMs
+      const closed = reasoningParts[reasoningParts.length - 1]?.part
+      if (closed?.type === 'reasoning') {
+        expect(closed.status).toBe('done')
+        expect(closed.finishedAt).toBeTruthy()
+        expect(typeof closed.durationMs).toBe('number')
+        expect(closed.text).toBe('先分析需求... 再确认工作区。')
+      }
+
+      // 落盘：assistantMessage 含 reasoning done 片段与 text 片段；signature 不入库
+      const detail = agentSessionDetailSchema.parse(
+        await (
+          await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}`, {
+            headers: authHeaders(),
+          })
+        ).json(),
+      )
+      const assistant = detail.messages[1]!
+      const persistedReasoning = assistant.parts.find(
+        (part): part is Extract<typeof part, { type: 'reasoning' }> => part.type === 'reasoning',
+      )
+      expect(persistedReasoning?.text).toBe('先分析需求... 再确认工作区。')
+      expect(persistedReasoning?.status).toBe('done')
+      expect(JSON.stringify(assistant.parts)).not.toContain('sig-abc')
+      expect(collectMessageText(assistant)).toBe('结论：可以发布。')
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('redacted_thinking 与 assistant 非流式 thinking 块补发为 reasoning 片段；image(base64/url) 输出为 image 片段', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const appSettings = new AppSettingsStore(dataDirectory)
+    await appSettings.set('agentApiKey', 'cb-redacted-key')
+
+    const fakeRuntime: AgentSdkRuntime = {
+      startQuery(): AgentSdkQueryHandle {
+        return {
+          async interrupt() {},
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-rs',
+              session_id: 'sdk-redacted',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_start',
+                index: 0,
+                content_block: { type: 'redacted_thinking', data: 'encrypted-data-blob' },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-rstop',
+              session_id: 'sdk-redacted',
+              parent_tool_use_id: null,
+              event: { type: 'content_block_stop', index: 0 },
+            }
+            yield {
+              type: 'assistant',
+              uuid: 'asst-redacted',
+              session_id: 'sdk-redacted',
+              parent_tool_use_id: null,
+              message: {
+                id: 'msg-redacted-1',
+                type: 'message',
+                role: 'assistant',
+                model: 'claude-sonnet-4',
+                content: [
+                  { type: 'thinking', thinking: '非流式思考内容', signature: 'sig-x' },
+                  { type: 'text', text: '结论输出' },
+                  {
+                    type: 'image',
+                    source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' },
+                  },
+                  {
+                    type: 'image',
+                    source: { type: 'url', media_type: 'image/webp', url: 'https://a/b.webp' },
+                  },
+                ],
+                stop_reason: 'end_turn',
+                stop_sequence: null,
+                usage: { input_tokens: 10, output_tokens: 20 },
+              },
+            }
+            yield {
+              type: 'result',
+              subtype: 'success',
+              uuid: 'res-redacted',
+              session_id: 'sdk-redacted',
+              duration_ms: 10,
+              duration_api_ms: 5,
+              is_error: false,
+              num_turns: 1,
+              result: '结论输出',
+              total_cost_usd: 0,
+              usage: { input_tokens: 10, output_tokens: 20 },
+              permission_denials: [],
+            }
+          },
+        }
+      },
+    }
+
+    const { app, baseUrl, createSession } = await bootApp(dataDirectory, fakeRuntime)
+    try {
+      const session = await createSession('redacted & image 测试')
+      const events = await sendMessage(baseUrl, session.id, '输出图片')
+
+      const detail = agentSessionDetailSchema.parse(
+        await (
+          await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}`, {
+            headers: authHeaders(),
+          })
+        ).json(),
+      )
+      const assistant = detail.messages[1]!
+      const reasoningParts = assistant.parts.filter(
+        (part): part is Extract<typeof part, { type: 'reasoning' }> => part.type === 'reasoning',
+      )
+      expect(reasoningParts).toHaveLength(2)
+      expect(reasoningParts[0]?.redacted).toBe(true)
+      expect(reasoningParts[0]?.status).toBe('done')
+      expect(reasoningParts[1]?.text).toBe('非流式思考内容')
+      expect(reasoningParts[1]?.status).toBe('done')
+
+      const imageParts = assistant.parts.filter(
+        (part): part is Extract<typeof part, { type: 'image' }> => part.type === 'image',
+      )
+      expect(imageParts).toHaveLength(2)
+      expect(imageParts[0]?.mediaType).toBe('image/png')
+      expect(imageParts[0]?.source.type).toBe('base64')
+      expect(imageParts[1]?.mediaType).toBe('image/webp')
+      expect(imageParts[1]?.source).toEqual({ type: 'url', url: 'https://a/b.webp' })
+      expect(collectMessageText(assistant)).toBe('结论输出')
+
+      // 对应事件：redacted reasoning 的 part 快照与 image part 快照均通过校验
+      const redactedPartEvent = events.find(
+        (e): e is Extract<AgentSseEvent, { type: 'part' }> =>
+          e.type === 'part' && e.part.type === 'reasoning' && Boolean(e.part.redacted),
+      )
+      expect(redactedPartEvent).toBeDefined()
+      const imagePartEvent = events.find(
+        (e): e is Extract<AgentSseEvent, { type: 'part' }> =>
+          e.type === 'part' && e.part.type === 'image',
+      )
+      expect(imagePartEvent).toBeDefined()
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('input_json_delta 累积到 content_block_stop 解析更新 tool part 的 paramsPreview', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const appSettings = new AppSettingsStore(dataDirectory)
+    await appSettings.set('agentApiKey', 'cb-json-key')
+
+    const fakeRuntime: AgentSdkRuntime = {
+      startQuery(): AgentSdkQueryHandle {
+        return {
+          async interrupt() {},
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-ms',
+              session_id: 'sdk-json',
+              parent_tool_use_id: null,
+              event: {
+                type: 'message_start',
+                message: {
+                  id: 'msg-json-1',
+                  type: 'message',
+                  role: 'assistant',
+                  model: 'claude-sonnet-4',
+                  content: [],
+                  stop_reason: null,
+                  stop_sequence: null,
+                  usage: { input_tokens: 1, output_tokens: 0 },
+                },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-tu',
+              session_id: 'sdk-json',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_start',
+                index: 0,
+                content_block: {
+                  type: 'tool_use',
+                  id: 'tc-json-1',
+                  name: 'Read',
+                  input: {},
+                },
+              },
+            }
+            for (const chunk of ['{"file_', 'path":"RE', 'ADME.md"}']) {
+              yield {
+                type: 'stream_event',
+                uuid: `ev-json-${chunk}`,
+                session_id: 'sdk-json',
+                parent_tool_use_id: null,
+                event: {
+                  type: 'content_block_delta',
+                  index: 0,
+                  delta: { type: 'input_json_delta', partial_json: chunk },
+                },
+              }
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-tool-stop',
+              session_id: 'sdk-json',
+              parent_tool_use_id: null,
+              event: { type: 'content_block_stop', index: 0 },
+            }
+            yield {
+              type: 'user',
+              uuid: 'user-json',
+              session_id: 'sdk-json',
+              parent_tool_use_id: null,
+              message: {
+                role: 'user',
+                content: [
+                  {
+                    type: 'tool_result',
+                    tool_use_id: 'tc-json-1',
+                    // ContentBlock[] 形态：文本 + 图片混合
+                    content: [
+                      { type: 'text', text: '文件内容第一行' },
+                      {
+                        type: 'image',
+                        source: { type: 'base64', media_type: 'image/png', data: 'AAAA' },
+                      },
+                    ],
+                  },
+                ],
+              },
+            }
+            yield {
+              type: 'result',
+              subtype: 'success',
+              uuid: 'res-json',
+              session_id: 'sdk-json',
+              duration_ms: 10,
+              duration_api_ms: 5,
+              is_error: false,
+              num_turns: 1,
+              result: '读取完成',
+              total_cost_usd: 0,
+              usage: { input_tokens: 1, output_tokens: 1 },
+              permission_denials: [],
+            }
+          },
+        }
+      },
+    }
+
+    const { app, baseUrl, createSession } = await bootApp(dataDirectory, fakeRuntime)
+    try {
+      const session = await createSession('input_json_delta 测试')
+      const events = await sendMessage(baseUrl, session.id, '读 README')
+
+      // tool part 的最终快照（含解析后的 paramsPreview 与结果预览）
+      const toolSnapshots = events
+        .filter(
+          (e): e is Extract<AgentSseEvent, { type: 'part' }> =>
+            e.type === 'part' && e.part.type === 'tool' && e.part.id === 'tc-json-1',
+        )
+        .map((e) => (e.part.type === 'tool' ? e.part.toolCall : undefined))
+        .filter((item): item is NonNullable<typeof item> => Boolean(item))
+      expect(toolSnapshots.length).toBeGreaterThanOrEqual(1)
+      // 流式期间部分 tool 快照尚未完成解析；最终落盘值为解析后的 paramsPreview
+      const detail = agentSessionDetailSchema.parse(
+        await (
+          await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}`, {
+            headers: authHeaders(),
+          })
+        ).json(),
+      )
+      const assistant = detail.messages[1]!
+      const toolCall = findToolCall(assistant, 'tc-json-1')
+      expect(toolCall).toBeDefined()
+      expect(toolCall?.paramsPreview).toContain('README.md')
+      expect(toolCall?.resultPreview).toContain('文件内容第一行')
+      // tool_result ContentBlock[] 里的图片 → image part
+      const imagePart = assistant.parts.find(
+        (part): part is Extract<typeof part, { type: 'image' }> => part.type === 'image',
+      )
+      expect(imagePart).toBeDefined()
+      expect(imagePart?.source).toEqual({ type: 'base64', data: 'AAAA' })
+      expect(toolCall?.status).toBe('done')
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('system status/task_*、tool_progress 与 error/result 全类型处理：notice、task part、elapsedSeconds、文本兜底', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const appSettings = new AppSettingsStore(dataDirectory)
+    await appSettings.set('agentApiKey', 'cb-system-key')
+
+    const fakeRuntime: AgentSdkRuntime = {
+      startQuery(): AgentSdkQueryHandle {
+        return {
+          async interrupt() {},
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: 'system',
+              subtype: 'init',
+              uuid: 'sys-init',
+              session_id: 'sdk-sys',
+              tools: [],
+              model: 'claude-sonnet-4',
+              permissionMode: 'default',
+            }
+            yield {
+              type: 'system',
+              subtype: 'status',
+              status: 'compacting',
+              uuid: 'sys-status-1',
+              session_id: 'sdk-sys',
+            } as never
+            yield {
+              type: 'system',
+              subtype: 'status',
+              status: null,
+              uuid: 'sys-status-2',
+              session_id: 'sdk-sys',
+            } as never
+            yield {
+              type: 'system',
+              subtype: 'task_started',
+              task_id: 'task-1',
+              description: '后台执行全量测试',
+              uuid: 'sys-task-1',
+              session_id: 'sdk-sys',
+            } as never
+            yield {
+              type: 'system',
+              subtype: 'task_progress',
+              task_id: 'task-1',
+              description: '后台执行全量测试',
+              last_tool_name: 'Bash',
+              usage: { tool_uses: 2, total_tokens: 1500, duration_ms: 100 },
+              uuid: 'sys-task-2',
+              session_id: 'sdk-sys',
+            } as never
+            yield {
+              type: 'system',
+              subtype: 'task_updated',
+              task_id: 'task-1',
+              patch: { status: 'running' },
+              uuid: 'sys-task-3',
+              session_id: 'sdk-sys',
+            } as never
+            yield {
+              type: 'system',
+              subtype: 'task_notification',
+              task_id: 'task-1',
+              status: 'completed',
+              summary: '测试全部通过',
+              uuid: 'sys-task-4',
+              session_id: 'sdk-sys',
+            } as never
+            // 非法 task status 兜底 failed（不使整帧校验失败）
+            yield {
+              type: 'system',
+              subtype: 'task_updated',
+              task_id: 'task-2',
+              patch: { status: 'weird-state' },
+              uuid: 'sys-task-5',
+              session_id: 'sdk-sys',
+            } as never
+            yield {
+              type: 'system',
+              subtype: 'task_started',
+              task_id: 'task-2',
+              description: '非法状态任务',
+              uuid: 'sys-task-2b',
+              session_id: 'sdk-sys',
+            } as never
+            yield {
+              type: 'system',
+              subtype: 'task_updated',
+              task_id: 'task-2',
+              patch: { status: 'weird-state' },
+              uuid: 'sys-task-2c',
+              session_id: 'sdk-sys',
+            } as never
+            // tool_use + tool_progress → elapsedSeconds
+            yield {
+              type: 'assistant',
+              uuid: 'asst-progress',
+              session_id: 'sdk-sys',
+              parent_tool_use_id: null,
+              message: {
+                id: 'msg-sys-1',
+                type: 'message',
+                role: 'assistant',
+                model: 'claude-sonnet-4',
+                content: [
+                  {
+                    type: 'tool_use',
+                    id: 'tc-progress-1',
+                    name: 'Bash',
+                    input: { command: 'npm test' },
+                  },
+                ],
+                stop_reason: 'tool_use',
+                stop_sequence: null,
+                usage: { input_tokens: 10, output_tokens: 10 },
+              },
+            }
+            yield {
+              type: 'tool_progress',
+              tool_use_id: 'tc-progress-1',
+              tool_name: 'Bash',
+              parent_tool_use_id: null,
+              elapsed_time_seconds: 12.5,
+              uuid: 'tp-1',
+              session_id: 'sdk-sys',
+            }
+            yield {
+              type: 'result',
+              subtype: 'success',
+              uuid: 'res-sys',
+              session_id: 'sdk-sys',
+              duration_ms: 30,
+              duration_api_ms: 10,
+              is_error: false,
+              num_turns: 1,
+              result: '兜底文本：本轮无 text 流事件时由 result 补发',
+              total_cost_usd: 0,
+              usage: { input_tokens: 10, output_tokens: 10 },
+              permission_denials: [],
+            }
+          },
+        }
+      },
+    }
+
+    const { app, baseUrl, createSession } = await bootApp(dataDirectory, fakeRuntime)
+    try {
+      const session = await createSession('系统事件全类型测试')
+      const events = await sendMessage(baseUrl, session.id, '跑一遍测试')
+
+      // status compacting → notice（running），随后 null → done
+      const noticeParts = events
+        .filter(
+          (e): e is Extract<AgentSseEvent, { type: 'part' }> =>
+            e.type === 'part' && e.part.type === 'notice' && e.part.id === 'notice:compacting',
+        )
+        .map((e) => (e.part.type === 'notice' ? e.part : undefined))
+        .filter((item): item is NonNullable<typeof item> => Boolean(item))
+      expect(noticeParts.length).toBeGreaterThanOrEqual(2)
+      expect(noticeParts[0]?.status).toBe('running')
+      expect(noticeParts[noticeParts.length - 1]?.status).toBe('done')
+
+      // task part：task-1 completed（summary 写入 detail）；task-2 非法 status 兜底 failed
+      const taskParts = events
+        .filter(
+          (e): e is Extract<AgentSseEvent, { type: 'part' }> =>
+            e.type === 'part' && e.part.type === 'task',
+        )
+        .map((e) => (e.part.type === 'task' ? e.part : undefined))
+        .filter((item): item is NonNullable<typeof item> => Boolean(item))
+      const task1Latest = [...taskParts].reverse().find((part) => part.taskId === 'task-1')
+      expect(task1Latest?.status).toBe('completed')
+      expect(task1Latest?.title).toBe('后台执行全量测试')
+      expect(task1Latest?.detail).toBe('测试全部通过')
+      const task2Latest = [...taskParts].reverse().find((part) => part.taskId === 'task-2')
+      expect(task2Latest?.status).toBe('failed')
+
+      // tool_progress → toolCall.elapsedSeconds
+      const detail = agentSessionDetailSchema.parse(
+        await (
+          await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}`, {
+            headers: authHeaders(),
+          })
+        ).json(),
+      )
+      const assistant = detail.messages[1]!
+      const progressTool = findToolCall(assistant, 'tc-progress-1')
+      expect(progressTool?.elapsedSeconds).toBe(12.5)
+
+      // result 成功但无任何 text → 兜底 text part 并落盘
+      expect(collectMessageText(assistant)).toBe('兜底文本：本轮无 text 流事件时由 result 补发')
+
+      // 终态 turn_done 后不再有任何 part / part_delta
+      const doneIndex = events.findIndex((e) => e.type === 'turn_done')
+      expect(doneIndex).toBeGreaterThan(-1)
+      const trailing = events.slice(doneIndex + 1)
+      expect(trailing.some((e) => e.type === 'part' || e.type === 'part_delta')).toBe(false)
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('终态先闭合片段并落盘再发事件：turn_error 闭合 streaming 片段、turn_done 后无 part/part_delta 且 messageId 全部为本次 assistantMessage.id', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const appSettings = new AppSettingsStore(dataDirectory)
+    await appSettings.set('agentApiKey', 'cb-terminal-key')
+
+    const fakeRuntime: AgentSdkRuntime = {
+      startQuery(): AgentSdkQueryHandle {
+        return {
+          async interrupt() {},
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-ms-err',
+              session_id: 'sdk-terminal',
+              parent_tool_use_id: null,
+              event: {
+                type: 'message_start',
+                message: {
+                  id: 'msg-terminal-1',
+                  type: 'message',
+                  role: 'assistant',
+                  model: 'claude-sonnet-4',
+                  content: [],
+                  stop_reason: null,
+                  stop_sequence: null,
+                  usage: { input_tokens: 1, output_tokens: 0 },
+                },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-ms-err-2',
+              session_id: 'sdk-terminal',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_start',
+                index: 0,
+                content_block: { type: 'thinking', thinking: '', signature: '' },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-thinking-err',
+              session_id: 'sdk-terminal',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_delta',
+                index: 0,
+                delta: { type: 'thinking_delta', thinking: '中途失败的思考' },
+              },
+            }
+            // 未闭合 reasoning 就发生错误结果
+            yield {
+              type: 'result',
+              subtype: 'error_max_turns',
+              uuid: 'res-err',
+              session_id: 'sdk-terminal',
+              duration_ms: 10,
+              duration_api_ms: 5,
+              is_error: true,
+              num_turns: 20,
+              total_cost_usd: 0,
+              usage: { input_tokens: 1, output_tokens: 1 },
+              permission_denials: [],
+            }
+          },
+        }
+      },
+    }
+
+    const { app, baseUrl, createSession } = await bootApp(dataDirectory, fakeRuntime)
+    try {
+      const session = await createSession('终态闭合测试')
+      const events = await sendMessage(baseUrl, session.id, '触发错误')
+
+      const terminal = events.find(
+        (e): e is Extract<AgentSseEvent, { type: 'turn_error' }> => e.type === 'turn_error',
+      )
+      expect(terminal).toBeDefined()
+      expect(terminal?.code).toBe('AGENT_RESULT_ERROR_MAX_TURNS')
+
+      // 终态事件中 assistantMessage 的未完成 reasoning 已被闭合为 error
+      const terminalReasoning = terminal?.assistantMessage.parts.find(
+        (part): part is Extract<typeof part, { type: 'reasoning' }> => part.type === 'reasoning',
+      )
+      expect(terminalReasoning?.status).toBe('error')
+      expect(terminalReasoning?.text).toBe('中途失败的思考')
+      expect(terminalReasoning?.finishedAt).toBeTruthy()
+
+      // 落盘一致
+      const detail = agentSessionDetailSchema.parse(
+        await (
+          await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}`, {
+            headers: authHeaders(),
+          })
+        ).json(),
+      )
+      expect(detail.messages[1]?.status).toBe('aborted')
+      const persisted = detail.messages[1]?.parts.find(
+        (part): part is Extract<typeof part, { type: 'reasoning' }> => part.type === 'reasoning',
+      )
+      expect(persisted?.status).toBe('error')
+
+      // 终态后不再出现 part / part_delta
+      const terminalIndex = events.findIndex((e) => e.type === 'turn_error')
+      const trailing = events.slice(terminalIndex + 1)
+      expect(trailing.some((e) => e.type === 'part' || e.type === 'part_delta')).toBe(false)
+
+      // 所有 part / part_delta / turn_error / usage_update 的 messageId 均为本次 assistantMessage.id
+      // （不是 SDK 的 message_start.message.id = `msg-terminal-1`）
+      const assistantMessageId = detail.messages[1]!.id
+      expect(terminal?.messageId).toBe(assistantMessageId)
+      for (const event of events) {
+        if (
+          event.type === 'part' ||
+          event.type === 'part_delta' ||
+          event.type === 'turn_error' ||
+          event.type === 'usage_update'
+        ) {
+          expect(event.messageId).toBe(assistantMessageId)
+        }
+      }
+    } finally {
+      await app.close()
+    }
+  })
+})
+
+describe('QA 缺陷修复回归：BUG-02 / BUG-03 / BUG-04', () => {
+  /** 启动带 fake runtime 的 app，并返回创建会话/发消息/读 SSE 的便捷函数 */
+  async function bootApp(
+    dataDirectory: string,
+    fakeRuntime: AgentSdkRuntime,
+  ): Promise<{
+    app: ReturnType<typeof buildServer>
+    baseUrl: string
+    createSession: (title?: string) => Promise<{ id: string }>
+  }> {
+    const app = buildServer({
+      token: TOKEN,
+      logger: false,
+      dataDirectory,
+      agentRuntime: fakeRuntime,
+    })
+    const baseUrl = await startLoopback(app)
+    const createSession = async (title = '缺陷回归测试'): Promise<{ id: string }> => {
+      const res = await fetch(`${baseUrl}/api/v1/agent/sessions`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ title }),
+      })
+      expect(res.status).toBe(201)
+      return (await res.json()) as { id: string }
+    }
+    return { app, baseUrl, createSession }
+  }
+
+  /** 通过本地路由发消息并收集全部 SSE 事件 */
+  async function sendMessage(
+    baseUrl: string,
+    sessionId: string,
+    content: string,
+  ): Promise<AgentSseEvent[]> {
+    const res = await fetch(`${baseUrl}/api/v1/agent/sessions/${sessionId}/messages`, {
+      method: 'POST',
+      headers: authHeaders({ 'content-type': 'application/json' }),
+      body: JSON.stringify({ content }),
+    })
+    expect(res.status).toBe(200)
+    return readSseEvents(res)
+  }
+
+  /** 读取会话详情（用于校验持久化） */
+  async function fetchDetail(
+    baseUrl: string,
+    sessionId: string,
+  ): Promise<import('@devtask/shared').AgentSessionDetail> {
+    return agentSessionDetailSchema.parse(
+      await (
+        await fetch(`${baseUrl}/api/v1/agent/sessions/${sessionId}`, {
+          headers: authHeaders(),
+        })
+      ).json(),
+    )
+  }
+
+  it('BUG-02：流式 thinking_delta 后再收到同文 assistant.thinking 回放，只保留 1 个 reasoning 片段', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const appSettings = new AppSettingsStore(dataDirectory)
+    await appSettings.set('agentApiKey', 'cb-bug02-key')
+    const thinkingText = '先检查工作区状态，再决定是否调用工具。'
+
+    const fakeRuntime: AgentSdkRuntime = {
+      startQuery(): AgentSdkQueryHandle {
+        return {
+          async interrupt() {},
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-b02-ms',
+              session_id: 'sdk-b02',
+              parent_tool_use_id: null,
+              event: {
+                type: 'message_start',
+                message: {
+                  id: 'msg-b02-1',
+                  type: 'message',
+                  role: 'assistant',
+                  model: 'claude-sonnet-4',
+                  content: [],
+                  stop_reason: null,
+                  stop_sequence: null,
+                  usage: { input_tokens: 1, output_tokens: 0 },
+                },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-b02-tb',
+              session_id: 'sdk-b02',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_start',
+                index: 0,
+                content_block: { type: 'thinking', thinking: '', signature: '' },
+              },
+            }
+            // 文本分两段流式到达
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-b02-td1',
+              session_id: 'sdk-b02',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_delta',
+                index: 0,
+                delta: { type: 'thinking_delta', thinking: '先检查工作区状态，' },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-b02-td2',
+              session_id: 'sdk-b02',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_delta',
+                index: 0,
+                delta: { type: 'thinking_delta', thinking: '再决定是否调用工具。' },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-b02-tstop',
+              session_id: 'sdk-b02',
+              parent_tool_use_id: null,
+              event: { type: 'content_block_stop', index: 0 },
+            }
+            // SDK 将同一 thinking 以 assistant 完整消息回放
+            yield {
+              type: 'assistant',
+              uuid: 'asst-b02-1',
+              session_id: 'sdk-b02',
+              parent_tool_use_id: null,
+              message: {
+                id: 'msg-b02-1',
+                type: 'message',
+                role: 'assistant',
+                model: 'claude-sonnet-4',
+                content: [
+                  { type: 'thinking', thinking: thinkingText, signature: 'sig-b02' },
+                  { type: 'text', text: '工作区状态正常。' },
+                ],
+                stop_reason: 'end_turn',
+                stop_sequence: null,
+                usage: { input_tokens: 10, output_tokens: 20 },
+              },
+            }
+            yield {
+              type: 'result',
+              subtype: 'success',
+              uuid: 'res-b02',
+              session_id: 'sdk-b02',
+              duration_ms: 10,
+              duration_api_ms: 5,
+              is_error: false,
+              num_turns: 1,
+              result: '工作区状态正常。',
+              total_cost_usd: 0,
+              usage: { input_tokens: 10, output_tokens: 20 },
+              permission_denials: [],
+            }
+          },
+        }
+      },
+    }
+
+    const { app, baseUrl, createSession } = await bootApp(dataDirectory, fakeRuntime)
+    try {
+      const session = await createSession('BUG-02 流式思考去重')
+      const events = await sendMessage(baseUrl, session.id, '检查工作区')
+
+      // SSE part 快照：reasoning 仅出现 1 个（无 `r:assistant:` 补发副本）
+      const reasoningPartEvents = events.filter(
+        (e): e is Extract<AgentSseEvent, { type: 'part' }> =>
+          e.type === 'part' && e.part.type === 'reasoning',
+      )
+      expect(reasoningPartEvents.length).toBeGreaterThanOrEqual(1)
+      expect(reasoningPartEvents.some((e) => e.part.id.startsWith('r:assistant:'))).toBe(false)
+      const reasoningIds = new Set(reasoningPartEvents.map((e) => e.part.id))
+      expect(reasoningIds.size).toBe(1)
+
+      // 持久化：仅 1 个 reasoning 片段，文本/status/durationMs 正确
+      const detail = await fetchDetail(baseUrl, session.id)
+      const assistant = detail.messages[1]!
+      const reasonings = assistant.parts.filter(
+        (part): part is Extract<typeof part, { type: 'reasoning' }> => part.type === 'reasoning',
+      )
+      expect(reasonings).toHaveLength(1)
+      expect(reasonings[0]?.text).toBe(thinkingText)
+      expect(reasonings[0]?.status).toBe('done')
+      expect(typeof reasonings[0]?.durationMs).toBe('number')
+      expect(collectMessageText(assistant)).toBe('工作区状态正常。')
+
+      // 终态 turn_done 的 assistantMessage 同样仅 1 个 reasoning
+      const done = events.find(
+        (e): e is Extract<AgentSseEvent, { type: 'turn_done' }> => e.type === 'turn_done',
+      )
+      const doneReasonings = done?.assistantMessage.parts.filter(
+        (part) => part.type === 'reasoning',
+      )
+      expect(doneReasonings).toHaveLength(1)
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('BUG-02：message_start 缺失（SDK 只回 content_block_start+delta 与 assistant 回放）仍去重为 1 个 reasoning', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const appSettings = new AppSettingsStore(dataDirectory)
+    await appSettings.set('agentApiKey', 'cb-bug02-noms-key')
+    const thinkingText = '没有 message_start 的思考片段'
+
+    const fakeRuntime: AgentSdkRuntime = {
+      startQuery(): AgentSdkQueryHandle {
+        return {
+          async interrupt() {},
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-b02n-tb',
+              session_id: 'sdk-b02n',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_start',
+                index: 0,
+                content_block: { type: 'thinking', thinking: '', signature: '' },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-b02n-td',
+              session_id: 'sdk-b02n',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_delta',
+                index: 0,
+                delta: { type: 'thinking_delta', thinking: thinkingText },
+              },
+            }
+            // assistant 回放没有 message.id（contentId 缺失场景）
+            yield {
+              type: 'assistant',
+              uuid: 'asst-b02n',
+              session_id: 'sdk-b02n',
+              parent_tool_use_id: null,
+              message: {
+                id: '',
+                type: 'message',
+                role: 'assistant',
+                model: 'claude-sonnet-4',
+                content: [
+                  { type: 'thinking', thinking: thinkingText, signature: 'sig' },
+                  { type: 'text', text: '完成。' },
+                ],
+                stop_reason: 'end_turn',
+                stop_sequence: null,
+                usage: { input_tokens: 1, output_tokens: 2 },
+              },
+            }
+            yield {
+              type: 'result',
+              subtype: 'success',
+              uuid: 'res-b02n',
+              session_id: 'sdk-b02n',
+              duration_ms: 5,
+              duration_api_ms: 2,
+              is_error: false,
+              num_turns: 1,
+              result: '完成。',
+              total_cost_usd: 0,
+              usage: { input_tokens: 1, output_tokens: 2 },
+              permission_denials: [],
+            }
+          },
+        }
+      },
+    }
+
+    const { app, baseUrl, createSession } = await bootApp(dataDirectory, fakeRuntime)
+    try {
+      const session = await createSession('BUG-02 无 message_start 去重')
+      await sendMessage(baseUrl, session.id, '测试')
+      const detail = await fetchDetail(baseUrl, session.id)
+      const reasonings = detail.messages[1]!.parts.filter((part) => part.type === 'reasoning')
+      expect(reasonings).toHaveLength(1)
+      expect(reasonings[0]?.type === 'reasoning' ? reasonings[0].text : '').toBe(thinkingText)
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('BUG-02：流式 redacted_thinking 后 assistant 回放 redacted_thinking 只保留 1 个 redacted reasoning', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const appSettings = new AppSettingsStore(dataDirectory)
+    await appSettings.set('agentApiKey', 'cb-bug02-red-key')
+
+    const fakeRuntime: AgentSdkRuntime = {
+      startQuery(): AgentSdkQueryHandle {
+        return {
+          async interrupt() {},
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-red-ms',
+              session_id: 'sdk-red',
+              parent_tool_use_id: null,
+              event: {
+                type: 'message_start',
+                message: {
+                  id: 'msg-red-1',
+                  type: 'message',
+                  role: 'assistant',
+                  model: 'claude-sonnet-4',
+                  content: [],
+                  stop_reason: null,
+                  stop_sequence: null,
+                  usage: { input_tokens: 1, output_tokens: 0 },
+                },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-red-start',
+              session_id: 'sdk-red',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_start',
+                index: 0,
+                content_block: { type: 'redacted_thinking', data: 'encrypted' },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-red-stop',
+              session_id: 'sdk-red',
+              parent_tool_use_id: null,
+              event: { type: 'content_block_stop', index: 0 },
+            }
+            yield {
+              type: 'assistant',
+              uuid: 'asst-red-1',
+              session_id: 'sdk-red',
+              parent_tool_use_id: null,
+              message: {
+                id: 'msg-red-1',
+                type: 'message',
+                role: 'assistant',
+                model: 'claude-sonnet-4',
+                content: [
+                  { type: 'redacted_thinking', data: 'encrypted' },
+                  { type: 'text', text: '已处理。' },
+                ],
+                stop_reason: 'end_turn',
+                stop_sequence: null,
+                usage: { input_tokens: 1, output_tokens: 2 },
+              },
+            }
+            yield {
+              type: 'result',
+              subtype: 'success',
+              uuid: 'res-red',
+              session_id: 'sdk-red',
+              duration_ms: 5,
+              duration_api_ms: 2,
+              is_error: false,
+              num_turns: 1,
+              result: '已处理。',
+              total_cost_usd: 0,
+              usage: { input_tokens: 1, output_tokens: 2 },
+              permission_denials: [],
+            }
+          },
+        }
+      },
+    }
+
+    const { app, baseUrl, createSession } = await bootApp(dataDirectory, fakeRuntime)
+    try {
+      const session = await createSession('BUG-02 redacted 流式去重')
+      const events = await sendMessage(baseUrl, session.id, '输出')
+      const detail = await fetchDetail(baseUrl, session.id)
+      const reasonings = detail.messages[1]!.parts.filter((part) => part.type === 'reasoning')
+      expect(reasonings).toHaveLength(1)
+      expect(reasonings[0]?.type === 'reasoning' ? reasonings[0].redacted : undefined).toBe(true)
+      expect(reasonings[0]?.type === 'reasoning' ? reasonings[0].status : '').toBe('done')
+      // 无 r:assistant: 补发副本
+      expect(
+        events.some(
+          (e) =>
+            e.type === 'part' &&
+            e.part.type === 'reasoning' &&
+            e.part.id.startsWith('r:assistant:'),
+        ),
+      ).toBe(false)
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('BUG-03：reasoning 已 done 闭合后、工具执行中停止 → turn_aborted 时 reasoning 置 aborted 且持久化一致', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const appSettings = new AppSettingsStore(dataDirectory)
+    await appSettings.set('agentApiKey', 'cb-bug03-key')
+
+    let releaseTool!: () => void
+    const toolGate = new Promise<void>((resolve) => {
+      releaseTool = resolve
+    })
+
+    const fakeRuntime: AgentSdkRuntime = {
+      startQuery(request): AgentSdkQueryHandle {
+        return {
+          async interrupt() {
+            releaseTool()
+          },
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-b03-ms',
+              session_id: 'sdk-b03',
+              parent_tool_use_id: null,
+              event: {
+                type: 'message_start',
+                message: {
+                  id: 'msg-b03-1',
+                  type: 'message',
+                  role: 'assistant',
+                  model: 'claude-sonnet-4',
+                  content: [],
+                  stop_reason: null,
+                  stop_sequence: null,
+                  usage: { input_tokens: 1, output_tokens: 0 },
+                },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-b03-tb',
+              session_id: 'sdk-b03',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_start',
+                index: 0,
+                content_block: { type: 'thinking', thinking: '', signature: '' },
+              },
+            }
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-b03-td',
+              session_id: 'sdk-b03',
+              parent_tool_use_id: null,
+              event: {
+                type: 'content_block_delta',
+                index: 0,
+                delta: { type: 'thinking_delta', thinking: '我已经完成思考，准备调用只读工具。' },
+              },
+            }
+            // reasoning 在工具执行前就已经通过 content_block_stop 闭合为 done
+            yield {
+              type: 'stream_event',
+              uuid: 'ev-b03-tstop',
+              session_id: 'sdk-b03',
+              parent_tool_use_id: null,
+              event: { type: 'content_block_stop', index: 0 },
+            }
+            // 工具调用挂起（canUseTool 自动放行只读工具），随后等待停止信号
+            const perm = await request.canUseTool(
+              'mcp__devtask__list_workspaces',
+              {},
+              { signal: request.abortController.signal, toolUseID: 'tc-b03-1' },
+            )
+            if (perm.behavior !== 'allow') return
+            // 模拟工具执行中：一直等到被中断释放
+            await toolGate
+          },
+        }
+      },
+    }
+
+    const { app, baseUrl, createSession } = await bootApp(dataDirectory, fakeRuntime)
+    try {
+      const session = await createSession('BUG-03 停止态 reasoning')
+      // 启动流式请求（不等待结束），等待 reasoning 闭合后再调用 /abort
+      const streamRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}/messages`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ content: '思考后调用工具' }),
+      })
+      expect(streamRes.status).toBe(200)
+
+      // 轮询直到 reasoning 片段变为 done（流式闭合）且工具已登记 running
+      let detail = await fetchDetail(baseUrl, session.id)
+      for (let attempt = 0; attempt < 80; attempt += 1) {
+        detail = await fetchDetail(baseUrl, session.id)
+        const assistant = detail.messages[1]
+        const reasoningStatus = assistant?.parts.find((part) => part.type === 'reasoning')
+        const hasRunningTool =
+          assistant?.parts.some(
+            (part) => part.type === 'tool' && part.toolCall.status === 'running',
+          ) ?? false
+        if (
+          reasoningStatus?.type === 'reasoning' &&
+          reasoningStatus.status === 'done' &&
+          hasRunningTool
+        ) {
+          break
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      const beforeAbort = detail.messages[1]!
+      const reasoningBefore = beforeAbort.parts.find((part) => part.type === 'reasoning')
+      expect(reasoningBefore?.type === 'reasoning' ? reasoningBefore.status : '').toBe('done')
+
+      // 此时停止生成：已闭合的 reasoning 也应被标记为 aborted（思考中断）
+      const abortRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}/abort`, {
+        method: 'POST',
+        headers: authHeaders(),
+      })
+      expect(abortRes.status).toBe(200)
+
+      // 读取 SSE 事件流直到结束，校验 turn_aborted 的 assistantMessage
+      const events = await readSseEvents(streamRes)
+      const aborted = events.find(
+        (e): e is Extract<AgentSseEvent, { type: 'turn_aborted' }> => e.type === 'turn_aborted',
+      )
+      expect(aborted).toBeDefined()
+      const abortedReasoning = aborted?.assistantMessage.parts.find(
+        (part) => part.type === 'reasoning',
+      )
+      expect(abortedReasoning?.type === 'reasoning' ? abortedReasoning.status : '').toBe('aborted')
+      if (abortedReasoning?.type === 'reasoning') {
+        expect(abortedReasoning.finishedAt).toBeTruthy()
+        expect(typeof abortedReasoning.durationMs).toBe('number')
+      }
+      const abortedTool = aborted?.assistantMessage.parts.find(
+        (part) => part.type === 'tool' && part.id === 'tc-b03-1',
+      )
+      expect(abortedTool?.type === 'tool' ? abortedTool.toolCall.status : '').toBe('aborted')
+
+      // 持久化一致
+      const persisted = agentSessionDetailSchema.parse(
+        await (
+          await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}`, {
+            headers: authHeaders(),
+          })
+        ).json(),
+      )
+      expect(persisted.status).toBe('aborted')
+      expect(persisted.messages[1]?.status).toBe('aborted')
+      const persistedReasoning = persisted.messages[1]?.parts.find(
+        (part) => part.type === 'reasoning',
+      )
+      expect(persistedReasoning?.type === 'reasoning' ? persistedReasoning.status : '').toBe(
+        'aborted',
+      )
+      expect(
+        persisted.messages[1]?.parts.some(
+          (part) => part.type === 'reasoning' && part.status === 'done',
+        ),
+      ).toBe(false)
+    } finally {
+      releaseTool()
+      await app.close()
+    }
+  })
+
+  it('BUG-04：用户拒绝审批后 toolCall.error 保留拒绝原因，resultPreview 不含拒绝文案；正常错误结果仍写 resultPreview+error', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const appSettings = new AppSettingsStore(dataDirectory)
+    await appSettings.set('agentApiKey', 'cb-bug04-key')
+
+    const fakeRuntime: AgentSdkRuntime = {
+      startQuery(request): AgentSdkQueryHandle {
+        return {
+          async interrupt() {},
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            const rejectPerm = await request.canUseTool(
+              'UnknownTool',
+              { action: 'dangerous' },
+              { signal: request.abortController.signal, toolUseID: 'tc-b04-reject' },
+            )
+            // 模拟 SDK 在用户拒绝后回送 is_error 的 tool_result（含拒绝文案）
+            yield {
+              type: 'user',
+              session_id: 'sdk-b04',
+              parent_tool_use_id: null,
+              message: {
+                role: 'user',
+                content: [
+                  {
+                    type: 'tool_result',
+                    tool_use_id: 'tc-b04-reject',
+                    content:
+                      rejectPerm.behavior === 'deny' && 'message' in rejectPerm
+                        ? rejectPerm.message
+                        : 'rejected',
+                    is_error: true,
+                  },
+                ],
+              },
+            }
+
+            // 正常只读工具返回错误结果（非审批拒绝）：应保留 resultPreview + error
+            await request.canUseTool(
+              'mcp__devtask__get_story_context_card',
+              { cardId: 'tapd:404' },
+              { signal: request.abortController.signal, toolUseID: 'tc-b04-normal-error' },
+            )
+            yield {
+              type: 'user',
+              session_id: 'sdk-b04',
+              parent_tool_use_id: null,
+              message: {
+                role: 'user',
+                content: [
+                  {
+                    type: 'tool_result',
+                    tool_use_id: 'tc-b04-normal-error',
+                    content: 'card not found: tapd:404',
+                    is_error: true,
+                  },
+                ],
+              },
+            }
+            yield {
+              type: 'result',
+              subtype: 'success',
+              uuid: 'res-b04',
+              session_id: 'sdk-b04',
+              duration_ms: 10,
+              duration_api_ms: 5,
+              is_error: false,
+              num_turns: 1,
+              result: '已处理审批结果。',
+              total_cost_usd: 0,
+              usage: { input_tokens: 5, output_tokens: 5 },
+              permission_denials: [],
+            }
+          },
+        }
+      },
+    }
+
+    const { app, baseUrl, createSession } = await bootApp(dataDirectory, fakeRuntime)
+    try {
+      const session = await createSession('BUG-04 拒绝结果字段')
+      let rejectApprovalId = ''
+      let handledReject = false
+      const streamRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}/messages`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ content: '执行危险操作' }),
+      })
+      expect(streamRes.status).toBe(200)
+
+      await readSseEvents(streamRes, async (event) => {
+        if (handledReject || event.type !== 'part' || event.part.type !== 'tool') return
+        const toolCall = event.part.toolCall
+        if (
+          toolCall.id !== 'tc-b04-reject' ||
+          toolCall.status !== 'awaiting_approval' ||
+          toolCall.approval?.status !== 'pending'
+        ) {
+          return
+        }
+        handledReject = true
+        rejectApprovalId = toolCall.approval.approvalId
+        const rejectRes = await fetch(`${baseUrl}/api/v1/agent/approvals/${rejectApprovalId}`, {
+          method: 'POST',
+          headers: authHeaders({ 'content-type': 'application/json' }),
+          body: JSON.stringify({ decision: 'reject', reason: '不要执行危险操作' }),
+        })
+        expect(rejectRes.status).toBe(200)
+      })
+
+      expect(rejectApprovalId).toBeTruthy()
+      const detail = await fetchDetail(baseUrl, session.id)
+      const assistant = detail.messages[1]!
+      const rejectedTool = findToolCall(assistant, 'tc-b04-reject')
+      expect(rejectedTool).toBeDefined()
+      expect(rejectedTool?.status).toBe('rejected')
+      // 拒绝原因保留在 approval.reason 与 error，不作为 resultPreview
+      expect(rejectedTool?.approval?.status).toBe('rejected')
+      expect(rejectedTool?.approval?.reason).toBe('不要执行危险操作')
+      expect(rejectedTool?.error).toContain('不要执行危险操作')
+      expect(rejectedTool?.error).toContain('用户拒绝执行该操作')
+      expect(rejectedTool?.resultPreview ?? '').not.toContain('用户拒绝执行该操作')
+      expect(rejectedTool?.resultPreview ?? '').not.toContain('不要执行危险操作')
+      expect(rejectedTool?.resultPreview).toBeUndefined()
+
+      // 正常工具错误结果：仍同时写入 resultPreview 与 error
+      const normalErrorTool = findToolCall(assistant, 'tc-b04-normal-error')
+      expect(normalErrorTool).toBeDefined()
+      expect(normalErrorTool?.status).toBe('rejected')
+      expect(normalErrorTool?.resultPreview).toContain('card not found')
+      expect(normalErrorTool?.error).toContain('card not found')
     } finally {
       await app.close()
     }

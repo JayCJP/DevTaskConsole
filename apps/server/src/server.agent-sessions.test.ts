@@ -7,14 +7,25 @@ import {
   agentSessionDetailSchema,
   agentSessionListResponseSchema,
   agentSessionSchema,
+  collectMessageText,
+  collectMessageToolCalls,
   defaultAgentModel,
   type AgentCitedCard,
+  type AgentMessagePart,
   type AgentToolCall,
 } from '@devtask/shared'
 import { buildServer } from './server.js'
 import { AppSettingsStore } from './settings/app-settings-store.js'
-import { AgentSessionStore } from './storage/agent-sessions-store.js'
-import { getDatabase, resetDatabaseForTests } from './storage/database.js'
+import {
+  AgentSessionStore,
+  MAX_PARTS_JSON_BYTES,
+  protectPartsForPersistence,
+} from './storage/agent-sessions-store.js'
+import {
+  ensureAgentMessagesPartsSchema,
+  getDatabase,
+  resetDatabaseForTests,
+} from './storage/database.js'
 
 const TOKEN = 'test-agent-session-token'
 const directories: string[] = []
@@ -232,14 +243,16 @@ describe('Bear Agent sessions API', () => {
 
       await store.appendMessage(session.id, {
         role: 'user',
-        content: '帮我看下这个需求能不能发 pre',
+        parts: [{ type: 'text', id: 'u:1', text: '帮我看下这个需求能不能发 pre' }],
         citedCards: [citedCard],
         createdAt: '2026-12-10T08:00:05.000Z',
       })
       await store.appendMessage(session.id, {
         role: 'assistant',
-        content: '已确认不在 Harness Phase 4-6，且已获批触发预发部署。',
-        toolCalls: [toolCall],
+        parts: [
+          { type: 'text', id: 't:1', text: '已确认不在 Harness Phase 4-6，且已获批触发预发部署。' },
+          { type: 'tool', id: toolCall.id, toolCall },
+        ],
         status: 'done',
         createdAt: '2026-12-10T08:01:20.000Z',
       })
@@ -255,8 +268,16 @@ describe('Bear Agent sessions API', () => {
       expect(detail.messages).toHaveLength(2)
       expect(detail.messages[0]?.role).toBe('user')
       expect(detail.messages[0]?.citedCards).toEqual([citedCard])
+      expect(detail.messages[0]?.parts[0]).toEqual({
+        type: 'text',
+        id: 'u:1',
+        text: '帮我看下这个需求能不能发 pre',
+      })
       expect(detail.messages[1]?.role).toBe('assistant')
-      expect(detail.messages[1]?.toolCalls).toEqual([toolCall])
+      expect(collectMessageToolCalls(detail.messages[1]!)).toEqual([toolCall])
+      expect(collectMessageText(detail.messages[1]!)).toBe(
+        '已确认不在 Harness Phase 4-6，且已获批触发预发部署。',
+      )
     } finally {
       await app.close()
     }
@@ -394,9 +415,18 @@ describe('Bear Agent sessions API', () => {
         ).json(),
       )
 
-      await store.appendMessage(target.id, { role: 'user', content: 'target msg 1' })
-      await store.appendMessage(target.id, { role: 'assistant', content: 'target msg 2' })
-      await store.appendMessage(keeper.id, { role: 'user', content: 'keeper msg 1' })
+      await store.appendMessage(target.id, {
+        role: 'user',
+        parts: [{ type: 'text', id: 'u:t1', text: 'target msg 1' }],
+      })
+      await store.appendMessage(target.id, {
+        role: 'assistant',
+        parts: [{ type: 'text', id: 't:t2', text: 'target msg 2' }],
+      })
+      await store.appendMessage(keeper.id, {
+        role: 'user',
+        parts: [{ type: 'text', id: 'u:k1', text: 'keeper msg 1' }],
+      })
 
       const deletedRes = await app.inject({
         method: 'DELETE',
@@ -433,7 +463,7 @@ describe('Bear Agent sessions API', () => {
         ).json(),
       )
       expect(keeperDetail.messages).toHaveLength(1)
-      expect(keeperDetail.messages[0]?.content).toBe('keeper msg 1')
+      expect(collectMessageText(keeperDetail.messages[0]!)).toBe('keeper msg 1')
     } finally {
       await app.close()
     }
@@ -450,24 +480,28 @@ describe('Bear Agent sessions API', () => {
     })
     await seedStore.appendMessage(streamingSession.id, {
       role: 'user',
-      content: '巡检所有工作区状态',
+      parts: [{ type: 'text', id: 'u:sw1', text: '巡检所有工作区状态' }],
       status: 'done',
       createdAt: '2026-12-10T07:50:00.000Z',
     })
     await seedStore.appendMessage(streamingSession.id, {
       role: 'assistant',
-      content: '正在检查工作区状态…',
-      status: 'streaming',
-      toolCalls: [
+      parts: [
+        { type: 'text', id: 't:sw1', text: '正在检查工作区状态…' },
         {
+          type: 'tool',
           id: 'tc-running',
-          toolName: 'list_workspaces',
-          source: 'devtask_mcp',
-          risk: 'read_auto',
-          status: 'running',
-          paramsPreview: '{}',
+          toolCall: {
+            id: 'tc-running',
+            toolName: 'list_workspaces',
+            source: 'devtask_mcp',
+            risk: 'read_auto',
+            status: 'running',
+            paramsPreview: '{}',
+          },
         },
       ],
+      status: 'streaming',
       createdAt: '2026-12-10T07:50:01.000Z',
     })
 
@@ -478,34 +512,37 @@ describe('Bear Agent sessions API', () => {
     })
     await seedStore.appendMessage(approvalSession.id, {
       role: 'user',
-      content: '帮我部署 pre',
+      parts: [{ type: 'text', id: 'u:ap1', text: '帮我部署 pre' }],
       status: 'done',
       createdAt: '2026-12-10T07:51:00.000Z',
     })
     await seedStore.appendMessage(approvalSession.id, {
       role: 'assistant',
-      content: '',
-      status: 'awaiting_approval',
-      toolCalls: [
+      parts: [
         {
+          type: 'tool',
           id: 'tc-pending',
-          toolName: 'devops_deploy_multiple',
-          source: 'devtask_mcp',
-          risk: 'confirm_required',
-          status: 'awaiting_approval',
-          paramsPreview: '{"env":"pre"}',
-          approvalId: 'appr-pending',
-          approval: {
-            approvalId: 'appr-pending',
-            toolCallId: 'tc-pending',
+          toolCall: {
+            id: 'tc-pending',
             toolName: 'devops_deploy_multiple',
+            source: 'devtask_mcp',
             risk: 'confirm_required',
-            status: 'pending',
+            status: 'awaiting_approval',
             paramsPreview: '{"env":"pre"}',
-            requestedAt: '2026-12-10T07:51:02.000Z',
+            approvalId: 'appr-pending',
+            approval: {
+              approvalId: 'appr-pending',
+              toolCallId: 'tc-pending',
+              toolName: 'devops_deploy_multiple',
+              risk: 'confirm_required',
+              status: 'pending',
+              paramsPreview: '{"env":"pre"}',
+              requestedAt: '2026-12-10T07:51:02.000Z',
+            },
           },
         },
       ],
+      status: 'awaiting_approval',
       createdAt: '2026-12-10T07:51:02.000Z',
     })
 
@@ -516,19 +553,23 @@ describe('Bear Agent sessions API', () => {
     })
     await seedStore.appendMessage(idleSession.id, {
       role: 'assistant',
-      content: '一切正常。',
-      status: 'done',
-      toolCalls: [
+      parts: [
+        { type: 'text', id: 't:id1', text: '一切正常。' },
         {
+          type: 'tool',
           id: 'tc-done',
-          toolName: 'list_workspaces',
-          source: 'devtask_mcp',
-          risk: 'read_auto',
-          status: 'done',
-          paramsPreview: '{}',
-          resultPreview: '3 个工作区',
+          toolCall: {
+            id: 'tc-done',
+            toolName: 'list_workspaces',
+            source: 'devtask_mcp',
+            risk: 'read_auto',
+            status: 'done',
+            paramsPreview: '{}',
+            resultPreview: '3 个工作区',
+          },
         },
       ],
+      status: 'done',
       createdAt: '2026-12-10T07:40:00.000Z',
     })
 
@@ -549,9 +590,17 @@ describe('Bear Agent sessions API', () => {
       expect(streamingDetail.status).toBe('aborted')
       expect(streamingDetail.messages[0]?.status).toBe('done')
       expect(streamingDetail.messages[1]?.status).toBe('aborted')
-      expect(streamingDetail.messages[1]?.content).toContain('正在检查工作区状态…')
-      expect(streamingDetail.messages[1]?.content).toContain('因服务重启已中断')
-      expect(streamingDetail.messages[1]?.toolCalls[0]?.status).toBe('aborted')
+      const streamingText = collectMessageText(streamingDetail.messages[1]!)
+      expect(streamingText).toContain('正在检查工作区状态…')
+      expect(
+        streamingDetail.messages[1]?.parts.some(
+          (part) => part.type === 'notice' && part.text.includes('因服务重启已中断'),
+        ),
+      ).toBe(true)
+      expect(collectMessageToolCalls(streamingDetail.messages[1]!)[0]).toMatchObject({
+        id: 'tc-running',
+        status: 'aborted',
+      })
 
       const approvalDetail = agentSessionDetailSchema.parse(
         (
@@ -564,13 +613,11 @@ describe('Bear Agent sessions API', () => {
       )
       expect(approvalDetail.status).toBe('aborted')
       expect(approvalDetail.messages[1]?.status).toBe('aborted')
-      expect(approvalDetail.messages[1]?.content).toContain('因服务重启已中断')
-      expect(approvalDetail.messages[1]?.toolCalls[0]?.status).toBe('aborted')
-      expect(approvalDetail.messages[1]?.toolCalls[0]?.approval?.status).toBe('aborted')
-      expect(approvalDetail.messages[1]?.toolCalls[0]?.approval?.reason).toContain(
-        '因服务重启已中断',
-      )
-      expect(approvalDetail.messages[1]?.toolCalls[0]?.approval?.decidedAt).toBeDefined()
+      const approvalTools = collectMessageToolCalls(approvalDetail.messages[1]!)
+      expect(approvalTools[0]?.status).toBe('aborted')
+      expect(approvalTools[0]?.approval?.status).toBe('aborted')
+      expect(approvalTools[0]?.approval?.reason).toContain('因服务重启已中断')
+      expect(approvalTools[0]?.approval?.decidedAt).toBeDefined()
 
       const idleDetail = agentSessionDetailSchema.parse(
         (
@@ -583,8 +630,8 @@ describe('Bear Agent sessions API', () => {
       )
       expect(idleDetail.status).toBe('idle')
       expect(idleDetail.messages[0]?.status).toBe('done')
-      expect(idleDetail.messages[0]?.content).toBe('一切正常。')
-      expect(idleDetail.messages[0]?.toolCalls[0]?.status).toBe('done')
+      expect(collectMessageText(idleDetail.messages[0]!)).toBe('一切正常。')
+      expect(collectMessageToolCalls(idleDetail.messages[0]!)[0]?.status).toBe('done')
     } finally {
       await restartedApp.close()
     }
@@ -602,10 +649,176 @@ describe('Bear Agent sessions API', () => {
           })
         ).json(),
       )
-      const occurrences = streamingAgain.messages[1]?.content.split('因服务重启已中断').length ?? 0
-      expect(occurrences - 1).toBe(1)
+      const noticeCount =
+        streamingAgain.messages[1]?.parts.filter(
+          (part) => part.type === 'notice' && part.text.includes('因服务重启已中断'),
+        ).length ?? 0
+      expect(noticeCount).toBe(1)
     } finally {
       await restartedAgain.close()
     }
+  })
+
+  it('migrates legacy agent_messages table (content/tool_calls_json) to parts_json schema idempotently and drops legacy messages', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const db = getDatabase(dataDirectory)
+    // 构造旧表结构并写入一条旧消息，模拟历史库
+    db.exec('DROP TABLE agent_messages')
+    db.exec(`CREATE TABLE agent_messages (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL,
+      cited_cards_json TEXT NOT NULL DEFAULT '[]',
+      tool_calls_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'done',
+      created_at TEXT NOT NULL
+    )`)
+    db.prepare(
+      `INSERT INTO agent_sessions (id, title, model, status, created_at, updated_at)
+       VALUES ('s-legacy', '旧会话', 'claude-sonnet-4', 'idle', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+    ).run()
+    db.exec(
+      `INSERT INTO agent_messages (id, session_id, role, content, status, created_at)
+       VALUES ('m-legacy-1', 's-legacy', 'user', '旧消息内容', 'done', '2026-01-01T00:00:00.000Z')`,
+    )
+
+    // 再次打开数据库触发迁移
+    resetDatabaseForTests()
+    const migrated = getDatabase(dataDirectory)
+    const columns = (
+      migrated.prepare("SELECT name FROM pragma_table_info('agent_messages')").all() as Array<{
+        name: string
+      }>
+    ).map((row) => row.name)
+    expect(columns).toEqual([
+      'id',
+      'session_id',
+      'role',
+      'parts_json',
+      'cited_cards_json',
+      'status',
+      'created_at',
+    ])
+    // 旧消息数据被丢弃（不兼容历史数据）
+    expect(
+      (migrated.prepare('SELECT COUNT(*) AS count FROM agent_messages').get() as { count: number })
+        .count,
+    ).toBe(0)
+    // 会话元数据表不受影响
+    expect(
+      (
+        migrated.prepare("SELECT title FROM agent_sessions WHERE id = 's-legacy'").get() as {
+          title: string
+        }
+      ).title,
+    ).toBe('旧会话')
+
+    // 幂等：重复执行迁移不报错，且不会清掉迁移后新写入的消息
+    const store = new AgentSessionStore(dataDirectory)
+    await store.appendMessage('s-legacy', {
+      role: 'assistant',
+      parts: [{ type: 'text', id: 't:1', text: '迁移后新消息' }],
+    })
+    expect(() => ensureAgentMessagesPartsSchema(migrated)).not.toThrow()
+    const detail = await store.getSessionDetail('s-legacy')
+    expect(detail?.messages).toHaveLength(1)
+    expect(collectMessageText(detail!.messages[0]!)).toBe('迁移后新消息')
+  })
+
+  it('rejects writing a legacy content column into the new agent_messages schema', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const db = getDatabase(dataDirectory)
+    expect(() =>
+      db.exec(
+        `INSERT INTO agent_messages (id, session_id, role, content, status, created_at)
+         VALUES ('m-x', 's-x', 'user', 'hi', 'done', '2026-01-01T00:00:00.000Z')`,
+      ),
+    ).toThrow()
+  })
+})
+
+describe('protectPartsForPersistence 体积保护', () => {
+  it('truncates oversized reasoning text to keep JSON within limit', () => {
+    const huge = 'a'.repeat(200_000)
+    const parts: AgentMessagePart[] = [
+      {
+        type: 'reasoning',
+        id: 'r:1',
+        text: huge,
+        status: 'done',
+        startedAt: '2026-01-01T00:00:00.000Z',
+      },
+      { type: 'text', id: 't:1', text: '正文保留' },
+    ]
+    const protectedParts = protectPartsForPersistence(parts)
+    const reasoning = protectedParts.find((part) => part.type === 'reasoning')
+    expect(reasoning?.type).toBe('reasoning')
+    if (reasoning?.type === 'reasoning') {
+      expect(reasoning.text.length).toBeLessThan(huge.length)
+      expect(reasoning.text).toContain('已截断')
+    }
+    expect(protectedParts.some((part) => part.type === 'text' && part.text === '正文保留')).toBe(
+      true,
+    )
+    expect(Buffer.byteLength(JSON.stringify(protectedParts), 'utf8')).toBeLessThanOrEqual(
+      MAX_PARTS_JSON_BYTES,
+    )
+  })
+
+  it('replaces oversized base64 image parts with notice while keeping structured tool/openui/task parts', () => {
+    const hugeBase64 = 'A'.repeat(600_000)
+    const parts: AgentMessagePart[] = [
+      {
+        type: 'tool',
+        id: 'tc-1',
+        toolCall: {
+          id: 'tc-1',
+          toolName: 'list_workspaces',
+          source: 'devtask_mcp',
+          risk: 'read_auto',
+          status: 'done',
+          paramsPreview: '{}',
+        },
+      },
+      {
+        type: 'image',
+        id: 'img:1',
+        mediaType: 'image/png',
+        source: { type: 'base64', data: hugeBase64 },
+      },
+      { type: 'openui', id: 'tool:tc-1', text: 'root = Text("ok")', status: 'done' },
+      { type: 'task', id: 'task:t1', taskId: 't1', title: '后台任务', status: 'running' },
+    ]
+    const protectedParts = protectPartsForPersistence(parts)
+    expect(protectedParts.some((part) => part.type === 'image')).toBe(false)
+    const notice = protectedParts.find((part) => part.type === 'notice')
+    expect(notice?.type).toBe('notice')
+    if (notice?.type === 'notice') {
+      expect(notice.id).toMatch(/^notice:image-omitted:/)
+      expect(notice.kind).toBe('info')
+      expect(notice.text).toContain('图片过大已省略')
+    }
+    expect(protectedParts.some((part) => part.type === 'tool')).toBe(true)
+    expect(protectedParts.some((part) => part.type === 'openui' && part.status === 'done')).toBe(
+      true,
+    )
+    expect(protectedParts.some((part) => part.type === 'task' && part.taskId === 't1')).toBe(true)
+    expect(Buffer.byteLength(JSON.stringify(protectedParts), 'utf8')).toBeLessThanOrEqual(
+      MAX_PARTS_JSON_BYTES,
+    )
+  })
+
+  it('keeps small url images and normal parts untouched', () => {
+    const parts: AgentMessagePart[] = [
+      {
+        type: 'image',
+        id: 'img:url',
+        mediaType: 'image/webp',
+        source: { type: 'url', url: 'https://example.com/a.webp' },
+      },
+      { type: 'text', id: 't:small', text: '小文本' },
+    ]
+    expect(protectPartsForPersistence(parts)).toEqual(parts)
   })
 })
