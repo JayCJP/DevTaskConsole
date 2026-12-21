@@ -13,11 +13,7 @@ import type { ApplicationMappingStore } from '../integrations/application-mappin
 import type { GitLabAdapter } from '../integrations/gitlab.js'
 import type { ConsoleSettingsView } from '../settings/console-settings-adapter.js'
 import type { StoryServiceSupervisor } from '../services/story-service-supervisor.js'
-import {
-  deleteWorkspace,
-  WorkspaceNotFoundError,
-  WorkspaceRegistryInputError,
-} from '../workspaces/registry.js'
+import { WorkspaceNotFoundError, WorkspaceRegistryInputError } from '../workspaces/registry.js'
 import {
   WorkspaceConflictError,
   WorkspaceDependencyError,
@@ -33,10 +29,10 @@ import {
   WorkspaceBindingStore,
 } from '../workspaces/bindings.js'
 import {
-  captureWorkspaceCleanup,
-  cleanupCapturedWorkspaceService,
-  type WorkspaceCleanupDeps,
-} from '../workspaces/ownership-cleanup.js'
+  deleteWorkspaceStory,
+  unbindWorkspaceStory,
+  type WorkspaceActionDeps,
+} from '../workspaces/workspace-service.js'
 import { resolveSourceRoot } from '../workspaces/repository-candidates.js'
 import { syncWorkspaceRegistry } from '../workspaces/scan-sync.js'
 import { invalidParameters } from './support.js'
@@ -66,15 +62,16 @@ export interface WorkspaceRouteDeps {
 }
 
 /**
- * 构造工作区实例清理依赖：HTTP 与 MCP 共用同一归属核验与清理实现。
+ * 构造工作区业务动作依赖：HTTP 与 MCP 调用同一份解绑/删除实现。
  * @param deps 工作区路由依赖
- * @returns 清理依赖
+ * @returns 工作区业务动作依赖
  */
-function cleanupDepsOf(deps: WorkspaceRouteDeps): WorkspaceCleanupDeps {
+function actionDepsOf(deps: WorkspaceRouteDeps): WorkspaceActionDeps {
   return {
     workspacesRoot: deps.workspacesRoot,
     bindings: deps.bindings,
     supervisor: deps.supervisor,
+    ...(deps.onWorkspaceChanged ? { onWorkspaceChanged: deps.onWorkspaceChanged } : {}),
   }
 }
 
@@ -155,31 +152,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
       })
     }
     try {
-      // 主操作前捕获绑定、工作区路径/项目、本地需求身份与实例登记：
-      // 预取失败不阻断删除，只产生告警；归属不明时保留注册。
-      const captureWarnings: string[] = []
-      const captureLogs: string[] = []
-      const captured = await captureWorkspaceCleanup(
-        cleanupDepsOf(deps),
-        { workspaceName: params.data.name },
-        captureWarnings,
-        captureLogs,
-      )
-      const result = await deleteWorkspace(deps.workspacesRoot, params.data.name)
-      result.warnings.push(...captureWarnings)
-      result.logs.push(...captureLogs)
-      // 目录已删除，定点清理 DB 行，避免工作区列表残留
-      await deps.bindings.deleteWorkspaceByName(params.data.name)
-      // 主操作完成后按捕获目标清理实例；失败只告警，不回滚已删的工作区
-      await cleanupCapturedWorkspaceService(
-        cleanupDepsOf(deps),
-        captured,
-        result.warnings,
-        result.logs,
-      )
-      // 工作区已变化：失效收件箱/实例页页面缓存
-      deps.onWorkspaceChanged?.()
-      return result
+      return await deleteWorkspaceStory(actionDepsOf(deps), params.data.name)
     } catch (error) {
       if (error instanceof WorkspaceNotFoundError) {
         return reply.code(404).send({
@@ -324,29 +297,18 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
     const params = z.object({ tapdStoryId: z.string().min(1).max(200) }).safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
     try {
-      // 重复解绑已不存在的绑定属于无变化操作，不触发页面失效
-      let hadBinding = true
-      try {
-        hadBinding = (await deps.bindings.list()).some(
-          (item) => item.tapdStoryId === params.data.tapdStoryId,
-        )
-      } catch {
-        // 读取失败时保持保守：主操作若成功仍失效
+      const result = await unbindWorkspaceStory(actionDepsOf(deps), params.data.tapdStoryId)
+      return {
+        bindings: result.bindings,
+        warnings: result.warnings,
+        logs: result.logs,
       }
-      // 解绑前捕获绑定、工作区路径/项目、本地需求与实例登记，再执行解绑主操作
-      const warnings: string[] = []
-      const logs: string[] = []
-      const captured = await captureWorkspaceCleanup(
-        cleanupDepsOf(deps),
-        { tapdStoryId: params.data.tapdStoryId },
-        warnings,
-        logs,
-      )
-      const bindings = await deps.bindings.remove(params.data.tapdStoryId)
-      await cleanupCapturedWorkspaceService(cleanupDepsOf(deps), captured, warnings, logs)
-      if (hadBinding) deps.onWorkspaceChanged?.()
-      return { bindings, warnings, logs }
     } catch (error) {
+      if (error instanceof WorkspaceBindingInputError) {
+        return reply.code(400).send({
+          error: { code: 'INVALID_WORKSPACE_BINDING', message: error.message },
+        })
+      }
       request.log.error(
         { code: 'WORKSPACE_BINDING_DELETE_FAILED' },
         'Unable to remove workspace binding',

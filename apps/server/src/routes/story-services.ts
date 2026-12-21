@@ -1,13 +1,18 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import type { ServiceEvent, Snapshot } from '@devtask/shared'
-import { resolve } from 'node:path'
 import type { CronMappingStore } from '../aggregator/cron-data.js'
 import type { ScheduledTaskClient } from '../services/scheduled-tasks.js'
-import { pauseOwnedCronTasks, resumePausedCronTasks } from '../services/cron/cron-lifecycle.js'
+import {
+  InstanceActionError,
+  removeInstanceAction,
+  startInstanceAction,
+  stopInstanceAction,
+  type InstanceActionDeps,
+} from '../services/instance-service.js'
 import type { StoryService, StoryServiceSupervisor } from '../services/story-service-supervisor.js'
 import { storyIdSchema } from './schemas.js'
-import { RouteError, controlError, invalidParameters } from './support.js'
+import { controlError, invalidParameters } from './support.js'
 
 /** Story 服务路由依赖 */
 export interface StoryServiceRouteDeps {
@@ -25,6 +30,22 @@ export interface StoryServiceRouteDeps {
   snapshotProvider: (force?: boolean) => Promise<Snapshot>
   /** 服务启动/停止/删除成功后回调（失效实例页与定时页页面缓存） */
   onServiceChanged?: () => void
+}
+
+/**
+ * 构造实例业务动作依赖：HTTP 与 MCP 共用同一启停/注销实现。
+ * @param deps 路由依赖
+ * @returns 实例动作依赖
+ */
+function instanceActionDepsOf(deps: StoryServiceRouteDeps): InstanceActionDeps {
+  return {
+    supervisor: deps.supervisor,
+    mappings: deps.mappings,
+    client: deps.client,
+    workspacesRoot: deps.workspacesRoot,
+    snapshotProvider: deps.snapshotProvider,
+    ...(deps.onServiceChanged ? { onServiceChanged: deps.onServiceChanged } : {}),
+  }
 }
 
 /**
@@ -94,9 +115,10 @@ export function registerStoryServiceRoutes(
     const params = z.object({ storyId: storyIdSchema }).safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
     try {
-      const snapshot = await deps.snapshotProvider(false)
-      const requirement = snapshot.requirements.find((item) => item.storyId === params.data.storyId)
-      if (!requirement?.workspacePath) {
+      const service = await startInstanceAction(instanceActionDepsOf(deps), params.data.storyId)
+      return reply.code(200).send(publicStoryService(service))
+    } catch (error) {
+      if (error instanceof InstanceActionError && error.code === 'STORY_WORKSPACE_UNAVAILABLE') {
         return reply.code(409).send({
           error: {
             code: 'STORY_WORKSPACE_UNAVAILABLE',
@@ -105,14 +127,6 @@ export function registerStoryServiceRoutes(
           },
         })
       }
-      const service = await deps.supervisor.ensureRunning(
-        requirement.storyId,
-        resolve(deps.workspacesRoot, requirement.workspacePath),
-        deps.workspacesRoot,
-      )
-      deps.onServiceChanged?.()
-      return reply.code(200).send(publicStoryService(service))
-    } catch (error) {
       request.log.error(
         { code: 'STORY_SERVICE_START_FAILED' },
         'Unable to start Story CodeBuddy service',
@@ -131,40 +145,13 @@ export function registerStoryServiceRoutes(
     const params = z.object({ storyId: storyIdSchema }).safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
     try {
-      const service = await deps.supervisor.inspect(params.data.storyId)
-      if (!service) {
-        throw new RouteError(
-          404,
-          'STORY_SERVICE_NOT_FOUND',
-          'No CodeBuddy service has been assigned to this Story.',
-        )
-      }
-      const pause = await pauseOwnedCronTasks(
-        deps,
-        params.data.storyId,
-        service.port,
-        service.status === 'running',
-      )
-      let stopped
-      try {
-        stopped = await deps.supervisor.stop(params.data.storyId)
-      } catch (error) {
-        // 停服失败时把刚暂停的任务恢复回去，避免出现「提示停止失败、任务却已被暂停」的错位状态
-        const restored = await resumePausedCronTasks(deps, service.port, pause.paused)
-        throw new RouteError(
-          409,
-          'STORY_SERVICE_STOP_FAILED',
-          `${messageOf(error)}（已尝试恢复 ${restored}/${pause.paused.length} 个被暂停的定时任务，请确认后再重试。）`,
-        )
-      }
-      deps.onServiceChanged?.()
-      return {
-        storyId: stopped.storyId,
-        status: stopped.status,
-        pausedTasks: pause.paused,
-        warnings: pause.warnings,
-      }
+      return await stopInstanceAction(instanceActionDepsOf(deps), params.data.storyId)
     } catch (error) {
+      if (error instanceof InstanceActionError) {
+        return reply.code(error.status).send({
+          error: { code: error.code, message: error.message },
+        })
+      }
       return controlError(request, reply, error)
     }
   })
@@ -174,17 +161,7 @@ export function registerStoryServiceRoutes(
     if (!params.success) return invalidParameters(reply)
     try {
       // 派发轮次不再入库：删除映射只依赖 supervisor 的 stopped / 端口释放校验
-      const removed = await deps.supervisor.remove(params.data.storyId)
-      const mappings = (await deps.mappings.list()).filter(
-        (mapping) => mapping.storyId === params.data.storyId,
-      )
-      deps.onServiceChanged?.()
-      return {
-        storyId: removed.storyId,
-        removed: true,
-        // 任务本身属于 CodeBuddy，不在删映射时连带删除；如实提示仍绑定的任务数量
-        boundTasks: mappings.map((mapping) => mapping.taskId),
-      }
+      return await removeInstanceAction(instanceActionDepsOf(deps), params.data.storyId)
     } catch (error) {
       return controlError(request, reply, error)
     }
@@ -214,11 +191,3 @@ function publicStoryService(service: StoryService): {
   }
 }
 
-/**
- * 提取错误文案。
- * @param error 原始错误
- * @returns 错误消息，非 Error 时返回 unknown error
- */
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : 'unknown error'
-}
