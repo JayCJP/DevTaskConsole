@@ -32,6 +32,11 @@ import {
   WorkspaceBindingInputError,
   WorkspaceBindingStore,
 } from '../workspaces/bindings.js'
+import {
+  captureWorkspaceCleanup,
+  cleanupCapturedWorkspaceService,
+  type WorkspaceCleanupDeps,
+} from '../workspaces/ownership-cleanup.js'
 import { resolveSourceRoot } from '../workspaces/repository-candidates.js'
 import { syncWorkspaceRegistry } from '../workspaces/scan-sync.js'
 import { invalidParameters } from './support.js'
@@ -61,60 +66,15 @@ export interface WorkspaceRouteDeps {
 }
 
 /**
- * 查询工作区绑定的 Story ID。必须在删除 workspaces 表行之前调用，否则绑定信息已丢失。
- * 查询失败只记警告、不阻断工作区删除主流程。
+ * 构造工作区实例清理依赖：HTTP 与 MCP 共用同一归属核验与清理实现。
  * @param deps 工作区路由依赖
- * @param workspaceName 工作区名
- * @param warnings 告警收集数组，失败时追加说明
- * @returns 绑定的 Story ID；未绑定或查询失败时返回 undefined
+ * @returns 清理依赖
  */
-async function resolveBoundStoryId(
-  deps: WorkspaceRouteDeps,
-  workspaceName: string,
-  warnings: string[],
-): Promise<string | undefined> {
-  try {
-    const binding = await deps.bindings.findByWorkspace(workspaceName)
-    return binding?.tapdStoryId
-  } catch (error) {
-    warnings.push(
-      `查询工作区绑定失败，关联服务注册可能残留：${error instanceof Error ? error.message : String(error)}`,
-    )
-    return undefined
-  }
-}
-
-/**
- * 联动清理绑定 Story 的服务注册：先停止服务，再删除注册行。
- * 任一步失败都只记警告、不抛出，保证删除工作区/解绑主操作不被阻断。
- * @param deps 工作区路由依赖
- * @param storyId Story 标识
- * @param warnings 告警收集数组，失败时追加说明
- * @param logs 操作日志数组，成功时追加说明
- * @returns 无返回值
- */
-async function cleanupBoundService(
-  deps: WorkspaceRouteDeps,
-  storyId: string,
-  warnings: string[],
-  logs: string[],
-): Promise<void> {
-  try {
-    const service = await deps.supervisor.get(storyId)
-    if (!service) {
-      logs.push(`Story ${storyId} 无服务注册，无需清理。`)
-      return
-    }
-    if (service.status !== 'stopped') {
-      await deps.supervisor.stop(storyId)
-      logs.push(`已停止 Story ${storyId} 的服务。`)
-    }
-    await deps.supervisor.remove(storyId)
-    logs.push(`已删除 Story ${storyId} 的服务注册。`)
-  } catch (error) {
-    warnings.push(
-      `关联服务清理失败（${error instanceof Error ? error.message : String(error)}），服务注册已保留，请手动停止/删除。`,
-    )
+function cleanupDepsOf(deps: WorkspaceRouteDeps): WorkspaceCleanupDeps {
+  return {
+    workspacesRoot: deps.workspacesRoot,
+    bindings: deps.bindings,
+    supervisor: deps.supervisor,
   }
 }
 
@@ -192,18 +152,28 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
       })
     }
     try {
-      // 查询结果与告警先收集，待 deleteWorkspace 返回后统一并入结果
-      const lookupWarnings: string[] = []
-      // 绑定查询必须在删表前完成，否则 tapd_story_id 已随行删除
-      const storyId = await resolveBoundStoryId(deps, params.data.name, lookupWarnings)
+      // 主操作前捕获绑定、工作区路径/项目、本地需求身份与实例登记：
+      // 预取失败不阻断删除，只产生告警；归属不明时保留注册。
+      const captureWarnings: string[] = []
+      const captureLogs: string[] = []
+      const captured = await captureWorkspaceCleanup(
+        cleanupDepsOf(deps),
+        { workspaceName: params.data.name },
+        captureWarnings,
+        captureLogs,
+      )
       const result = await deleteWorkspace(deps.workspacesRoot, params.data.name)
-      result.warnings.push(...lookupWarnings)
-      // 物理删除完成后联动停止并清理关联服务注册；失败只告警，不回滚已删的工作区
-      if (storyId) {
-        await cleanupBoundService(deps, storyId, result.warnings, result.logs)
-      }
+      result.warnings.push(...captureWarnings)
+      result.logs.push(...captureLogs)
       // 目录已删除，定点清理 DB 行，避免工作区列表残留
       await deps.bindings.deleteWorkspaceByName(params.data.name)
+      // 主操作完成后按捕获目标清理实例；失败只告警，不回滚已删的工作区
+      await cleanupCapturedWorkspaceService(
+        cleanupDepsOf(deps),
+        captured,
+        result.warnings,
+        result.logs,
+      )
       // 工作区已变化：失效收件箱/实例页页面缓存
       deps.onWorkspaceChanged?.()
       return result
@@ -348,11 +318,17 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
     const params = z.object({ tapdStoryId: z.string().min(1).max(200) }).safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
     try {
-      const bindings = await deps.bindings.remove(params.data.tapdStoryId)
-      // 解绑后联动停止并清理该需求关联的服务注册；失败只告警，不回滚已解绑的绑定
+      // 解绑前捕获绑定、工作区路径/项目、本地需求与实例登记，再执行解绑主操作
       const warnings: string[] = []
       const logs: string[] = []
-      await cleanupBoundService(deps, params.data.tapdStoryId, warnings, logs)
+      const captured = await captureWorkspaceCleanup(
+        cleanupDepsOf(deps),
+        { tapdStoryId: params.data.tapdStoryId },
+        warnings,
+        logs,
+      )
+      const bindings = await deps.bindings.remove(params.data.tapdStoryId)
+      await cleanupCapturedWorkspaceService(cleanupDepsOf(deps), captured, warnings, logs)
       deps.onWorkspaceChanged?.()
       return { bindings, warnings, logs }
     } catch (error) {

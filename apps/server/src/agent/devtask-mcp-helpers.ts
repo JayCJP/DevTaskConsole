@@ -169,36 +169,6 @@ export function publicStoryService(service: StoryService): {
 }
 
 /**
- * 联动清理绑定 Story 的实例注册：先停服再删除注册行，失败仅收集告警不阻断主流程。
- * @param supervisor Story 服务监督器
- * @param storyId 关联 Story 标识
- * @param warnings 告警收集数组
- * @param logs 日志收集数组
- */
-export async function cleanupBoundService(
-  supervisor: Pick<StoryServiceSupervisor, 'get' | 'stop' | 'remove'>,
-  storyId: string,
-  warnings: string[],
-  logs: string[],
-): Promise<void> {
-  try {
-    const service = await supervisor.get(storyId)
-    if (!service) {
-      logs.push(`Story ${storyId} 无实例注册，无需清理。`)
-      return
-    }
-    if (service.status !== 'stopped') {
-      await supervisor.stop(storyId)
-      logs.push(`已停止 Story ${storyId} 的实例。`)
-    }
-    await supervisor.remove(storyId)
-    logs.push(`已删除 Story ${storyId} 的实例注册。`)
-  } catch (error) {
-    warnings.push(`关联实例清理失败（${messageOf(error)}），实例注册已保留，请手动停止/删除。`)
-  }
-}
-
-/**
  * 从 DevOps 触发构建响应中尽力解析构建号。
  * @param raw DevOps 原始响应
  * @returns 构建号字符串或 undefined

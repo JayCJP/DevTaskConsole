@@ -25,12 +25,11 @@ import {
 import { resolveSourceRoot } from '../workspaces/repository-candidates.js'
 import { syncWorkspaceRegistry } from '../workspaces/scan-sync.js'
 import {
-  cleanupBoundService,
-  mcpError,
-  mcpOk,
-  messageOf,
-  type DevtaskMcpDeps,
-} from './devtask-mcp-helpers.js'
+  captureWorkspaceCleanup,
+  cleanupCapturedWorkspaceService,
+  type WorkspaceCleanupDeps,
+} from '../workspaces/ownership-cleanup.js'
+import { mcpError, mcpOk, messageOf, type DevtaskMcpDeps } from './devtask-mcp-helpers.js'
 
 /** MCP 工具列表类型（直接复用 SDK 选项类型，避免显式 any） */
 export type DevtaskToolList = NonNullable<SdkMcpServerOptions['tools']>
@@ -698,25 +697,27 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
     },
     async (args) => {
       try {
-        const lookupWarnings: string[] = []
-        let boundStoryId: string | undefined
-        try {
-          boundStoryId = (await deps.workspaceBindings.findByWorkspace(args.workspaceName))
-            ?.tapdStoryId
-        } catch (error) {
-          lookupWarnings.push(`查询工作区绑定失败，关联实例注册可能残留：${messageOf(error)}`)
+        // 主操作前捕获绑定、工作区路径/项目、本地需求身份与实例登记；
+        // 预取失败不阻断删除，归属不明时保留注册并告警。
+        const cleanupDeps: WorkspaceCleanupDeps = {
+          workspacesRoot: deps.workspacesRoot,
+          bindings: deps.workspaceBindings,
+          supervisor: deps.storyServiceSupervisor,
         }
+        const captureWarnings: string[] = []
+        const captureLogs: string[] = []
+        const captured = await captureWorkspaceCleanup(
+          cleanupDeps,
+          { workspaceName: args.workspaceName },
+          captureWarnings,
+          captureLogs,
+        )
         const result = await deleteWorkspace(deps.workspacesRoot, args.workspaceName)
-        result.warnings.push(...lookupWarnings)
-        if (boundStoryId) {
-          await cleanupBoundService(
-            deps.storyServiceSupervisor,
-            boundStoryId,
-            result.warnings,
-            result.logs,
-          )
-        }
+        result.warnings.push(...captureWarnings)
+        result.logs.push(...captureLogs)
         await deps.workspaceBindings.deleteWorkspaceByName(args.workspaceName)
+        // 主操作完成后按捕获目标清理实例；失败只告警，不回滚已删的工作区
+        await cleanupCapturedWorkspaceService(cleanupDeps, captured, result.warnings, result.logs)
         return mcpOk(result)
       } catch (error) {
         if (error instanceof WorkspaceNotFoundError) {
@@ -791,10 +792,16 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
     async (args) => {
       try {
         const tapdStoryId = normalizeTapdStoryId(args.tapdStoryId)
-        const bindings = await deps.workspaceBindings.remove(tapdStoryId)
+        const cleanupDeps: WorkspaceCleanupDeps = {
+          workspacesRoot: deps.workspacesRoot,
+          bindings: deps.workspaceBindings,
+          supervisor: deps.storyServiceSupervisor,
+        }
         const warnings: string[] = []
         const logs: string[] = []
-        await cleanupBoundService(deps.storyServiceSupervisor, tapdStoryId, warnings, logs)
+        const captured = await captureWorkspaceCleanup(cleanupDeps, { tapdStoryId }, warnings, logs)
+        const bindings = await deps.workspaceBindings.remove(tapdStoryId)
+        await cleanupCapturedWorkspaceService(cleanupDeps, captured, warnings, logs)
         return mcpOk({ tapdStoryId, bindings, warnings, logs })
       } catch (error) {
         if (error instanceof WorkspaceBindingInputError) {
