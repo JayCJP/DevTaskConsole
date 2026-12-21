@@ -402,6 +402,142 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
     }
   })
 
+  it('新建会话默认标题为「新会话」，SDK 首次 ai-title 落库并即时推送，重复或已改名会话不覆盖', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const appSettings = new AppSettingsStore(dataDirectory)
+    await appSettings.set('agentApiKey', 'cb-title-key')
+
+    let turnIndex = 0
+    const fakeRuntime: AgentSdkRuntime = {
+      startQuery(request): AgentSdkQueryHandle {
+        turnIndex += 1
+        const currentTurn = turnIndex
+        const generatedTitle =
+          currentTurn === 1 ? '弱网重连排查方案' : `不应覆盖的标题-${currentTurn}`
+        return {
+          async interrupt() {},
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: 'assistant',
+              uuid: `asst-title-${currentTurn}`,
+              session_id: `sdk-title-${currentTurn}`,
+              parent_tool_use_id: null,
+              message: {
+                id: `msg-title-${currentTurn}`,
+                type: 'message',
+                role: 'assistant',
+                model: request.model ?? 'hy4flash-free',
+                content: [{ type: 'text', text: '收到' }],
+                stop_reason: 'end_turn',
+                stop_sequence: null,
+                usage: { input_tokens: 1, output_tokens: 1 },
+              },
+            }
+            yield {
+              type: 'ai-title',
+              uuid: `title-${currentTurn}`,
+              session_id: `sdk-title-${currentTurn}`,
+              aiTitle: generatedTitle,
+            }
+            yield {
+              type: 'result',
+              subtype: 'success',
+              uuid: `res-title-${currentTurn}`,
+              session_id: `sdk-title-${currentTurn}`,
+              duration_ms: 1,
+              duration_api_ms: 1,
+              is_error: false,
+              num_turns: 1,
+              result: '收到',
+              total_cost_usd: 0,
+              usage: { input_tokens: 1, output_tokens: 1 },
+              permission_denials: [],
+            }
+          },
+        }
+      },
+    }
+
+    const app = buildServer({
+      token: TOKEN,
+      logger: false,
+      dataDirectory,
+      agentRuntime: fakeRuntime,
+    })
+
+    const send = async (baseUrl: string, sessionId: string, content: string): Promise<void> => {
+      const streamRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${sessionId}/messages`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ content }),
+      })
+      expect(streamRes.status).toBe(200)
+      await readSseEvents(streamRes)
+    }
+
+    try {
+      const baseUrl = await startLoopback(app)
+
+      const createdRes = await fetch(`${baseUrl}/api/v1/agent/sessions`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({}),
+      })
+      expect(createdRes.status).toBe(201)
+      const session = agentSessionSchema.parse(await createdRes.json())
+      expect(session.title).toBe('新会话')
+
+      // 首轮：SDK 自动标题落库并即时推送 session_title 事件
+      const firstStreamRes = await fetch(
+        `${baseUrl}/api/v1/agent/sessions/${session.id}/messages`,
+        {
+          method: 'POST',
+          headers: authHeaders({ 'content-type': 'application/json' }),
+          body: JSON.stringify({ content: '排查弱网重连' }),
+        },
+      )
+      expect(firstStreamRes.status).toBe(200)
+      const firstEvents = await readSseEvents(firstStreamRes)
+      const titleEvents = firstEvents.filter(
+        (event): event is Extract<AgentSseEvent, { type: 'session_title' }> =>
+          event.type === 'session_title',
+      )
+      expect(titleEvents).toHaveLength(1)
+      expect(titleEvents[0]?.sessionId).toBe(session.id)
+      expect(titleEvents[0]?.title).toBe('弱网重连排查方案')
+      const doneEvent = firstEvents.find(
+        (event): event is Extract<AgentSseEvent, { type: 'turn_done' }> =>
+          event.type === 'turn_done',
+      )
+      expect(doneEvent?.session.title).toBe('弱网重连排查方案')
+
+      // 第二轮：会话已命名，SDK 再次上报标题不得覆盖
+      await send(baseUrl, session.id, '继续追问')
+      const afterSecondRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}`, {
+        headers: authHeaders(),
+      })
+      const afterSecond = agentSessionSchema.parse(await afterSecondRes.json())
+      expect(afterSecond.title).toBe('弱网重连排查方案')
+
+      // 用户手动改名后，SDK 标题也不得覆盖
+      const renamedRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}`, {
+        method: 'PATCH',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ title: '我手动改的标题' }),
+      })
+      expect(renamedRes.status).toBe(200)
+      await send(baseUrl, session.id, '再次追问')
+      const finalDetailRes = await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}`, {
+        headers: authHeaders(),
+      })
+      const finalDetail = agentSessionSchema.parse(await finalDetailRes.json())
+      expect(finalDetail.title).toBe('我手动改的标题')
+    } finally {
+      await app.close()
+    }
+  })
+
   it('auto-allows read_auto/local_low tools, suspends native_confirm/confirm_required tools for approval or rejection, and returns 409/404 for resolved/unknown approvals', async () => {
     const dataDirectory = await createTempDataDirectory()
     const appSettings = new AppSettingsStore(dataDirectory)

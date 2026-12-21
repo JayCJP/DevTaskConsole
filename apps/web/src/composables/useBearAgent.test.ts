@@ -1727,6 +1727,73 @@ describe('useBearAgent — 按会话草稿隔离、加载态与目录错误重�
     agent.dispose()
   })
 
+  it('消费 session_title SSE 时即时更新当前会话标题（终态前即可见）', async () => {
+    const sess = makeSession({ id: 'sess-title', title: '新会话' })
+    mockedApiRequest.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/agent/cards') return { cards: [], snapshotAt: nowIso }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
+      if (path === '/api/v1/agent/sessions/sess-title') return { ...sess, messages: [] }
+      throw new Error(`Unexpected path: ${path}`)
+    })
+
+    const titleEvent: AgentSseEvent = {
+      type: 'session_title',
+      sessionId: 'sess-title',
+      title: '弱网重连排查方案',
+    }
+    const doneEvent: AgentSseEvent = {
+      type: 'turn_done',
+      sessionId: 'sess-title',
+      userMessage: makeUserMessage('u-title', 'sess-title', '排查弱网重连'),
+      assistantMessage: makeAssistantMessage('a-title', 'sess-title', [
+        textPart('t:title', '收到'),
+      ]),
+      session: { ...sess, title: '弱网重连排查方案' },
+    }
+
+    // 先推 title 事件并暂停，待断言即时刷新后再放行终态事件
+    let releaseDone!: () => void
+    const doneGate = new Promise<void>((resolve) => {
+      releaseDone = resolve
+    })
+    let chunkIndex = 0
+    const encoder = new TextEncoder()
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (chunkIndex === 0) {
+          chunkIndex = 1
+          controller.enqueue(encoder.encode(encodeSseEvent(titleEvent)))
+          return
+        }
+        if (chunkIndex === 1) {
+          chunkIndex = 2
+          await doneGate
+          controller.enqueue(encoder.encode(encodeSseEvent(doneEvent)))
+          controller.close()
+        }
+      },
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(stream, { status: 200 })),
+    )
+
+    const agent = useBearAgent()
+    await agent.initialize()
+    expect(agent.activeSession.value?.title).toBe('新会话')
+
+    const sending = agent.sendMessage('排查弱网重连')
+    await vi.waitFor(() => expect(agent.activeSession.value?.title).toBe('弱网重连排查方案'))
+    releaseDone()
+    await sending
+
+    expect(agent.activeSession.value?.title).toBe('弱网重连排查方案')
+    expect(agent.sessions.value.find((item) => item.id === 'sess-title')?.title).toBe(
+      '弱网重连排查方案',
+    )
+    agent.dispose()
+  })
+
   it('支持 /compact 上下文压缩与 /clear 清空会话上下文', async () => {
     const sess = makeSession({
       sdkSessionId: 'sdk-s1',
@@ -1821,6 +1888,172 @@ describe('useBearAgent — 按会话草稿隔离、加载态与目录错误重�
     const blockedCompact = await agent.compactContext()
     expect(blockedCompact).toBe(false)
     expect(agent.error.value).toContain('尚无已建立的对话上下文')
+    agent.dispose()
+  })
+})
+
+describe('useBearAgent — 移出会话引用上下文', () => {
+  /** 构造三张卡片，其中两张实时、一张历史离线（仅钉住可见） */
+  function setupCards() {
+    return [
+      makeCard({ cardId: 'tapd:a', tapd: { ...makeCard().tapd!, title: '需求 A' } }),
+      makeCard({ cardId: 'tapd:b', tapd: { ...makeCard().tapd!, title: '需求 B' } }),
+      makeCard({ cardId: 'tapd:offline', tapd: { ...makeCard().tapd!, title: '历史 C' } }),
+    ]
+  }
+
+  it('移除 pinned 卡片时调用 PATCH 全量写回并同步更新本地会话与 staged 区', async () => {
+    const cards = setupCards()
+    const sess = makeSession({ pinnedCardIds: ['tapd:a', 'tapd:b', 'tapd:offline'] })
+    const patchedIds = ['tapd:a', 'tapd:offline']
+    const patch = vi.fn(async (_path: string, init?: RequestInit) => {
+      expect(init?.method).toBe('PATCH')
+      expect(JSON.parse(String(init?.body ?? '{}'))).toEqual({ pinnedCardIds: patchedIds })
+      return { ...sess, pinnedCardIds: patchedIds }
+    })
+    mockedApiRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/v1/agent/cards') return { cards, snapshotAt: nowIso }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
+      if (path === '/api/v1/agent/sessions/sess-1') {
+        return init?.method === 'PATCH' ? patch(path, init) : { ...sess, messages: [] }
+      }
+      throw new Error(`Unexpected ${init?.method ?? 'GET'} ${path}`)
+    })
+
+    const agent = useBearAgent()
+    await agent.initialize()
+    agent.stageCard('tapd:b') // 同一张卡同时在 pinned 与 staged 中
+    expect(agent.sessionPinnedCards.value.map((c) => c.cardId)).toEqual([
+      'tapd:a',
+      'tapd:b',
+      'tapd:offline',
+    ])
+
+    const result = await agent.unpinCard('tapd:b')
+    expect(result).toEqual({ removed: true, pinned: true, wasStaged: true })
+    expect(patch).toHaveBeenCalledOnce()
+    expect(agent.activeSession.value?.pinnedCardIds).toEqual(patchedIds)
+    expect(agent.stagedCardIds.value).toEqual([])
+    expect(agent.sessionPinnedCards.value.map((c) => c.cardId)).toEqual(['tapd:a', 'tapd:offline'])
+    agent.dispose()
+  })
+
+  it('仅 staged 未 pinned 的卡片只做本地 unstage，不发起 PATCH', async () => {
+    const cards = setupCards()
+    const sess = makeSession({ pinnedCardIds: ['tapd:a'] })
+    const patch = vi.fn()
+    mockedApiRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/v1/agent/cards') return { cards, snapshotAt: nowIso }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
+      if (path === '/api/v1/agent/sessions/sess-1') {
+        if (init?.method === 'PATCH') patch(path, init)
+        return { ...sess, messages: [] }
+      }
+      throw new Error(`Unexpected ${init?.method ?? 'GET'} ${path}`)
+    })
+
+    const agent = useBearAgent()
+    await agent.initialize()
+    agent.stageCard('tapd:b')
+    expect(agent.sessionPinnedCards.value.map((c) => c.cardId)).toEqual(['tapd:a', 'tapd:b'])
+
+    const result = await agent.unpinCard('tapd:b')
+    expect(result).toEqual({ removed: true, pinned: false, wasStaged: true })
+    expect(patch).not.toHaveBeenCalled()
+    expect(agent.stagedCardIds.value).toEqual([])
+    expect(agent.sessionPinnedCards.value.map((c) => c.cardId)).toEqual(['tapd:a'])
+    agent.dispose()
+  })
+
+  it('PATCH 失败时回滚 pinned 与 staged，并通过 setError 支持重试', async () => {
+    const cards = setupCards()
+    const sess = makeSession({ pinnedCardIds: ['tapd:a', 'tapd:b'] })
+    let attempts = 0
+    mockedApiRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/v1/agent/cards') return { cards, snapshotAt: nowIso }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
+      if (path === '/api/v1/agent/sessions/sess-1') {
+        if (init?.method === 'PATCH') {
+          attempts += 1
+          if (attempts === 1) throw new Error('network down')
+          return { ...sess, pinnedCardIds: ['tapd:a'] }
+        }
+        return { ...sess, messages: [] }
+      }
+      throw new Error(`Unexpected ${init?.method ?? 'GET'} ${path}`)
+    })
+
+    const agent = useBearAgent()
+    await agent.initialize()
+    agent.stageCard('tapd:b')
+
+    const failed = await agent.unpinCard('tapd:b')
+    expect(failed.removed).toBe(false)
+    expect(agent.activeSession.value?.pinnedCardIds).toEqual(['tapd:a', 'tapd:b'])
+    expect(agent.stagedCardIds.value).toEqual(['tapd:b'])
+    expect(agent.error.value).toBe('network down')
+    expect(agent.errorRetryLabel.value).toBe('重试移出引用')
+
+    await agent.retryLastError()
+    expect(attempts).toBe(2)
+    expect(agent.activeSession.value?.pinnedCardIds).toEqual(['tapd:a'])
+    expect(agent.stagedCardIds.value).toEqual([])
+    expect(agent.error.value).toBe('')
+    agent.dispose()
+  })
+
+  it('对不存在或已移除的卡片重复调用不发起请求（幂等）', async () => {
+    const cards = setupCards()
+    const sess = makeSession({ pinnedCardIds: ['tapd:a'] })
+    const patch = vi.fn()
+    mockedApiRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/v1/agent/cards') return { cards, snapshotAt: nowIso }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
+      if (path === '/api/v1/agent/sessions/sess-1') {
+        if (init?.method === 'PATCH') patch()
+        return { ...sess, messages: [] }
+      }
+      throw new Error(`Unexpected ${init?.method ?? 'GET'} ${path}`)
+    })
+
+    const agent = useBearAgent()
+    await agent.initialize()
+
+    expect(await agent.unpinCard('tapd:not-there')).toEqual({
+      removed: false,
+      pinned: false,
+      wasStaged: false,
+    })
+    expect(patch).not.toHaveBeenCalled()
+    agent.dispose()
+  })
+
+  it('restorePinned 全量恢复 pinned 与 staged，供撤销动作使用', async () => {
+    const cards = setupCards()
+    const sess = makeSession({ pinnedCardIds: ['tapd:a'] })
+    mockedApiRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/v1/agent/cards') return { cards, snapshotAt: nowIso }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
+      if (path === '/api/v1/agent/sessions/sess-1') {
+        if (init?.method === 'PATCH') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { pinnedCardIds: string[] }
+          return { ...sess, pinnedCardIds: body.pinnedCardIds }
+        }
+        return { ...sess, messages: [] }
+      }
+      throw new Error(`Unexpected ${init?.method ?? 'GET'} ${path}`)
+    })
+
+    const agent = useBearAgent()
+    await agent.initialize()
+    agent.stageCard('tapd:b')
+    await agent.unpinCard('tapd:a')
+    expect(agent.activeSession.value?.pinnedCardIds).toEqual([])
+
+    const restored = await agent.restorePinned('sess-1', ['tapd:a', 'tapd:b'], ['tapd:b'])
+    expect(restored?.pinnedCardIds).toEqual(['tapd:a', 'tapd:b'])
+    expect(agent.activeSession.value?.pinnedCardIds).toEqual(['tapd:a', 'tapd:b'])
+    expect(agent.stagedCardIds.value).toEqual(['tapd:b'])
     agent.dispose()
   })
 })

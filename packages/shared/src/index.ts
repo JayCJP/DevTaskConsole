@@ -1660,8 +1660,8 @@ export type StoryContextCardListResponse = z.infer<typeof storyContextCardListRe
 /** 小熊 Agent 未显式配置模型时的默认模型标识（国内通道已实测可用，`'auto'` 仍可用于回退账号通道默认） */
 export const defaultAgentModel = 'hy4flash-free'
 
-/** 小熊 Agent 新建会话默认标题 */
-export const defaultAgentSessionTitle = '新对话'
+/** 小熊 Agent 新建会话默认标题（首条消息触发的 AI 生成标题到达前展示） */
+export const defaultAgentSessionTitle = '新会话'
 
 /** 小熊 Agent 会话运行状态 */
 export const agentSessionStatusSchema = z.enum([
@@ -2095,6 +2095,7 @@ export const agentSseEventTypeSchema = z.enum([
   'part',
   'part_delta',
   'usage_update',
+  'session_title',
   'turn_done',
   'turn_error',
   'turn_aborted',
@@ -2125,6 +2126,13 @@ export const agentSseUsageUpdateEventSchema = z.object({
   sessionId: z.string().min(1),
   messageId: z.string().min(1),
   usage: agentSessionUsageSchema,
+})
+
+/** SSE 事件：SDK 自动生成会话标题（仅在会话仍使用默认标题时下发，供前端即时刷新） */
+export const agentSseSessionTitleEventSchema = z.object({
+  type: z.literal('session_title'),
+  sessionId: z.string().min(1),
+  title: z.string().trim().min(1).max(200),
 })
 
 /** SSE 事件：本轮对话正常结束并完成落盘（assistantMessage.parts 为权威终态） */
@@ -2162,6 +2170,7 @@ export const agentSseEventSchema = z.discriminatedUnion('type', [
   agentSsePartEventSchema,
   agentSsePartDeltaEventSchema,
   agentSseUsageUpdateEventSchema,
+  agentSseSessionTitleEventSchema,
   agentSseTurnDoneEventSchema,
   agentSseTurnErrorEventSchema,
   agentSseTurnAbortedEventSchema,
@@ -2212,6 +2221,7 @@ export type AgentMessagePart = z.infer<typeof agentMessagePartSchema>
 export type AgentSsePartEvent = z.infer<typeof agentSsePartEventSchema>
 export type AgentSsePartDeltaEvent = z.infer<typeof agentSsePartDeltaEventSchema>
 export type AgentSseUsageUpdateEvent = z.infer<typeof agentSseUsageUpdateEventSchema>
+export type AgentSseSessionTitleEvent = z.infer<typeof agentSseSessionTitleEventSchema>
 export type AgentSseTurnDoneEvent = z.infer<typeof agentSseTurnDoneEventSchema>
 export type AgentSseTurnErrorEvent = z.infer<typeof agentSseTurnErrorEventSchema>
 export type AgentSseTurnAbortedEvent = z.infer<typeof agentSseTurnAbortedEventSchema>

@@ -35,7 +35,11 @@ import type {
   AgentToolRiskLevel,
   StoryContextCard,
 } from '@devtask/shared'
-import { collectMessageToolCalls, collectMessageText } from '@devtask/shared'
+import {
+  collectMessageToolCalls,
+  collectMessageText,
+  defaultAgentSessionTitle,
+} from '@devtask/shared'
 import type { AppSettingsStore } from '../settings/app-settings-store.js'
 import { resolveAgentConfig } from '../settings/agent-config.js'
 import {
@@ -89,6 +93,27 @@ const COMPACTING_TEXT_RUNNING = '正在压缩上下文…'
 
 /** 上下文压缩提示文案：完成 */
 const COMPACTING_TEXT_DONE = '已完成上下文压缩'
+
+/** 尚未命名的会话标题：当前默认值与旧版默认值都视为「首次生成标题」前的占位 */
+const DEFAULT_SESSION_TITLES: ReadonlySet<string> = new Set([defaultAgentSessionTitle, '新对话'])
+
+/**
+ * 规范化 SDK 自动生成的会话标题：剔除控制字符、去首尾空白并限制长度，避免写入越界协议字段。
+ * @param raw SDK 上报的标题原文
+ * @returns 合法标题；空字符串或非字符串返回 undefined
+ */
+function normalizeGeneratedTitle(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const title = Array.from(raw)
+    .filter((character) => {
+      const code = character.codePointAt(0) ?? 0
+      return code >= 0x20 && code !== 0x7f
+    })
+    .join('')
+    .trim()
+    .slice(0, 200)
+  return title || undefined
+}
 
 /** 判断当前用量快照是否达到 60% 自动压缩阈值 */
 function shouldAutoCompactContext(
@@ -1257,6 +1282,37 @@ export class AgentOrchestrator {
   }
 
   /**
+   * 消费 SDK 自动生成的会话标题：仅在会话仍使用默认标题时落库并广播 SSE。
+   * 用户已手动重命名的会话不会被覆盖；标题写入失败不阻断对话主流程。
+   *
+   * @param sessionId 目标会话 ID
+   * @param rawTitle SDK 上报的标题原文
+   * @param emit SSE 推送回调
+   * @returns 成功应用新标题返回 true，否则返回 false
+   */
+  private async applyGeneratedTitle(
+    sessionId: string,
+    rawTitle: unknown,
+    emit: AgentSseEmitter,
+  ): Promise<boolean> {
+    const title = normalizeGeneratedTitle(rawTitle)
+    if (!title) return false
+    try {
+      const session = await this.deps.sessions.getSession(sessionId)
+      if (!session) return false
+      const currentTitle = session.title.trim()
+      if (!DEFAULT_SESSION_TITLES.has(currentTitle) || currentTitle === title) return false
+      const updated = await this.deps.sessions.updateSession(sessionId, { title })
+      if (!updated) return false
+      emit({ type: 'session_title', sessionId, title: updated.title })
+      return true
+    } catch {
+      // 标题生成属于增强能力，存储异常时静默跳过，交由轮次终态事件回写会话
+      return false
+    }
+  }
+
+  /**
    * 执行单次 SDK `startQuery` 尝试并消费其异步消息流。
    */
   private async executeQueryAttempt(params: {
@@ -1367,6 +1423,16 @@ export class AgentOrchestrator {
             messageId: assistantMessage.id,
             usage: snapshot,
           })
+        }
+
+        // SDK 自动生成标题（ai-title / topic）：仅首次落库并即时推送给前端
+        if (msg.type === 'ai-title' || msg.type === 'topic') {
+          await this.applyGeneratedTitle(
+            sessionId,
+            msg.type === 'ai-title' ? msg.aiTitle : msg.topic,
+            emit,
+          )
+          continue
         }
 
         if (msg.type === 'stream_event') {

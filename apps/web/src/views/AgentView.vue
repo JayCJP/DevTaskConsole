@@ -335,6 +335,8 @@ const rejectReasonByApproval = ref<Record<string, string>>({})
 const approvalSubmittingDecision = ref<Record<string, 'approve' | 'reject'>>({})
 const confirmingDeleteSessionId = ref<string | null>(null)
 const selectedInspectorCardId = ref('')
+/** 离线历史卡移出前的二次确认目标卡片 ID（与会话删除确认气泡互不干扰） */
+const confirmingUnpinCardId = ref<string | null>(null)
 const isNearBottom = ref(true)
 const copiedKey = ref('')
 const liveAnnouncement = ref('')
@@ -460,6 +462,30 @@ const inspectorCardIsLive = computed(() =>
 const inspectorCardStaged = computed(() =>
   inspectorCard.value ? agent.stagedCardIds.value.includes(inspectorCard.value.cardId) : false,
 )
+
+/** 当前会话是否处于生成/待审批忙态：忙态下禁止移出引用，避免与在途请求竞态 */
+const isInspectorBusy = computed(() =>
+  agent.activeSessionId.value ? agent.isSessionBusy(agent.activeSessionId.value) : false,
+)
+
+/** 当前卡片是否已钉住在会话中（区别于仅本次 staged） */
+const inspectorCardPinned = computed(() =>
+  inspectorCard.value
+    ? (agent.activeSession.value?.pinnedCardIds ?? []).includes(inspectorCard.value.cardId)
+    : false,
+)
+
+/** 移出按钮文案：仅本次引用显示「移出本次引用」，否则显示「移出会话引用」 */
+const inspectorUnpinLabel = computed(() =>
+  inspectorCardPinned.value ? '移出会话引用' : '移出本次引用',
+)
+
+/** 移出入口禁用原因（非空时同时作为 tooltip 文案）；null 表示可用 */
+const inspectorUnpinDisabledReason = computed<string | null>(() => {
+  if (!inspectorCard.value) return '当前没有可移除的引用卡片'
+  if (isInspectorBusy.value) return '会话生成中或待审批，暂不能移出引用'
+  return null
+})
 
 const firstPendingApproval = computed(() => agent.pendingApprovals.value[0])
 
@@ -986,6 +1012,11 @@ function onDocumentKeydownGlobal(event: KeyboardEvent): void {
     confirmingDeleteSessionId.value = null
     return
   }
+  if (confirmingUnpinCardId.value) {
+    event.preventDefault()
+    confirmingUnpinCardId.value = null
+    return
+  }
   if (pickerOpen.value || modelPickerOpen.value) {
     event.preventDefault()
     closePopoversAndRestoreFocus()
@@ -1000,12 +1031,81 @@ function onDocumentKeydownGlobal(event: KeyboardEvent): void {
 function onInspectorTablistKeydown(event: KeyboardEvent): void {
   const list = agent.sessionPinnedCards.value
   if (list.length === 0) return
+  if (event.key === 'Delete' || event.key === 'Backspace') {
+    const target = inspectorCard.value
+    if (!target) return
+    event.preventDefault()
+    void requestUnpinInspectorCard(target)
+    return
+  }
   if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
   event.preventDefault()
   const idx = list.findIndex((c) => c.cardId === inspectorCard.value?.cardId)
   const delta = event.key === 'ArrowRight' ? 1 : -1
   const next = list[(idx + delta + list.length) % list.length]
   if (next) selectedInspectorCardId.value = next.cardId
+}
+
+/**
+ * 请求移出一张引用卡片：离线历史卡先弹二次确认，其余直接进入移除流程。
+ * @param card 目标展示卡片
+ */
+function requestUnpinInspectorCard(card: DisplayableContextCard): void {
+  if (inspectorUnpinDisabledReason.value) return
+  if (!agent.isCardLive(card.cardId)) {
+    confirmingUnpinCardId.value = confirmingUnpinCardId.value === card.cardId ? null : card.cardId
+    return
+  }
+  confirmingUnpinCardId.value = null
+  void unpinInspectorCard(card.cardId)
+}
+
+/**
+ * 执行移出引用：记录旧状态用于撤销，乐观调用 composable 移除，
+ * 成功后前移选中项并在空态保持右栏打开，同时弹出可撤销提示。
+ * @param cardId 目标卡片 ID
+ */
+async function unpinInspectorCard(cardId: string): Promise<void> {
+  const sessionId = agent.activeSessionId.value
+  if (!sessionId || isInspectorBusy.value) return
+  const previousPinned = [...(agent.activeSession.value?.pinnedCardIds ?? [])]
+  const previousStaged = [...agent.stagedCardIds.value]
+  const currentIndex = agent.sessionPinnedCards.value.findIndex((c) => c.cardId === cardId)
+  const remaining = agent.sessionPinnedCards.value.filter((c) => c.cardId !== cardId)
+
+  try {
+    const result = await agent.unpinCard(cardId)
+    if (!result.removed) return
+
+    // 选中项前移：优先原索引下一张，否则回退到上一张（列表已移除目标）
+    const nextCard = remaining[Math.min(currentIndex, remaining.length - 1)]
+    if (nextCard) {
+      selectedInspectorCardId.value = nextCard.cardId
+    } else {
+      // 移除最后一张：保持右栏打开，复用现有空态与「引用需求上下文卡」CTA
+      selectedInspectorCardId.value = ''
+      userToggledInspector.value = true
+    }
+    confirmingUnpinCardId.value = null
+
+    consoleCtx.actionToasts.notify(result.pinned ? '已移出会话引用' : '已移出本次引用', 'success', {
+      actionLabel: '撤销',
+      onAction: () => {
+        void agent.restorePinned(sessionId, previousPinned, previousStaged)
+      },
+    })
+  } catch {
+    // unpinCard 内部已回滚并通过 setError 登记重试入口，这里避免未捕获异常
+  }
+}
+
+/**
+ * 离线历史卡二次确认后执行移出。
+ * @param cardId 目标卡片 ID
+ */
+async function confirmUnpinInspectorCard(cardId: string): Promise<void> {
+  confirmingUnpinCardId.value = null
+  await unpinInspectorCard(cardId)
 }
 
 function pickCard(card: DisplayableContextCard): void {
@@ -2411,39 +2511,74 @@ onBeforeUnmount(() => {
             aria-label="已引用需求上下文卡"
             @keydown="onInspectorTablistKeydown"
           >
-            <button
+            <div
               v-for="card in agent.sessionPinnedCards.value"
               :key="card.cardId"
-              type="button"
-              role="tab"
-              class="va-card-tab"
-              :class="{
-                active: inspectorCard?.cardId === card.cardId,
-                'is-offline': !agent.isCardLive(card.cardId),
-              }"
-              :aria-selected="inspectorCard?.cardId === card.cardId"
-              @click="selectedInspectorCardId = card.cardId"
+              class="va-card-tab-wrap"
             >
-              <div class="va-tab-top">
-                <span class="mono va-tab-id">{{ cardShortId(card) }}</span>
-                <span
-                  v-if="agent.stagedCardIds.value.includes(card.cardId)"
-                  class="va-tab-dot is-brand"
-                  title="已加入本次待发送引用"
-                />
-                <span
-                  v-else-if="cardHasRiskSignal(card)"
-                  class="va-tab-dot is-warn"
-                  title="存在未提交改动、重开缺陷或门控"
-                />
-                <span
-                  v-else-if="!agent.isCardLive(card.cardId)"
-                  class="va-tab-dot is-muted"
-                  title="历史固化快照"
-                />
+              <button
+                type="button"
+                role="tab"
+                class="va-card-tab"
+                :class="{
+                  active: inspectorCard?.cardId === card.cardId,
+                  'is-offline': !agent.isCardLive(card.cardId),
+                }"
+                :aria-selected="inspectorCard?.cardId === card.cardId"
+                @click="selectedInspectorCardId = card.cardId"
+              >
+                <div class="va-tab-top">
+                  <span class="mono va-tab-id">{{ cardShortId(card) }}</span>
+                  <span
+                    v-if="agent.stagedCardIds.value.includes(card.cardId)"
+                    class="va-tab-dot is-brand"
+                    title="已加入本次待发送引用"
+                  />
+                  <span
+                    v-else-if="cardHasRiskSignal(card)"
+                    class="va-tab-dot is-warn"
+                    title="存在未提交改动、重开缺陷或门控"
+                  />
+                  <span
+                    v-else-if="!agent.isCardLive(card.cardId)"
+                    class="va-tab-dot is-muted"
+                    title="历史固化快照"
+                  />
+                </div>
+                <span class="va-tab-name">{{ cardTitle(card) }}</span>
+              </button>
+              <button
+                type="button"
+                class="va-tab-remove"
+                :aria-label="`移出引用：${cardTitle(card)}`"
+                :title="inspectorUnpinDisabledReason ?? '移出引用（也可按 Delete 键）'"
+                :disabled="Boolean(inspectorUnpinDisabledReason)"
+                @click.stop="requestUnpinInspectorCard(card)"
+              >
+                <el-icon><Close /></el-icon>
+              </button>
+              <div
+                v-if="confirmingUnpinCardId === card.cardId"
+                class="va-unpin-confirm"
+                role="alert"
+              >
+                <span>该卡片已不在实时列表，移出后快照不可恢复</span>
+                <button
+                  type="button"
+                  class="va-btn-mini"
+                  @click.stop="confirmUnpinInspectorCard(card.cardId)"
+                >
+                  确认移出
+                </button>
+                <button
+                  type="button"
+                  class="va-btn-mini"
+                  @click.stop="confirmingUnpinCardId = null"
+                >
+                  取消
+                </button>
               </div>
-              <span class="va-tab-name">{{ cardTitle(card) }}</span>
-            </button>
+            </div>
           </div>
           <span
             v-if="agent.sessionPinnedCards.value.length > 2"
@@ -2831,8 +2966,35 @@ onBeforeUnmount(() => {
           >
             历史只读快照
           </button>
+          <button
+            type="button"
+            class="va-btn-ghost va-btn-unpin"
+            :title="inspectorUnpinDisabledReason ?? '移出该卡片的会话引用'"
+            :disabled="Boolean(inspectorUnpinDisabledReason)"
+            @click="requestUnpinInspectorCard(inspectorCard)"
+          >
+            <el-icon><Delete /></el-icon>
+            <span>{{ inspectorUnpinLabel }}</span>
+          </button>
           <button type="button" class="va-btn-ghost" @click="openCardDetailDrawer(inspectorCard)">
             详情抽屉 <el-icon><Right /></el-icon>
+          </button>
+        </div>
+        <div
+          v-if="inspectorCard && confirmingUnpinCardId === inspectorCard.cardId"
+          class="va-footer-unpin-confirm"
+          role="alert"
+        >
+          <span>该卡片已不在实时列表，移出后快照不可恢复</span>
+          <button
+            type="button"
+            class="va-btn-mini"
+            @click="confirmUnpinInspectorCard(inspectorCard.cardId)"
+          >
+            确认移出
+          </button>
+          <button type="button" class="va-btn-mini" @click="confirmingUnpinCardId = null">
+            取消
           </button>
         </div>
       </template>
@@ -3956,10 +4118,17 @@ onBeforeUnmount(() => {
   align-items: stretch;
 }
 
+/* 折叠箭头与标题首行垂直对齐：图标容器顶部对齐，箭头按钮与标题行等高（padding 7+7 + line-height 24 = 38px），
+   避免 inline-grid 基线让箭头比标题文字偏高 */
+.va-cited-files-card > .elx-files-card-icon {
+  display: flex;
+  align-items: flex-start;
+}
 .va-cited-icon-btn {
   display: inline-grid;
   place-items: center;
   width: 28px;
+  height: 38px;
   border: 0;
   background: transparent;
   padding: 0;
@@ -4724,6 +4893,81 @@ onBeforeUnmount(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text-strong);
+}
+
+/* 引用标签包装：承载标签本体与常驻/悬浮删除入口 */
+.va-card-tab-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+.va-tab-remove {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  background: var(--bg-raised);
+  color: var(--text-muted);
+  font-size: var(--text-2xs);
+  cursor: pointer;
+  opacity: 1; /* 触屏常驻；桌面 hover 强化 */
+}
+.va-tab-remove:hover:not(:disabled),
+.va-card-tab-wrap:hover .va-tab-remove,
+.va-card-tab-wrap:focus-within .va-tab-remove {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+.va-tab-remove:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+@media (hover: hover) {
+  .va-tab-remove {
+    opacity: 0;
+  }
+  .va-card-tab-wrap:hover .va-tab-remove,
+  .va-card-tab-wrap:focus-within .va-tab-remove {
+    opacity: 1;
+  }
+}
+.va-unpin-confirm,
+.va-footer-unpin-confirm {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow);
+  color: var(--danger);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+.va-footer-unpin-confirm {
+  position: static;
+  border: 0;
+  border-top: 1px solid var(--line-subtle);
+  border-radius: 0;
+  box-shadow: none;
+  justify-content: flex-end;
+  padding: 6px 12px;
+}
+.va-btn-unpin {
+  border-color: color-mix(in oklch, var(--danger) 38%, transparent);
+  color: var(--danger);
 }
 
 .va-facets {

@@ -465,6 +465,7 @@ export function useBearAgent() {
    * - `part`：按 `part.id` upsert；tool 片段更新后按 `awaiting_approval` 推导消息/session 状态；
    * - `part_delta`：按 `partId` 追加文本（含占位兜底）；
    * - `usage_update`：更新会话 usage；
+   * - `session_title`：同步 SDK 首次生成的会话标题到当前会话；
    * - `turn_done` / `turn_error` / `turn_aborted`：以服务端 `assistantMessage.parts` 权威覆盖本地消息，并置终态标记。
    * 本轮已处理终态事件后，迟到的 `part` / `part_delta` / `usage_update` 一律忽略。
    *
@@ -519,6 +520,11 @@ export function useBearAgent() {
 
     if (event.type === 'usage_update') {
       patchLocalSession(sessionId, { usage: event.usage })
+      return
+    }
+
+    if (event.type === 'session_title') {
+      patchLocalSession(sessionId, { title: event.title })
       return
     }
 
@@ -1304,6 +1310,104 @@ export function useBearAgent() {
     stagedCardIds.value = stagedCardIds.value.filter((id) => id !== cardId)
   }
 
+  /**
+   * 从当前会话的「当前引用上下文」中移除一张卡片：
+   * 同时清理会话已钉住列表（pinnedCardIds）与本次待发送引用区（stagedCardIds），
+   * 乐观更新本地状态后以全量 pinnedCardIds 回写服务端；仅存在于本次引用区、
+   * 尚未钉住的卡片只做本地 unstage，不发起 PATCH。失败时回滚两处状态并登记可重试错误。
+   *
+   * @param cardId 目标卡片 ID
+   * @returns 移除结果；`removed` 表示实际发生移除，`pinned` 表示是否涉及服务端钉住列表
+   */
+  async function unpinCard(
+    cardId: string,
+  ): Promise<{ removed: boolean; pinned: boolean; wasStaged: boolean }> {
+    const sessionId = activeSessionId.value
+    const previousPinned = activeSession.value?.pinnedCardIds ?? []
+    const wasStaged = stagedCardIds.value.includes(cardId)
+    const wasPinned = previousPinned.includes(cardId)
+    if (!sessionId || (!wasPinned && !wasStaged)) {
+      return { removed: false, pinned: false, wasStaged }
+    }
+
+    const nextPinned = wasPinned ? previousPinned.filter((id) => id !== cardId) : previousPinned
+    patchLocalSession(sessionId, { pinnedCardIds: nextPinned })
+    if (wasStaged) unstageCard(cardId)
+    if (!wasPinned) return { removed: true, pinned: false, wasStaged }
+
+    clearError()
+    try {
+      const raw: unknown = await apiRequest(
+        `/api/v1/agent/sessions/${encodeURIComponent(sessionId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ pinnedCardIds: nextPinned }),
+        },
+      )
+      const updated = agentSessionSchema.parse(raw)
+      upsertSession(updated)
+      return { removed: true, pinned: true, wasStaged }
+    } catch (cause) {
+      patchLocalSession(sessionId, { pinnedCardIds: previousPinned })
+      if (wasStaged) {
+        const current = stagedCardIdsBySession.value[sessionId] ?? []
+        stagedCardIdsBySession.value = {
+          ...stagedCardIdsBySession.value,
+          [sessionId]: [...current.filter((id) => id !== cardId), cardId],
+        }
+      }
+      setError(
+        cause instanceof Error ? cause.message : '移出会话引用失败。',
+        () => unpinCard(cardId),
+        '重试移出引用',
+      )
+      return { removed: false, pinned: false, wasStaged }
+    }
+  }
+
+  /**
+   * 撤销「移出引用」：将指定会话的钉住列表恢复为旧值，并按需恢复本次待发送引用区。
+   * 用于 toast 的撤销动作；服务端以全量 pinnedCardIds 回写。
+   *
+   * @param sessionId 目标会话 ID
+   * @param pinnedIds 移除前的完整 pinnedCardIds
+   * @param stagedIds 移除前的完整 stagedCardIds（传入时恢复）
+   * @returns 恢复后的会话摘要；失败时返回 undefined
+   */
+  async function restorePinned(
+    sessionId: string,
+    pinnedIds: string[],
+    stagedIds?: string[],
+  ): Promise<AgentSession | undefined> {
+    if (!sessionId) return undefined
+    clearError()
+    try {
+      const raw: unknown = await apiRequest(
+        `/api/v1/agent/sessions/${encodeURIComponent(sessionId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ pinnedCardIds: pinnedIds }),
+        },
+      )
+      const updated = agentSessionSchema.parse(raw)
+      upsertSession(updated)
+      if (stagedIds) {
+        stagedCardIdsBySession.value = {
+          ...stagedCardIdsBySession.value,
+          [sessionId]: [...stagedIds],
+        }
+      }
+      return updated
+    } catch (cause) {
+      setError(
+        cause instanceof Error ? cause.message : '恢复会话引用失败。',
+        () => restorePinned(sessionId, pinnedIds, stagedIds),
+        '重试恢复引用',
+      )
+      return undefined
+    }
+  }
+
   /** 切换某张卡片在待发送引用区中的附着状态 */
   function toggleStageCard(cardId: string): boolean {
     if (stagedCardIds.value.includes(cardId)) {
@@ -1417,6 +1521,8 @@ export function useBearAgent() {
     deleteSession,
     stageCard,
     unstageCard,
+    unpinCard,
+    restorePinned,
     toggleStageCard,
     applyRoutePreattach,
     sendMessage,
