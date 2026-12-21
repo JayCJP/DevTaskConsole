@@ -5,6 +5,7 @@ import { isAbsolute, relative, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { getDataDirectory } from '../security/token-store.js'
 import { getDatabase, isUniqueConstraintError, withTransaction } from '../storage/database.js'
+import { runSerialized } from '../utils/serial-queue.js'
 
 /**
  * Story 服务状态。
@@ -166,44 +167,53 @@ export class StoryServiceSupervisor {
    */
   async recoverPersistedServices(workspacesRoot: string): Promise<void> {
     const services = await this.readRegistry()
-    const retryDelays = [5_000, 15_000, 30_000]
     await Promise.all(
       services
         .filter((service) => service.status !== 'stopped')
-        .map(async (service) => {
-          const generation = this.getStopGeneration(service.storyId)
-          let lastError: unknown
-          for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
-            if (this.getStopGeneration(service.storyId) !== generation) {
-              lastError = undefined
-              break
-            }
-            const retryDelay = retryDelays[attempt - 1]
-            if (retryDelay !== undefined) await this.retryWait(retryDelay)
-            if (this.getStopGeneration(service.storyId) !== generation) {
-              lastError = undefined
-              break
-            }
-            try {
-              await this.ensureRunning(service.storyId, service.cwd, workspacesRoot, {
-                allowStopped: false,
-                ifStopGeneration: generation,
-              })
-              lastError = undefined
-              break
-            } catch (error) {
-              if (error instanceof StoryServiceStoppedError) {
-                lastError = undefined
-                break
-              }
-              lastError = error
-            }
-          }
-          if (lastError !== undefined) {
-            await this.markFailed(service.storyId, lastError)
-          }
-        }),
+        .map((service) => this.recoverService(service, workspacesRoot)),
     )
+  }
+
+  /**
+   * 恢复单个已登记实例：按 `[5s, 15s, 30s]` 退避重试，失败只标 failed；
+   * 期间收到 stop() 立即放弃重试且不唤醒已停服实例。
+   * @param service 待恢复的实例登记
+   * @param workspacesRoot 工作区根目录
+   * @returns Promise<void>
+   */
+  private async recoverService(service: StoryService, workspacesRoot: string): Promise<void> {
+    const retryDelays = [5_000, 15_000, 30_000]
+    const generation = this.getStopGeneration(service.storyId)
+    let lastError: unknown
+    for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+      if (this.getStopGeneration(service.storyId) !== generation) {
+        lastError = undefined
+        break
+      }
+      const retryDelay = retryDelays[attempt - 1]
+      if (retryDelay !== undefined) await this.retryWait(retryDelay)
+      if (this.getStopGeneration(service.storyId) !== generation) {
+        lastError = undefined
+        break
+      }
+      try {
+        await this.ensureRunning(service.storyId, service.cwd, workspacesRoot, {
+          allowStopped: false,
+          ifStopGeneration: generation,
+        })
+        lastError = undefined
+        break
+      } catch (error) {
+        if (error instanceof StoryServiceStoppedError) {
+          lastError = undefined
+          break
+        }
+        lastError = error
+      }
+    }
+    if (lastError !== undefined) {
+      await this.markFailed(service.storyId, lastError)
+    }
   }
 
   async list(): Promise<StoryService[]> {
@@ -599,21 +609,7 @@ export class StoryServiceSupervisor {
    * @returns 操作结果
    */
   private async serializeStory<T>(storyId: string, operation: () => Promise<T>): Promise<T> {
-    const key = storyId.trim()
-    const previous = this.storyQueues.get(key) ?? Promise.resolve()
-    let release: () => void = () => {}
-    const current = new Promise<void>((resolveCurrent) => {
-      release = resolveCurrent
-    })
-    const tail = previous.then(() => current)
-    this.storyQueues.set(key, tail)
-    await previous
-    try {
-      return await operation()
-    } finally {
-      release()
-      if (this.storyQueues.get(key) === tail) this.storyQueues.delete(key)
-    }
+    return runSerialized(this.storyQueues, storyId.trim(), operation)
   }
 
   /**

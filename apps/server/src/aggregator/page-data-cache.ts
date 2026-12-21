@@ -50,16 +50,8 @@ interface PageCacheEntry<T> {
   value: T
 }
 
-/** 当前代次下的在途普通/后台构建 */
-interface NormalBuild<T> {
-  /** 构建 Promise */
-  promise: Promise<T>
-  /** 所属页面代次 */
-  generation: number
-}
-
-/** 当前代次下的在途强制刷新构建 */
-interface ForceBuild<T> {
+/** 当前代次下的在途构建（普通、后台或强制刷新） */
+interface InFlightBuild<T> {
   /** 构建 Promise */
   promise: Promise<T>
   /** 所属页面代次 */
@@ -88,8 +80,8 @@ export function createPageDataCache<T>(
   const now = options.now ?? (() => Date.now())
   const cache = new Map<PageKind, PageCacheEntry<T>>()
   const generations = new Map<PageKind, number>()
-  const normalBuilds = new Map<PageKind, NormalBuild<T>>()
-  const forceBuilds = new Map<PageKind, ForceBuild<T>>()
+  const normalBuilds = new Map<PageKind, InFlightBuild<T>>()
+  const forceBuilds = new Map<PageKind, InFlightBuild<T>>()
   const passthroughBuilds = new Map<string, Promise<T>>()
 
   /**
@@ -150,18 +142,13 @@ export function createPageDataCache<T>(
     generation: number,
     mode: 'foreground' | 'background',
   ): Promise<T> => {
-    const base = provider(page, false).then(
-      (value) => {
-        // 仅同代结果可写回缓存；失效/强刷推进代次后旧结果被丢弃
-        if (generationOf(page) === generation) {
-          cache.set(page, { at: now(), value })
-        }
-        return value
-      },
-      (error) => {
-        throw error
-      },
-    )
+    const base = provider(page, false).then((value) => {
+      // 仅同代结果可写回缓存；失效/强刷推进代次后旧结果被丢弃
+      if (generationOf(page) === generation) {
+        cache.set(page, { at: now(), value })
+      }
+      return value
+    })
     const tracked = base.finally(() => {
       const current = normalBuilds.get(page)
       if (current?.promise === tracked) normalBuilds.delete(page)
@@ -180,17 +167,12 @@ export function createPageDataCache<T>(
    * @returns 强刷构建 Promise
    */
   const startForceBuild = (page: PageKind, generation: number): Promise<T> => {
-    const base = provider(page, true).then(
-      (value) => {
-        if (generationOf(page) === generation) {
-          cache.set(page, { at: now(), value })
-        }
-        return value
-      },
-      (error) => {
-        throw error
-      },
-    )
+    const base = provider(page, true).then((value) => {
+      if (generationOf(page) === generation) {
+        cache.set(page, { at: now(), value })
+      }
+      return value
+    })
     const tracked = base.finally(() => {
       const current = forceBuilds.get(page)
       if (current?.promise === tracked) forceBuilds.delete(page)

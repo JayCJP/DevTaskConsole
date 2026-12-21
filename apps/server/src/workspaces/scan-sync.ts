@@ -1,5 +1,7 @@
-import { resolve } from 'node:path'
 import type { WorkspaceSummary } from '@devtask/shared'
+import { messageOf } from '../utils/error-message.js'
+import { normalizePathKey } from '../utils/path-key.js'
+import { runSerialized } from '../utils/serial-queue.js'
 import type { WorkspaceBindingStore, WorkspaceRecord, WorkspaceScanInput } from './bindings.js'
 import { scanWorkspaces, WorkspaceScanIncompleteError } from './registry.js'
 
@@ -8,43 +10,6 @@ import { scanWorkspaces, WorkspaceScanIncompleteError } from './registry.js'
  * 避免较早启动的扫描覆盖较新提交的结果。
  */
 const rootScanQueues = new Map<string, Promise<void>>()
-
-/**
- * 计算按根目录协调扫描的队列键（Windows 路径大小写不敏感）。
- * @param workspacesRoot 工作区根目录
- * @returns 规范化后的队列键
- */
-function rootScanQueueKey(workspacesRoot: string): string {
-  const normalized = resolve(workspacesRoot)
-  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
-}
-
-/**
- * 在同一工作区根目录的扫描队列中执行一次扫描/写库操作。
- * @param workspacesRoot 工作区根目录
- * @param operation 实际执行的扫描与同步逻辑
- * @returns 操作返回值
- */
-async function withRootScanLock<T>(
-  workspacesRoot: string,
-  operation: () => Promise<T>,
-): Promise<T> {
-  const key = rootScanQueueKey(workspacesRoot)
-  const previous = rootScanQueues.get(key) ?? Promise.resolve()
-  let release: () => void = () => {}
-  const current = new Promise<void>((resolveCurrent) => {
-    release = resolveCurrent
-  })
-  const tail = previous.then(() => current)
-  rootScanQueues.set(key, tail)
-  await previous
-  try {
-    return await operation()
-  } finally {
-    release()
-    if (rootScanQueues.get(key) === tail) rootScanQueues.delete(key)
-  }
-}
 
 /**
  * 把工作区扫描摘要映射为派生表写入参数。
@@ -65,7 +30,7 @@ export function toWorkspaceScanInputs(summaries: WorkspaceSummary[]): WorkspaceS
 /** 扫描同步调用选项 */
 export interface SyncWorkspaceRegistryOptions {
   /** 触发同步的入口描述（写入错误消息，例如“启动扫描”“HTTP 手动刷新”） */
-  entry?: string
+  entryLabel?: string
   /** 同步写入成功且内容确实发生变化后的回调（用于失效页面缓存） */
   onChanged?: () => void
 }
@@ -125,8 +90,8 @@ export async function syncWorkspaceRegistry(
   logWarn?: (message: string) => void,
   options?: SyncWorkspaceRegistryOptions,
 ): Promise<WorkspaceSummary[]> {
-  const entry = options?.entry ?? '工作区同步'
-  return withRootScanLock(workspacesRoot, async () => {
+  const entry = options?.entryLabel ?? '工作区同步'
+  return runSerialized(rootScanQueues, normalizePathKey(workspacesRoot), async () => {
     const scanned = await scanWorkspaces(workspacesRoot)
     if (!scanned.complete) {
       const error = new WorkspaceScanIncompleteError(entry, scanned.failures)
@@ -137,16 +102,13 @@ export async function syncWorkspaceRegistry(
     try {
       previousRows = await bindings.listWorkspaces()
     } catch (error) {
-      logWarn?.(
-        `读取工作区现有派生数据失败（${error instanceof Error ? error.message : String(error)}），本次同步按已变化处理。`,
-      )
+      logWarn?.(`读取工作区现有派生数据失败（${messageOf(error)}），本次同步按已变化处理。`)
     }
     const scanInputs = toWorkspaceScanInputs(scanned.workspaces)
     try {
       await bindings.syncScanRows(scanInputs)
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      const syncError = new Error(`工作区扫描结果写入失败（入口：${entry}）：${message}`, {
+      const syncError = new Error(`工作区扫描结果写入失败（入口：${entry}）：${messageOf(error)}`, {
         cause: error,
       })
       logWarn?.(syncError.message)
@@ -157,7 +119,7 @@ export async function syncWorkspaceRegistry(
       try {
         options.onChanged()
       } catch (error) {
-        logWarn?.(`工作区变更通知失败：${error instanceof Error ? error.message : String(error)}`)
+        logWarn?.(`工作区变更通知失败：${messageOf(error)}`)
       }
     }
     return scanned.workspaces

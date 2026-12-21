@@ -751,13 +751,23 @@ export async function buildPageData(
   const detailRequirements = options.storyId
     ? local.requirements.filter((requirement) => requirement.storyId === options.storyId)
     : local.requirements
-  const tapd = await loaders.loadTapdSegment(
-    snapshotAt,
-    detailRequirements,
-    force,
-    options.channels !== undefined,
-  )
-  const merged = mergeTapdEnrichment(detailRequirements, new Map(Object.entries(tapd.enrichment)))
+  // 无匹配需求（未知 ID 或无 TAPD 映射）时不调用 TAPD 段，避免产生外部探测/请求
+  const tapdEnrichment =
+    detailRequirements.length > 0
+      ? new Map(
+          Object.entries(
+            (
+              await loaders.loadTapdSegment(
+                snapshotAt,
+                detailRequirements,
+                force,
+                options.channels !== undefined,
+              )
+            ).enrichment,
+          ),
+        )
+      : new Map<string, never>()
+  const merged = mergeTapdEnrichment(detailRequirements, tapdEnrichment)
   const detailHarnessBugs = options.storyId
     ? local.harnessBugs.filter((bug) => bug.storyId === options.storyId)
     : local.harnessBugs

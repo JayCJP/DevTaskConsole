@@ -20,6 +20,7 @@ import { createWorkspaceMergeRequests } from '../workspaces/merge-requests.js'
 import { normalizeTapdStoryId, WorkspaceBindingStore } from '../workspaces/bindings.js'
 import {
   deleteWorkspaceStory,
+  isWorkspaceBindingChanged,
   unbindWorkspaceStory,
   type WorkspaceActionDeps,
 } from '../workspaces/workspace-service.js'
@@ -111,7 +112,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
           deps.bindings,
           (message) => request.log.warn(message),
           {
-            entry: 'HTTP 手动刷新',
+            entryLabel: 'HTTP 手动刷新',
             ...(deps.onWorkspaceChanged ? { onChanged: deps.onWorkspaceChanged } : {}),
           },
         )
@@ -223,7 +224,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
             deps.bindings,
             (message) => request.log.warn(message),
             {
-              entry: 'HTTP 绑定补扫',
+              entryLabel: 'HTTP 绑定补扫',
               ...(deps.onWorkspaceChanged ? { onChanged: deps.onWorkspaceChanged } : {}),
             },
           )
@@ -241,14 +242,16 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
           },
         })
       }
-      const bindings = await deps.bindings.upsert({
+      const bindingInput = {
         tapdStoryId,
         workspaceName: target.name,
         ...(body.data.storyTitle ? { storyTitle: body.data.storyTitle } : {}),
         ...(tapdUrl ? { tapdUrl } : {}),
-      })
-      // 绑定变化可能影响收件箱需求与流水线上下文：失效页面缓存
-      deps.onWorkspaceChanged?.()
+      }
+      const changed = await isWorkspaceBindingChanged(deps.bindings, bindingInput)
+      const bindings = await deps.bindings.upsert(bindingInput)
+      // 仅在绑定实际变化时失效页面缓存（重复提交同一绑定无变化不失效）
+      if (changed) deps.onWorkspaceChanged?.()
       return bindings
     } catch (error) {
       const mapped = mapWorkspaceDomainError('bind', error)
@@ -274,9 +277,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
     const params = z.object({ tapdStoryId: z.string().min(1).max(200) }).safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
     try {
-      const result = await unbindWorkspaceStory(actionDepsOf(deps), params.data.tapdStoryId, {
-        normalize: false,
-      })
+      const result = await unbindWorkspaceStory(actionDepsOf(deps), params.data.tapdStoryId)
       return {
         bindings: result.bindings,
         warnings: result.warnings,

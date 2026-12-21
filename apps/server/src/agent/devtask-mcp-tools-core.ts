@@ -13,6 +13,7 @@ import { resolveSourceRoot } from '../workspaces/repository-candidates.js'
 import { syncWorkspaceRegistry } from '../workspaces/scan-sync.js'
 import {
   deleteWorkspaceStory,
+  isWorkspaceBindingChanged,
   unbindWorkspaceStory,
   type WorkspaceActionDeps,
 } from '../workspaces/workspace-service.js'
@@ -210,7 +211,7 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
           deps.workspaceBindings,
           deps.logWarn,
           {
-            entry: 'MCP refresh_workspaces',
+            entryLabel: 'MCP refresh_workspaces',
             ...(deps.onWorkspaceChanged ? { onChanged: deps.onWorkspaceChanged } : {}),
           },
         )
@@ -715,7 +716,7 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
           // 扫盘异常吞掉并保持原有 WORKSPACE_NOT_FOUND 错误契约。
           try {
             await syncWorkspaceRegistry(deps.workspacesRoot, deps.workspaceBindings, deps.logWarn, {
-              entry: 'MCP 绑定补扫',
+              entryLabel: 'MCP 绑定补扫',
               ...(deps.onWorkspaceChanged ? { onChanged: deps.onWorkspaceChanged } : {}),
             })
             workspaces = await deps.workspaceBindings.listWorkspaceSummaries()
@@ -730,13 +731,15 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
             `工作区不存在或未被 *.code-workspace 声明：${args.workspaceName}`,
           )
         }
-        const bindings = await deps.workspaceBindings.upsert({
+        const bindingInput = {
           tapdStoryId,
           workspaceName: target.name,
           ...(args.storyTitle ? { storyTitle: args.storyTitle } : {}),
           ...(args.tapdUrl ? { tapdUrl: args.tapdUrl } : {}),
-        })
-        deps.onWorkspaceChanged?.()
+        }
+        const changed = await isWorkspaceBindingChanged(deps.workspaceBindings, bindingInput)
+        const bindings = await deps.workspaceBindings.upsert(bindingInput)
+        if (changed) deps.onWorkspaceChanged?.()
         return mcpOk({ tapdStoryId, workspaceName: target.name, bindings })
       } catch (error) {
         const mapped = mapWorkspaceDomainError('bind', error)

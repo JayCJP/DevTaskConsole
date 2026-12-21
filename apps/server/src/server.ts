@@ -224,7 +224,7 @@ function isSetupWhitelisted(method: string, urlWithQuery: string): boolean {
 }
 
 /**
- * 启动未就绪阶段允许访问的接口白名单：登录、初始化与健康检查。
+ * 启动未就绪阶段允许访问的接口白名单：登录、初始化（setup-status/setup-config/setup）与健康检查。
  * 其余业务 API 在恢复完成前返回 `503 SERVER_STARTING`。
  * @param method HTTP 方法
  * @param urlWithQuery 原始请求 URL
@@ -402,7 +402,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       // 仅在派生数据真实变化并提交后触发页面失效（202/终态不提前失效）
       syncWorkspacesAfterInit: async () => {
         await syncWorkspaceRegistry(workspacesRoot, workspaceBindings, (msg) => console.warn(msg), {
-          entry: '工作区初始化同步',
+          entryLabel: '工作区初始化同步',
           onChanged: () => pageChangeState.notifier?.workspaceChanged(),
         })
       },

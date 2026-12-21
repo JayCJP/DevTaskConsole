@@ -62,18 +62,15 @@ function handleToolError(error: unknown, fallbackCode: string, fallbackMessage: 
  * @returns 工具定义数组
  */
 export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
-  /**
-   * 构造实例业务动作依赖：与 HTTP 路由共用同一启停/注销实现。
-   * @returns 实例动作依赖
-   */
-  const instanceDeps = (): InstanceActionDeps => ({
+  // 实例业务动作依赖：与 HTTP 路由共用同一启停/注销实现，一次构造多处复用
+  const instanceActionDeps: InstanceActionDeps = {
     supervisor: deps.storyServiceSupervisor,
     mappings: deps.cronMappings,
     client: deps.scheduledTasks,
     workspacesRoot: deps.workspacesRoot,
     snapshotProvider: deps.snapshotProvider,
     ...(deps.onServiceChanged ? { onServiceChanged: deps.onServiceChanged } : {}),
-  })
+  }
   // === 1. 实例生命周期与健康事件（不含实例内部 Job） ===
 
   const listInstancesTool = tool(
@@ -136,7 +133,7 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
     },
     async (args) => {
       try {
-        const service = await startInstanceAction(instanceDeps(), args.storyId)
+        const service = await startInstanceAction(instanceActionDeps, args.storyId)
         return mcpOk(publicStoryService(service))
       } catch (error) {
         if (error instanceof InstanceActionError && error.code === 'STORY_WORKSPACE_UNAVAILABLE') {
@@ -159,7 +156,7 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
     async (args) => {
       try {
         const result = await stopInstanceAction(
-          instanceDeps(),
+          instanceActionDeps,
           args.storyId,
           '实例不在运行态，无法暂停其定时巡检；这些定时巡检可能仍会按原计划触发。',
         )
@@ -184,7 +181,7 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
     },
     async (args) => {
       try {
-        return mcpOk(await removeInstanceAction(instanceDeps(), args.storyId))
+        return mcpOk(await removeInstanceAction(instanceActionDeps, args.storyId))
       } catch (error) {
         return mcpError('STORY_SERVICE_REMOVE_FAILED', messageOf(error, '注销实例失败。'))
       }

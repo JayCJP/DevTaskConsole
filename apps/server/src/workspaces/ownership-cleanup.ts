@@ -2,6 +2,8 @@ import { realpath } from 'node:fs/promises'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import type { WorkspaceSummary } from '@devtask/shared'
 import { readLocalHarness } from '../aggregator/local-harness.js'
+import { messageOf } from '../utils/error-message.js'
+import { normalizePathKey } from '../utils/path-key.js'
 import type { StoryService, StoryServiceSupervisor } from '../services/story-service-supervisor.js'
 import type { WorkspaceBindingStore } from './bindings.js'
 import { listWorkspaces } from './registry.js'
@@ -29,6 +31,16 @@ export interface WorkspaceCleanupQuery {
   workspaceName?: string
 }
 
+/** 清理过程收集的告警与操作日志（不阻断主操作） */
+export interface WorkspaceCleanupOutcome {
+  /** 告警信息 */
+  warnings: string[]
+  /** 操作日志 */
+  logs: string[]
+  /** 是否查询到目标原绑定；读取失败或尚未查询时保持 undefined */
+  targetBindingFound?: boolean
+}
+
 /** 主操作前捕获的实例清理目标快照（不可变） */
 export interface CapturedWorkspaceCleanup {
   /** 原绑定的 TAPD 需求 ID */
@@ -42,24 +54,14 @@ export interface CapturedWorkspaceCleanup {
 }
 
 /**
- * 把路径规范化为比较用形式（Windows 大小写不敏感）。
- * @param path 原始路径
- * @returns 规范化后的绝对路径
- */
-function normalizePathForCompare(path: string): string {
-  const resolved = resolve(path)
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
-}
-
-/**
  * 判断候选路径是否位于目标目录内（按路径段比较，允许相等）。
  * @param candidate 候选路径
  * @param target 目标目录
  * @returns 是否位于目标目录内
  */
 export function isPathWithin(candidate: string, target: string): boolean {
-  const normalizedCandidate = normalizePathForCompare(candidate)
-  const normalizedTarget = normalizePathForCompare(target)
+  const normalizedCandidate = normalizePathKey(candidate)
+  const normalizedTarget = normalizePathKey(target)
   const relativePath = relative(normalizedTarget, normalizedCandidate)
   if (!relativePath) return true
   if (isAbsolute(relativePath)) return false
@@ -95,26 +97,28 @@ function relativeDisplayPath(root: string, target: string): string {
  * 读取目标工作区摘要：优先使用数据库派生数据，缺失时再实时扫描一次。
  * @param deps 清理依赖
  * @param workspaceName 目标工作区名
- * @param warnings 告警收集数组
+ * @param outcome 告警与日志收集结果
  * @returns 工作区摘要；无法确认时返回 undefined 并写入告警
  */
 async function captureWorkspaceSummary(
   deps: WorkspaceCleanupDeps,
   workspaceName: string,
-  warnings: string[],
+  outcome: WorkspaceCleanupOutcome,
 ): Promise<WorkspaceSummary | undefined> {
   try {
     const summaries = await deps.bindings.listWorkspaceSummaries()
     const stored = summaries.find((item) => item.name === workspaceName)
     if (stored?.path) return stored
   } catch (error) {
-    warnings.push(`读取工作区 ${workspaceName} 派生数据失败，尝试扫描确认路径：${messageOf(error)}`)
+    outcome.warnings.push(
+      `读取工作区 ${workspaceName} 派生数据失败，尝试扫描确认路径：${messageOf(error)}`,
+    )
   }
   try {
     const scanned = await listWorkspaces(deps.workspacesRoot)
     return scanned.find((item) => item.name === workspaceName)
   } catch (error) {
-    warnings.push(
+    outcome.warnings.push(
       `无法确认工作区 ${workspaceName} 的路径与项目（${messageOf(error)}），已保留关联实例注册，请人工核对。`,
     )
     return undefined
@@ -131,15 +135,13 @@ async function captureWorkspaceSummary(
  *
  * @param deps 清理依赖
  * @param query 目标定位条件
- * @param warnings 告警收集数组
- * @param logs 操作日志收集数组
+ * @param outcome 告警与日志收集结果
  * @returns 可执行的清理目标快照；无需清理或无法确认时返回 undefined
  */
 export async function captureWorkspaceCleanup(
   deps: WorkspaceCleanupDeps,
   query: WorkspaceCleanupQuery,
-  warnings: string[],
-  logs: string[],
+  outcome: WorkspaceCleanupOutcome,
 ): Promise<CapturedWorkspaceCleanup | undefined> {
   const canonicalize = deps.canonicalizePath ?? defaultCanonicalizePath
   let binding
@@ -148,13 +150,14 @@ export async function captureWorkspaceCleanup(
       ? await deps.bindings.findByTapdStory(query.tapdStoryId)
       : await deps.bindings.findByWorkspace(query.workspaceName ?? '')
   } catch (error) {
-    warnings.push(`查询工作区绑定失败，关联实例注册可能残留：${messageOf(error)}`)
+    outcome.warnings.push(`查询工作区绑定失败，关联实例注册可能残留：${messageOf(error)}`)
     return undefined
   }
+  outcome.targetBindingFound = Boolean(binding)
   if (!binding) return undefined
 
   const { tapdStoryId, workspaceName } = binding
-  const summary = await captureWorkspaceSummary(deps, workspaceName, warnings)
+  const summary = await captureWorkspaceSummary(deps, workspaceName, outcome)
   if (!summary?.path) return undefined
 
   let workspaceTapdIds: Map<string, string>
@@ -162,7 +165,7 @@ export async function captureWorkspaceCleanup(
     const allBindings = await deps.bindings.list()
     workspaceTapdIds = new Map(allBindings.map((item) => [item.workspaceName, item.tapdStoryId]))
   } catch (error) {
-    warnings.push(
+    outcome.warnings.push(
       `读取绑定表失败（${messageOf(error)}），无法确认目标需求 ${tapdStoryId} / 工作区 ${workspaceName} 的本地需求归属，已保留实例注册，请人工核对。`,
     )
     return undefined
@@ -172,13 +175,13 @@ export async function captureWorkspaceCleanup(
   try {
     local = await (deps.readLocal ?? readLocalHarness)(deps.workspacesRoot, workspaceTapdIds)
   } catch (error) {
-    warnings.push(
+    outcome.warnings.push(
       `扫描本地需求失败（${messageOf(error)}），无法确认目标需求 ${tapdStoryId} / 工作区 ${workspaceName} 的实例归属，已保留实例注册，请人工核对。`,
     )
     return undefined
   }
   if (local.errors.length > 0) {
-    warnings.push(
+    outcome.warnings.push(
       `本地需求读取不完整（${local.errors[0]}），无法确认目标需求 ${tapdStoryId} / 工作区 ${workspaceName} 的实例归属，已保留实例注册，请人工核对。`,
     )
     return undefined
@@ -202,13 +205,13 @@ export async function captureWorkspaceCleanup(
     }
   }
   if (candidates.length === 0) {
-    logs.push(
+    outcome.logs.push(
       `未找到与需求 ${tapdStoryId} 及工作区 ${workspaceName} 关联的本地需求，跳过实例清理。`,
     )
     return undefined
   }
   if (candidates.length > 1) {
-    warnings.push(
+    outcome.warnings.push(
       `需求 ${tapdStoryId} 在工作区 ${workspaceName} 匹配到多个本地需求（${candidates.join(', ')}），无法唯一确认实例归属，已保留注册，请人工核对。`,
     )
     return undefined
@@ -219,13 +222,13 @@ export async function captureWorkspaceCleanup(
   try {
     registration = await deps.supervisor.get(localStoryId)
   } catch (error) {
-    warnings.push(
+    outcome.warnings.push(
       `读取本地需求 ${localStoryId}（目标需求 ${tapdStoryId} / 工作区 ${workspaceName}）的实例登记失败：${messageOf(error)}，已保留注册，请人工核对。`,
     )
     return undefined
   }
   if (!registration) {
-    logs.push(
+    outcome.logs.push(
       `本地需求 ${localStoryId}（目标需求 ${tapdStoryId} / 工作区 ${workspaceName}）无服务注册，无需清理。`,
     )
     return undefined
@@ -233,7 +236,7 @@ export async function captureWorkspaceCleanup(
 
   const cwd = await canonicalize(registration.cwd)
   if (!targetPaths.some((targetPath) => isPathWithin(cwd, targetPath))) {
-    warnings.push(
+    outcome.warnings.push(
       `本地需求 ${localStoryId} 的实例工作目录 ${registration.cwd} 不属于工作区 ${workspaceName}（${relativeDisplayPath(deps.workspacesRoot, summary.path)}）或其声明项目目录，目标需求 ${tapdStoryId}，已保留注册，请人工核对。`,
     )
     return undefined
@@ -272,15 +275,13 @@ function isSameRegistration(current: StoryService, captured: StoryService): bool
  *
  * @param deps 清理依赖
  * @param captured 主操作前捕获的清理目标；undefined 时直接返回
- * @param warnings 告警收集数组
- * @param logs 操作日志收集数组
+ * @param outcome 告警与日志收集结果
  * @returns 无返回值
  */
 export async function cleanupCapturedWorkspaceService(
   deps: WorkspaceCleanupDeps,
   captured: CapturedWorkspaceCleanup | undefined,
-  warnings: string[],
-  logs: string[],
+  outcome: WorkspaceCleanupOutcome,
 ): Promise<void> {
   if (!captured) return
   const { tapdStoryId, workspaceName, localStoryId, registration } = captured
@@ -288,19 +289,19 @@ export async function cleanupCapturedWorkspaceService(
   try {
     current = await deps.supervisor.get(localStoryId)
   } catch (error) {
-    warnings.push(
+    outcome.warnings.push(
       `复核本地需求 ${localStoryId}（目标需求 ${tapdStoryId} / 工作区 ${workspaceName}）的实例登记失败：${messageOf(error)}，已保留注册，请人工核对。`,
     )
     return
   }
   if (!current) {
-    logs.push(
+    outcome.logs.push(
       `本地需求 ${localStoryId}（目标需求 ${tapdStoryId} / 工作区 ${workspaceName}）的服务注册已不存在，无需清理。`,
     )
     return
   }
   if (!isSameRegistration(current, registration)) {
-    warnings.push(
+    outcome.warnings.push(
       `本地需求 ${localStoryId}（目标需求 ${tapdStoryId} / 工作区 ${workspaceName}）的实例登记在清理前发生变化，已保留注册，请人工核对。`,
     )
     return
@@ -308,9 +309,9 @@ export async function cleanupCapturedWorkspaceService(
   if (current.status !== 'stopped') {
     try {
       await deps.supervisor.stop(localStoryId)
-      logs.push(`已停止本地需求 ${localStoryId}（目标需求 ${tapdStoryId}）的服务。`)
+      outcome.logs.push(`已停止本地需求 ${localStoryId}（目标需求 ${tapdStoryId}）的服务。`)
     } catch (error) {
-      warnings.push(
+      outcome.warnings.push(
         `关联服务清理失败（目标需求 ${tapdStoryId} / 工作区 ${workspaceName} / 本地需求 ${localStoryId} / 阶段：停止实例）：${messageOf(error)}，服务注册已保留，请手动停止/删除。`,
       )
       return
@@ -318,19 +319,10 @@ export async function cleanupCapturedWorkspaceService(
   }
   try {
     await deps.supervisor.remove(localStoryId)
-    logs.push(`已删除本地需求 ${localStoryId}（目标需求 ${tapdStoryId}）的服务注册。`)
+    outcome.logs.push(`已删除本地需求 ${localStoryId}（目标需求 ${tapdStoryId}）的服务注册。`)
   } catch (error) {
-    warnings.push(
+    outcome.warnings.push(
       `关联服务清理失败（目标需求 ${tapdStoryId} / 工作区 ${workspaceName} / 本地需求 ${localStoryId} / 阶段：注销实例）：${messageOf(error)}，服务注册可能残留，请手动核对。`,
     )
   }
-}
-
-/**
- * 把未知错误转为可读文本。
- * @param error 捕获的错误
- * @returns 错误信息
- */
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }

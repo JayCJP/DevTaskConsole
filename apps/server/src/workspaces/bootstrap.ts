@@ -24,7 +24,7 @@ export async function syncWorkspaceScanOnStartup(
       workspacesRoot,
       store,
       (message) => log.warn(message),
-      { entry: '启动扫描', ...(onChanged ? { onChanged } : {}) },
+      { entryLabel: '启动扫描', ...(onChanged ? { onChanged } : {}) },
     )
     log.info(
       { code: 'WORKSPACE_SCAN_INIT', count: summaries.length },

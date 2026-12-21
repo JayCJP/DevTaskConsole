@@ -5,6 +5,7 @@ import {
   captureWorkspaceCleanup,
   cleanupCapturedWorkspaceService,
   type WorkspaceCleanupDeps,
+  type WorkspaceCleanupOutcome,
 } from './ownership-cleanup.js'
 import { deleteWorkspace } from './registry.js'
 
@@ -52,6 +53,36 @@ function cleanupDepsOf(deps: WorkspaceActionDeps): WorkspaceCleanupDeps {
 }
 
 /**
+ * 判断一次绑定写入是否真的改变现有绑定（用于「无变化不失效」页面缓存）。
+ * 读取既有绑定失败时按已变化处理，避免丢失失效。
+ * @param bindings 绑定存储
+ * @param input 即将写入的绑定字段
+ * @returns 是否存在实际变化
+ */
+export async function isWorkspaceBindingChanged(
+  bindings: Pick<WorkspaceBindingStore, 'findByTapdStory'>,
+  input: {
+    tapdStoryId: string
+    workspaceName: string
+    storyTitle?: string
+    tapdUrl?: string
+  },
+): Promise<boolean> {
+  try {
+    const existing = await bindings.findByTapdStory(input.tapdStoryId)
+    if (!existing) return true
+    return (
+      existing.workspaceName !== input.workspaceName ||
+      (existing.storyTitle ?? undefined) !== (input.storyTitle ?? undefined) ||
+      (existing.tapdUrl ?? undefined) !== (input.tapdUrl ?? undefined)
+    )
+  } catch {
+    // 读取失败时保持保守：主操作若成功仍失效
+    return true
+  }
+}
+
+/**
  * 删除工作区完整业务动作：主操作前捕获归属目标 → 物理删除目录 → 清理 DB 行 →
  * 按捕获目标清理实例 → 有效变化后通知页面缓存。
  *
@@ -66,19 +97,16 @@ export async function deleteWorkspaceStory(
   workspaceName: string,
 ): Promise<WorkspaceDeleteResult> {
   const cleanupDeps = cleanupDepsOf(deps)
-  const captureWarnings: string[] = []
-  const captureLogs: string[] = []
-  const captured = await captureWorkspaceCleanup(
-    cleanupDeps,
-    { workspaceName },
-    captureWarnings,
-    captureLogs,
-  )
+  const outcome: WorkspaceCleanupOutcome = { warnings: [], logs: [] }
+  const captured = await captureWorkspaceCleanup(cleanupDeps, { workspaceName }, outcome)
   const result = await deleteWorkspace(deps.workspacesRoot, workspaceName)
-  result.warnings.push(...captureWarnings)
-  result.logs.push(...captureLogs)
+  result.warnings.push(...outcome.warnings)
+  result.logs.push(...outcome.logs)
   await deps.bindings.deleteWorkspaceByName(workspaceName)
-  await cleanupCapturedWorkspaceService(cleanupDeps, captured, result.warnings, result.logs)
+  await cleanupCapturedWorkspaceService(cleanupDeps, captured, {
+    warnings: result.warnings,
+    logs: result.logs,
+  })
   deps.onWorkspaceChanged?.()
   return result
 }
@@ -87,6 +115,8 @@ export async function deleteWorkspaceStory(
  * 解绑需求与工作区绑定完整业务动作：解绑前捕获归属目标 → 移除绑定主操作 →
  * 按捕获目标清理实例 → 仅在实际存在原绑定时通知页面缓存。
  *
+ * 解绑允许保留无法解析为数字的既有标识；预取失败或清理失败只累积告警，不阻断主操作。
+ *
  * @param deps 工作区业务动作依赖
  * @param tapdStoryIdInput TAPD 需求链接或纯 ID
  * @returns 解绑结果（bindings/warnings/logs）
@@ -94,22 +124,19 @@ export async function deleteWorkspaceStory(
 export async function unbindWorkspaceStory(
   deps: WorkspaceActionDeps,
   tapdStoryIdInput: string,
-  options: { normalize?: boolean } = {},
 ): Promise<UnbindWorkspaceResult> {
-  const tapdStoryId =
-    options.normalize === false ? tapdStoryIdInput : normalizeTapdStoryId(tapdStoryIdInput)
+  const tapdStoryId = normalizeTapdStoryId(tapdStoryIdInput, { allowRaw: true })
   const cleanupDeps = cleanupDepsOf(deps)
-  let hadBinding = true
-  try {
-    hadBinding = (await deps.bindings.list()).some((item) => item.tapdStoryId === tapdStoryId)
-  } catch {
-    // 读取失败时保持保守：主操作若成功仍失效
-  }
-  const warnings: string[] = []
-  const logs: string[] = []
-  const captured = await captureWorkspaceCleanup(cleanupDeps, { tapdStoryId }, warnings, logs)
+  const outcome: WorkspaceCleanupOutcome = { warnings: [], logs: [] }
+  const captured = await captureWorkspaceCleanup(cleanupDeps, { tapdStoryId }, outcome)
   const bindings = await deps.bindings.remove(tapdStoryId)
-  await cleanupCapturedWorkspaceService(cleanupDeps, captured, warnings, logs)
-  if (hadBinding) deps.onWorkspaceChanged?.()
-  return { tapdStoryId, bindings, warnings, logs }
+  await cleanupCapturedWorkspaceService(cleanupDeps, captured, outcome)
+  // 捕获阶段确认存在原绑定（或无变化操作）时才失效；读取失败不误触发
+  if (outcome.targetBindingFound === true) deps.onWorkspaceChanged?.()
+  return {
+    tapdStoryId,
+    bindings,
+    warnings: outcome.warnings,
+    logs: outcome.logs,
+  }
 }

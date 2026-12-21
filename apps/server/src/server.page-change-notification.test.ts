@@ -175,6 +175,68 @@ describe('page cache invalidation through server actions', () => {
     }
   })
 
+  it('repeated bind with unchanged binding does not invalidate page cache; changed binding does', async () => {
+    const dataDirectory = await tempDir('devtask-notify-data-')
+    const workspacesRoot = await tempDir('devtask-notify-ws-')
+    await createWorkspace(workspacesRoot, 'feature-x')
+    const bindings = new WorkspaceBindingStore(dataDirectory)
+    await bindings.upsertScan({
+      name: 'feature-x',
+      path: join(workspacesRoot, 'feature-x'),
+      projectsJson: '[]',
+      missingProjectsJson: '[]',
+    })
+    const pageProvider = vi.fn(async () => emptyPageSnapshot())
+    const server = buildServer({
+      token,
+      logger: false,
+      dataDirectory,
+      workspacesRoot,
+      workspaceBindingStore: bindings,
+      pageDataProvider: pageProvider,
+    })
+    try {
+      const pageUrl = '/api/v1/pages/crons'
+      await server.inject({ method: 'GET', url: pageUrl, headers })
+      expect(pageProvider).toHaveBeenCalledTimes(1)
+
+      const payload = { tapdStoryId: '1138260062001031810', workspaceName: 'feature-x' }
+      const firstBind = await server.inject({
+        method: 'PUT',
+        url: '/api/v1/workspace-bindings',
+        headers,
+        payload,
+      })
+      expect(firstBind.statusCode).toBe(200)
+      await server.inject({ method: 'GET', url: pageUrl, headers })
+      expect(pageProvider).toHaveBeenCalledTimes(2)
+
+      // 完全相同的绑定重复保存：无实际变化，不失效页面缓存
+      const repeatedBind = await server.inject({
+        method: 'PUT',
+        url: '/api/v1/workspace-bindings',
+        headers,
+        payload,
+      })
+      expect(repeatedBind.statusCode).toBe(200)
+      await server.inject({ method: 'GET', url: pageUrl, headers })
+      expect(pageProvider).toHaveBeenCalledTimes(2)
+
+      // 绑定字段实际变化：失效页面缓存
+      const changedBind = await server.inject({
+        method: 'PUT',
+        url: '/api/v1/workspace-bindings',
+        headers,
+        payload: { ...payload, storyTitle: '需求标题变更' },
+      })
+      expect(changedBind.statusCode).toBe(200)
+      await server.inject({ method: 'GET', url: pageUrl, headers })
+      expect(pageProvider).toHaveBeenCalledTimes(3)
+    } finally {
+      await server.close()
+    }
+  })
+
   it('initialize 202 and job terminal state do not trigger premature invalidation', async () => {
     const dataDirectory = await tempDir('devtask-notify-data-')
     const workspacesRoot = await tempDir('devtask-notify-ws-')

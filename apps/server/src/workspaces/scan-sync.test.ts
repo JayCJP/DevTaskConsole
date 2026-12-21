@@ -145,7 +145,7 @@ describe('workspace scan completeness', () => {
 
     let caught: unknown
     try {
-      await syncWorkspaceRegistry(root, bindings, logWarn, { entry: 'HTTP 手动刷新' })
+      await syncWorkspaceRegistry(root, bindings, logWarn, { entryLabel: 'HTTP 手动刷新' })
     } catch (error) {
       caught = error
     }
@@ -170,7 +170,7 @@ describe('workspace scan completeness', () => {
     expect(result.failures[0]).toMatchObject({ stage: 'root', path: '.' })
 
     await expect(
-      syncWorkspaceRegistry(root, bindings, undefined, { entry: '启动扫描' }),
+      syncWorkspaceRegistry(root, bindings, undefined, { entryLabel: '启动扫描' }),
     ).rejects.toBeInstanceOf(WorkspaceScanIncompleteError)
     expect(await bindings.list()).toHaveLength(1)
   })
@@ -184,7 +184,7 @@ describe('workspace scan completeness', () => {
     vi.spyOn(bindings, 'syncScanRows').mockRejectedValueOnce(new Error('disk full'))
 
     await expect(
-      syncWorkspaceRegistry(root, bindings, undefined, { entry: 'HTTP 手动刷新' }),
+      syncWorkspaceRegistry(root, bindings, undefined, { entryLabel: 'HTTP 手动刷新' }),
     ).rejects.toThrow('工作区扫描结果写入失败（入口：HTTP 手动刷新）：disk full')
     expect(await bindings.listWorkspaces()).toEqual(beforeRows)
   })
@@ -196,7 +196,7 @@ describe('workspace scan completeness', () => {
     await bindings.upsert({ tapdStoryId: 'T-placeholder', workspaceName: 'placeholder' })
 
     const summaries = await syncWorkspaceRegistry(root, bindings, undefined, {
-      entry: 'HTTP 手动刷新',
+      entryLabel: 'HTTP 手动刷新',
     })
 
     expect(summaries).toEqual([])
@@ -241,22 +241,28 @@ describe('workspace scan completeness', () => {
     await createWorkspace(root, 'good')
     const onChanged = vi.fn()
 
-    await syncWorkspaceRegistry(root, bindings, undefined, { entry: '启动扫描', onChanged })
+    await syncWorkspaceRegistry(root, bindings, undefined, { entryLabel: '启动扫描', onChanged })
     expect(onChanged).toHaveBeenCalledTimes(1)
 
     // 内容未变：不重复通知
-    await syncWorkspaceRegistry(root, bindings, undefined, { entry: 'HTTP 手动刷新', onChanged })
+    await syncWorkspaceRegistry(root, bindings, undefined, {
+      entryLabel: 'HTTP 手动刷新',
+      onChanged,
+    })
     expect(onChanged).toHaveBeenCalledTimes(1)
 
     // 新增工作区：内容变化后通知
     await createWorkspace(root, 'good-2')
-    await syncWorkspaceRegistry(root, bindings, undefined, { entry: 'HTTP 手动刷新', onChanged })
+    await syncWorkspaceRegistry(root, bindings, undefined, {
+      entryLabel: 'HTTP 手动刷新',
+      onChanged,
+    })
     expect(onChanged).toHaveBeenCalledTimes(2)
 
     // 扫描不完整：失败且不触发通知
     await createWorkspace(root, 'broken', { declaration: 'oops' })
     await expect(
-      syncWorkspaceRegistry(root, bindings, undefined, { entry: 'HTTP 手动刷新', onChanged }),
+      syncWorkspaceRegistry(root, bindings, undefined, { entryLabel: 'HTTP 手动刷新', onChanged }),
     ).rejects.toBeInstanceOf(WorkspaceScanIncompleteError)
     expect(onChanged).toHaveBeenCalledTimes(2)
   })

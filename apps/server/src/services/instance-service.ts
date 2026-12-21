@@ -21,10 +21,14 @@ export interface InstanceActionDeps {
   onServiceChanged?: () => void
 }
 
+/** 实例业务动作领域错误码 */
+export type InstanceActionErrorCode =
+  'STORY_WORKSPACE_UNAVAILABLE' | 'STORY_SERVICE_NOT_FOUND' | 'STORY_SERVICE_STOP_FAILED'
+
 /** 实例业务动作领域错误（协议层按 code/status 映射 HTTP 或 MCP） */
 export class InstanceActionError extends Error {
   constructor(
-    readonly code: string,
+    readonly code: InstanceActionErrorCode,
     readonly status: number,
     message: string,
   ) {

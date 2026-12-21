@@ -364,4 +364,124 @@ describe('runtime lifecycle: ownership, readiness and recovery', () => {
       if (first.exitCode === null) first.kill()
     }
   }, 30_000)
+
+  it('rejects a competing runner and frees ownership after graceful close', async () => {
+    const dataDirectory = await tempDir('devtask-lifecycle-owner-data-')
+    const workspacesRoot = await tempDir('devtask-lifecycle-owner-ws-')
+    await mkdir(workspacesRoot, { recursive: true })
+    const first = await startConsoleServer({
+      token: TOKEN,
+      logger: false,
+      dataDirectory,
+      workspacesRoot,
+      port: 0,
+      backgroundTasks: false,
+    })
+    try {
+      await expect(
+        startConsoleServer({
+          token: TOKEN,
+          logger: false,
+          dataDirectory,
+          workspacesRoot,
+          port: 0,
+          backgroundTasks: false,
+          ownershipRetryWindowMs: 80,
+          ownershipRetryIntervalMs: 20,
+        }),
+      ).rejects.toMatchObject({ name: 'RuntimeOwnershipError' })
+
+      // 竞争失败不得影响原运行者
+      const health = await fetch(`http://127.0.0.1:${first.port}/api/v1/health`)
+      expect(health.status).toBe(200)
+    } finally {
+      await first.close()
+    }
+
+    // 正常关闭释放运行权后可立即重新取得
+    const afterClose = await startConsoleServer({
+      token: TOKEN,
+      logger: false,
+      dataDirectory,
+      workspacesRoot,
+      port: 0,
+      backgroundTasks: false,
+      ownershipRetryWindowMs: 500,
+      ownershipRetryIntervalMs: 50,
+    })
+    await afterClose.close()
+  }, 20_000)
+
+  it('exits non-zero when agent session recovery fails in a child process and releases ownership', async () => {
+    const dataDirectory = await tempDir('devtask-lifecycle-recovery-data-')
+    const workspacesRoot = await tempDir('devtask-lifecycle-recovery-ws-')
+    await mkdir(workspacesRoot, { recursive: true })
+    const serverModuleUrl = pathToFileURL(
+      fileURLToPath(new URL('./server.ts', import.meta.url)),
+    ).href
+    const sessionStoreModuleUrl = pathToFileURL(
+      fileURLToPath(new URL('./storage/agent-sessions-store.ts', import.meta.url)),
+    ).href
+    const childScript = `
+      import { AgentSessionStore } from ${JSON.stringify(sessionStoreModuleUrl)};
+      import { startConsoleServer } from ${JSON.stringify(serverModuleUrl)};
+      AgentSessionStore.prototype.recoverInterruptedSessions = () => {
+        throw new Error('recovery-failed-sentinel');
+      };
+      try {
+        const handle = await startConsoleServer({
+          token: 'child-token',
+          logger: false,
+          dataDirectory: process.env.CHILD_DATA_DIR,
+          workspacesRoot: process.env.CHILD_WS_ROOT,
+          port: 0,
+          host: '127.0.0.1',
+          backgroundTasks: false,
+        });
+        await handle.close();
+        console.log('UNEXPECTED_START');
+      } catch (error) {
+        console.error('RECOVERY_FAILED:' + (error instanceof Error ? error.message : String(error)));
+        process.exitCode = 7;
+      }
+    `
+    const cwd = resolve(fileURLToPath(new URL('.', import.meta.url)), '..')
+    const child = spawn(
+      process.execPath,
+      ['--import', 'tsx', '--input-type=module', '-e', childScript],
+      {
+        cwd,
+        env: {
+          ...process.env,
+          CHILD_DATA_DIR: dataDirectory,
+          CHILD_WS_ROOT: workspacesRoot,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    )
+    let output = ''
+    child.stdout?.on('data', (chunk: Buffer) => {
+      output += chunk.toString('utf8')
+    })
+    child.stderr?.on('data', (chunk: Buffer) => {
+      output += chunk.toString('utf8')
+    })
+    const exitCode = await new Promise<number | null>((resolveExit) =>
+      child.once('exit', (code) => resolveExit(code)),
+    )
+    expect(exitCode).toBe(7)
+    expect(output).toContain('recovery-failed-sentinel')
+    expect(output).not.toContain('UNEXPECTED_START')
+
+    // 恢复失败退出后运行权已释放，可立即重新取得
+    const afterRecoveryFailure = await startConsoleServer({
+      token: TOKEN,
+      logger: false,
+      dataDirectory,
+      workspacesRoot,
+      port: 0,
+      backgroundTasks: false,
+    })
+    await afterRecoveryFailure.close()
+  }, 30_000)
 })

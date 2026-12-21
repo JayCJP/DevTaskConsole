@@ -264,6 +264,7 @@ describe('page data endpoints', () => {
 async function buildWithCountedLoaders(
   page: PageKind,
   requirements: Snapshot['requirements'] = [],
+  options: { storyId?: string } = {},
 ) {
   const calls = { local: 0, tapd: 0, runtime: 0, cron: 0, assemble: 0 }
   const channel = { fetchedAt: null, ok: true, stale: false } as ChannelState
@@ -315,7 +316,10 @@ async function buildWithCountedLoaders(
       }
     }),
   }
-  const snapshot = await buildPageData('/ws', page, { loaders })
+  const snapshot = await buildPageData('/ws', page, {
+    ...(options.storyId ? { storyId: options.storyId } : {}),
+    loaders,
+  })
   return { snapshot, calls, local }
 }
 
@@ -350,9 +354,22 @@ describe('page data only builds required segments', () => {
     expect(calls).toEqual({ local: 1, tapd: 0, runtime: 0, cron: 0, assemble: 1 })
   })
 
-  it('detail page loads local + tapd segment', async () => {
-    const { calls } = await buildWithCountedLoaders('detail')
+  it('detail page loads local + tapd segment only when the requested story exists', async () => {
+    const { calls } = await buildWithCountedLoaders('detail', [{ storyId: 'S1', title: '需求一' }])
     expect(calls).toEqual({ local: 1, tapd: 1, runtime: 0, cron: 0, assemble: 0 })
+  })
+
+  it('detail page skips TAPD segment for unknown story ids and returns empty collections', async () => {
+    const { snapshot, calls } = await buildWithCountedLoaders(
+      'detail',
+      [{ storyId: 'S1', title: '需求一' }],
+      { storyId: 'S-unknown' },
+    )
+    expect(calls).toEqual({ local: 1, tapd: 0, runtime: 0, cron: 0, assemble: 0 })
+    expect(snapshot.requirements).toEqual([])
+    expect(snapshot.bugs).toEqual([])
+    expect(snapshot.harnessBugs).toEqual([])
+    expect(snapshot.openQuestions).toEqual([])
   })
 
   it('detail page narrows TAPD aggregation and response fields to the requested story', async () => {
@@ -406,13 +423,13 @@ describe('page data only builds required segments', () => {
     expect(narrowed.harnessBugs.map((item) => item.storyId)).toEqual(['S1'])
     expect(narrowed.openQuestions.map((item) => item.storyId)).toEqual(['S1'])
 
-    // 未知需求 ID：不聚合任何需求，返回空集合
+    // 未知需求 ID：不调用 TAPD 段，返回空集合
     const unknown = await buildPageData('/ws', 'detail', {
       storyId: 'S-unknown',
       channels: { tapd: channel },
       loaders,
     })
-    expect(tapdInputs[1]).toEqual([])
+    expect(tapdInputs).toHaveLength(1)
     expect(unknown.requirements).toEqual([])
     expect(unknown.bugs).toEqual([])
     expect(unknown.harnessBugs).toEqual([])

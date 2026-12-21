@@ -332,7 +332,7 @@ async function scanProjectDirectories(workspacePath: string): Promise<string[]> 
  * @param workspacesRoot 扫描根目录（用于生成去重后的工作区名）
  * @param workspaceFile 配置文件绝对路径
  * @param usedNames 已占用的工作区名，用于处理同名配置文件
- * @returns 摘要或失败信息；声明无效或读取项目元数据异常时返回失败信息
+ * @returns 成功时返回 `summary`；声明无效、读取或解析失败、读取项目元数据异常时返回 `failure`（含阶段与相对路径）
  */
 async function describeWorkspaceFile(
   workspacesRoot: string,
@@ -456,11 +456,11 @@ export async function scanWorkspaces(workspacesRoot: string): Promise<WorkspaceS
 /**
  * 扫描工作区根目录下的所有 `*.code-workspace`，识别工作区及其声明的项目。
  * 一个配置文件即一个工作区，项目以 `folders[].path` 为准。
- * 扫描不完整（含非法声明、遍历或根目录异常）时抛错，不返回部分结果。
+ * 扫描不完整（根目录不可用、遍历或声明读取/解析失败）时抛错，不返回部分结果。
  * @param workspacesRoot 工作区根目录
  * @returns 按名称排序的工作区摘要数组
- * @throws WorkspaceRegistryInputError 根目录不存在或不可访问
- * @throws WorkspaceScanIncompleteError 遍历或声明解析失败
+ * @throws WorkspaceRegistryInputError 根目录不存在或不可访问（根目录失败）
+ * @throws WorkspaceScanIncompleteError 遍历或任一已发现声明读取/解析失败（整轮不返回部分结果）
  */
 export async function listWorkspaces(workspacesRoot: string): Promise<WorkspaceSummary[]> {
   const root = resolve(workspacesRoot)

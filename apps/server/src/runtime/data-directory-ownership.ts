@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto'
 import { createConnection, createServer, type Server, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { unlink } from 'node:fs/promises'
+import { normalizePathKey } from '../utils/path-key.js'
 
 /** 当前进程未取得目录运行权：另一个存活运行者正在使用该数据目录 */
 export class RuntimeOwnershipError extends Error {
@@ -40,8 +41,7 @@ export interface RuntimeOwnershipOptions {
  * @returns 规范化路径
  */
 export function normalizeOwnershipDirectory(dataDirectory: string): string {
-  const resolved = resolve(dataDirectory)
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+  return normalizePathKey(dataDirectory)
 }
 
 /**

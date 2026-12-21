@@ -18,16 +18,19 @@ export class WorkspaceBindingInputError extends Error {}
  * 把 TAPD 需求链接或纯 ID 归一化为需求 ID。
  * 支持 `https://www.tapd.cn/38260062/prong/stories/view/1138260062001031810` 这类链接。
  * @param value 用户输入的 TAPD 链接或需求 ID
- * @returns 纯数字需求 ID
- * @throws WorkspaceBindingInputError 无法提取需求 ID
+ * @param options 可选行为：allowRaw 为 true 时无法识别的输入按原始标识透传（解绑兼容历史 ID）
+ * @returns 纯数字需求 ID，或 allowRaw 下的原始标识
+ * @throws WorkspaceBindingInputError 输入为空或无法提取需求 ID（且未启用 allowRaw）
  */
-export function normalizeTapdStoryId(value: string): string {
+export function normalizeTapdStoryId(value: string, options: { allowRaw?: boolean } = {}): string {
   const trimmed = value.trim()
   if (!trimmed) throw new WorkspaceBindingInputError('TAPD 需求 ID 不能为空。')
   if (/^\d{1,32}$/.test(trimmed)) return trimmed
   // 链接形态：取路径中最后一段数字
   const match = /(\d{6,32})\/?(?:[?#].*)?$/.exec(trimmed)
   if (match?.[1]) return match[1]
+  // 解绑等按既有标识查找的场景允许保留无法解析的原始标识（兼容历史/外部 ID）
+  if (options.allowRaw) return trimmed
   throw new WorkspaceBindingInputError('无法从输入中识别 TAPD 需求 ID，请粘贴需求链接或纯数字 ID。')
 }
 
