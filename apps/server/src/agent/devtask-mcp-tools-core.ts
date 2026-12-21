@@ -8,7 +8,11 @@ import {
   type StoryContextCard,
 } from '@devtask/shared'
 import { mapWorkspaceDomainError } from '../protocol/error-mapping.js'
-import { normalizeTapdStoryId, WorkspaceBindingInputError } from '../workspaces/bindings.js'
+import {
+  normalizeTapdStoryId,
+  WorkspaceBindingInputError,
+  type WorkspaceBindingWriteInput,
+} from '../workspaces/bindings.js'
 import { resolveSourceRoot } from '../workspaces/repository-candidates.js'
 import { syncWorkspaceRegistry } from '../workspaces/scan-sync.js'
 import {
@@ -731,7 +735,7 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
             `工作区不存在或未被 *.code-workspace 声明：${args.workspaceName}`,
           )
         }
-        const bindingInput = {
+        const bindingInput: WorkspaceBindingWriteInput = {
           tapdStoryId,
           workspaceName: target.name,
           ...(args.storyTitle ? { storyTitle: args.storyTitle } : {}),

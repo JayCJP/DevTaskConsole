@@ -751,29 +751,47 @@ export async function buildPageData(
   const detailRequirements = options.storyId
     ? local.requirements.filter((requirement) => requirement.storyId === options.storyId)
     : local.requirements
-  // 无匹配需求（未知 ID 或无 TAPD 映射）时不调用 TAPD 段，避免产生外部探测/请求
-  const tapdEnrichment =
-    detailRequirements.length > 0
-      ? new Map(
-          Object.entries(
-            (
-              await loaders.loadTapdSegment(
-                snapshotAt,
-                detailRequirements,
-                force,
-                options.channels !== undefined,
-              )
-            ).enrichment,
-          ),
-        )
-      : new Map<string, never>()
-  const merged = mergeTapdEnrichment(detailRequirements, tapdEnrichment)
-  const detailHarnessBugs = options.storyId
-    ? local.harnessBugs.filter((bug) => bug.storyId === options.storyId)
-    : local.harnessBugs
-  const detailOpenQuestions = options.storyId
-    ? local.openQuestions.filter((question) => question.storyId === options.storyId)
-    : local.openQuestions
+  // 仅把具有有效 TAPD 映射的需求送入 TAPD 聚合（过滤条件与 TapdAdapter.aggregate 一致）；
+  // 未传 storyId 时保留旧的整段聚合行为；需求不在本地或没有 TAPD 映射时不调用 TAPD 段，
+  // 避免产生外部探测/请求，并返回 200 空集合。
+  const tapdMappedRequirements = options.storyId
+    ? detailRequirements.filter(
+        (requirement): requirement is Requirement & { tapdStoryId: string } =>
+          typeof requirement.tapdStoryId === 'string' && requirement.tapdStoryId.trim().length > 0,
+      )
+    : detailRequirements
+  const hasTapdMapping = tapdMappedRequirements.length > 0
+  const tapdEnrichment = hasTapdMapping
+    ? new Map(
+        Object.entries(
+          (
+            await loaders.loadTapdSegment(
+              snapshotAt,
+              tapdMappedRequirements,
+              force,
+              options.channels !== undefined,
+            )
+          ).enrichment,
+        ),
+      )
+    : new Map<string, never>()
+  // 传了 storyId 但无有效 TAPD 映射（未知 ID 或本地需求缺少 tapdStoryId）时四个集合一律为空，保留 snapshotAt
+  const merged = options.storyId
+    ? hasTapdMapping
+      ? mergeTapdEnrichment(tapdMappedRequirements, tapdEnrichment)
+      : { requirements: [] as Requirement[], bugs: [] as Snapshot['bugs'] }
+    : mergeTapdEnrichment(detailRequirements, tapdEnrichment)
+  // 未传 storyId 时保留旧的整段返回行为；传了 storyId 时仅在有 TAPD 映射时返回该需求关联项
+  const detailHarnessBugs = !options.storyId
+    ? local.harnessBugs
+    : hasTapdMapping
+      ? local.harnessBugs.filter((bug) => bug.storyId === options.storyId)
+      : []
+  const detailOpenQuestions = !options.storyId
+    ? local.openQuestions
+    : hasTapdMapping
+      ? local.openQuestions.filter((question) => question.storyId === options.storyId)
+      : []
   return {
     ...emptySnapshot(snapshotAt, options.channels),
     requirements: merged.requirements,

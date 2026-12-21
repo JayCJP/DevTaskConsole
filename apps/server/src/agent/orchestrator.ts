@@ -55,8 +55,8 @@ import {
   truncatePreview,
 } from './tool-policy.js'
 import { TurnUsageTracker } from './usage-tracker.js'
-import * as turnFinalizer from './turn-finalizer.js'
 import * as turnParts from './turn-part-operations.js'
+import * as turnPersistence from './turn-persistence.js'
 import {
   ApprovalRegistry,
   cancelSessionPendingApprovals as cancelSessionApprovals,
@@ -894,8 +894,6 @@ export class AgentOrchestrator {
     }
 
     let assistantText = ''
-    let finalSession: AgentSession | undefined
-    let finalAssistantMessage: AgentMessage | undefined
 
     try {
       const isCompact = prepared.mode === 'compact'
@@ -918,7 +916,7 @@ export class AgentOrchestrator {
           emit: safeEmit,
         })
         if (activeTurn.aborted) {
-          await this.finalizeAbortedTurn(activeTurn, safeEmit)
+          await this.finalizeAbortedTurn(activeTurn, safeEmit, assistantMessage)
           return
         }
         if (!preCompactOutcome.errorMessage) {
@@ -990,35 +988,18 @@ export class AgentOrchestrator {
       }
 
       if (activeTurn.aborted) {
-        await this.finalizeAbortedTurn(activeTurn, safeEmit)
+        await this.finalizeAbortedTurn(activeTurn, safeEmit, assistantMessage)
         return
       }
 
       let persistedUsage = clearCompactingFlag(outcome.usage ?? activeTurn.latestUsage)
 
       if (outcome.errorMessage) {
-        turnFinalizer.finalizeTurnPartsError(activeTurn)
-        finalAssistantMessage = await this.deps.sessions.updateMessage(assistantMessage.id, {
-          parts: activeTurn.parts,
-          status: 'aborted',
-        })
-        finalSession = await this.deps.sessions.updateSession(sessionId, {
-          status: 'idle',
-          ...(outcome.sdkSessionId ? { sdkSessionId: outcome.sdkSessionId } : {}),
-          ...(persistedUsage ? { usage: persistedUsage } : {}),
-        })
-        this.markTerminal(activeTurn, 'turn_error')
-        const finalizedAssistant =
-          finalAssistantMessage ??
-          (await this.buildAssistantSnapshot(activeTurn, assistantMessage, 'aborted'))
-        safeEmit({
-          type: 'turn_error',
-          sessionId,
-          messageId: assistantMessage.id,
+        await this.finalizeTurnError(activeTurn, safeEmit, assistantMessage, {
           code: outcome.errorCode ?? 'AGENT_EXECUTION_ERROR',
           message: outcome.errorMessage,
-          assistantMessage: finalizedAssistant,
-          ...(finalSession ? { session: finalSession } : {}),
+          ...(outcome.sdkSessionId ? { sdkSessionId: outcome.sdkSessionId } : {}),
+          ...(persistedUsage ? { usage: persistedUsage } : {}),
         })
         return
       }
@@ -1056,7 +1037,7 @@ export class AgentOrchestrator {
           emit: safeEmit,
         })
         if (activeTurn.aborted) {
-          await this.finalizeAbortedTurn(activeTurn, safeEmit)
+          await this.finalizeAbortedTurn(activeTurn, safeEmit, assistantMessage)
           return
         }
         if (!postCompactOutcome.errorMessage) {
@@ -1096,49 +1077,20 @@ export class AgentOrchestrator {
         }
       }
 
-      // 终态闭合：所有未完成片段先收敛为 done/终态，再落盘，最后才发 turn_done
-      finalAssistantMessage = await this.finalizeTurnDone(activeTurn, assistantMessage, safeEmit)
-      finalSession =
-        (await this.deps.sessions.updateSession(sessionId, {
-          status: 'idle',
-          ...(outcome.sdkSessionId ? { sdkSessionId: outcome.sdkSessionId } : {}),
-          ...(persistedUsage ? { usage: persistedUsage } : {}),
-        })) ?? (await this.deps.sessions.getSession(sessionId))
-
-      if (finalSession) {
-        this.markTerminal(activeTurn, 'turn_done')
-        safeEmit({
-          type: 'turn_done',
-          sessionId,
-          userMessage: prepared.userMessage,
-          assistantMessage: finalAssistantMessage,
-          session: finalSession,
-        })
-      }
+      // 终态闭合：所有未完成片段先收敛为 done/终态，再落盘，最后才发 turn_done（由持久化模块统一完成）
+      await this.completeTurnDone(activeTurn, safeEmit, assistantMessage, {
+        userMessage: prepared.userMessage,
+        ...(outcome.sdkSessionId ? { sdkSessionId: outcome.sdkSessionId } : {}),
+        ...(persistedUsage ? { usage: persistedUsage } : {}),
+      })
     } catch (error) {
       if (activeTurn.aborted) {
-        await this.finalizeAbortedTurn(activeTurn, safeEmit)
+        await this.finalizeAbortedTurn(activeTurn, safeEmit, assistantMessage)
       } else {
         const message = error instanceof Error ? error.message : String(error)
-        turnFinalizer.finalizeTurnPartsError(activeTurn)
-        const updatedMsg =
-          (await this.deps.sessions.updateMessage(assistantMessage.id, {
-            parts: activeTurn.parts,
-            status: 'aborted',
-          })) ?? (await this.buildAssistantSnapshot(activeTurn, assistantMessage, 'aborted'))
-        const updatedSession = await this.deps.sessions.updateSession(sessionId, {
-          status: 'idle',
-          ...(activeTurn.latestUsage ? { usage: activeTurn.latestUsage } : {}),
-        })
-        this.markTerminal(activeTurn, 'turn_error')
-        safeEmit({
-          type: 'turn_error',
-          sessionId,
-          messageId: assistantMessage.id,
+        await this.finalizeTurnError(activeTurn, safeEmit, assistantMessage, {
           code: 'AGENT_RUNTIME_ERROR',
           message,
-          assistantMessage: updatedMsg,
-          ...(updatedSession ? { session: updatedSession } : {}),
         })
       }
     } finally {
@@ -1342,13 +1294,6 @@ export class AgentOrchestrator {
       nextImageOmittedSeq: 0,
       donePromise,
       resolveDone,
-    }
-  }
-
-  /** 将轮次标记为已进入终态：此后禁止再发送任何 `part` / `part_delta` 事件 */
-  private markTerminal(activeTurn: ActiveTurnState, kind: ActiveTurnState['terminalEvent']): void {
-    if (!activeTurn.terminalEvent) {
-      activeTurn.terminalEvent = kind
     }
   }
 
@@ -2131,29 +2076,17 @@ export class AgentOrchestrator {
 
   /**
    * 追加文本到当前“主文本片段”（用于 compact 摘要、result 文本兜底等无 partId 场景）。
-   * 复用消息内最后一个 text 片段；不存在时新建 `t:aux:<n>` 片段并创建后发 delta。
+   * 具体片段复用/新建逻辑由 turn-persistence 承担。
+   * @param activeTurn 当前轮次状态
+   * @param text 待追加文本
+   * @param emit 事件发送器
    */
   private emitTextPartAppend(
     activeTurn: ActiveTurnState,
     text: string,
     emit: AgentSseEmitter,
   ): void {
-    if (!text) return
-    // 找到最后一个 text 片段
-    let targetId: string | undefined
-    for (let idx = activeTurn.parts.length - 1; idx >= 0; idx -= 1) {
-      const part = activeTurn.parts[idx]
-      if (part && part.type === 'text') {
-        targetId = part.id
-        break
-      }
-    }
-    if (!targetId) {
-      const seq = auxTextSeq.next()
-      targetId = `t:aux:${seq}`
-      turnParts.upsertTurnPart(activeTurn, { type: 'text', id: targetId, text: '' }, emit)
-    }
-    turnParts.emitTurnPartDelta(activeTurn, targetId, text, emit)
+    turnPersistence.appendAuxTextPart(activeTurn, text, emit)
   }
 
   /**
@@ -2496,102 +2429,82 @@ export class AgentOrchestrator {
     }
   }
 
-  /** 将当前 parts 同步落盘到 SQLite 助手消息（不改变消息 status） */
+  /** 将当前 parts 同步落盘到 SQLite 助手消息（不改变消息 status）；持久化实现由 turn-persistence 承担 */
   private async persistParts(activeTurn: ActiveTurnState): Promise<void> {
-    await this.deps.sessions.updateMessage(activeTurn.assistantMessageId, {
-      parts: activeTurn.parts,
-    })
+    await turnPersistence.persistTurnParts(this.deps.sessions, activeTurn)
   }
 
   /**
-   * 终态 done：收敛未完成片段（streaming→done、running→done、pending→completed 等），落盘后返回权威 assistantMessage。
+   * 构造终态持久化依赖（会话存储 + 本轮事件转发 + 占位助手消息）。
+   * @param assistantMessage 本轮占位助手消息
+   * @param emit SSE 事件发送器
+   * @returns 终态持久化依赖
    */
-  private async finalizeTurnDone(
-    activeTurn: ActiveTurnState,
+  private persistenceDeps(
     assistantMessage: AgentMessage,
     emit: AgentSseEmitter,
-  ): Promise<AgentMessage> {
-    const now = new Date().toISOString()
-    turnFinalizer.closeAllOpenReasonings(activeTurn, 'done', emit)
-    turnFinalizer.finalizeToolParts(activeTurn, 'done', now, emit)
-    turnFinalizer.finalizeTaskParts(activeTurn, 'completed')
-    turnFinalizer.finalizeOpenUiParts(activeTurn, 'done')
-
-    // 未收到任何片段的极端情况：给一个空文本片段，保证 assistantMessage.parts 仍合法
-    if (activeTurn.parts.length === 0) {
-      const fallback: AgentTextPart = {
-        type: 'text',
-        id: `t:fallback:${auxTextSeq.next()}`,
-        text: '',
-      }
-      turnParts.upsertTurnPart(activeTurn, fallback, emit)
-    }
-
-    const persisted = await this.deps.sessions.updateMessage(assistantMessage.id, {
-      parts: activeTurn.parts,
-      status: 'done',
-    })
-    return persisted ?? (await this.buildAssistantSnapshot(activeTurn, assistantMessage, 'done'))
+  ): turnPersistence.TurnPersistenceDeps {
+    return { sessions: this.deps.sessions, emit, assistantMessage }
   }
 
-  /** 组装权威 assistantMessage 快照（DB 更新失败或缺失时兜底，parts 使用内存中的最新闭合结果） */
-  private async buildAssistantSnapshot(
+  /**
+   * 终态 done：片段闭合 + 空文本兜底 + `updateMessage(status done)` + 会话 `idle` 落盘 + `turn_done`。
+   * @param activeTurn 当前轮次状态
+   * @param emit SSE 事件发送器
+   * @param assistantMessage 本轮占位助手消息
+   * @param input 本轮用户消息、SDK 会话 ID 与用量
+   */
+  private async completeTurnDone(
     activeTurn: ActiveTurnState,
+    emit: AgentSseEmitter,
     assistantMessage: AgentMessage,
-    status: AgentMessage['status'],
-  ): Promise<AgentMessage> {
-    return {
-      ...assistantMessage,
-      parts: [...activeTurn.parts],
-      status,
-    }
+    input: turnPersistence.TurnDoneInput,
+  ): Promise<void> {
+    await turnPersistence.completeTurnDone(
+      this.persistenceDeps(assistantMessage, emit),
+      activeTurn,
+      input,
+    )
   }
 
-  /** 将被主动中断的轮次统一落盘为 `aborted` 并推送 `turn_aborted` 事件 */
+  /**
+   * 终态 error：片段收敛 + 助手消息落盘 `aborted` + 会话 `idle` 落盘 + `turn_error`。
+   * @param activeTurn 当前轮次状态
+   * @param emit SSE 事件发送器
+   * @param assistantMessage 本轮占位助手消息
+   * @param error 错误码、文案与可选 SDK 会话 ID
+   */
+  private async finalizeTurnError(
+    activeTurn: ActiveTurnState,
+    emit: AgentSseEmitter,
+    assistantMessage: AgentMessage,
+    error: turnPersistence.TurnErrorInput,
+  ): Promise<void> {
+    await turnPersistence.finalizeTurnError(
+      this.persistenceDeps(assistantMessage, emit),
+      activeTurn,
+      error,
+    )
+  }
+
+  /**
+   * 终态 aborted：先取消挂起审批，再由持久化模块统一落盘 `aborted` 并推送 `turn_aborted`。
+   * @param activeTurn 当前轮次状态
+   * @param emit SSE 事件发送器
+   * @param assistantMessage 本轮占位助手消息
+   */
   private async finalizeAbortedTurn(
     activeTurn: ActiveTurnState,
     emit: AgentSseEmitter,
+    assistantMessage: AgentMessage,
   ): Promise<void> {
     if (activeTurn.terminalEvent) return
-    const now = new Date().toISOString()
     const reason = activeTurn.abortReason ?? '用户已停止生成'
     this.cancelSessionPendingApprovals(activeTurn.sessionId, reason)
-
-    // BUG-03：中途停止的回合，本轮所有 reasoning 均视为「被中断」——包括已先于停止通过
-    // `content_block_stop`/`message_stop` 闭合为 `done` 的片段（否则前端仍显示「已深度思考 N 秒」）。
-    turnFinalizer.abortTurnReasonings(activeTurn, now)
-    turnFinalizer.finalizeToolParts(activeTurn, 'aborted', now)
-    turnFinalizer.finalizeTaskParts(activeTurn, 'stopped')
-    turnFinalizer.finalizeOpenUiParts(activeTurn, 'aborted')
-
-    const updatedMsg = await this.deps.sessions.updateMessage(activeTurn.assistantMessageId, {
-      parts: activeTurn.parts,
-      status: 'aborted',
-    })
-    const updatedSession = await this.deps.sessions.updateSession(activeTurn.sessionId, {
-      status: 'aborted',
-      ...(activeTurn.latestUsage ? { usage: activeTurn.latestUsage } : {}),
-    })
-
-    const fallbackMsg: AgentMessage = {
-      id: activeTurn.assistantMessageId,
-      sessionId: activeTurn.sessionId,
-      role: 'assistant',
-      parts: activeTurn.parts,
-      citedCards: [],
-      status: 'aborted',
-      createdAt: now,
-    }
-
-    this.markTerminal(activeTurn, 'turn_aborted')
-    emit({
-      type: 'turn_aborted',
-      sessionId: activeTurn.sessionId,
-      messageId: activeTurn.assistantMessageId,
-      reason,
-      assistantMessage: updatedMsg ?? fallbackMsg,
-      ...(updatedSession ? { session: updatedSession } : {}),
-    })
+    await turnPersistence.finalizeAbortedTurn(
+      this.persistenceDeps(assistantMessage, emit),
+      activeTurn,
+    )
   }
 
   /** 从 SDK 消息提取 `session_id` */
@@ -2607,17 +2520,6 @@ export class AgentOrchestrator {
     this.approvals.rememberResolved(approvalId)
   }
 }
-
-/** 辅助文本片段的自增序号生成器 */
-const auxTextSeq = (() => {
-  let seq = 0
-  return {
-    next: (): number => {
-      seq += 1
-      return seq
-    },
-  }
-})()
 
 /**
  * 构造用户消息的有序片段：单文本片段。

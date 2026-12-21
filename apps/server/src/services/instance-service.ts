@@ -107,6 +107,11 @@ export async function stopInstanceAction(
     stopped = await deps.supervisor.stop(storyId)
   } catch (error) {
     const restored = await resumePausedCronTasks(lifecycle, service.port, pause.paused)
+    // 部分变更已生效：只要有任务未被恢复（仍处于本次停服暂停态），就按已改变事实失效页面缓存，
+    // 不以最终抛出的 409 代替；全部恢复成功则视为无实际变化，不额外失效。
+    if (restored < pause.paused.length) {
+      deps.onServiceChanged?.()
+    }
     throw new InstanceActionError(
       'STORY_SERVICE_STOP_FAILED',
       409,

@@ -25,6 +25,23 @@ export interface ProtocolErrorMapping {
 export type WorkspaceErrorOperation = 'initialize' | 'delete' | 'bind' | 'unbind'
 
 /**
+ * 构造协议错误映射；`mcpCode` 缺省与 HTTP 机器码 `code` 相同，仅在两端历史码不同时显式传入。
+ * @param status HTTP 状态码
+ * @param code HTTP 机器码
+ * @param message 可读错误信息
+ * @param mcpCode MCP 机器码；缺省复用 `code`
+ * @returns 协议错误映射
+ */
+function mapping(
+  status: number,
+  code: string,
+  message: string,
+  mcpCode: string = code,
+): ProtocolErrorMapping {
+  return { status, code, mcpCode, message }
+}
+
+/**
  * 把工作区领域错误映射为协议边界错误；未匹配的错误返回 undefined，
  * 由调用方按既有兜底错误码处理。
  *
@@ -42,79 +59,40 @@ export function mapWorkspaceDomainError(
   const message = error instanceof Error ? error.message : String(error)
   if (operation === 'initialize') {
     if (error instanceof WorkspaceInputError) {
-      return {
-        status: 400,
-        code: 'INVALID_WORKSPACE_REQUEST',
-        mcpCode: 'INVALID_WORKSPACE_REQUEST',
-        message,
-      }
+      return mapping(400, 'INVALID_WORKSPACE_REQUEST', message)
     }
     if (error instanceof WorkspaceConflictError) {
-      return {
-        status: 409,
-        code: 'WORKSPACE_JOB_CONFLICT',
-        mcpCode: 'WORKSPACE_JOB_CONFLICT',
-        message,
-      }
+      return mapping(409, 'WORKSPACE_JOB_CONFLICT', message)
     }
     if (error instanceof WorkspaceDependencyError) {
-      return {
-        status: 503,
-        code: 'WORKSPACE_DEPENDENCY_UNAVAILABLE',
-        mcpCode: 'WORKSPACE_DEPENDENCY_UNAVAILABLE',
-        message,
-      }
+      return mapping(503, 'WORKSPACE_DEPENDENCY_UNAVAILABLE', message)
     }
     return undefined
   }
   if (operation === 'delete') {
     if (error instanceof WorkspaceNotFoundError) {
-      return { status: 404, code: 'WORKSPACE_NOT_FOUND', mcpCode: 'WORKSPACE_NOT_FOUND', message }
+      return mapping(404, 'WORKSPACE_NOT_FOUND', message)
     }
     if (error instanceof WorkspaceRegistryInputError) {
-      return {
-        status: 400,
-        code: 'INVALID_WORKSPACE_REQUEST',
-        mcpCode: 'INVALID_WORKSPACE_REQUEST',
-        message,
-      }
+      return mapping(400, 'INVALID_WORKSPACE_REQUEST', message)
     }
     return undefined
   }
   if (operation === 'bind') {
     if (error instanceof WorkspaceBindingConflictError) {
-      return {
-        status: 409,
-        code: 'WORKSPACE_BINDING_CONFLICT',
-        mcpCode: 'WORKSPACE_BINDING_CONFLICT',
-        message,
-      }
+      return mapping(409, 'WORKSPACE_BINDING_CONFLICT', message)
     }
     if (error instanceof WorkspaceBindingInputError) {
-      return {
-        status: 400,
-        code: 'INVALID_WORKSPACE_BINDING',
-        mcpCode: 'INVALID_WORKSPACE_BINDING',
-        message,
-      }
+      return mapping(400, 'INVALID_WORKSPACE_BINDING', message)
     }
     if (error instanceof WorkspaceRegistryInputError) {
-      return {
-        status: 503,
-        code: 'WORKSPACE_LIST_UNAVAILABLE',
-        mcpCode: 'WORKSPACE_BINDING_SAVE_FAILED',
-        message,
-      }
+      // 两端历史机器码不同：HTTP 为 WORKSPACE_LIST_UNAVAILABLE，MCP 为 WORKSPACE_BINDING_SAVE_FAILED
+      return mapping(503, 'WORKSPACE_LIST_UNAVAILABLE', message, 'WORKSPACE_BINDING_SAVE_FAILED')
     }
     return undefined
   }
   if (error instanceof WorkspaceBindingInputError) {
-    return {
-      status: 400,
-      code: 'INVALID_WORKSPACE_BINDING',
-      mcpCode: 'INVALID_WORKSPACE_BINDING',
-      message,
-    }
+    return mapping(400, 'INVALID_WORKSPACE_BINDING', message)
   }
   return undefined
 }

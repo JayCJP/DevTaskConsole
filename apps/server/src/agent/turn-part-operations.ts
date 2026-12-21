@@ -409,4 +409,17 @@ export function upsertToolCallPart(
   upsertTurnPart(activeTurn, part, emit)
 }
 
+/** 辅助文本片段（`t:aux:<n>` / `t:fallback:<n>`）的自增序号状态 */
+let auxTextSequence = 0
+
+/**
+ * 分配下一个辅助文本片段序号：供 `t:aux:<n>` 与空文本兜底 `t:fallback:<n>` 使用，
+ * 保证同一进程内生成的片段 id 稳定唯一。
+ * @returns 自增序号（从 1 开始）
+ */
+export function nextAuxTextSeq(): number {
+  auxTextSequence += 1
+  return auxTextSequence
+}
+
 export type { AgentSseEvent }

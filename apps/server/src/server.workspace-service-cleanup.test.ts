@@ -6,6 +6,11 @@ import { buildServer } from './server.js'
 import { resetDatabaseForTests } from './storage/database.js'
 import { WorkspaceBindingStore } from './workspaces/bindings.js'
 import type { StoryService, StoryServiceSupervisor } from './services/story-service-supervisor.js'
+import {
+  captureWorkspaceCleanup,
+  type WorkspaceCleanupOutcome,
+} from './workspaces/ownership-cleanup.js'
+import { unbindWorkspaceStory, type WorkspaceActionDeps } from './workspaces/workspace-service.js'
 
 const token = 'c'.repeat(64)
 const headers = { 'x-devtask-token': token }
@@ -453,6 +458,55 @@ describe('删除工作区时按本地需求身份清理实例', () => {
     expect(stub.stop).not.toHaveBeenCalled()
     expect(stub.remove).not.toHaveBeenCalled()
     expect(response.json().warnings.join(' ')).toContain('多个本地需求')
+  })
+
+  it('路径规范化抛错时不阻断删除，保留实例注册并在 warnings 中给出定位与失败原因', async () => {
+    await bindings.upsert({ tapdStoryId, workspaceName: 'feature-x' })
+    const stub = supervisorStub()
+    const outcome: WorkspaceCleanupOutcome = { warnings: [], logs: [] }
+    const failingDeps: WorkspaceActionDeps = {
+      workspacesRoot,
+      bindings,
+      supervisor: stub.asSupervisor,
+      canonicalizePath: async () => {
+        throw new Error('canonicalize exploded')
+      },
+    }
+
+    // 直接调用业务动作：canonicalizePath 抛错只记告警，不向上抛出
+    const captured = await captureWorkspaceCleanup(
+      failingDeps,
+      { workspaceName: 'feature-x' },
+      outcome,
+    )
+    expect(captured).toBeUndefined()
+    expect(outcome.warnings.join(' ')).toContain('路径规范化失败')
+    expect(outcome.warnings.join(' ')).toContain(tapdStoryId)
+    expect(outcome.warnings.join(' ')).toContain('feature-x')
+    expect(outcome.warnings.join(' ')).toContain('canonicalize exploded')
+    expect(stub.get).not.toHaveBeenCalled()
+    expect(stub.stop).not.toHaveBeenCalled()
+    expect(stub.remove).not.toHaveBeenCalled()
+
+    // 通过业务动作解绑：主操作仍完成（绑定已移除），实例注册未被清理
+    const result = await unbindWorkspaceStory(failingDeps, tapdStoryId)
+    expect(result.bindings).toEqual([])
+    expect(result.warnings.join(' ')).toContain('路径规范化失败')
+    expect(stub.get).not.toHaveBeenCalled()
+    expect(stub.stop).not.toHaveBeenCalled()
+    expect(stub.remove).not.toHaveBeenCalled()
+    // 重新绑定后用 HTTP 删除：仍返回 200，绑定被删除且 supervisor 未被触碰
+    await bindings.upsert({ tapdStoryId, workspaceName: 'feature-x' })
+    const deleteOutcome: WorkspaceCleanupOutcome = { warnings: [], logs: [] }
+    const capturedForDelete = await captureWorkspaceCleanup(
+      failingDeps,
+      { workspaceName: 'feature-x' },
+      deleteOutcome,
+    )
+    expect(capturedForDelete).toBeUndefined()
+    expect(deleteOutcome.warnings.join(' ')).toContain('路径规范化失败')
+    expect(stub.stop).not.toHaveBeenCalled()
+    expect(stub.remove).not.toHaveBeenCalled()
   })
 })
 

@@ -422,28 +422,24 @@ describe('runtime lifecycle: ownership, readiness and recovery', () => {
     const sessionStoreModuleUrl = pathToFileURL(
       fileURLToPath(new URL('./storage/agent-sessions-store.ts', import.meta.url)),
     ).href
+    // 子脚本不 catch、不手动设置退出码：让未捕获的恢复失败异常使进程自然以非零码退出
     const childScript = `
       import { AgentSessionStore } from ${JSON.stringify(sessionStoreModuleUrl)};
       import { startConsoleServer } from ${JSON.stringify(serverModuleUrl)};
       AgentSessionStore.prototype.recoverInterruptedSessions = () => {
         throw new Error('recovery-failed-sentinel');
       };
-      try {
-        const handle = await startConsoleServer({
-          token: 'child-token',
-          logger: false,
-          dataDirectory: process.env.CHILD_DATA_DIR,
-          workspacesRoot: process.env.CHILD_WS_ROOT,
-          port: 0,
-          host: '127.0.0.1',
-          backgroundTasks: false,
-        });
-        await handle.close();
-        console.log('UNEXPECTED_START');
-      } catch (error) {
-        console.error('RECOVERY_FAILED:' + (error instanceof Error ? error.message : String(error)));
-        process.exitCode = 7;
-      }
+      const handle = await startConsoleServer({
+        token: 'child-token',
+        logger: false,
+        dataDirectory: process.env.CHILD_DATA_DIR,
+        workspacesRoot: process.env.CHILD_WS_ROOT,
+        port: 0,
+        host: '127.0.0.1',
+        backgroundTasks: false,
+      });
+      await handle.close();
+      console.log('UNEXPECTED_START');
     `
     const cwd = resolve(fileURLToPath(new URL('.', import.meta.url)), '..')
     const child = spawn(
@@ -469,7 +465,8 @@ describe('runtime lifecycle: ownership, readiness and recovery', () => {
     const exitCode = await new Promise<number | null>((resolveExit) =>
       child.once('exit', (code) => resolveExit(code)),
     )
-    expect(exitCode).toBe(7)
+    // 自然非零退出（不硬编码具体退出码），stderr 带出未捕获异常哨兵，且未意外启动成功
+    expect(exitCode).not.toBe(0)
     expect(output).toContain('recovery-failed-sentinel')
     expect(output).not.toContain('UNEXPECTED_START')
 

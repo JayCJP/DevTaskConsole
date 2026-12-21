@@ -777,4 +777,47 @@ describe('agent SDK event replay baseline', () => {
     const detail = await sessions.getSessionDetail(sessionId)
     expect(detail?.messages.find((message) => message.role === 'assistant')?.status).toBe('aborted')
   })
+
+  it('terminal payloads and empty-output fallback stay equivalent after persistence extraction', async () => {
+    // 1) 无任何输出片段的正常轮次：done 终态带空文本兜底片段（t:fallback:<n>）并落盘 status=done
+    const emptyDone = await replay([successResult('sdk-replay-empty')])
+    const doneEvent = terminalEvents(emptyDone.rawEvents)[0] as Extract<
+      AgentSseEvent,
+      { type: 'turn_done' }
+    >
+    expect(doneEvent.type).toBe('turn_done')
+    expect(doneEvent.assistantMessage.status).toBe('done')
+    expect(doneEvent.assistantMessage.parts).toHaveLength(1)
+    expect(doneEvent.assistantMessage.parts[0]).toMatchObject({ type: 'text', text: '' })
+    expect(doneEvent.assistantMessage.parts[0]?.id).toMatch(/^t:fallback:\d+$/)
+    expect(doneEvent.session.status).toBe('idle')
+    expect(emptyDone.messageStatus).toBe('done')
+
+    // 2) error result：唯一终态为 turn_error，落盘助手消息 aborted、会话 idle，且终态后无片段事件
+    const failed = await replay([
+      {
+        type: 'result',
+        subtype: 'error_during_execution',
+        uuid: 'res-err-equivalence',
+        session_id: 'sdk-replay-err',
+        duration_ms: 10,
+        duration_api_ms: 8,
+        is_error: true,
+        num_turns: 1,
+        result: 'upstream failed',
+        total_cost_usd: 0,
+        usage: { input_tokens: 1, output_tokens: 0 },
+        permission_denials: [],
+      },
+    ])
+    const errorEvent = terminalEvents(failed.rawEvents)[0] as Extract<
+      AgentSseEvent,
+      { type: 'turn_error' }
+    >
+    expect(errorEvent.type).toBe('turn_error')
+    expect(errorEvent.code).toBe('AGENT_RESULT_ERROR_DURING_EXECUTION')
+    expect(errorEvent.assistantMessage.status).toBe('aborted')
+    expect(errorEvent.session?.status).toBe('idle')
+    expect(failed.rawEvents.at(-1)?.type).toBe('turn_error')
+  })
 })

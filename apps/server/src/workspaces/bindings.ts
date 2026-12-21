@@ -15,6 +15,14 @@ export class WorkspaceBindingConflictError extends Error {}
 export class WorkspaceBindingInputError extends Error {}
 
 /**
+ * 绑定写入入参（HTTP 与 MCP 共用的请求形状，不含 `updatedAt`）。
+ *
+ * 字段与 `WorkspaceBinding` 保持一致，仅省略由存储层补齐的 `updatedAt`；
+ * 各协议入口显式标注该类型，避免在多处重复声明同一形状。
+ */
+export type WorkspaceBindingWriteInput = Omit<WorkspaceBinding, 'updatedAt'>
+
+/**
  * 把 TAPD 需求链接或纯 ID 归一化为需求 ID。
  * 支持 `https://www.tapd.cn/38260062/prong/stories/view/1138260062001031810` 这类链接。
  * @param value 用户输入的 TAPD 链接或需求 ID

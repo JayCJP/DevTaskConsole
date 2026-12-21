@@ -266,4 +266,66 @@ describe('workspace scan completeness', () => {
     ).rejects.toBeInstanceOf(WorkspaceScanIncompleteError)
     expect(onChanged).toHaveBeenCalledTimes(2)
   })
+
+  it('serializes overlapping scans per root so an older scan cannot overwrite a newer commit', async () => {
+    const root = await createRoot()
+    const { bindings } = await createBindings()
+    // 初始磁盘只有工作区 A
+    await createWorkspace(root, 'A')
+
+    const writtenNames: string[][] = []
+    let firstEnteredResolve: () => void = () => {}
+    const firstEntered = new Promise<void>((resolveEntered) => {
+      firstEnteredResolve = resolveEntered
+    })
+    let releaseFirstGate: () => void = () => {}
+    const firstGate = new Promise<void>((resolveGate) => {
+      releaseFirstGate = resolveGate
+    })
+
+    // 第一次调用在真正写入前等待 gate；后续调用走原实现
+    const originalSyncScanRows = bindings.syncScanRows.bind(bindings)
+    let callCount = 0
+    const syncScanRowsSpy = vi.spyOn(bindings, 'syncScanRows').mockImplementation(async (rows) => {
+      callCount += 1
+      if (callCount === 1) {
+        firstEnteredResolve()
+        await firstGate
+      }
+      writtenNames.push(rows.map((row) => row.name))
+      return originalSyncScanRows(rows)
+    })
+
+    try {
+      // 扫描一：扫完 A 后停在写入前
+      const firstScan = syncWorkspaceRegistry(root, bindings, undefined, {
+        entryLabel: '并发扫描一',
+      })
+      await firstEntered
+
+      // 扫描二：应立即排队等待扫描一提交，不会提前扫盘
+      const secondScan = syncWorkspaceRegistry(root, bindings, undefined, {
+        entryLabel: '并发扫描二',
+      })
+      // 给扫描二一个短 tick：若未串行化，它此时已完成扫盘与提交
+      await new Promise((resolveTick) => setTimeout(resolveTick, 30))
+      expect(writtenNames).toEqual([])
+
+      // 磁盘切换为 B，再放行扫描一
+      await rm(join(root, 'A'), { recursive: true, force: true })
+      await createWorkspace(root, 'B')
+      releaseFirstGate()
+
+      const [firstResult, secondResult] = await Promise.all([firstScan, secondScan])
+
+      // 最终 DB 以第二次扫描的 B 为准，较早扫描没有覆盖较新提交
+      expect((await bindings.listWorkspaces()).map((row) => row.name)).toEqual(['B'])
+      expect(firstResult.map((item) => item.name)).toEqual(['A'])
+      expect(secondResult.map((item) => item.name)).toEqual(['B'])
+      // 写入顺序为 A 后 B：第二次扫描在第一次提交后才开始扫盘
+      expect(writtenNames).toEqual([['A'], ['B']])
+    } finally {
+      syncScanRowsSpy.mockRestore()
+    }
+  }, 5_000)
 })

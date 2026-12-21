@@ -372,6 +372,21 @@ describe('page data only builds required segments', () => {
     expect(snapshot.openQuestions).toEqual([])
   })
 
+  it('detail page skips TAPD segment and returns empty collections when the story has no TAPD mapping', async () => {
+    // 本地存在 storyId: 'S1'，但没有 tapdStoryId 映射
+    const { snapshot, calls } = await buildWithCountedLoaders(
+      'detail',
+      [{ storyId: 'S1', title: '无映射需求' }],
+      { storyId: 'S1' },
+    )
+    expect(calls).toEqual({ local: 1, tapd: 0, runtime: 0, cron: 0, assemble: 0 })
+    expect(snapshot.requirements).toEqual([])
+    expect(snapshot.bugs).toEqual([])
+    expect(snapshot.harnessBugs).toEqual([])
+    expect(snapshot.openQuestions).toEqual([])
+    expect(snapshot.snapshotAt).toEqual(expect.any(String))
+  })
+
   it('detail page narrows TAPD aggregation and response fields to the requested story', async () => {
     const channel = { fetchedAt: null, ok: true, stale: false } as ChannelState
     const requirements = [

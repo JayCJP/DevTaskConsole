@@ -1,10 +1,15 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { StoryServiceSupervisor } from './services/story-service-supervisor.js'
+import { createDevtaskMcpServer, type DevtaskMcpDeps } from './agent/devtask-mcp.js'
 import { buildServer } from './server.js'
 import { resetDatabaseForTests } from './storage/database.js'
 import { WorkspaceBindingStore } from './workspaces/bindings.js'
+import { WorkspaceInputError } from './workspaces/initializer.js'
 
 const token = 'w'.repeat(64)
 const headers = { 'x-devtask-token': token }
@@ -184,5 +189,197 @@ describe('workspace listing read path', () => {
 
     expect(response.statusCode).toBe(200)
     expect((await bindings.listWorkspaceSummaries()).map((item) => item.name)).toEqual(['ghost'])
+  })
+})
+
+/**
+ * 解析 MCP 工具返回的 JSON 文本。
+ * @param result MCP callTool 返回值
+ * @returns 解析后的 JSON 对象
+ */
+function parseMcpText(result: Awaited<ReturnType<Client['callTool']>>): unknown {
+  const content = (result as { content?: Array<{ type: string; text?: string }> }).content ?? []
+  const text = content
+    .filter((block) => block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n')
+  return JSON.parse(text) as unknown
+}
+
+/**
+ * 构造一个仅连接了工作区相关工具所需最小依赖的进程内 devtask MCP 客户端。
+ * @param overrides 覆盖的依赖字段（工作区绑定存储与 supervisor 等）
+ * @returns MCP 客户端与关闭函数
+ */
+async function connectWorkspaceMcpClient(
+  overrides: Partial<DevtaskMcpDeps> & Pick<DevtaskMcpDeps, 'workspaceBindings'>,
+): Promise<{ client: Client; close: () => Promise<void> }> {
+  const deps = {
+    workspacesRoot,
+    logWarn: vi.fn(),
+    ...overrides,
+  } as unknown as DevtaskMcpDeps
+  const serverConfig = createDevtaskMcpServer(deps)
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  await serverConfig.instance.connect(serverTransport)
+  const client = new Client({ name: 'test-workspace-dual-entry-client', version: '1.0.0' })
+  await client.connect(clientTransport)
+  return {
+    client,
+    close: async () => {
+      await client.close()
+      await serverConfig.instance.close()
+    },
+  }
+}
+
+describe('workspace domain error mapping parity between HTTP and MCP', () => {
+  it('maps delete workspace invalid name to INVALID_WORKSPACE_REQUEST on both HTTP and MCP', async () => {
+    // 非法工作区名（含路径分隔符）在 HTTP 与 MCP 两端都应映射为同一机器码
+    const invalidName = 'bad/name'
+    const httpResponse = await server.inject({
+      method: 'DELETE',
+      url: `/api/v1/workspaces/${encodeURIComponent(invalidName)}`,
+      headers,
+      payload: { confirmText: '确认删除' },
+    })
+    expect(httpResponse.statusCode).toBe(400)
+    expect((httpResponse.json() as { error?: { code?: string } }).error?.code).toBe(
+      'INVALID_WORKSPACE_REQUEST',
+    )
+
+    const { client, close } = await connectWorkspaceMcpClient({
+      workspaceBindings: bindings,
+      storyServiceSupervisor: {
+        get: vi.fn(),
+        stop: vi.fn(),
+        remove: vi.fn(),
+      } as unknown as StoryServiceSupervisor,
+    })
+    try {
+      const result = await client.callTool({
+        name: 'delete_workspace',
+        arguments: { workspaceName: invalidName },
+      })
+      expect(result.isError).toBe(true)
+      expect(parseMcpText(result)).toMatchObject({
+        ok: false,
+        error: { code: 'INVALID_WORKSPACE_REQUEST' },
+      })
+    } finally {
+      await close()
+    }
+  })
+
+  it('maps bind workspace conflict to WORKSPACE_BINDING_CONFLICT on both HTTP and MCP', async () => {
+    // feature-x 先绑定到需求 1138260062001031810，再把同一工作区绑定到另一需求触发冲突
+    const firstStoryId = '1138260062001031810'
+    const conflictStoryId = '1138260062001031811'
+    await bindings.upsert({ tapdStoryId: firstStoryId, workspaceName: 'feature-x' })
+
+    const httpResponse = await server.inject({
+      method: 'PUT',
+      url: '/api/v1/workspace-bindings',
+      headers,
+      payload: { tapdStoryId: conflictStoryId, workspaceName: 'feature-x' },
+    })
+    expect(httpResponse.statusCode).toBe(409)
+    expect((httpResponse.json() as { error?: { code?: string } }).error?.code).toBe(
+      'WORKSPACE_BINDING_CONFLICT',
+    )
+
+    const { client, close } = await connectWorkspaceMcpClient({ workspaceBindings: bindings })
+    try {
+      const result = await client.callTool({
+        name: 'bind_workspace',
+        arguments: { tapdStoryId: conflictStoryId, workspaceName: 'feature-x' },
+      })
+      expect(result.isError).toBe(true)
+      expect(parseMcpText(result)).toMatchObject({
+        ok: false,
+        error: { code: 'WORKSPACE_BINDING_CONFLICT' },
+      })
+    } finally {
+      await close()
+    }
+  })
+
+  it('maps invalid workspace binding input to INVALID_WORKSPACE_BINDING on both HTTP and MCP', async () => {
+    // 无法识别的 TAPD 需求 ID：HTTP 与 MCP 两端都应映射为 INVALID_WORKSPACE_BINDING
+    const invalidStoryId = 'not-a-tapd-story-id'
+    const httpResponse = await server.inject({
+      method: 'PUT',
+      url: '/api/v1/workspace-bindings',
+      headers,
+      payload: { tapdStoryId: invalidStoryId, workspaceName: 'feature-x' },
+    })
+    expect(httpResponse.statusCode).toBe(400)
+    expect((httpResponse.json() as { error?: { code?: string } }).error?.code).toBe(
+      'INVALID_WORKSPACE_BINDING',
+    )
+
+    const { client, close } = await connectWorkspaceMcpClient({ workspaceBindings: bindings })
+    try {
+      const result = await client.callTool({
+        name: 'bind_workspace',
+        arguments: { tapdStoryId: invalidStoryId, workspaceName: 'feature-x' },
+      })
+      expect(result.isError).toBe(true)
+      expect(parseMcpText(result)).toMatchObject({
+        ok: false,
+        error: { code: 'INVALID_WORKSPACE_BINDING' },
+      })
+    } finally {
+      await close()
+    }
+  })
+
+  it('maps invalid workspace initialization input to INVALID_WORKSPACE_REQUEST on both HTTP and MCP', async () => {
+    // 初始化入参非法：HTTP 与 MCP 两端都应映射为同一机器码
+    const invalidError = new WorkspaceInputError('workspace init input invalid')
+    const initializer = {
+      preview: vi.fn().mockRejectedValue(invalidError),
+      start: vi.fn().mockRejectedValue(invalidError),
+      startRemoval: vi.fn().mockRejectedValue(invalidError),
+      getJob: vi.fn().mockResolvedValue(undefined),
+      flush: vi.fn().mockResolvedValue(undefined),
+    } as never
+    await server.close()
+    server = buildServer({
+      token,
+      logger: false,
+      workspacesRoot,
+      workspaceBindingStore: bindings,
+      workspaceInitializer: initializer,
+    })
+
+    const httpResponse = await server.inject({
+      method: 'POST',
+      url: '/api/v1/workspaces/initialize',
+      headers,
+      payload: {},
+    })
+    expect(httpResponse.statusCode).toBe(400)
+    expect((httpResponse.json() as { error?: { code?: string } }).error?.code).toBe(
+      'INVALID_WORKSPACE_REQUEST',
+    )
+
+    const { client, close } = await connectWorkspaceMcpClient({
+      workspaceBindings: bindings,
+      workspaceInitializer: initializer,
+    })
+    try {
+      const result = await client.callTool({
+        name: 'init_workspace',
+        arguments: { workspaceName: 'ws-init', repositoryNames: ['web-live'] },
+      })
+      expect(result.isError).toBe(true)
+      expect(parseMcpText(result)).toMatchObject({
+        ok: false,
+        error: { code: 'INVALID_WORKSPACE_REQUEST' },
+      })
+    } finally {
+      await close()
+    }
   })
 })

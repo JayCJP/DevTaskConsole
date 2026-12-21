@@ -119,8 +119,11 @@ export class StoryServiceSupervisor {
   private readonly stopGenerations = new Map<string, number>()
   /** 每个本地需求一条串行队列：同一需求的操作互斥，不同需求互不等待 */
   private readonly storyQueues = new Map<string, Promise<void>>()
-  /** 端口选择与预留的全局互斥队列（仅保护分配/预占，不持有整个启动过程） */
-  private portQueue: Promise<void> = Promise.resolve()
+  /**
+   * 端口选择与预留的全局互斥队列（仅保护分配/预占，不持有整个启动过程）。
+   * 固定单键 `'port'` 复用 `runSerialized` 的尾部队列实现，保证全局串行。
+   */
+  private readonly portQueues = new Map<string, Promise<void>>()
   /** 跨需求并发信号量：仅在实例操作真正执行期间占用槽位 */
   private activeOperations = 0
   private readonly operationWaiters: Array<() => void> = []
@@ -646,21 +649,12 @@ export class StoryServiceSupervisor {
 
   /**
    * 端口选择与预留的全局互斥队列（仅覆盖候选端口探测与占位写库）。
+   * 通过固定队列键复用 `runSerialized`，与需求级串行队列保持同一套尾部队列语义。
    * @param operation 待执行操作
    * @returns 操作结果
    */
   private async withPortLock<T>(operation: () => Promise<T>): Promise<T> {
-    const previous = this.portQueue
-    let release: () => void = () => {}
-    this.portQueue = new Promise<void>((resolveQueue) => {
-      release = resolveQueue
-    })
-    await previous
-    try {
-      return await operation()
-    } finally {
-      release()
-    }
+    return runSerialized(this.portQueues, 'port', operation)
   }
 }
 

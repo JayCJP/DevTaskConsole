@@ -126,12 +126,40 @@ async function captureWorkspaceSummary(
 }
 
 /**
+ * 安全地规范化单个路径：规范化失败时记录告警并返回 undefined，绝不向上抛错。
+ *
+ * `canonicalizePath` 是外部可注入依赖，抛错只代表「该路径无法确认归属」，
+ * 不能因此阻断解绑/删除主操作；调用方拿到 undefined 后应保留实例注册并退出捕获。
+ *
+ * @param canonicalize 路径规范化实现
+ * @param path 待规范化的原始路径
+ * @param targetLabel 告警中的目标定位描述（含 TAPD 需求 ID、工作区名与本地需求 ID）
+ * @param outcome 告警与日志收集结果
+ * @returns 规范化后的绝对路径；失败时返回 undefined 且已写入告警
+ */
+async function canonicalizeOrWarn(
+  canonicalize: (path: string) => Promise<string>,
+  path: string,
+  targetLabel: string,
+  outcome: WorkspaceCleanupOutcome,
+): Promise<string | undefined> {
+  try {
+    return await canonicalize(path)
+  } catch (error) {
+    outcome.warnings.push(
+      `路径规范化失败（${targetLabel} / 路径：${path}）：${messageOf(error)}，已保留实例注册，请人工核对。`,
+    )
+    return undefined
+  }
+}
+
+/**
  * 在主操作（解绑绑定或物理删除工作区）之前捕获实例清理目标。
  *
  * 依据原绑定、工作区路径与项目、本地需求身份和实例登记快照做归属核验：
  * 本地需求按声明来源优先、仅 run 模式允许绑定兜底；实例 cwd 必须位于目标
- * 工作区或其声明项目目录内。归属不明、读取失败或登记冲突时只记告警并返回
- * undefined，不阻断主操作。
+ * 工作区或其声明项目目录内。归属不明、读取失败（含路径规范化失败）或登记
+ * 冲突时只记告警并返回 undefined，不阻断主操作。
  *
  * @param deps 清理依赖
  * @param query 目标定位条件
@@ -187,19 +215,29 @@ export async function captureWorkspaceCleanup(
     return undefined
   }
 
-  const workspacePath = await canonicalize(summary.path)
+  // 路径规范化失败只记告警并放弃本次捕获：保留实例注册、不阻断主操作
+  const targetLabel = `目标需求 ${tapdStoryId} / 工作区 ${workspaceName}`
+  const workspacePath = await canonicalizeOrWarn(canonicalize, summary.path, targetLabel, outcome)
+  if (!workspacePath) return undefined
   const targetPaths = [workspacePath]
   for (const project of summary.projects) {
-    if (project.path) targetPaths.push(await canonicalize(project.path))
+    if (!project.path) continue
+    const projectPath = await canonicalizeOrWarn(canonicalize, project.path, targetLabel, outcome)
+    if (!projectPath) return undefined
+    targetPaths.push(projectPath)
   }
 
   const candidates: string[] = []
   for (const requirement of local.requirements) {
     if (requirement.tapdStoryId !== tapdStoryId) continue
     if (!requirement.workspacePath) continue
-    const requirementPath = await canonicalize(
+    const requirementPath = await canonicalizeOrWarn(
+      canonicalize,
       resolve(deps.workspacesRoot, requirement.workspacePath),
+      `${targetLabel} / 本地需求 ${requirement.storyId}`,
+      outcome,
     )
+    if (!requirementPath) return undefined
     if (targetPaths.some((targetPath) => isPathWithin(requirementPath, targetPath))) {
       candidates.push(requirement.storyId)
     }
@@ -234,7 +272,13 @@ export async function captureWorkspaceCleanup(
     return undefined
   }
 
-  const cwd = await canonicalize(registration.cwd)
+  const cwd = await canonicalizeOrWarn(
+    canonicalize,
+    registration.cwd,
+    `${targetLabel} / 本地需求 ${localStoryId}`,
+    outcome,
+  )
+  if (!cwd) return undefined
   if (!targetPaths.some((targetPath) => isPathWithin(cwd, targetPath))) {
     outcome.warnings.push(
       `本地需求 ${localStoryId} 的实例工作目录 ${registration.cwd} 不属于工作区 ${workspaceName}（${relativeDisplayPath(deps.workspacesRoot, summary.path)}）或其声明项目目录，目标需求 ${tapdStoryId}，已保留注册，请人工核对。`,

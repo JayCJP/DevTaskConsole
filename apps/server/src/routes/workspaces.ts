@@ -17,7 +17,11 @@ import { WorkspaceNotFoundError } from '../workspaces/registry.js'
 import { WorkspaceInitializer, WorkspaceJobNotFoundError } from '../workspaces/initializer.js'
 import { mapWorkspaceDomainError } from '../protocol/error-mapping.js'
 import { createWorkspaceMergeRequests } from '../workspaces/merge-requests.js'
-import { normalizeTapdStoryId, WorkspaceBindingStore } from '../workspaces/bindings.js'
+import {
+  normalizeTapdStoryId,
+  WorkspaceBindingStore,
+  type WorkspaceBindingWriteInput,
+} from '../workspaces/bindings.js'
 import {
   deleteWorkspaceStory,
   isWorkspaceBindingChanged,
@@ -242,7 +246,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
           },
         })
       }
-      const bindingInput = {
+      const bindingInput: WorkspaceBindingWriteInput = {
         tapdStoryId,
         workspaceName: target.name,
         ...(body.data.storyTitle ? { storyTitle: body.data.storyTitle } : {}),

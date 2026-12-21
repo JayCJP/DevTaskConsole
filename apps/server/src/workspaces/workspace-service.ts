@@ -1,6 +1,9 @@
 import type { WorkspaceBinding, WorkspaceDeleteResult } from '@devtask/shared'
-import type { StoryServiceSupervisor } from '../services/story-service-supervisor.js'
-import { normalizeTapdStoryId, type WorkspaceBindingStore } from './bindings.js'
+import {
+  normalizeTapdStoryId,
+  type WorkspaceBindingStore,
+  type WorkspaceBindingWriteInput,
+} from './bindings.js'
 import {
   captureWorkspaceCleanup,
   cleanupCapturedWorkspaceService,
@@ -9,18 +12,18 @@ import {
 } from './ownership-cleanup.js'
 import { deleteWorkspace } from './registry.js'
 
-/** 工作区业务动作依赖（HTTP 与 MCP 共用同一组实例） */
-export interface WorkspaceActionDeps {
-  /** 工作区根目录 */
-  workspacesRoot: string
-  /** 绑定/派生数据存储 */
+/**
+ * 工作区业务动作依赖（HTTP 与 MCP 共用同一组实例）。
+ *
+ * 字段覆盖归属清理依赖（`WorkspaceCleanupDeps`）的全部能力（清理路径只需
+ * 绑定只读查询），再补充主操作本身需要的完整绑定存储（含 `remove` /
+ * `deleteWorkspaceByName`）与页面失效回调。`WorkspaceCleanupDeps` 是它的
+ * 结构子类型，因此可直接把 `deps` 传给 `captureWorkspaceCleanup` /
+ * `cleanupCapturedWorkspaceService`，无需再做字段透传适配。
+ */
+export interface WorkspaceActionDeps extends WorkspaceCleanupDeps {
+  /** 绑定/派生数据存储（主操作需要写能力，比清理依赖的只读查询更宽） */
   bindings: WorkspaceBindingStore
-  /** 实例监督器：按本地需求清理实例注册 */
-  supervisor: Pick<StoryServiceSupervisor, 'get' | 'stop' | 'remove'>
-  /** 读取本地需求的实现（测试可注入） */
-  readLocal?: WorkspaceCleanupDeps['readLocal']
-  /** 规范化路径实现（测试可注入） */
-  canonicalizePath?: WorkspaceCleanupDeps['canonicalizePath']
   /** 有效工作区变更提交后的页面失效回调 */
   onWorkspaceChanged?: () => void
 }
@@ -38,21 +41,6 @@ export interface UnbindWorkspaceResult {
 }
 
 /**
- * 把业务依赖适配为归属清理依赖。
- * @param deps 工作区业务动作依赖
- * @returns 清理依赖
- */
-function cleanupDepsOf(deps: WorkspaceActionDeps): WorkspaceCleanupDeps {
-  return {
-    workspacesRoot: deps.workspacesRoot,
-    bindings: deps.bindings,
-    supervisor: deps.supervisor,
-    ...(deps.readLocal ? { readLocal: deps.readLocal } : {}),
-    ...(deps.canonicalizePath ? { canonicalizePath: deps.canonicalizePath } : {}),
-  }
-}
-
-/**
  * 判断一次绑定写入是否真的改变现有绑定（用于「无变化不失效」页面缓存）。
  * 读取既有绑定失败时按已变化处理，避免丢失失效。
  * @param bindings 绑定存储
@@ -61,12 +49,7 @@ function cleanupDepsOf(deps: WorkspaceActionDeps): WorkspaceCleanupDeps {
  */
 export async function isWorkspaceBindingChanged(
   bindings: Pick<WorkspaceBindingStore, 'findByTapdStory'>,
-  input: {
-    tapdStoryId: string
-    workspaceName: string
-    storyTitle?: string
-    tapdUrl?: string
-  },
+  input: WorkspaceBindingWriteInput,
 ): Promise<boolean> {
   try {
     const existing = await bindings.findByTapdStory(input.tapdStoryId)
@@ -96,14 +79,13 @@ export async function deleteWorkspaceStory(
   deps: WorkspaceActionDeps,
   workspaceName: string,
 ): Promise<WorkspaceDeleteResult> {
-  const cleanupDeps = cleanupDepsOf(deps)
   const outcome: WorkspaceCleanupOutcome = { warnings: [], logs: [] }
-  const captured = await captureWorkspaceCleanup(cleanupDeps, { workspaceName }, outcome)
+  const captured = await captureWorkspaceCleanup(deps, { workspaceName }, outcome)
   const result = await deleteWorkspace(deps.workspacesRoot, workspaceName)
   result.warnings.push(...outcome.warnings)
   result.logs.push(...outcome.logs)
   await deps.bindings.deleteWorkspaceByName(workspaceName)
-  await cleanupCapturedWorkspaceService(cleanupDeps, captured, {
+  await cleanupCapturedWorkspaceService(deps, captured, {
     warnings: result.warnings,
     logs: result.logs,
   })
@@ -126,11 +108,10 @@ export async function unbindWorkspaceStory(
   tapdStoryIdInput: string,
 ): Promise<UnbindWorkspaceResult> {
   const tapdStoryId = normalizeTapdStoryId(tapdStoryIdInput, { allowRaw: true })
-  const cleanupDeps = cleanupDepsOf(deps)
   const outcome: WorkspaceCleanupOutcome = { warnings: [], logs: [] }
-  const captured = await captureWorkspaceCleanup(cleanupDeps, { tapdStoryId }, outcome)
+  const captured = await captureWorkspaceCleanup(deps, { tapdStoryId }, outcome)
   const bindings = await deps.bindings.remove(tapdStoryId)
-  await cleanupCapturedWorkspaceService(cleanupDeps, captured, outcome)
+  await cleanupCapturedWorkspaceService(deps, captured, outcome)
   // 捕获阶段确认存在原绑定（或无变化操作）时才失效；读取失败不误触发
   if (outcome.targetBindingFound === true) deps.onWorkspaceChanged?.()
   return {
