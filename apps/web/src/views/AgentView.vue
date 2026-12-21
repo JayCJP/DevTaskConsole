@@ -2095,19 +2095,19 @@ onBeforeUnmount(() => {
                       <span class="va-role-badge is-assistant">小熊 Agent</span>
                       <span
                         v-if="entry.message.status === 'streaming'"
-                        class="va-pill va-pill-brand"
+                        class="va-msg-status is-brand"
                       >
                         流式输出中
                       </span>
                       <span
                         v-else-if="entry.message.status === 'awaiting_approval'"
-                        class="va-pill va-pill-warn"
+                        class="va-msg-status is-warn"
                       >
                         等待审批
                       </span>
                       <span
                         v-else-if="entry.message.status === 'aborted'"
-                        class="va-pill va-pill-err"
+                        class="va-msg-status is-err"
                       >
                         已中断
                       </span>
@@ -4049,7 +4049,26 @@ onBeforeUnmount(() => {
 .va-role-badge {
   font-size: var(--text-xs);
   font-weight: 600;
+  line-height: 20px;
   color: var(--text-strong);
+}
+
+/* 消息头状态文字：纯文本语义色，不使用胶囊，避免撑高头部破坏行高一致 */
+.va-msg-status {
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 20px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.va-msg-status.is-brand {
+  color: var(--brand);
+}
+.va-msg-status.is-warn {
+  color: var(--warning);
+}
+.va-msg-status.is-err {
+  color: var(--danger);
 }
 
 .va-msg-meta-actions {
