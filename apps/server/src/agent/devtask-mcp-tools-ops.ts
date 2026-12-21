@@ -13,12 +13,17 @@ import {
   mergeRequestTargetBranchSchema,
   validateCronExpression,
 } from '@devtask/shared'
-import { resolve } from 'node:path'
 import { isDevOpsSessionExpired } from '../integrations/devops.js'
 import { checkHarnessGate } from '../routes/gate.js'
 import { storyIdSchema } from '../routes/schemas.js'
 import { CronError } from '../services/cron/cron-service.js'
-import { pauseOwnedCronTasks, resumePausedCronTasks } from '../services/cron/cron-lifecycle.js'
+import {
+  InstanceActionError,
+  removeInstanceAction,
+  startInstanceAction,
+  stopInstanceAction,
+  type InstanceActionDeps,
+} from '../services/instance-service.js'
 import { createWorkspaceMergeRequests } from '../workspaces/merge-requests.js'
 import { WorkspaceNotFoundError } from '../workspaces/registry.js'
 import {
@@ -57,6 +62,18 @@ function handleToolError(error: unknown, fallbackCode: string, fallbackMessage: 
  * @returns 工具定义数组
  */
 export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
+  /**
+   * 构造实例业务动作依赖：与 HTTP 路由共用同一启停/注销实现。
+   * @returns 实例动作依赖
+   */
+  const instanceDeps = (): InstanceActionDeps => ({
+    supervisor: deps.storyServiceSupervisor,
+    mappings: deps.cronMappings,
+    client: deps.scheduledTasks,
+    workspacesRoot: deps.workspacesRoot,
+    snapshotProvider: deps.snapshotProvider,
+    ...(deps.onServiceChanged ? { onServiceChanged: deps.onServiceChanged } : {}),
+  })
   // === 1. 实例生命周期与健康事件（不含实例内部 Job） ===
 
   const listInstancesTool = tool(
@@ -119,22 +136,15 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
     },
     async (args) => {
       try {
-        const snapshot = await deps.snapshotProvider(false)
-        const requirement = snapshot.requirements.find((item) => item.storyId === args.storyId)
-        if (!requirement?.workspacePath) {
+        const service = await startInstanceAction(instanceDeps(), args.storyId)
+        return mcpOk(publicStoryService(service))
+      } catch (error) {
+        if (error instanceof InstanceActionError && error.code === 'STORY_WORKSPACE_UNAVAILABLE') {
           return mcpError(
-            'STORY_WORKSPACE_UNAVAILABLE',
+            error.code,
             `需求 ${args.storyId} 尚未关联本地工作区，请先初始化并关联工作区。`,
           )
         }
-        const service = await deps.storyServiceSupervisor.ensureRunning(
-          requirement.storyId,
-          resolve(deps.workspacesRoot, requirement.workspacePath),
-          deps.workspacesRoot,
-        )
-        deps.onServiceChanged?.()
-        return mcpOk(publicStoryService(service))
-      } catch (error) {
         return mcpError('STORY_SERVICE_START_FAILED', messageOf(error, '启动实例失败。'))
       }
     },
@@ -148,36 +158,19 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
     },
     async (args) => {
       try {
-        const service = await deps.storyServiceSupervisor.inspect(args.storyId)
-        if (!service) {
-          return mcpError('STORY_SERVICE_NOT_FOUND', `需求 ${args.storyId} 尚未登记实例。`)
-        }
-        const lifecycle = { mappings: deps.cronMappings, client: deps.scheduledTasks }
-        const pause = await pauseOwnedCronTasks(
-          lifecycle,
+        const result = await stopInstanceAction(
+          instanceDeps(),
           args.storyId,
-          service.port,
-          service.status === 'running',
           '实例不在运行态，无法暂停其定时巡检；这些定时巡检可能仍会按原计划触发。',
         )
-        let stopped
-        try {
-          stopped = await deps.storyServiceSupervisor.stop(args.storyId)
-        } catch (error) {
-          const restored = await resumePausedCronTasks(lifecycle, service.port, pause.paused)
-          return mcpError(
-            'STORY_SERVICE_STOP_FAILED',
-            `${messageOf(error)}（已尝试恢复 ${restored}/${pause.paused.length} 个被暂停的定时巡检，请确认后再重试。）`,
-          )
-        }
-        deps.onServiceChanged?.()
-        return mcpOk({
-          storyId: stopped.storyId,
-          status: stopped.status,
-          pausedTasks: pause.paused,
-          warnings: pause.warnings,
-        })
+        return mcpOk(result)
       } catch (error) {
+        if (error instanceof InstanceActionError) {
+          if (error.code === 'STORY_SERVICE_NOT_FOUND') {
+            return mcpError(error.code, `需求 ${args.storyId} 尚未登记实例。`)
+          }
+          return mcpError(error.code, error.message)
+        }
         return mcpError('STORY_SERVICE_STOP_FAILED', messageOf(error, '停止实例失败。'))
       }
     },
@@ -191,16 +184,7 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
     },
     async (args) => {
       try {
-        const removed = await deps.storyServiceSupervisor.remove(args.storyId)
-        const mappings = (await deps.cronMappings.list()).filter(
-          (mapping) => mapping.storyId === args.storyId,
-        )
-        deps.onServiceChanged?.()
-        return mcpOk({
-          storyId: removed.storyId,
-          removed: true,
-          boundTasks: mappings.map((mapping) => mapping.taskId),
-        })
+        return mcpOk(await removeInstanceAction(instanceDeps(), args.storyId))
       } catch (error) {
         return mcpError('STORY_SERVICE_REMOVE_FAILED', messageOf(error, '注销实例失败。'))
       }
