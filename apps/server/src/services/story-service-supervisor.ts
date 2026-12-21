@@ -98,6 +98,8 @@ interface StoryServiceSupervisorOptions {
   killProcessTree?: (pid: number | string, storyId?: string) => Promise<void>
   /** 停止后等待端口释放的超时时间 */
   stopTimeoutMs?: number
+  /** 跨需求实例操作并发上限；缺省读 DEVTASK_INSTANCE_CONCURRENCY，再缺省为 4 */
+  maxConcurrency?: number
 }
 
 export class StoryServiceSupervisor {
@@ -112,8 +114,15 @@ export class StoryServiceSupervisor {
   private readonly killProcessTree: (pid: number | string, storyId?: string) => Promise<void>
   private readonly startupTimeoutMs: number
   private readonly stopTimeoutMs: number
+  private readonly maxConcurrency: number
   private readonly stopGenerations = new Map<string, number>()
-  private queue: Promise<void> = Promise.resolve()
+  /** 每个本地需求一条串行队列：同一需求的操作互斥，不同需求互不等待 */
+  private readonly storyQueues = new Map<string, Promise<void>>()
+  /** 端口选择与预留的全局互斥队列（仅保护分配/预占，不持有整个启动过程） */
+  private portQueue: Promise<void> = Promise.resolve()
+  /** 跨需求并发信号量：仅在实例操作真正执行期间占用槽位 */
+  private activeOperations = 0
+  private readonly operationWaiters: Array<() => void> = []
 
   constructor(options: StoryServiceSupervisorOptions = {}) {
     this.dataDirectory = options.dataDirectory ?? getDataDirectory()
@@ -141,47 +150,60 @@ export class StoryServiceSupervisor {
       })
     this.startupTimeoutMs = options.startupTimeoutMs ?? 60_000
     this.stopTimeoutMs = options.stopTimeoutMs ?? 10_000
+    const envConcurrency = Number.parseInt(process.env.DEVTASK_INSTANCE_CONCURRENCY ?? '', 10)
+    this.maxConcurrency =
+      options.maxConcurrency ??
+      (Number.isInteger(envConcurrency) && envConcurrency > 0 ? envConcurrency : 4)
   }
 
   /**
    * 服务重启后恢复已登记的服务。
    * 被控制台主动停止（status = stopped）的服务不会自动重启，避免覆盖用户意图。
+   * 不同需求并行处理（受跨需求并发上限约束，退避等待不占槽位），
+   * 同一需求仍由受控串行队列保护；单个需求失败不影响其他需求。
    * @param workspacesRoot 工作区根目录
    * @returns Promise<void>
    */
   async recoverPersistedServices(workspacesRoot: string): Promise<void> {
     const services = await this.readRegistry()
     const retryDelays = [5_000, 15_000, 30_000]
-    for (const service of services) {
-      if (service.status === 'stopped') continue
-      const generation = this.getStopGeneration(service.storyId)
-      let lastError: unknown
-      for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
-        const retryDelay = retryDelays[attempt - 1]
-        if (retryDelay !== undefined) await this.retryWait(retryDelay)
-        if (this.getStopGeneration(service.storyId) !== generation) {
-          lastError = undefined
-          break
-        }
-        try {
-          await this.ensureRunning(service.storyId, service.cwd, workspacesRoot, {
-            allowStopped: false,
-            ifStopGeneration: generation,
-          })
-          lastError = undefined
-          break
-        } catch (error) {
-          if (error instanceof StoryServiceStoppedError) {
-            lastError = undefined
-            break
+    await Promise.all(
+      services
+        .filter((service) => service.status !== 'stopped')
+        .map(async (service) => {
+          const generation = this.getStopGeneration(service.storyId)
+          let lastError: unknown
+          for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+            if (this.getStopGeneration(service.storyId) !== generation) {
+              lastError = undefined
+              break
+            }
+            const retryDelay = retryDelays[attempt - 1]
+            if (retryDelay !== undefined) await this.retryWait(retryDelay)
+            if (this.getStopGeneration(service.storyId) !== generation) {
+              lastError = undefined
+              break
+            }
+            try {
+              await this.ensureRunning(service.storyId, service.cwd, workspacesRoot, {
+                allowStopped: false,
+                ifStopGeneration: generation,
+              })
+              lastError = undefined
+              break
+            } catch (error) {
+              if (error instanceof StoryServiceStoppedError) {
+                lastError = undefined
+                break
+              }
+              lastError = error
+            }
           }
-          lastError = error
-        }
-      }
-      if (lastError !== undefined) {
-        await this.markFailed(service.storyId, lastError)
-      }
-    }
+          if (lastError !== undefined) {
+            await this.markFailed(service.storyId, lastError)
+          }
+        }),
+    )
   }
 
   async list(): Promise<StoryService[]> {
@@ -190,6 +212,7 @@ export class StoryServiceSupervisor {
 
   async inspectAll(): Promise<StoryService[]> {
     const services = await this.readRegistry()
+    // 每个 inspect 都经过共享并发上限，峰值不超过 maxConcurrency
     const inspected = await Promise.all(services.map((service) => this.inspect(service.storyId)))
     return inspected.filter((service): service is StoryService => service !== undefined)
   }
@@ -217,7 +240,7 @@ export class StoryServiceSupervisor {
   async stop(storyId: string): Promise<StoryService> {
     // 进入串行队列前先递增停服代次，让正在等待快照/退避/健康检查的并发启动立刻感知停服意图
     this.stopGenerations.set(storyId, this.getStopGeneration(storyId) + 1)
-    return this.serialize(async () => {
+    return this.runStoryOperation(storyId, async () => {
       const services = await this.readRegistry()
       const service = services.find((item) => item.storyId === storyId)
       if (!service) throw new StoryServiceStopError('The Story service is not registered.')
@@ -259,7 +282,7 @@ export class StoryServiceSupervisor {
    * @returns 被删除的服务登记
    */
   async remove(storyId: string): Promise<StoryService> {
-    return this.serialize(async () => {
+    return this.runStoryOperation(storyId, async () => {
       const services = await this.readRegistry()
       const service = services.find((item) => item.storyId === storyId)
       if (!service) throw new StoryServiceRemoveError('The Story service is not registered.')
@@ -293,7 +316,7 @@ export class StoryServiceSupervisor {
   }
 
   async inspect(storyId: string): Promise<StoryService | undefined> {
-    return this.serialize(async () => {
+    return this.runStoryOperation(storyId, async () => {
       const services = await this.readRegistry()
       const service = services.find((item) => item.storyId === storyId)
       if (!service) return undefined
@@ -325,7 +348,24 @@ export class StoryServiceSupervisor {
   ): Promise<StoryService> {
     if (!storyId.trim()) throw new Error('Story ID is required.')
     const workspace = await validateWorkspace(cwd, workspacesRoot)
-    return this.serialize(async () => {
+    return this.runStoryOperation(storyId, () =>
+      this.ensureRunningLocked(storyId, workspace, options),
+    )
+  }
+
+  /**
+   * 在已持有该需求串行锁与并发槽位时执行启动/复用实例。
+   * @param storyId 本地需求 ID
+   * @param workspace 已校验并规范化的实例工作目录
+   * @param options 恢复/显式启动控制参数
+   * @returns running 状态的实例登记
+   */
+  private async ensureRunningLocked(
+    storyId: string,
+    workspace: string,
+    options: EnsureRunningOptions,
+  ): Promise<StoryService> {
+    {
       if (
         options.ifStopGeneration !== undefined &&
         this.getStopGeneration(storyId) !== options.ifStopGeneration
@@ -353,25 +393,37 @@ export class StoryServiceSupervisor {
         return service
       }
 
-      if (!service) {
-        const port = await this.allocatePort(services)
-        service = {
+      // 端口选择与预占全局互斥：候选端口从最新登记的已占用端口集合中分配并先落库占位
+      service = await this.withPortLock(async () => {
+        const freshServices = await this.readRegistry()
+        const existing = freshServices.find((item) => item.storyId === storyId)
+        if (existing) {
+          if (resolve(existing.cwd).toLowerCase() !== workspace.toLowerCase()) {
+            throw new Error(`Story ${storyId} is already mapped to a different workspace.`)
+          }
+          if (existing.status === 'stopped' && options.allowStopped === false) {
+            throw new StoryServiceStoppedError(storyId)
+          }
+          const starting: StoryService = {
+            ...existing,
+            status: 'starting',
+            updatedAt: new Date().toISOString(),
+            error: undefined,
+          }
+          await this.upsert(freshServices, starting)
+          return starting
+        }
+        const port = await this.allocatePort(freshServices)
+        const starting: StoryService = {
           storyId,
           port,
           cwd: workspace,
           status: 'starting',
           updatedAt: new Date().toISOString(),
         }
-        await this.upsert(services, service)
-      } else {
-        service = {
-          ...service,
-          status: 'starting',
-          updatedAt: new Date().toISOString(),
-          error: undefined,
-        }
-        await this.upsert(services, service)
-      }
+        await this.upsert(freshServices, starting)
+        return starting
+      })
 
       const launchGeneration = this.getStopGeneration(storyId)
       // 已启动进程的句柄必须在失败分支可见：局部变量 service 永远不会带上 pid
@@ -414,7 +466,7 @@ export class StoryServiceSupervisor {
         await this.upsert(services, failed)
         throw error
       }
-    })
+    }
   }
 
   /**
@@ -528,7 +580,7 @@ export class StoryServiceSupervisor {
   private async markFailed(storyId: string, error: unknown): Promise<void> {
     const reason = error instanceof Error ? error.message : 'CodeBuddy service recovery failed.'
     console.warn(`[StoryServiceSupervisor] 恢复 Story ${storyId} 失败：${reason}`)
-    await this.serialize(async () => {
+    await this.serializeStory(storyId, async () => {
       const services = await this.readRegistry()
       const service = services.find((item) => item.storyId === storyId)
       if (!service) return
@@ -540,10 +592,71 @@ export class StoryServiceSupervisor {
     })
   }
 
-  private async serialize<T>(operation: () => Promise<T>): Promise<T> {
-    const previous = this.queue
+  /**
+   * 同一需求的实例操作串行队列：不同需求互不等待。
+   * @param storyId 本地需求 ID
+   * @param operation 待执行操作
+   * @returns 操作结果
+   */
+  private async serializeStory<T>(storyId: string, operation: () => Promise<T>): Promise<T> {
+    const key = storyId.trim()
+    const previous = this.storyQueues.get(key) ?? Promise.resolve()
     let release: () => void = () => {}
-    this.queue = new Promise((resolveQueue) => {
+    const current = new Promise<void>((resolveCurrent) => {
+      release = resolveCurrent
+    })
+    const tail = previous.then(() => current)
+    this.storyQueues.set(key, tail)
+    await previous
+    try {
+      return await operation()
+    } finally {
+      release()
+      if (this.storyQueues.get(key) === tail) this.storyQueues.delete(key)
+    }
+  }
+
+  /**
+   * 跨需求实例操作并发槽位：仅在操作执行期间占用，等待排队/退避不占槽位。
+   * @param operation 待执行操作
+   * @returns 操作结果
+   */
+  private async withConcurrencySlot<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.activeOperations >= this.maxConcurrency) {
+      await new Promise<void>((resolveWait) => {
+        this.operationWaiters.push(resolveWait)
+      })
+    } else {
+      this.activeOperations += 1
+    }
+    try {
+      return await operation()
+    } finally {
+      const next = this.operationWaiters.shift()
+      if (next) next()
+      else this.activeOperations -= 1
+    }
+  }
+
+  /**
+   * 在需求串行队列内、受跨需求并发上限约束地执行实例操作。
+   * @param storyId 本地需求 ID
+   * @param operation 待执行操作
+   * @returns 操作结果
+   */
+  private runStoryOperation<T>(storyId: string, operation: () => Promise<T>): Promise<T> {
+    return this.serializeStory(storyId, () => this.withConcurrencySlot(operation))
+  }
+
+  /**
+   * 端口选择与预留的全局互斥队列（仅覆盖候选端口探测与占位写库）。
+   * @param operation 待执行操作
+   * @returns 操作结果
+   */
+  private async withPortLock<T>(operation: () => Promise<T>): Promise<T> {
+    const previous = this.portQueue
+    let release: () => void = () => {}
+    this.portQueue = new Promise<void>((resolveQueue) => {
       release = resolveQueue
     })
     await previous
