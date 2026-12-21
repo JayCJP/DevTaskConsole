@@ -48,6 +48,7 @@ import { listRepositoryCandidates } from './workspaces/repository-candidates.js'
 import { WorkspaceInitializer } from './workspaces/initializer.js'
 import { WorkspaceBindingStore } from './workspaces/bindings.js'
 import { syncWorkspaceScanOnStartup } from './workspaces/bootstrap.js'
+import { syncWorkspaceRegistry } from './workspaces/scan-sync.js'
 import {
   StoryServiceStoppedError,
   StoryServiceSupervisor,
@@ -358,16 +359,20 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       tapdOwner: async () => (await settings.get()).tapdOwner,
       tapdSourceStore,
     })
+  // 启动期字段只在此处读一次 DB（Q3：改动后需重启才会生效）；
+  // 测试注入的 workspacesRoot 仍优先，保证原有注入能力不变。
+  const workspacesRoot = options.workspacesRoot ?? getWorkspacesRoot(appSettings)
   const workspaceInitializer =
     options.workspaceInitializer ??
     new WorkspaceInitializer({
       settingsStore: settings,
       dataDirectory,
       listWorkspaces: () => workspaceBindings.listWorkspaceSummaries(),
+      // job 成功后扫盘写库：让所有读 DB 的绑定校验立即看到新工作区。
+      syncWorkspacesAfterInit: async () => {
+        await syncWorkspaceRegistry(workspacesRoot, workspaceBindings, (msg) => console.warn(msg))
+      },
     })
-  // 启动期字段只在此处读一次 DB（Q3：改动后需重启才会生效）；
-  // 测试注入的 workspacesRoot 仍优先，保证原有注入能力不变。
-  const workspacesRoot = options.workspacesRoot ?? getWorkspacesRoot(appSettings)
   const storyServiceSupervisor =
     options.storyServiceSupervisor ??
     createStoryServiceSupervisor(workspacesRoot, dataDirectory, appSettings)

@@ -405,13 +405,18 @@ export class AgentSessionStore {
   }
 
   /**
-   * 新建一个会话并落库。
+   * 新建一个会话并落库。若传入标题包含 Unicode 替换字符（非法 UTF-8 解码产物），
+   * 说明请求体编码已损坏，回退为默认标题以避免乱码标题写入数据库。
    * @param input 会话初始字段
    * @returns 新建后的会话对象
    */
   async createSession(input: CreateAgentSessionInput): Promise<AgentSession> {
     const id = input.id?.trim() || randomUUID()
-    const title = input.title?.trim() || defaultAgentSessionTitle
+    const requestedTitle = input.title?.trim()
+    const title =
+      requestedTitle && !requestedTitle.includes('\uFFFD')
+        ? requestedTitle
+        : defaultAgentSessionTitle
     const model = input.model.trim()
     const pinnedCardIds = input.pinnedCardIds ? [...new Set(input.pinnedCardIds)] : []
     const status: AgentSessionStatus = input.status ?? 'idle'
@@ -561,7 +566,10 @@ export class AgentSessionStore {
         .get(sessionId) as unknown as AgentSessionRow | undefined
       if (!existing) return undefined
 
-      const nextTitle = patch.title !== undefined ? patch.title.trim() : existing.title
+      const nextTitle =
+        patch.title !== undefined && !patch.title.includes('\uFFFD')
+          ? patch.title.trim()
+          : existing.title
       const nextModel = patch.model !== undefined ? patch.model.trim() : existing.model
       const nextSdkSessionId =
         patch.sdkSessionId === undefined ? existing.sdk_session_id : patch.sdkSessionId
@@ -718,6 +726,48 @@ export class AgentSessionStore {
         created_at: existing.created_at,
         updated_at: now,
       })
+    }, this.dataDirectory)
+  }
+
+  /**
+   * 从指定消息起截断会话历史：删除该消息及其之后的所有消息，并重置会话的
+   * `sdk_session_id`、`usage_json` 与状态，供「编辑用户消息后重新发送」使用。
+   *
+   * 排序口径与 `getSessionDetail` 一致（`created_at ASC, rowid ASC`），确保截断点
+   * 与页面展示顺序一致。消息不存在或不属于该会话时不修改任何数据。
+   *
+   * @param sessionId 会话 ID
+   * @param messageId 作为截断起点的消息 ID（包含该消息本身）
+   * @returns 截断成功返回 true；目标消息不存在或不属于该会话返回 false
+   */
+  async truncateMessagesFrom(sessionId: string, messageId: string): Promise<boolean> {
+    const now = new Date().toISOString()
+    return withTransaction((database) => {
+      const target = database
+        .prepare(
+          `SELECT rowid AS target_rowid, created_at
+           FROM agent_messages
+           WHERE id = ? AND session_id = ?`,
+        )
+        .get(messageId, sessionId) as { target_rowid: number; created_at: string } | undefined
+      if (!target) return false
+
+      database
+        .prepare(
+          `DELETE FROM agent_messages
+           WHERE session_id = ?
+             AND (created_at > ? OR (created_at = ? AND rowid >= ?))`,
+        )
+        .run(sessionId, target.created_at, target.created_at, target.target_rowid)
+
+      database
+        .prepare(
+          `UPDATE agent_sessions
+           SET sdk_session_id = NULL, usage_json = NULL, status = 'idle', updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(now, sessionId)
+      return true
     }, this.dataDirectory)
   }
 

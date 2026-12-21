@@ -104,6 +104,23 @@ describe('workspace listing read path', () => {
     expect(response.statusCode).toBe(400)
   })
 
+  it('falls back to a live scan when the binding target exists only on disk', async () => {
+    // 模拟工作区已创建但派生表未同步：DB 无记录、磁盘有 *.code-workspace。
+    await createWorkspaceOnDisk('feature-y')
+
+    const response = await server.inject({
+      method: 'PUT',
+      url: '/api/v1/workspace-bindings',
+      headers,
+      payload: { tapdStoryId: '1138260062001031810', workspaceName: 'feature-y' },
+    })
+
+    expect(response.statusCode).toBe(200)
+    expect(await bindings.findByWorkspace('feature-y')).toMatchObject({
+      tapdStoryId: '1138260062001031810',
+    })
+  })
+
   it('binds a workspace using DB data even when the filesystem root is unavailable', async () => {
     // 把工作区根目录改名为不存在，确保 PUT 不会再扫盘
     const unavailableRoot = `${workspacesRoot}-moved`

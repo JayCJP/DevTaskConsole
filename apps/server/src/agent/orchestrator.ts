@@ -103,7 +103,7 @@ const DEFAULT_SESSION_TITLES: ReadonlySet<string> = new Set([defaultAgentSession
  * @returns 合法标题；空字符串或非字符串返回 undefined
  */
 function normalizeGeneratedTitle(raw: unknown): string | undefined {
-  if (typeof raw !== 'string') return undefined
+  if (typeof raw !== 'string' || raw.includes('\uFFFD')) return undefined
   const title = Array.from(raw)
     .filter((character) => {
       const code = character.codePointAt(0) ?? 0
@@ -340,6 +340,22 @@ export class AgentCompactEmptyError extends Error {
   }
 }
 
+/** 编辑重发时目标消息不存在（或不属于该会话）抛出的业务错误 */
+export class AgentMessageNotFoundError extends Error {
+  constructor(messageId: string) {
+    super(`消息不存在：${messageId}`)
+    this.name = 'AgentMessageNotFoundError'
+  }
+}
+
+/** 编辑重发时目标消息不是用户消息抛出的业务错误 */
+export class AgentMessageNotEditableError extends Error {
+  constructor(messageId: string) {
+    super(`仅支持编辑用户消息：${messageId}`)
+    this.name = 'AgentMessageNotEditableError'
+  }
+}
+
 /** SSE 推送回调 */
 export type AgentSseEmitter = (event: AgentSseEvent) => void
 
@@ -390,6 +406,8 @@ export interface PreparedAgentTurn {
   readonly resumeSessionId?: string
   readonly priorUsage?: AgentSessionUsage
   readonly priorMessages: AgentMessage[]
+  /** 是否在首轮提示词中注入 SQLite 历史摘要（编辑重发重置 SDK 上下文时置 true） */
+  readonly includePriorHistory?: boolean
   readonly activeTurn: ActiveTurnState
 }
 
@@ -707,6 +725,116 @@ export class AgentOrchestrator {
   }
 
   /**
+   * 编辑指定用户消息并准备重新发送的轮次：截断该消息及其之后的全部历史、重置底层 SDK 上下文，
+   * 再以编辑后的内容追加新的用户消息与流式助手占位消息。
+   * 必须在 `reply.hijack()` 之前调用，以便校验失败直接返回标准 JSON HTTP 状态码。
+   *
+   * @param sessionId 目标会话 ID
+   * @param messageId 要编辑的用户消息 ID
+   * @param input 编辑后的消息正文与引用卡片 ID 列表
+   * @returns 待流式执行的轮次上下文
+   * @throws AgentSessionBusyError 会话正在生成或等待审批
+   * @throws AgentSessionNotFoundError 会话不存在
+   * @throws AgentMessageNotFoundError 目标消息不存在
+   * @throws AgentMessageNotEditableError 目标消息不是用户消息
+   * @throws AgentApiKeyMissingError 未配置 API Key
+   */
+  async prepareEditedTurn(
+    sessionId: string,
+    messageId: string,
+    input: SendAgentMessageInput,
+  ): Promise<PreparedAgentTurn> {
+    if (this.activeTurns.has(sessionId)) {
+      throw new AgentSessionBusyError(sessionId)
+    }
+
+    const detail = await this.deps.sessions.getSessionDetail(sessionId)
+    if (!detail) {
+      throw new AgentSessionNotFoundError(sessionId)
+    }
+    if (detail.status === 'streaming' || detail.status === 'awaiting_approval') {
+      throw new AgentSessionBusyError(sessionId)
+    }
+
+    const targetIndex = detail.messages.findIndex((item) => item.id === messageId)
+    const targetMessage = targetIndex >= 0 ? detail.messages[targetIndex] : undefined
+    if (!targetMessage) {
+      throw new AgentMessageNotFoundError(messageId)
+    }
+    if (targetMessage.role !== 'user') {
+      throw new AgentMessageNotEditableError(messageId)
+    }
+
+    const config = await resolveAgentConfig(this.deps.appSettings, this.deps.env)
+    if (!config.hasApiKey || !config.apiKey) {
+      throw new AgentApiKeyMissingError()
+    }
+
+    // 同步抢占单会话串行锁，防止并发请求在异步拉取卡片期间穿透
+    if (this.activeTurns.has(sessionId)) {
+      throw new AgentSessionBusyError(sessionId)
+    }
+
+    const activeTurn = this.createActiveTurnState(sessionId)
+    this.activeTurns.set(sessionId, activeTurn)
+
+    try {
+      const citedCards =
+        input.cardIds.length > 0 ? await this.deps.loadStoryContextCardsByIds(input.cardIds) : []
+      // 截断目标消息及其之后的历史，并重置 sdkSessionId/usage（底层 SDK 上下文无法回退）。
+      const truncated = await this.deps.sessions.truncateMessagesFrom(sessionId, messageId)
+      if (!truncated) {
+        throw new AgentMessageNotFoundError(messageId)
+      }
+      const priorMessages = detail.messages.slice(0, targetIndex)
+
+      const userMessage = await this.deps.sessions.appendMessage(sessionId, {
+        role: 'user',
+        parts: buildUserMessageParts(input.content, sessionId),
+        citedCards: citedCards as AgentCitedCard[],
+        status: 'done',
+      })
+
+      const mergedPinnedCardIds = [
+        ...new Set([...detail.pinnedCardIds, ...citedCards.map((card) => card.cardId)]),
+      ]
+      await this.deps.sessions.updateSession(sessionId, {
+        status: 'streaming',
+        ...(mergedPinnedCardIds.length !== detail.pinnedCardIds.length
+          ? { pinnedCardIds: mergedPinnedCardIds }
+          : {}),
+      })
+
+      const assistantMessage = await this.deps.sessions.appendMessage(sessionId, {
+        role: 'assistant',
+        parts: [],
+        status: 'streaming',
+      })
+      activeTurn.assistantMessageId = assistantMessage.id
+
+      return {
+        sessionId,
+        mode: 'chat',
+        userMessage,
+        assistantMessage,
+        citedCards,
+        model: detail.model || config.model || '',
+        apiKey: config.apiKey,
+        internetEnv: config.internetEnv,
+        maxTurns: config.maxTurns,
+        thinking: toThinkingConfig(config.thinkingMode),
+        priorMessages,
+        includePriorHistory: true,
+        activeTurn,
+      }
+    } catch (error) {
+      this.activeTurns.delete(sessionId)
+      activeTurn.resolveDone()
+      throw error
+    }
+  }
+
+  /**
    * 校验配置与上下文状态、获取单会话串行锁，并准备手动 `/compact` 压缩轮次。
    * 必须在 `reply.hijack()` 之前调用，以便校验失败直接返回标准 JSON HTTP 状态码。
    *
@@ -879,7 +1007,11 @@ export class AgentOrchestrator {
         ? prepared.compactInstructions
           ? `/compact ${prepared.compactInstructions}`
           : '/compact'
-        : buildAgentPrompt(collectMessageText(prepared.userMessage), prepared.citedCards)
+        : buildAgentPrompt(
+            collectMessageText(prepared.userMessage),
+            prepared.citedCards,
+            prepared.includePriorHistory ? prepared.priorMessages : undefined,
+          )
 
       let outcome = await this.executeQueryAttempt({
         prepared: effectivePrepared,

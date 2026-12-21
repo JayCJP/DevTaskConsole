@@ -49,6 +49,7 @@ import AgentPromptTemplateBar from '../components/AgentPromptTemplateBar.vue'
 import AgentUsageIndicator from '../components/AgentUsageIndicator.vue'
 import { useBearAgent } from '../composables/useBearAgent'
 import { CHANNELS_UPDATED_EVENT, useChannelStatus } from '../composables/useChannelStatus'
+import { WORKSPACES_UPDATED_EVENT } from '../composables/useWorkspaceEvents'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { formatAgentChannelSummary } from '../utils/channels'
 import { resolveOpenUiApprovalDecision } from '../utils/openui-actions'
@@ -340,6 +341,11 @@ const confirmingUnpinCardId = ref<string | null>(null)
 const isNearBottom = ref(true)
 const copiedKey = ref('')
 const liveAnnouncement = ref('')
+/** 用户消息内联编辑重发状态：正在编辑的消息 ID、草稿、提交中标记 */
+const editingMessageId = ref('')
+const editingMessageDraft = ref('')
+const editingMessageSubmitting = ref(false)
+const editingMessageTextareaRef = ref<HTMLTextAreaElement | null>(null)
 
 /** 对话流滚动容器（原生 BubbleList 替代实现） */
 const bubbleListRef = ref<HTMLElement | null>(null)
@@ -466,6 +472,17 @@ const inspectorCardStaged = computed(() =>
 /** 当前会话是否处于生成/待审批忙态：忙态下禁止移出引用，避免与在途请求竞态 */
 const isInspectorBusy = computed(() =>
   agent.activeSessionId.value ? agent.isSessionBusy(agent.activeSessionId.value) : false,
+)
+
+/** 是否禁用用户消息的编辑重发入口：会话忙态或未配置 Key 时禁止 */
+const isEditResendDisabled = computed(() => isInspectorBusy.value || showMissingKeyBanner.value)
+
+/** 编辑态是否允许提交：内容非空、未在提交且当前可编辑 */
+const canSubmitEditMessage = computed(
+  () =>
+    !isEditResendDisabled.value &&
+    !editingMessageSubmitting.value &&
+    Boolean(editingMessageDraft.value.trim()),
 )
 
 /** 当前卡片是否已钉住在会话中（区别于仅本次 staged） */
@@ -606,6 +623,75 @@ async function copyText(key: string, text: string): Promise<void> {
     }, 1_500)
   } catch {
     // 忽略非安全上下文剪贴板权限拒绝
+  }
+}
+
+/**
+ * 记录内联编辑 textarea 的 DOM 引用，便于进入编辑态后自动聚焦。
+ * @param el 模板 ref 回调传入的元素或组件实例
+ */
+function setEditingMessageTextareaRef(el: unknown): void {
+  editingMessageTextareaRef.value = el instanceof HTMLTextAreaElement ? el : null
+}
+
+/**
+ * 进入某条用户消息的内联编辑态；忙态或未配置 Key 时不允许。
+ * @param message 目标用户消息
+ */
+function startEditMessage(message: AgentMessage): void {
+  if (isEditResendDisabled.value) return
+  if (message.role !== 'user') return
+  editingMessageId.value = message.id
+  editingMessageDraft.value = messageTextOf(message)
+  void nextTick(() => {
+    const el = editingMessageTextareaRef.value
+    if (!el) return
+    el.focus()
+    el.setSelectionRange(el.value.length, el.value.length)
+  })
+}
+
+/** 退出内联编辑态并清空草稿 */
+function cancelEditMessage(): void {
+  editingMessageId.value = ''
+  editingMessageDraft.value = ''
+}
+
+/**
+ * 提交编辑后的消息并重新发送；成功后退出编辑态并滚动到底部，失败保留草稿供重试。
+ * @param messageId 被编辑的用户消息 ID
+ * @returns Promise<void>
+ */
+async function submitEditMessage(messageId: string): Promise<void> {
+  if (!canSubmitEditMessage.value) return
+  editingMessageSubmitting.value = true
+  try {
+    isNearBottom.value = true
+    const ok = await agent.editAndResendMessage(messageId, editingMessageDraft.value)
+    if (ok) {
+      cancelEditMessage()
+      scrollStreamToBottom(true)
+    }
+  } finally {
+    editingMessageSubmitting.value = false
+  }
+}
+
+/**
+ * 编辑框键盘交互：Enter 提交、Shift+Enter 换行、Esc 取消。
+ * @param event 键盘事件
+ * @param messageId 被编辑的用户消息 ID
+ */
+function onEditMessageKeydown(event: KeyboardEvent, messageId: string): void {
+  if (event.isComposing) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    cancelEditMessage()
+    return
+  }
+  if (event.key === 'Enter' && !event.shiftKey) {
+    event.preventDefault()
+    void submitEditMessage(messageId)
   }
 }
 
@@ -1385,9 +1471,25 @@ function onChannelsUpdated(): void {
   void channelStatus.load()
 }
 
+/**
+ * 工作区变更事件：刷新共享工作区列表、看板下拉与需求卡片。
+ * consoleCtx 来自 ConsoleShell provide，其它页面注入同一实例，列表会自动更新。
+ */
+function onWorkspacesUpdated(): void {
+  void consoleCtx.refreshWorkspacesAndBoard(true)
+  void consoleCtx.board.load(true)
+  void agent.refreshCards()
+}
+
 watch(pickerQuery, () => {
   pickerHighlightedIndex.value = 0
 })
+
+/** 切换会话时退出编辑态，避免草稿串到其它会话 */
+watch(
+  () => agent.activeSessionId.value,
+  () => cancelEditMessage(),
+)
 
 watch(pickerOpen, (isOpen) => {
   if (isOpen) {
@@ -1493,6 +1595,7 @@ onMounted(async () => {
     nowMs.value = Date.now()
   }, 1_000)
   window.addEventListener(CHANNELS_UPDATED_EVENT, onChannelsUpdated)
+  window.addEventListener(WORKSPACES_UPDATED_EVENT, onWorkspacesUpdated)
   document.addEventListener('keydown', onDocumentKeydownGlobal)
 
   const preattach = readRoutePreattach()
@@ -1517,6 +1620,7 @@ onBeforeUnmount(() => {
   narrowMql?.removeEventListener('change', syncViewportBreakpoints)
   compactMql?.removeEventListener('change', syncViewportBreakpoints)
   window.removeEventListener(CHANNELS_UPDATED_EVENT, onChannelsUpdated)
+  window.removeEventListener(WORKSPACES_UPDATED_EVENT, onWorkspacesUpdated)
   document.removeEventListener('keydown', onDocumentKeydownGlobal)
   document.removeEventListener('mousedown', onDocumentPointerDownForPicker)
   agent.dispose()
@@ -2039,15 +2143,25 @@ onBeforeUnmount(() => {
                   <div class="va-msg-head is-user">
                     <div class="va-msg-meta-actions">
                       <button
+                        v-if="messageTextOf(entry.message) && editingMessageId !== entry.message.id"
+                        type="button"
+                        class="va-msg-action-btn is-user-edit"
+                        :disabled="isEditResendDisabled"
+                        :title="
+                          isEditResendDisabled
+                            ? '会话生成中或待审批，暂不能编辑重发'
+                            : '编辑后重新发送'
+                        "
+                        aria-label="编辑后重新发送"
+                        @click="startEditMessage(entry.message)"
+                      >
+                        <el-icon><EditPen /></el-icon>
+                      </button>
+                      <button
                         v-if="messageTextOf(entry.message)"
                         type="button"
                         class="va-msg-action-btn is-user-copy"
                         :class="{ 'is-copied': copiedKey === `msg-${entry.message.id}` }"
-                        :title="
-                          copiedKey === `msg-${entry.message.id}`
-                            ? '已复制指令内容'
-                            : '复制此条指令'
-                        "
                         :aria-label="
                           copiedKey === `msg-${entry.message.id}`
                             ? '已复制指令内容'
@@ -2132,7 +2246,40 @@ onBeforeUnmount(() => {
                       </div>
                     </div>
 
-                    <div v-if="entry.message.role === 'user'" class="va-msg-text">
+                    <div
+                      v-if="entry.message.role === 'user' && editingMessageId === entry.message.id"
+                      class="va-msg-edit"
+                    >
+                      <textarea
+                        :ref="setEditingMessageTextareaRef"
+                        v-model="editingMessageDraft"
+                        class="va-msg-edit-input"
+                        rows="3"
+                        aria-label="编辑消息内容"
+                        :disabled="editingMessageSubmitting"
+                        @keydown="onEditMessageKeydown($event, entry.message.id)"
+                      />
+                      <div class="va-msg-edit-actions">
+                        <span class="va-msg-edit-hint"> 重新发送将替换此消息及之后的对话 </span>
+                        <button
+                          type="button"
+                          class="va-btn-mini"
+                          :disabled="editingMessageSubmitting"
+                          @click="cancelEditMessage()"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          class="va-btn-send va-msg-edit-send"
+                          :disabled="!canSubmitEditMessage"
+                          @click="submitEditMessage(entry.message.id)"
+                        >
+                          {{ editingMessageSubmitting ? '发送中…' : '重新发送' }}
+                        </button>
+                      </div>
+                    </div>
+                    <div v-else-if="entry.message.role === 'user'" class="va-msg-text">
                       {{ messageTextOf(entry.message) }}
                     </div>
                     <!-- 助手消息体：按 parts 顺序渲染深度思考 / 工具轨迹 / 正文 / OpenUI / 图片 / 任务 / 提示 -->
@@ -3815,36 +3962,27 @@ onBeforeUnmount(() => {
 .va-msg-action-btn.is-user-copy .el-icon {
   font-size: 15px;
 }
-/* 参考图「复制」文字形式：文字浮在图标右侧，悬停/已复制时显示 */
-.va-msg-action-btn.is-user-copy::after {
-  content: '复制';
-  position: absolute;
-  right: calc(100% + 6px);
-  top: 50%;
-  transform: translateY(-50%);
-  padding: 1px 6px;
-  border-radius: var(--radius-xs);
-  background: transparent;
-  border: 1px solid transparent;
-  color: var(--text-muted);
-  font-size: var(--text-xs);
-  line-height: 1.5;
-  white-space: nowrap;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.12s;
-}
-.va-msg-action-btn.is-user-copy:hover::after,
-.va-msg-action-btn.is-user-copy.is-copied::after {
-  opacity: 1;
-}
-.va-msg-action-btn.is-user-copy.is-copied::after {
-  content: '已复制';
-}
 .va-msg-action-btn.is-user-copy:hover {
   background: rgba(255, 255, 255, 0.08);
   border-color: transparent;
   color: var(--text-strong);
+}
+.va-msg-action-btn.is-user-edit {
+  padding: 0 5px;
+  height: 22px;
+  color: var(--text-muted);
+}
+.va-msg-action-btn.is-user-edit .el-icon {
+  font-size: 15px;
+}
+.va-msg-action-btn.is-user-edit:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: transparent;
+  color: var(--text-strong);
+}
+.va-msg-action-btn.is-user-edit:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 /* 参考图「你」头像：靠右的小号方块圆角字牌 */
 .vu-avatar {
@@ -3954,6 +4092,52 @@ onBeforeUnmount(() => {
   line-height: 1.65;
   font-size: var(--text-base);
   color: var(--text-strong);
+}
+
+.va-msg-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.va-msg-edit-input {
+  width: 100%;
+  min-width: 0;
+  min-height: 76px;
+  max-height: 260px;
+  padding: 8px 10px;
+  border: 1px solid var(--brand);
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface);
+  color: var(--text-strong);
+  font: inherit;
+  font-size: var(--text-base);
+  line-height: 1.6;
+  resize: vertical;
+}
+.va-msg-edit-input:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--brand) 24%, transparent);
+}
+.va-msg-edit-input:disabled {
+  opacity: 0.6;
+}
+.va-msg-edit-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.va-msg-edit-hint {
+  margin-right: auto;
+  color: var(--text-faint);
+  font-size: var(--text-xs);
+}
+.va-msg-edit-send {
+  height: 28px;
+  padding: 0 12px;
+  font-size: var(--text-xs);
 }
 
 .va-msg-markdown {

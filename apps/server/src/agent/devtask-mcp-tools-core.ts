@@ -19,11 +19,11 @@ import {
 } from '../workspaces/initializer.js'
 import {
   deleteWorkspace,
-  listWorkspaces,
   WorkspaceNotFoundError,
   WorkspaceRegistryInputError,
 } from '../workspaces/registry.js'
 import { resolveSourceRoot } from '../workspaces/repository-candidates.js'
+import { syncWorkspaceRegistry } from '../workspaces/scan-sync.js'
 import {
   cleanupBoundService,
   mcpError,
@@ -226,21 +226,11 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
     {},
     async () => {
       try {
-        const summaries = await listWorkspaces(deps.workspacesRoot)
-        try {
-          await deps.workspaceBindings.syncScanRows(
-            summaries.map((summary) => ({
-              name: summary.name,
-              path: summary.path,
-              ...(summary.workspaceFile ? { workspaceFile: summary.workspaceFile } : {}),
-              projectsJson: JSON.stringify(summary.projects),
-              missingProjectsJson: JSON.stringify(summary.missingProjects),
-              ...(summary.updatedAt ? { updatedAt: summary.updatedAt } : {}),
-            })),
-          )
-        } catch (persistError) {
-          deps.logWarn?.(`写入工作区扫描派生数据失败：${messageOf(persistError)}`)
-        }
+        const summaries = await syncWorkspaceRegistry(
+          deps.workspacesRoot,
+          deps.workspaceBindings,
+          deps.logWarn,
+        )
         return mcpOk({
           workspaces: summaries,
           count: summaries.length,
@@ -751,8 +741,19 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
     async (args) => {
       try {
         const tapdStoryId = normalizeTapdStoryId(args.tapdStoryId)
-        const workspaces = await deps.workspaceBindings.listWorkspaceSummaries()
-        const target = workspaces.find((workspace) => workspace.name === args.workspaceName)
+        let workspaces = await deps.workspaceBindings.listWorkspaceSummaries()
+        let target = workspaces.find((workspace) => workspace.name === args.workspaceName)
+        if (!target) {
+          // DB 未命中时兜底扫盘再查：工作区刚创建、派生表尚未同步时仍可绑定；
+          // 扫盘异常吞掉并保持原有 WORKSPACE_NOT_FOUND 错误契约。
+          try {
+            await syncWorkspaceRegistry(deps.workspacesRoot, deps.workspaceBindings, deps.logWarn)
+            workspaces = await deps.workspaceBindings.listWorkspaceSummaries()
+            target = workspaces.find((workspace) => workspace.name === args.workspaceName)
+          } catch {
+            // 保持原错误返回
+          }
+        }
         if (!target) {
           return mcpError(
             'WORKSPACE_NOT_FOUND',

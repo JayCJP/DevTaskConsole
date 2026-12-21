@@ -394,11 +394,13 @@ export const AGENT_PROMPT_TEMPLATES: readonly AgentPromptTemplate[] = Object.fre
       'list_workspace_candidates',
       'preview_workspace_init',
       'init_workspace',
+      'get_workspace_init_job',
+      'refresh_workspaces',
       'bind_workspace',
     ],
     requiresApproval: true,
     prompt:
-      '请先调用「扫描候选源码仓库 (list_workspace_candidates)」并「预演工作区初始化 (preview_workspace_init)」，为所引用的 TAPD 需求规划本地工作区（仓库：[填写仓库名]，基线分支：[master]）；预演通过后再执行「初始化/增删工作区项目 (init_workspace)」与「绑定需求与工作区 (bind_workspace)」。',
+      '请先调用「扫描候选源码仓库 (list_workspace_candidates)」并「预演工作区初始化 (preview_workspace_init)」，为所引用的 TAPD 需求规划本地工作区（仓库：[填写仓库名]，基线分支：[master]）；预演通过后执行「初始化/增删工作区项目 (init_workspace)」，随后必须用「查询工作区初始化任务 (get_workspace_init_job)」轮询到 succeeded（这是工作区真正落盘的时刻），如派生表未同步可再调用「刷新工作区 (refresh_workspaces)」兜底，最后才执行「绑定需求与工作区 (bind_workspace)」。不要跳过轮询直接 bind。',
   },
   {
     id: 'check-dirty-and-create-mr',

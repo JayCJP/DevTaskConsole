@@ -4674,3 +4674,198 @@ describe('QA 缺陷修复回归：BUG-02 / BUG-03 / BUG-04', () => {
     }
   })
 })
+
+describe('编辑用户消息后重新发送', () => {
+  it('截断目标消息及其之后历史、重置 SDK 上下文并注入剩余历史摘要，同时校验非法编辑', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const appSettings = new AppSettingsStore(dataDirectory)
+    await appSettings.set('agentApiKey', 'cb-edit-key')
+
+    const seenRequests: Array<{ prompt: string; resumeSessionId?: string }> = []
+    let seq = 0
+    const runtime: AgentSdkRuntime = {
+      startQuery(request: AgentSdkQueryRequest): AgentSdkQueryHandle {
+        seenRequests.push({ prompt: request.prompt, resumeSessionId: request.resumeSessionId })
+        const turn = ++seq
+        // 第 4 次查询来自编辑重发：应拿到全新的 SDK 会话 ID
+        const sdkSessionId = turn === 4 ? 'sdk-edit-2' : 'sdk-edit-1'
+        const reply =
+          turn === 1
+            ? '第一轮回答'
+            : turn === 2
+              ? '第二轮回答'
+              : turn === 3
+                ? '第三轮回答'
+                : '编辑后回答'
+        return {
+          async interrupt() {},
+          async setModel() {},
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: 'system',
+              subtype: 'init',
+              uuid: `sys-edit-${turn}`,
+              session_id: sdkSessionId,
+              tools: [],
+              model: request.model ?? 'hy4flash-free',
+              permissionMode: 'default',
+            }
+            yield {
+              type: 'assistant',
+              uuid: `asst-edit-${turn}`,
+              session_id: sdkSessionId,
+              parent_tool_use_id: null,
+              message: {
+                id: `m-edit-${turn}`,
+                type: 'message',
+                role: 'assistant',
+                model: request.model ?? 'hy4flash-free',
+                content: [{ type: 'text', text: reply }],
+                stop_reason: 'end_turn',
+                stop_sequence: null,
+                usage: { input_tokens: 10, output_tokens: 5 },
+              },
+            }
+            yield {
+              type: 'result',
+              subtype: 'success',
+              uuid: `res-edit-${turn}`,
+              session_id: sdkSessionId,
+              duration_ms: 5,
+              duration_api_ms: 4,
+              is_error: false,
+              num_turns: 1,
+              result: reply,
+              total_cost_usd: 0,
+              usage: { input_tokens: 10, output_tokens: 5 },
+              permission_denials: [],
+            }
+          },
+        }
+      },
+    }
+
+    const app = buildServer({
+      token: TOKEN,
+      logger: false,
+      dataDirectory,
+      agentRuntime: runtime,
+    })
+    const baseUrl = await startLoopback(app)
+
+    try {
+      const createRes = await fetch(`${baseUrl}/api/v1/agent/sessions`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ title: '编辑重发测试' }),
+      })
+      expect(createRes.status).toBe(201)
+      const session = agentSessionSchema.parse(await createRes.json())
+
+      const send = async (content: string): Promise<AgentSseEvent[]> => {
+        const res = await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}/messages`, {
+          method: 'POST',
+          headers: authHeaders({ 'content-type': 'application/json' }),
+          body: JSON.stringify({ content }),
+        })
+        expect(res.status).toBe(200)
+        return readSseEvents(res)
+      }
+      const fetchDetail = async (): Promise<import('@devtask/shared').AgentSessionDetail> =>
+        agentSessionDetailSchema.parse(
+          await (
+            await fetch(`${baseUrl}/api/v1/agent/sessions/${session.id}`, {
+              headers: authHeaders(),
+            })
+          ).json(),
+        )
+
+      await send('第一轮问题')
+      await send('第二轮问题')
+      await send('第三轮问题')
+
+      let detail = await fetchDetail()
+      expect(detail.messages).toHaveLength(6)
+      expect(detail.sdkSessionId).toBe('sdk-edit-1')
+      const secondUser = detail.messages[2]!
+      expect(secondUser.role).toBe('user')
+      expect(collectMessageText(secondUser)).toBe('第二轮问题')
+
+      const editRes = await fetch(
+        `${baseUrl}/api/v1/agent/sessions/${session.id}/messages/${secondUser.id}/edit`,
+        {
+          method: 'POST',
+          headers: authHeaders({ 'content-type': 'application/json' }),
+          body: JSON.stringify({ content: '第二轮问题（已编辑）' }),
+        },
+      )
+      expect(editRes.status).toBe(200)
+      const editEvents = await readSseEvents(editRes)
+      expect(
+        editEvents.some((event) => event.type === 'turn_done' && event.assistantMessage.id),
+      ).toBe(true)
+
+      detail = await fetchDetail()
+      // 第一轮保留；第二轮及之后的第三轮被替换为新的编辑轮次
+      expect(detail.messages).toHaveLength(4)
+      expect(collectMessageText(detail.messages[0]!)).toBe('第一轮问题')
+      expect(collectMessageText(detail.messages[1]!)).toBe('第一轮回答')
+      expect(collectMessageText(detail.messages[2]!)).toBe('第二轮问题（已编辑）')
+      expect(collectMessageText(detail.messages[3]!)).toBe('编辑后回答')
+      expect(detail.messages.some((msg) => collectMessageText(msg).includes('第三轮'))).toBe(false)
+      expect(detail.sdkSessionId).toBe('sdk-edit-2')
+
+      // 编辑重发不复用旧 SDK 会话，并把剩余历史摘要注入提示词
+      expect(seenRequests).toHaveLength(4)
+      expect(seenRequests[3]!.resumeSessionId).toBeUndefined()
+      expect(seenRequests[3]!.prompt).toContain('recovered_conversation_summary')
+      expect(seenRequests[3]!.prompt).toContain('第一轮问题')
+      expect(seenRequests[3]!.prompt).toContain('第一轮回答')
+      expect(seenRequests[3]!.prompt).toContain('第二轮问题（已编辑）')
+      expect(seenRequests[3]!.prompt).not.toContain('第三轮问题')
+      expect(seenRequests[3]!.prompt).not.toContain('第二轮回答')
+
+      // 校验：助手消息不可编辑
+      const assistantId = detail.messages[3]!.id
+      const notEditableRes = await fetch(
+        `${baseUrl}/api/v1/agent/sessions/${session.id}/messages/${assistantId}/edit`,
+        {
+          method: 'POST',
+          headers: authHeaders({ 'content-type': 'application/json' }),
+          body: JSON.stringify({ content: '不应允许' }),
+        },
+      )
+      expect(notEditableRes.status).toBe(400)
+      const notEditableBody = (await notEditableRes.json()) as { error: { code: string } }
+      expect(notEditableBody.error.code).toBe('AGENT_MESSAGE_NOT_EDITABLE')
+
+      // 校验：消息不存在
+      const missingRes = await fetch(
+        `${baseUrl}/api/v1/agent/sessions/${session.id}/messages/not-a-real-message/edit`,
+        {
+          method: 'POST',
+          headers: authHeaders({ 'content-type': 'application/json' }),
+          body: JSON.stringify({ content: '重发' }),
+        },
+      )
+      expect(missingRes.status).toBe(404)
+      const missingBody = (await missingRes.json()) as { error: { code: string } }
+      expect(missingBody.error.code).toBe('AGENT_MESSAGE_NOT_FOUND')
+
+      // 校验：空内容被拒绝
+      const blankRes = await fetch(
+        `${baseUrl}/api/v1/agent/sessions/${session.id}/messages/${detail.messages[2]!.id}/edit`,
+        {
+          method: 'POST',
+          headers: authHeaders({ 'content-type': 'application/json' }),
+          body: JSON.stringify({ content: '   ' }),
+        },
+      )
+      expect(blankRes.status).toBe(400)
+      const blankBody = (await blankRes.json()) as { error: { code: string } }
+      expect(blankBody.error.code).toBe('INVALID_PARAMETERS')
+    } finally {
+      await app.close()
+    }
+  })
+})

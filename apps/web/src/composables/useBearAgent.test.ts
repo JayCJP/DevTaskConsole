@@ -16,7 +16,14 @@ vi.mock('../api/client', () => ({
 
 import { apiRequest, readConsoleToken } from '../api/client'
 import { recomputeMessageTurnStatus, useBearAgent } from './useBearAgent'
+import { notifyWorkspacesUpdated } from './useWorkspaceEvents'
 import { toolCallsOf } from '../utils/agent-parts'
+
+vi.mock('./useWorkspaceEvents', () => ({
+  notifyWorkspacesUpdated: vi.fn(),
+}))
+
+const mockedNotifyWorkspacesUpdated = vi.mocked(notifyWorkspacesUpdated)
 
 const mockedApiRequest = vi.mocked(apiRequest)
 const mockedReadToken = vi.mocked(readConsoleToken)
@@ -278,6 +285,173 @@ function encodeSseEvent(event: AgentSseEvent): string {
 }
 
 describe('useBearAgent — SSE 流式对话与错误回滚', () => {
+  it('工作区变更工具 done 只广播一次，非白名单工具不广播', async () => {
+    const sess = makeSession({ pinnedCardIds: [] })
+    mockedApiRequest.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/agent/cards') return { cards: [], snapshotAt: nowIso }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
+      if (path === '/api/v1/agent/sessions/sess-1') return { ...sess, messages: [] }
+      throw new Error(`Unexpected path: ${path}`)
+    })
+
+    const initCall: AgentToolCall = {
+      id: 'tc-ws-1',
+      toolName: 'init_workspace',
+      source: 'devtask_mcp',
+      risk: 'confirm_required',
+      status: 'done',
+      summary: '初始化工作区',
+      paramsPreview: '{}',
+    }
+    const unrelatedCall: AgentToolCall = {
+      id: 'tc-list',
+      toolName: 'list_workspaces',
+      source: 'devtask_mcp',
+      risk: 'read_auto',
+      status: 'done',
+      summary: '列出工作区',
+      paramsPreview: '{}',
+    }
+    const userMessage = makeUserMessage('msg-u-ws', 'sess-1', '创建工作区')
+    const assistantMessage = makeAssistantMessage('msg-a-ws', 'sess-1', [], { status: 'done' })
+    const ssePayload = [
+      encodeSseEvent({
+        type: 'part',
+        sessionId: 'sess-1',
+        messageId: 'msg-a-ws',
+        index: 0,
+        part: toolPart(initCall),
+      }),
+      encodeSseEvent({
+        type: 'part',
+        sessionId: 'sess-1',
+        messageId: 'msg-a-ws',
+        index: 0,
+        part: toolPart(initCall),
+      }),
+      encodeSseEvent({
+        type: 'part',
+        sessionId: 'sess-1',
+        messageId: 'msg-a-ws',
+        index: 1,
+        part: toolPart(unrelatedCall),
+      }),
+      encodeSseEvent({
+        type: 'turn_done',
+        sessionId: 'sess-1',
+        userMessage,
+        assistantMessage,
+        session: sess,
+      }),
+    ].join('')
+    const fetchMock = vi.fn(async () => createSseResponse([ssePayload]))
+    vi.stubGlobal('fetch', fetchMock)
+    mockedNotifyWorkspacesUpdated.mockClear()
+
+    const agent = useBearAgent()
+    await agent.initialize()
+    agent.draftText.value = '创建工作区'
+    await agent.sendMessage()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(mockedNotifyWorkspacesUpdated).toHaveBeenCalledTimes(1)
+  })
+
+  it('编辑用户消息后重发：截断目标及其后的本地消息并调用编辑接口', async () => {
+    const sess = makeSession({ pinnedCardIds: [] })
+    const priorUser = makeUserMessage('msg-u0', 'sess-1', '第一轮问题')
+    const priorAssistant = makeAssistantMessage('msg-a0', 'sess-1', [textPart('t0', '第一轮回答')])
+    const targetUser = makeUserMessage('msg-u1', 'sess-1', '原始问题')
+    const oldAssistant = makeAssistantMessage('msg-a1-old', 'sess-1', [
+      textPart('t1-old', '旧回答'),
+    ])
+    const detail = { ...sess, messages: [priorUser, priorAssistant, targetUser, oldAssistant] }
+
+    mockedApiRequest.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/agent/cards') return { cards: [], snapshotAt: nowIso }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
+      if (path === '/api/v1/agent/sessions/sess-1') return detail
+      throw new Error(`Unexpected path: ${path}`)
+    })
+
+    const editedUser = makeUserMessage('msg-u1-new', 'sess-1', '修改后的问题')
+    const newAssistant = makeAssistantMessage('msg-a2', 'sess-1', [textPart('t2', '新回答')])
+    const updatedSession: AgentSession = { ...sess, status: 'idle' }
+    const ssePayload = encodeSseEvent({
+      type: 'turn_done',
+      sessionId: 'sess-1',
+      userMessage: editedUser,
+      assistantMessage: newAssistant,
+      session: updatedSession,
+    })
+    const fetchMock = vi.fn(async () => createSseResponse([ssePayload]))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const agent = useBearAgent()
+    await agent.initialize()
+    expect(agent.activeMessages.value.map((msg) => msg.id)).toEqual([
+      'msg-u0',
+      'msg-a0',
+      'msg-u1',
+      'msg-a1-old',
+    ])
+
+    const ok = await agent.editAndResendMessage('msg-u1', '  修改后的问题  ')
+    expect(ok).toBe(true)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    expect(url).toBe('/api/v1/agent/sessions/sess-1/messages/msg-u1/edit')
+    expect(JSON.parse(String(init.body))).toEqual({ content: '修改后的问题', cardIds: [] })
+    expect(agent.activeMessages.value.map((msg) => msg.id)).toEqual([
+      'msg-u0',
+      'msg-a0',
+      'msg-u1-new',
+      'msg-a2',
+    ])
+    expect(agent.activeMessages.value.map((msg) => collectMessageText(msg))).toEqual([
+      '第一轮问题',
+      '第一轮回答',
+      '修改后的问题',
+      '新回答',
+    ])
+  })
+
+  it('编辑重发前置校验失败或 HTTP 失败时回滚为完整原消息列表', async () => {
+    const sess = makeSession({ pinnedCardIds: [] })
+    const targetUser = makeUserMessage('msg-u1', 'sess-1', '原始问题')
+    const oldAssistant = makeAssistantMessage('msg-a1-old', 'sess-1', [
+      textPart('t1-old', '旧回答'),
+    ])
+    const detail = { ...sess, messages: [targetUser, oldAssistant] }
+
+    mockedApiRequest.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/agent/cards') return { cards: [], snapshotAt: nowIso }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
+      if (path === '/api/v1/agent/sessions/sess-1') return detail
+      throw new Error(`Unexpected path: ${path}`)
+    })
+
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({ error: { code: 'AGENT_SESSION_BUSY', message: '会话正忙' } }),
+          { status: 409, headers: { 'content-type': 'application/json' } },
+        ),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const agent = useBearAgent()
+    await agent.initialize()
+
+    expect(await agent.editAndResendMessage('msg-u1', '   ')).toBe(false)
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(await agent.editAndResendMessage('msg-a1-old', '编辑助手消息')).toBe(false)
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    expect(await agent.editAndResendMessage('msg-u1', '修改后的问题')).toBe(false)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(agent.activeMessages.value.map((msg) => msg.id)).toEqual(['msg-u1', 'msg-a1-old'])
+  })
+
   it('携带 x-devtask-token 发送消息并归并 part、part_delta、tool 快照与 turn_done', async () => {
     const card = makeCard()
     const sess = makeSession({ pinnedCardIds: [] })

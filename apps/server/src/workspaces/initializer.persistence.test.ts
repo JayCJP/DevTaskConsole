@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { workspaceInitializationJobSchema, type WorkspaceInitializationJob } from '@devtask/shared'
 import { WorkspaceInitializer } from './initializer.js'
 
@@ -246,6 +246,110 @@ describe('workspace initialization job persistence', () => {
     await expect(readPersistedJob('11111111-1111-4111-8111-111111111111')).resolves.toMatchObject({
       status: 'orphaned',
     })
+  })
+})
+
+describe('workspace initialization sync callback', () => {
+  /**
+   * 构造 running job 并通过 finish 驱动终态；finish 为私有方法，测试按既有方式反射调用。
+   * @param id 任务 ID
+   * @returns 工作副本
+   */
+  function makeRunningJob(id: string): WorkspaceInitializationJob {
+    return workspaceInitializationJobSchema.parse({
+      id,
+      workspaceName: 'feature-sync',
+      status: 'running',
+      stage: 'install',
+      logs: [],
+      startedAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      exitCode: null,
+    })
+  }
+
+  /**
+   * 反射调用私有 finish，模拟子进程收尾。
+   * @param initializer 初始化器实例
+   * @param job 任务工作副本
+   * @param status 终态
+   * @param exitCode 退出码
+   */
+  function finishJob(
+    initializer: WorkspaceInitializer,
+    job: WorkspaceInitializationJob,
+    status: 'succeeded' | 'failed',
+    exitCode: number | null,
+  ): void {
+    ;(
+      initializer as unknown as {
+        finish: (
+          job: WorkspaceInitializationJob,
+          status: 'succeeded' | 'failed',
+          exitCode: number | null,
+        ) => void
+      }
+    ).finish(job, status, exitCode)
+  }
+
+  it('syncs once on a code=0 success', async () => {
+    const syncWorkspacesAfterInit = vi.fn(async () => undefined)
+    const initializer = new WorkspaceInitializer({ dataDirectory, syncWorkspacesAfterInit })
+    const job = makeRunningJob('a243f7b8-5cc0-444e-9ca0-708dc19324b2')
+
+    finishJob(initializer, job, 'succeeded', 0)
+    await initializer.flush()
+    expect(syncWorkspacesAfterInit).toHaveBeenCalledTimes(1)
+  })
+
+  it('syncs once when a non-zero exit is verified as success', async () => {
+    const syncWorkspacesAfterInit = vi.fn(async () => undefined)
+    const initializer = new WorkspaceInitializer({
+      dataDirectory,
+      listWorkspacesForVerification: async () => [{ name: 'feature-sync' }],
+      syncWorkspacesAfterInit,
+    })
+    const job = makeRunningJob('b243f7b8-5cc0-444e-9ca0-708dc19324b2')
+    job.request = {
+      workspaceName: 'feature-sync',
+      repositoryNames: ['repo-a'],
+      mode: 'Create',
+      skipInstall: false,
+      skipGraphify: false,
+    }
+
+    await (
+      initializer as unknown as {
+        resolveNonZeroExit: (job: WorkspaceInitializationJob, code: number) => Promise<void>
+      }
+    ).resolveNonZeroExit(job, 1)
+    await initializer.flush()
+    expect(syncWorkspacesAfterInit).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not sync on failure', async () => {
+    const syncWorkspacesAfterInit = vi.fn(async () => undefined)
+    const initializer = new WorkspaceInitializer({ dataDirectory, syncWorkspacesAfterInit })
+    const job = makeRunningJob('c243f7b8-5cc0-444e-9ca0-708dc19324b2')
+
+    finishJob(initializer, job, 'failed', 1)
+    await initializer.flush()
+    expect(syncWorkspacesAfterInit).not.toHaveBeenCalled()
+  })
+
+  it('keeps the job succeeded and logs the failure when the sync callback rejects', async () => {
+    const syncWorkspacesAfterInit = vi.fn(async () => {
+      throw new Error('db down')
+    })
+    const initializer = new WorkspaceInitializer({ dataDirectory, syncWorkspacesAfterInit })
+    const job = makeRunningJob('d243f7b8-5cc0-444e-9ca0-708dc19324b2')
+
+    finishJob(initializer, job, 'succeeded', 0)
+    await initializer.flush()
+    await Promise.resolve()
+    await initializer.flush()
+    expect(job.status).toBe('succeeded')
+    expect(job.logs.join('\n')).toContain('同步工作区扫描结果失败：db down')
   })
 })
 

@@ -1403,16 +1403,20 @@ export function useConsole() {
     }
   }
 
+  /**
+   * 工作区变更后的唯一刷新入口：严格按「先写库、再绑定、后读库」顺序执行。
+   * 先强制重扫把新工作区写进 DB 并同步下拉，再提交可能挂起的 TAPD 绑定，
+   * 最后才并发刷新看板/当前页/应用映射，避免旧 DB 数据覆盖新工作区或导致绑定 404。
+   */
   async function refreshAfterWorkspaceChange(): Promise<void> {
-    // 绑定改动只影响看板数据源，始终强制穿透文件缓存重新拉取，让新绑定即时可见。
-    // board.load() 内部已 try/catch，失败仅写 board.error 由界面自证，不阻断其它刷新。
-    await board.load(true)
+    // 第一步：强制重扫写库 + 更新共享 workspaces + board.setWorkspaces 下拉，一次完成。
+    await refreshWorkspacesAndBoard(true)
+    // 第二步：此时 DB 已有新工作区，PUT 绑定校验能命中。
+    await applyPendingWorkspaceBinding()
+    // 第三步：DB 已新，这些读 DB 的刷新不会再拿到旧数据；失败 toast 逻辑保留。
     const results = await Promise.allSettled([
-      // 工作区变化影响页面数据，按当前页重新加载对应接口
+      board.load(true),
       refreshCurrentPage(),
-      // 此处 board 已由上方 board.load(true) 刷新，无需再同步下拉，只需工作区列表本身；
-      // 工作区刚创建/绑定，目录已变化，强制重扫写库
-      refreshWorkspaces(true),
       loadApplicationMappings(),
     ])
     const failed = results.filter(
@@ -1450,10 +1454,8 @@ export function useConsole() {
           // 递归沿用同一令牌
           pollWorkspaceJob(jobId, generation)
         } else if (next.status === 'succeeded') {
-          // 工作区创建成功即绑定提交时填写的 TAPD 需求；先于其它刷新独立执行，
-          // 避免快照/映射刷新异常波及绑定写入。
-          await applyPendingWorkspaceBinding()
-          // 工作区初始化改了本地扫描结果，统一刷新快照、工作区列表与发布页映射
+          // 统一走唯一入口：内部顺序保证「先写库 → 再绑定 → 后读库」，
+          // 不能在此处提前 applyPendingWorkspaceBinding，否则 DB 未命中必现 404。
           await refreshAfterWorkspaceChange()
           // 创建完成后自动关闭弹窗，避免用户误以为仍在提交中而手动关闭
           closeCreateDialog()

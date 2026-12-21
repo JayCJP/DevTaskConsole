@@ -34,6 +34,7 @@ import {
   WorkspaceBindingStore,
 } from '../workspaces/bindings.js'
 import { resolveSourceRoot } from '../workspaces/repository-candidates.js'
+import { syncWorkspaceRegistry } from '../workspaces/scan-sync.js'
 import { invalidParameters } from './support.js'
 
 /** 工作区路由依赖 */
@@ -310,8 +311,21 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
       const tapdUrl = body.data.tapdUrl
       // 绑定目标必须是 DB 中已登记的工作区（启动/刷新时同步），避免保存指向空目录的映射；
       // 绑定写入不再触发磁盘扫描
-      const workspaces = await deps.bindings.listWorkspaceSummaries()
-      const target = workspaces.find((workspace) => workspace.name === body.data.workspaceName)
+      let workspaces = await deps.bindings.listWorkspaceSummaries()
+      let target = workspaces.find((workspace) => workspace.name === body.data.workspaceName)
+      if (!target) {
+        // DB 未命中时兜底扫盘再查：工作区刚创建、派生表尚未同步时仍可绑定；
+        // 扫盘异常吞掉并保持原有 404 WORKSPACE_NOT_FOUND 契约。
+        try {
+          await syncWorkspaceRegistry(deps.workspacesRoot, deps.bindings, (message) =>
+            request.log.warn(message),
+          )
+          workspaces = await deps.bindings.listWorkspaceSummaries()
+          target = workspaces.find((workspace) => workspace.name === body.data.workspaceName)
+        } catch {
+          // 保持原 404 返回
+        }
+      }
       if (!target) {
         return reply.code(404).send({
           error: {

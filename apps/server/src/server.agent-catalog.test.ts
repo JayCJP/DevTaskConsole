@@ -16,6 +16,16 @@ afterEach(async () => {
   }
 })
 
+describe('agent prompt templates', () => {
+  it('init-and-bind-workspace 模板要求轮询到 succeeded 并保留刷新兜底', async () => {
+    const { AGENT_PROMPT_TEMPLATES } = await import('./agent/devtask-catalog.js')
+    const template = AGENT_PROMPT_TEMPLATES.find((item) => item.id === 'init-and-bind-workspace')
+    expect(template?.toolNames).toContain('get_workspace_init_job')
+    expect(template?.toolNames).toContain('refresh_workspaces')
+    expect(template?.prompt).toContain('不要跳过轮询直接 bind')
+  })
+})
+
 describe('GET /api/v1/agent/catalog', () => {
   it('requires console authentication', async () => {
     const dataDirectory = await mkdtemp(join(tmpdir(), 'devtask-agent-catalog-auth-'))

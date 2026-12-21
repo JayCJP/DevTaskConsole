@@ -15,6 +15,8 @@ import {
   AgentApprovalInvalidAnswersError,
   AgentApprovalNotFoundError,
   AgentCompactEmptyError,
+  AgentMessageNotEditableError,
+  AgentMessageNotFoundError,
   AgentSessionBusyError,
   type AgentOrchestrator,
   type PreparedAgentTurn,
@@ -43,6 +45,12 @@ function isValidSessionId(value: string): boolean {
 /** 路径参数 sessionId 校验：非空且不含空白或控制字符 */
 const sessionParamsSchema = z.object({
   sessionId: z.string().min(1).max(120).refine(isValidSessionId, 'Invalid sessionId.'),
+})
+
+/** 路径参数 sessionId + messageId 校验（编辑重发等按消息定位的路由） */
+const sessionMessageParamsSchema = z.object({
+  sessionId: z.string().min(1).max(120).refine(isValidSessionId, 'Invalid sessionId.'),
+  messageId: z.string().min(1).max(120).refine(isValidSessionId, 'Invalid messageId.'),
 })
 
 /** 路径参数 approvalId 校验：非空且不含空白或控制字符 */
@@ -76,6 +84,16 @@ function handleTurnPrepareError(reply: FastifyReply, error: unknown): FastifyRep
   if (error instanceof AgentCompactEmptyError) {
     return reply.code(400).send({
       error: { code: 'AGENT_COMPACT_EMPTY', message: error.message },
+    })
+  }
+  if (error instanceof AgentMessageNotFoundError) {
+    return reply.code(404).send({
+      error: { code: 'AGENT_MESSAGE_NOT_FOUND', message: error.message },
+    })
+  }
+  if (error instanceof AgentMessageNotEditableError) {
+    return reply.code(400).send({
+      error: { code: 'AGENT_MESSAGE_NOT_EDITABLE', message: error.message },
     })
   }
   throw error
@@ -225,6 +243,25 @@ export function registerAgentSessionRoutes(
     let prepared: PreparedAgentTurn
     try {
       prepared = await deps.orchestrator.prepareTurn(params.data.sessionId, body.data)
+    } catch (error) {
+      return handleTurnPrepareError(reply, error)
+    }
+
+    await streamPreparedTurnSse(reply, params.data.sessionId, deps.orchestrator, prepared)
+  })
+
+  app.post('/api/v1/agent/sessions/:sessionId/messages/:messageId/edit', async (request, reply) => {
+    const params = sessionMessageParamsSchema.safeParse(request.params)
+    const body = agentMessageSendRequestSchema.safeParse(request.body)
+    if (!params.success || !body.success) return invalidParameters(reply)
+
+    let prepared: PreparedAgentTurn
+    try {
+      prepared = await deps.orchestrator.prepareEditedTurn(
+        params.data.sessionId,
+        params.data.messageId,
+        body.data,
+      )
     } catch (error) {
       return handleTurnPrepareError(reply, error)
     }

@@ -376,6 +376,46 @@ describe('Bear Agent sessions API', () => {
     }
   })
 
+  it('ignores garbled titles containing replacement characters on create and PATCH', async () => {
+    const dataDirectory = await createTempDataDirectory()
+    const app = buildServer({ token: TOKEN, logger: false, dataDirectory })
+
+    try {
+      // 模拟客户端以非 UTF-8 编码提交标题：解码后包含 U+FFFD 替换字符，应回退为默认标题
+      const createdRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/agent/sessions',
+        headers: authHeaders(),
+        payload: { title: '\uFFFD\u0F2D\u0637-API\uFFFD' },
+      })
+      expect(createdRes.statusCode).toBe(201)
+      const created = agentSessionSchema.parse(createdRes.json())
+      expect(created.title).toBe('新会话')
+
+      const validRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/agent/sessions',
+        headers: authHeaders(),
+        payload: { title: '正常中文标题' },
+      })
+      expect(validRes.statusCode).toBe(201)
+      const valid = agentSessionSchema.parse(validRes.json())
+      expect(valid.title).toBe('正常中文标题')
+
+      // 已命名会话收到乱码标题补丁时保持原标题不变
+      const patchRes = await app.inject({
+        method: 'PATCH',
+        url: `/api/v1/agent/sessions/${valid.id}`,
+        headers: authHeaders(),
+        payload: { title: '\uFFFD\u0F2D\u0637-API\uFFFD' },
+      })
+      expect(patchRes.statusCode).toBe(200)
+      expect(agentSessionSchema.parse(patchRes.json()).title).toBe('正常中文标题')
+    } finally {
+      await app.close()
+    }
+  })
+
   it('deletes a session and cascades deletion to its messages without affecting other sessions', async () => {
     const dataDirectory = await createTempDataDirectory()
     const store = new AgentSessionStore(dataDirectory)

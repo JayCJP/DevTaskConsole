@@ -26,6 +26,7 @@ import {
   type ToolCallStatus,
 } from '@devtask/shared'
 import { apiRequest, readConsoleToken } from '../api/client'
+import { notifyWorkspacesUpdated } from './useWorkspaceEvents'
 import {
   AGENT_MODEL_OPTIONS,
   extractAgentSseEvents,
@@ -43,6 +44,29 @@ import {
 /** 判断 SSE 事件是否为本轮终态事件（turn_done / turn_error / turn_aborted） */
 function isTerminalSseEvent(event: AgentSseEvent): boolean {
   return event.type === 'turn_done' || event.type === 'turn_error' || event.type === 'turn_aborted'
+}
+
+/**
+ * 会让本地工作区列表/绑定发生变化、需要通知前端强制刷新的 MCP 工具名集合。
+ * 工具名可能带 `mcp__devtask__` 前缀，匹配时取末段。
+ */
+const WORKSPACE_MUTATION_TOOLS = new Set([
+  'init_workspace',
+  'get_workspace_init_job',
+  'remove_workspace_project',
+  'delete_workspace',
+  'bind_workspace',
+  'unbind_workspace',
+  'refresh_workspaces',
+])
+
+/**
+ * 从带前缀的工具名中取末段（如 `mcp__devtask__init_workspace` → `init_workspace`）。
+ * @param toolName 工具全名
+ * @returns 末段工具名
+ */
+function bareToolName(toolName: string): string {
+  return toolName.split('__').pop() ?? toolName
 }
 
 /** 从非 2xx JSON 错误响应中提取可读文案 */
@@ -186,6 +210,16 @@ export function useBearAgent() {
   const catalogModels = ref<AgentModelCapability[]>([])
   const catalogLoading = ref(false)
   const catalogError = ref('')
+
+  /**
+   * 实例级去重：一次工作区变更工具调用只广播一次。
+   * key 为 toolCall.id；turn_done 兜底补广播后清理，避免跨轮误判。
+   */
+  const workspaceToolIds = new Set<string>()
+  /** 本轮是否出现过白名单工具（用于 turn_done 兜底） */
+  let workspaceToolSeen = false
+  /** 本轮是否已通过任一路径广播过（done 或 turn_done 兜底） */
+  let workspaceNotified = false
 
   const sessions = ref<AgentSession[]>([])
   const activeSessionId = ref('')
@@ -494,6 +528,19 @@ export function useBearAgent() {
       })
       // 状态同步：仅 tool 片段影响会话级 awaiting_approval / streaming 状态
       if (event.part.type === 'tool') {
+        const toolCall = event.part.toolCall
+        // 工具调用进入 done 后服务端已落库（get_workspace_init_job succeeded 即真正落盘时刻），
+        // 此时广播让前端 force 刷新拿到新工作区。
+        if (toolCall.status === 'done') {
+          if (WORKSPACE_MUTATION_TOOLS.has(bareToolName(toolCall.toolName))) {
+            workspaceToolSeen = true
+            if (!workspaceToolIds.has(toolCall.id)) {
+              workspaceToolIds.add(toolCall.id)
+              workspaceNotified = true
+              notifyWorkspacesUpdated()
+            }
+          }
+        }
         const message = (messagesBySession.value[sessionId] ?? []).find(
           (item) => item.id === assistantIdRef.current,
         )
@@ -530,6 +577,14 @@ export function useBearAgent() {
 
     if (event.type === 'turn_done') {
       stateRef.terminalProcessed = true
+      // 本轮出现过白名单工具但尚未广播时补广播一次（例如未收到 done 快照），然后清理本轮记录。
+      if (workspaceToolSeen && !workspaceNotified) {
+        workspaceNotified = true
+        notifyWorkspacesUpdated()
+      }
+      workspaceToolIds.clear()
+      workspaceToolSeen = false
+      workspaceNotified = false
       const list = messagesBySession.value[sessionId] ?? []
       const next = list.map((msg) => {
         if (msg.id === userIdRef.current) return event.userMessage
@@ -867,14 +922,16 @@ export function useBearAgent() {
   }
 
   /**
-   * 共享 SSE 流式轮次执行器：供 `sendMessage` 与 `compactContext` 复用，统一处理乐观占位、
-   * 增量 SSE 帧消费、非 2xx 回滚与异常中止收尾。
+   * 共享 SSE 流式轮次执行器：供 `sendMessage`、`editAndResendMessage` 与 `compactContext` 复用，
+   * 统一处理乐观占位、增量 SSE 帧消费、非 2xx 回滚与异常中止收尾。
    */
   async function runSseTurn(params: {
     targetSessionId: string
     endpoint: string
     payload: Record<string, unknown>
     optimisticUserContent: string
+    /** 乐观展示本轮时保留的前置消息（编辑重发用于截断目标消息及其后内容）；缺省保留全部历史 */
+    optimisticBaseMessages?: AgentMessage[]
     citedSnapshots: AgentCitedCard[]
     pinnedCardIdsToMerge: string[]
     previousDraft?: string
@@ -887,6 +944,7 @@ export function useBearAgent() {
       endpoint,
       payload,
       optimisticUserContent,
+      optimisticBaseMessages,
       citedSnapshots,
       pinnedCardIdsToMerge,
       previousDraft,
@@ -897,6 +955,7 @@ export function useBearAgent() {
 
     const previousSession = sessions.value.find((item) => item.id === targetSessionId)
     const previousMessages = [...(messagesBySession.value[targetSessionId] ?? [])]
+    const optimisticBase = optimisticBaseMessages ?? previousMessages
 
     const nowIso = new Date().toISOString()
     const tempUserId = `temp-user-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
@@ -927,7 +986,7 @@ export function useBearAgent() {
     stopSessionPolling(targetSessionId)
     if (restoreDraftOnError) draftText.value = ''
     setSessionLocalBusy(targetSessionId, true)
-    setSessionMessages(targetSessionId, [...previousMessages, optimisticUser, optimisticAssistant])
+    setSessionMessages(targetSessionId, [...optimisticBase, optimisticUser, optimisticAssistant])
     if (previousSession) {
       const mergedPinned = [...new Set([...previousSession.pinnedCardIds, ...pinnedCardIdsToMerge])]
       patchLocalSession(targetSessionId, {
@@ -1098,6 +1157,44 @@ export function useBearAgent() {
       previousCardIds: cardIds,
       restoreDraftOnError: usingDraft,
       fallbackErrorMessage: '发送消息失败。',
+    })
+  }
+
+  /**
+   * 编辑指定用户消息并重新发送：服务端截断该消息及其之后的对话、重置底层上下文后，
+   * 以编辑后的内容开启新轮次。本地先按截断后的前置消息做乐观展示，HTTP 失败时回滚完整原列表。
+   * @param messageId 目标用户消息 ID
+   * @param customText 编辑后的消息正文
+   * @returns 发送成功返回 true；前置校验拦截或失败返回 false
+   */
+  async function editAndResendMessage(messageId: string, customText: string): Promise<boolean> {
+    const content = customText.trim()
+    if (!content) return false
+
+    const targetSessionId = activeSessionId.value
+    if (!targetSessionId) return false
+    if (isSessionBusy(targetSessionId)) return false
+
+    const list = messagesBySession.value[targetSessionId] ?? []
+    const targetIndex = list.findIndex((item) => item.id === messageId)
+    const targetMessage = targetIndex >= 0 ? list[targetIndex] : undefined
+    if (!targetMessage || targetMessage.role !== 'user') return false
+
+    if (pendingModelBySession.value[targetSessionId]) {
+      await flushPendingModel(targetSessionId)
+    }
+
+    const citedSnapshots = targetMessage.citedCards
+    const cardIds = citedSnapshots.map((card) => card.cardId)
+    return runSseTurn({
+      targetSessionId,
+      endpoint: `/api/v1/agent/sessions/${encodeURIComponent(targetSessionId)}/messages/${encodeURIComponent(messageId)}/edit`,
+      payload: { content, cardIds },
+      optimisticUserContent: content,
+      optimisticBaseMessages: list.slice(0, targetIndex),
+      citedSnapshots,
+      pinnedCardIdsToMerge: cardIds,
+      fallbackErrorMessage: '重新发送消息失败。',
     })
   }
 
@@ -1526,6 +1623,7 @@ export function useBearAgent() {
     toggleStageCard,
     applyRoutePreattach,
     sendMessage,
+    editAndResendMessage,
     clearActiveContext,
     compactContext,
     resolveApproval,
