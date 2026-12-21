@@ -188,15 +188,19 @@ describe('page data endpoints', () => {
 /**
  * 构造注入了计数段构建函数的页面 provider，断言各页只触发必要段。
  * @param page 页面类型
+ * @param requirements 可选的本地需求列表，用于验证页面返回的需求集合
  * @returns 页面数据与各段调用计数
  */
-async function buildWithCountedLoaders(page: PageKind) {
+async function buildWithCountedLoaders(
+  page: PageKind,
+  requirements: Snapshot['requirements'] = [],
+) {
   const calls = { local: 0, tapd: 0, runtime: 0, cron: 0, assemble: 0 }
   const channel = { fetchedAt: null, ok: true, stale: false } as ChannelState
   const local = {
     fetchedAt: '2026-01-01T00:00:00.000Z',
     channel,
-    requirements: [],
+    requirements,
     harnessBugs: [],
     openQuestions: [
       { id: 'Q1', storyId: 'S1', question: '本地待确认项', state: 'pending_confirmation' as const },
@@ -254,6 +258,14 @@ describe('page data only builds required segments', () => {
   it('crons page loads local + cron segment', async () => {
     const { calls } = await buildWithCountedLoaders('crons')
     expect(calls).toEqual({ local: 1, tapd: 0, runtime: 0, cron: 1, assemble: 1 })
+  })
+
+  it('crons page returns local requirements even when no cron task exists', async () => {
+    const { snapshot } = await buildWithCountedLoaders('crons', [
+      { storyId: 'S1', title: '需求一' },
+    ])
+    expect(snapshot.requirements).toEqual([{ storyId: 'S1', title: '需求一' }])
+    expect(snapshot.crons).toEqual([])
   })
 
   it('inbox page loads local segment only (no runtime segment)', async () => {

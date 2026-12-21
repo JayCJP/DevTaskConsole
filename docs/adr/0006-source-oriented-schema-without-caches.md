@@ -16,3 +16,7 @@
 - `story-info.json` 仍是 Story 身份的唯一依据；`stories` 表只是它的本地索引。
 - `settings.tapdOwner` 与 token 仍以文件形式存在于数据目录，保证无 DB 也能自举。
 - 旧 ADR `0002-sqlite-backing-for-caches.md` 已被本决策取代并删除；`0005-separate-tapd-source-from-binding-relations.md` 的缓存部分被取代（已加废弃标注，保留其概念边界）；`0003`、`0004` 中与本决策冲突的部分以本 ADR 为准。
+
+## 修订（2026-12-21）
+
+`inbox`、`crons`、`instances` 三个页面级接口的进程内 TTL 缓存是「接口不缓存」的有限例外，见 ADR-0012；完整快照、`detail` 与 `release-gate` 仍每次实时组装，不恢复持久化缓存表。

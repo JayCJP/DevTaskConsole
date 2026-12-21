@@ -690,6 +690,7 @@ export async function buildPageData(
       ...emptySnapshot(snapshotAt, assembled.channels),
       crons: assembled.crons,
       workspacePipelines: assembled.workspacePipelines,
+      requirements: assembled.requirements,
     }
   }
 
