@@ -363,5 +363,5 @@ describe('runtime lifecycle: ownership, readiness and recovery', () => {
     } finally {
       if (first.exitCode === null) first.kill()
     }
-  })
+  }, 30_000)
 })

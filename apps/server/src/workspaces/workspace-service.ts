@@ -94,8 +94,10 @@ export async function deleteWorkspaceStory(
 export async function unbindWorkspaceStory(
   deps: WorkspaceActionDeps,
   tapdStoryIdInput: string,
+  options: { normalize?: boolean } = {},
 ): Promise<UnbindWorkspaceResult> {
-  const tapdStoryId = normalizeTapdStoryId(tapdStoryIdInput)
+  const tapdStoryId =
+    options.normalize === false ? tapdStoryIdInput : normalizeTapdStoryId(tapdStoryIdInput)
   const cleanupDeps = cleanupDepsOf(deps)
   let hadBinding = true
   try {

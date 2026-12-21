@@ -274,7 +274,9 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
     const params = z.object({ tapdStoryId: z.string().min(1).max(200) }).safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
     try {
-      const result = await unbindWorkspaceStory(actionDepsOf(deps), params.data.tapdStoryId)
+      const result = await unbindWorkspaceStory(actionDepsOf(deps), params.data.tapdStoryId, {
+        normalize: false,
+      })
       return {
         bindings: result.bindings,
         warnings: result.warnings,
