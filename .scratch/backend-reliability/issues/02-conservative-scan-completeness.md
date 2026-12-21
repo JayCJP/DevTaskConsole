@@ -4,13 +4,13 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** completed
 
-- [ ] 有效声明规则：可读、JSON 对象、可得出工作区名；`folders` 缺省/空数组沿用自动探测兜底（有效）；`folders` 非数组或成员缺非空 `path` 视为无效
-- [ ] 不完整扫描不调用全量替换；旧派生字段与绑定逐行保持不变，并输出入口/阶段/相对路径
-- [ ] 完整空目录清理有实际路径的行与绑定，保留 `path = ''` 占位行；缺失项目目录只进 `missingProjects`；git 元数据失败记为 `worktree: false` 不算不完整
-- [ ] 所有入口接入同一判定与按根目录串行队列：启动扫描、HTTP 手动刷新、初始化成功后的异步同步、HTTP/MCP 绑定未命中补扫、MCP `refresh_workspaces`
-- [ ] HTTP 手动刷新失败返回 `503 WORKSPACE_LIST_UNAVAILABLE`（仅 error，不携带旧列表/部分结果）；MCP 返回 `WORKSPACE_REFRESH_FAILED`
-- [ ] 初始化后自动同步失败只写告警与任务日志，任务仍为 succeeded；绑定补扫失败且仍未命中保持 `WORKSPACE_NOT_FOUND`
-- [ ] 写库失败保持旧状态；重叠扫描中较早启动者不得覆盖较新提交；绑定列冲突保留
-- [ ] 补齐 A01 用例（临时文件系统 + 真实临时 SQLite，覆盖声明损坏、读取异常、非法 `folders`、根目录不可用/遍历异常、写库失败、完整空目录、旧扫描晚于新扫描）
+- [x] 有效声明规则：可读、JSON 对象、可得出工作区名；`folders` 缺省/空数组沿用自动探测兜底（有效）；`folders` 非数组或成员缺非空 `path` 视为无效
+- [x] 不完整扫描不调用全量替换；旧派生字段与绑定逐行保持不变，并输出入口/阶段/相对路径
+- [x] 完整空目录清理有实际路径的行与绑定，保留 `path = ''` 占位行；缺失项目目录只进 `missingProjects`；git 元数据失败记为 `worktree: false` 不算不完整
+- [x] 所有入口接入同一判定与按根目录串行队列：启动扫描、HTTP 手动刷新、初始化成功后的异步同步、HTTP/MCP 绑定未命中补扫、MCP `refresh_workspaces`
+- [x] HTTP 手动刷新失败返回 `503 WORKSPACE_LIST_UNAVAILABLE`（仅 error，不携带旧列表/部分结果）；MCP 返回 `WORKSPACE_REFRESH_FAILED`
+- [x] 初始化后自动同步失败只写告警与任务日志，任务仍为 succeeded；绑定补扫失败且仍未命中保持 `WORKSPACE_NOT_FOUND`
+- [x] 写库失败保持旧状态；重叠扫描中较早启动者不得覆盖较新提交；绑定列冲突保留
+- [x] 补齐 A01 用例（临时文件系统 + 真实临时 SQLite，覆盖声明损坏、读取异常、非法 `folders`、根目录不可用/遍历异常、写库失败、完整空目录、旧扫描晚于新扫描）

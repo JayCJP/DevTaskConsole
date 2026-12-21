@@ -4,12 +4,12 @@
 
 **Blocked by:** 01, 02, 03, 04
 
-**Status:** ready-for-agent
+**Status:** completed
 
-- [ ] 使用默认页面装配，全局探针未完成时 `inbox`、`instances`、`crons` 均可返回，触发全局探测次数为 0
-- [ ] `inbox`/`instances`/`crons` 即使冷读与 `refresh=1` 也满足零全局探测依赖；所有响应保留 `snapshotAt`
-- [ ] 顶栏 `/api/v1/channels` 仍可独立探测；`release-gate` 仍获取 DevOps 通道状态；`detail` 保留 TAPD 增强与强制刷新语义
-- [ ] 路径需求 ID 作为详情构建参数传入；只对该需求执行 TAPD 增强（`force=1` 只查该需求的 TAPD ID，非 force 只读该 ID 的源数据）
-- [ ] 详情响应各集合只含该需求；未知 ID 或无 TAPD 映射返回 200 空数组与 `snapshotAt`，不调用 TAPD
-- [ ] 详情不进入 TTL 缓存，同参并发合并但不同需求 ID 不共享构建；前端 URL 与消费方式不变
-- [ ] 补齐 A05 用例（探针挂起下三页返回、顶栏/门控/详情通道依赖、详情收窄与未知 ID、不同详情并发隔离）
+- [x] 使用默认页面装配，全局探针未完成时 `inbox`、`instances`、`crons` 均可返回，触发全局探测次数为 0
+- [x] `inbox`/`instances`/`crons` 即使冷读与 `refresh=1` 也满足零全局探测依赖；所有响应保留 `snapshotAt`
+- [x] 顶栏 `/api/v1/channels` 仍可独立探测；`release-gate` 仍获取 DevOps 通道状态；`detail` 保留 TAPD 增强与强制刷新语义
+- [x] 路径需求 ID 作为详情构建参数传入；只对该需求执行 TAPD 增强（`force=1` 只查该需求的 TAPD ID，非 force 只读该 ID 的源数据）
+- [x] 详情响应各集合只含该需求；未知 ID 或无 TAPD 映射返回 200 空数组与 `snapshotAt`，不调用 TAPD
+- [x] 详情不进入 TTL 缓存，同参并发合并但不同需求 ID 不共享构建；前端 URL 与消费方式不变
+- [x] 补齐 A05 用例（探针挂起下三页返回、顶栏/门控/详情通道依赖、详情收窄与未知 ID、不同详情并发隔离）

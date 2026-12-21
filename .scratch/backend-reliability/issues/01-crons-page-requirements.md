@@ -4,10 +4,10 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** completed
 
-- [ ] `GET /api/v1/pages/crons` 响应包含同一次构建的 `crons`、`workspacePipelines`、`requirements`、`snapshotAt`
-- [ ] 输入 `S1` 且零条巡检时，`requirements[0].storyId === 'S1'` 且 `crons.length === 0`
-- [ ] 多条需求仅一条巡检时全部需求保留；零需求时返回空数组
-- [ ] 现有定时页加载逻辑直接消费，无额外收件箱请求
-- [ ] 补齐 A07 自动化用例（聚合器 + HTTP 路由），普通读与 `refresh=1` 均通过
+- [x] `GET /api/v1/pages/crons` 响应包含同一次构建的 `crons`、`workspacePipelines`、`requirements`、`snapshotAt`
+- [x] 输入 `S1` 且零条巡检时，`requirements[0].storyId === 'S1'` 且 `crons.length === 0`
+- [x] 多条需求仅一条巡检时全部需求保留；零需求时返回空数组
+- [x] 现有定时页加载逻辑直接消费，无额外收件箱请求
+- [x] 补齐 A07 自动化用例（聚合器 + HTTP 路由），普通读与 `refresh=1` 均通过
