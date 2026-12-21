@@ -230,6 +230,7 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
           deps.workspacesRoot,
           deps.workspaceBindings,
           deps.logWarn,
+          { entry: 'MCP refresh_workspaces' },
         )
         return mcpOk({
           workspaces: summaries,
@@ -747,7 +748,9 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
           // DB 未命中时兜底扫盘再查：工作区刚创建、派生表尚未同步时仍可绑定；
           // 扫盘异常吞掉并保持原有 WORKSPACE_NOT_FOUND 错误契约。
           try {
-            await syncWorkspaceRegistry(deps.workspacesRoot, deps.workspaceBindings, deps.logWarn)
+            await syncWorkspaceRegistry(deps.workspacesRoot, deps.workspaceBindings, deps.logWarn, {
+              entry: 'MCP 绑定补扫',
+            })
             workspaces = await deps.workspaceBindings.listWorkspaceSummaries()
             target = workspaces.find((workspace) => workspace.name === args.workspaceName)
           } catch {

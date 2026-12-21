@@ -370,7 +370,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       listWorkspaces: () => workspaceBindings.listWorkspaceSummaries(),
       // job 成功后扫盘写库：让所有读 DB 的绑定校验立即看到新工作区。
       syncWorkspacesAfterInit: async () => {
-        await syncWorkspaceRegistry(workspacesRoot, workspaceBindings, (msg) => console.warn(msg))
+        await syncWorkspaceRegistry(workspacesRoot, workspaceBindings, (msg) => console.warn(msg), {
+          entry: '工作区初始化同步',
+        })
       },
     })
   const storyServiceSupervisor =

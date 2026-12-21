@@ -27,6 +27,67 @@ export class WorkspaceNotFoundError extends Error {}
 /** 工作区请求参数非法（名称非法、越界路径等） */
 export class WorkspaceRegistryInputError extends Error {}
 
+/** 工作区扫描失败阶段 */
+export type WorkspaceScanFailureStage = 'root' | 'traverse' | 'read' | 'parse'
+
+/** 一条导致本轮扫描不完整的失败记录 */
+export interface WorkspaceScanFailure {
+  /** 失败阶段 */
+  stage: WorkspaceScanFailureStage
+  /** 相对工作区根目录的路径（根目录自身为 `.`） */
+  path: string
+  /** 可读的失败原因 */
+  message: string
+}
+
+/** 一次工作区根目录扫描的结果与完整性判定 */
+export interface WorkspaceScanResult {
+  /** 扫描得到的有效工作区摘要（不完整时调用方不得用其替换派生数据） */
+  workspaces: WorkspaceSummary[]
+  /** 是否完整：根目录可用、遍历无异常、所有已发现声明均可读取并解析 */
+  complete: boolean
+  /** 导致不完整的失败明细 */
+  failures: WorkspaceScanFailure[]
+}
+
+/** 各扫描阶段的用户可读标签 */
+const scanStageLabels: Record<WorkspaceScanFailureStage, string> = {
+  root: '根目录',
+  traverse: '遍历目录',
+  read: '读取文件',
+  parse: '解析声明',
+}
+
+/**
+ * 把扫描失败明细格式化为包含入口、失败阶段与相对路径的可读消息。
+ * @param entry 触发扫描的入口描述
+ * @param failures 失败明细
+ * @returns 可读错误消息
+ */
+export function formatWorkspaceScanFailures(
+  entry: string,
+  failures: WorkspaceScanFailure[],
+): string {
+  const details = failures
+    .slice(0, 5)
+    .map((failure) => `[${scanStageLabels[failure.stage]}] ${failure.path}：${failure.message}`)
+    .join('；')
+  const suffix = failures.length > 5 ? `；另有 ${failures.length - 5} 项失败` : ''
+  return `工作区扫描不完整（入口：${entry}）：${details}${suffix}`
+}
+
+/** 工作区扫描不完整错误：整轮不得用部分结果替换既有派生数据 */
+export class WorkspaceScanIncompleteError extends Error {
+  /** 本轮失败明细 */
+  readonly failures: WorkspaceScanFailure[]
+
+  constructor(entry: string, failures: WorkspaceScanFailure[]) {
+    super(formatWorkspaceScanFailures(entry, failures))
+    this.name = 'WorkspaceScanIncompleteError'
+    this.failures = failures
+  }
+}
+
 interface GitMetadata {
   /** git 目录绝对路径（worktree 场景指向主仓库的 .git/worktrees/<id>） */
   gitDir: string
@@ -140,24 +201,32 @@ function isWorkspaceFile(fileName: string): boolean {
 }
 
 /**
- * 递归查找扫描根目录下的 `*.code-workspace` 文件。
+ * 递归查找扫描根目录下的 `*.code-workspace` 文件，并记录遍历异常。
  * 工作区配置文件的中心节点，一个文件代表一个工作区。
+ * @param root 规范化后的扫描根目录
  * @param directory 当前遍历目录
  * @param depth 相对扫描根目录的深度
  * @param found 收集到的配置文件绝对路径
+ * @param failures 导致扫描不完整的失败明细
  * @returns Promise<void>
  */
 async function collectWorkspaceFiles(
+  root: string,
   directory: string,
   depth: number,
   found: string[],
+  failures: WorkspaceScanFailure[],
 ): Promise<void> {
   let entries
   try {
     entries = await readdir(directory, { withFileTypes: true })
   } catch (error) {
-    if (isNodeError(error, 'ENOENT')) return
-    throw error
+    failures.push({
+      stage: 'traverse',
+      path: toRelativeScanPath(root, directory),
+      message: messageOf(error),
+    })
+    return
   }
   for (const entry of entries) {
     if (entry.isFile() && isWorkspaceFile(entry.name)) {
@@ -166,43 +235,79 @@ async function collectWorkspaceFiles(
     }
     if (!entry.isDirectory() || ignoredDirectoryNames.has(entry.name)) continue
     if (depth >= maximumWorkspaceScanDepth) continue
-    await collectWorkspaceFiles(join(directory, entry.name), depth + 1, found)
+    await collectWorkspaceFiles(root, join(directory, entry.name), depth + 1, found, failures)
   }
 }
 
 /**
+ * 把绝对路径转换成相对扫描根目录的正斜杠路径，用于失败告警不暴露绝对路径。
+ * @param root 扫描根目录
+ * @param target 目标路径
+ * @returns 相对路径（根目录自身为 `.`）
+ */
+function toRelativeScanPath(root: string, target: string): string {
+  const relativePath = relative(root, target).replaceAll('\\', '/')
+  return relativePath || '.'
+}
+
+/** 声明解析结果：成功时保留声明，失败时保留阶段与原因 */
+type WorkspaceDeclarationResult =
+  | { ok: true; declaration: WorkspaceFileDeclaration }
+  | { ok: false; stage: Extract<WorkspaceScanFailureStage, 'read' | 'parse'>; message: string }
+
+/**
  * 解析一个 `*.code-workspace` 文件，得到工作区名与其声明的项目目录。
+ * 文件读取失败、JSON 非法、顶层非对象或 `folders` 结构非法都视为声明无效；
+ * `folders` 缺省或为空数组属于有效声明，由调用方沿用子目录自动探测兜底。
  * @param workspaceFile 配置文件绝对路径
- * @returns 声明信息；文件缺失、JSON 非法或缺少工作区名时返回 undefined
+ * @returns 声明或失败信息
  */
 async function readWorkspaceDeclaration(
   workspaceFile: string,
-): Promise<WorkspaceFileDeclaration | undefined> {
+): Promise<WorkspaceDeclarationResult> {
   let contents: string
   try {
     contents = await readFile(workspaceFile, 'utf8')
-  } catch {
-    return undefined
+  } catch (error) {
+    return { ok: false, stage: 'read', message: messageOf(error) }
   }
   let parsed: unknown
   try {
     parsed = JSON.parse(contents) as unknown
-  } catch {
-    return undefined
+  } catch (error) {
+    return { ok: false, stage: 'parse', message: `JSON 解析失败：${messageOf(error)}` }
   }
-  if (!isRecord(parsed)) return undefined
+  if (!isRecord(parsed)) {
+    return { ok: false, stage: 'parse', message: '声明顶层必须是 JSON 对象。' }
+  }
   const fileName = workspaceFile.replaceAll('\\', '/').split('/').pop() ?? ''
   const name = fileName.slice(0, fileName.length - workspaceFileSuffix.length)
-  if (!name) return undefined
-  // VS Code 允许 folders[].path 写成相对或绝对路径，这里只做去空白与去重
-  const folders = Array.isArray(parsed.folders)
-    ? parsed.folders.flatMap((folder) =>
-        isRecord(folder) && typeof folder.path === 'string' && folder.path.trim()
-          ? [folder.path.trim()]
-          : [],
-      )
-    : []
-  return { name, folders: [...new Set(folders)] }
+  if (!name) {
+    return { ok: false, stage: 'parse', message: '无法从配置文件名得到工作区名。' }
+  }
+  let folders: string[] = []
+  if (parsed.folders !== undefined) {
+    if (!Array.isArray(parsed.folders)) {
+      return { ok: false, stage: 'parse', message: 'folders 必须是数组或省略。' }
+    }
+    const invalidIndex = parsed.folders.findIndex(
+      (folder) => !isRecord(folder) || typeof folder.path !== 'string' || !folder.path.trim(),
+    )
+    if (invalidIndex >= 0) {
+      return {
+        ok: false,
+        stage: 'parse',
+        message: `folders[${invalidIndex}].path 必须是非空字符串。`,
+      }
+    }
+    // VS Code 允许 folders[].path 写成相对或绝对路径，这里只做去空白与去重
+    folders = [
+      ...new Set(
+        parsed.folders.map((folder) => String((folder as Record<string, unknown>).path).trim()),
+      ),
+    ]
+  }
+  return { ok: true, declaration: { name, folders } }
 }
 
 /**
@@ -211,13 +316,7 @@ async function readWorkspaceDeclaration(
  * @returns 项目目录绝对路径数组
  */
 async function scanProjectDirectories(workspacePath: string): Promise<string[]> {
-  let entries
-  try {
-    entries = await readdir(workspacePath, { withFileTypes: true })
-  } catch (error) {
-    if (isNodeError(error, 'ENOENT')) return []
-    throw error
-  }
+  const entries = await readdir(workspacePath, { withFileTypes: true })
   const projectPaths: string[] = []
   for (const entry of entries) {
     if (!entry.isDirectory() || ignoredDirectoryNames.has(entry.name)) continue
@@ -233,95 +332,144 @@ async function scanProjectDirectories(workspacePath: string): Promise<string[]> 
  * @param workspacesRoot 扫描根目录（用于生成去重后的工作区名）
  * @param workspaceFile 配置文件绝对路径
  * @param usedNames 已占用的工作区名，用于处理同名配置文件
- * @returns 工作区摘要；配置文件不可解析时返回 undefined
+ * @returns 摘要或失败信息；声明无效或读取项目元数据异常时返回失败信息
  */
 async function describeWorkspaceFile(
   workspacesRoot: string,
   workspaceFile: string,
   usedNames: Set<string>,
-): Promise<WorkspaceSummary | undefined> {
-  const declaration = await readWorkspaceDeclaration(workspaceFile)
-  if (!declaration) return undefined
-  const workspacePath = dirname(workspaceFile)
-  const fileInfo = await statOptional(workspaceFile)
-
-  let name = declaration.name
-  if (usedNames.has(name)) {
-    // 不同目录下的同名配置文件：用相对目录前缀保证名称唯一
-    const relativeDirectory = relative(workspacesRoot, workspacePath)
-      .replaceAll('\\', '/')
-      .replaceAll('/', '-')
-    name =
-      relativeDirectory && relativeDirectory !== '.'
-        ? `${relativeDirectory}-${declaration.name}`
-        : name
+): Promise<{ summary?: WorkspaceSummary; failure?: WorkspaceScanFailure }> {
+  const relativePath = toRelativeScanPath(workspacesRoot, workspaceFile)
+  const parsed = await readWorkspaceDeclaration(workspaceFile)
+  if (!parsed.ok) {
+    return { failure: { stage: parsed.stage, path: relativePath, message: parsed.message } }
   }
-  usedNames.add(name)
+  try {
+    const declaration = parsed.declaration
+    const workspacePath = dirname(workspaceFile)
+    const fileInfo = await statOptional(workspaceFile)
 
-  const declaredPaths = declaration.folders.map((folder) =>
-    isAbsolute(folder) ? resolve(folder) : resolve(workspacePath, folder),
-  )
-  const projectPaths = declaredPaths.length
-    ? declaredPaths
-    : await scanProjectDirectories(workspacePath)
+    let name = declaration.name
+    if (usedNames.has(name)) {
+      // 不同目录下的同名配置文件：用相对目录前缀保证名称唯一
+      const relativeDirectory = relative(workspacesRoot, workspacePath)
+        .replaceAll('\\', '/')
+        .replaceAll('/', '-')
+      name =
+        relativeDirectory && relativeDirectory !== '.'
+          ? `${relativeDirectory}-${declaration.name}`
+          : name
+    }
+    usedNames.add(name)
 
-  const projects: WorkspaceProject[] = []
-  const missingProjects: string[] = []
-  for (const projectPath of projectPaths) {
-    const projectName = basename(projectPath)
-    const projectInfo = await statOptional(projectPath)
-    if (!projectInfo?.isDirectory()) {
-      // 配置文件声明了但目录不存在，交给详情页提示
-      missingProjects.push(projectName)
-      continue
+    const declaredPaths = declaration.folders.map((folder) =>
+      isAbsolute(folder) ? resolve(folder) : resolve(workspacePath, folder),
+    )
+    const projectPaths = declaredPaths.length
+      ? declaredPaths
+      : await scanProjectDirectories(workspacePath)
+
+    const projects: WorkspaceProject[] = []
+    const missingProjects: string[] = []
+    for (const projectPath of projectPaths) {
+      const projectName = basename(projectPath)
+      const projectInfo = await statOptional(projectPath)
+      if (!projectInfo?.isDirectory()) {
+        // 配置文件声明了但目录不存在，交给详情页提示
+        missingProjects.push(projectName)
+        continue
+      }
+      const git = await readGitMetadata(projectPath)
+      if (!git) {
+        projects.push({ name: projectName, path: projectPath, worktree: false })
+        continue
+      }
+      const branch = await readBranch(git.gitDir)
+      projects.push({
+        name: projectName,
+        path: projectPath,
+        worktree: git.worktree,
+        ...(branch ? { branch } : {}),
+      })
     }
-    const git = await readGitMetadata(projectPath)
-    if (!git) {
-      projects.push({ name: projectName, path: projectPath, worktree: false })
-      continue
+
+    return {
+      summary: {
+        name,
+        path: workspacePath,
+        workspaceFile,
+        ...(fileInfo ? { updatedAt: fileInfo.mtime.toISOString() } : {}),
+        missingProjects,
+        // 保持 `folders` 声明顺序：第一个项目是流水线的锚点，不能被字母序打乱
+        projects,
+      },
     }
-    const branch = await readBranch(git.gitDir)
-    projects.push({
-      name: projectName,
-      path: projectPath,
-      worktree: git.worktree,
-      ...(branch ? { branch } : {}),
-    })
+  } catch (error) {
+    return { failure: { stage: 'read', path: relativePath, message: messageOf(error) } }
   }
+}
 
+/**
+ * 扫描工作区根目录并返回完整性判定。
+ *
+ * 根目录不可用、遍历异常、任一已发现声明读取或解析失败都会让结果
+ * `complete = false`，调用方不得用部分结果替换既有派生数据。
+ * @param workspacesRoot 工作区根目录
+ * @returns 扫描结果、完整性标记与失败明细
+ */
+export async function scanWorkspaces(workspacesRoot: string): Promise<WorkspaceScanResult> {
+  const root = resolve(workspacesRoot)
+  let rootInfo
+  try {
+    rootInfo = await statOptional(root)
+  } catch (error) {
+    return {
+      workspaces: [],
+      complete: false,
+      failures: [{ stage: 'root', path: '.', message: messageOf(error) }],
+    }
+  }
+  if (!rootInfo?.isDirectory()) {
+    return {
+      workspaces: [],
+      complete: false,
+      failures: [{ stage: 'root', path: '.', message: '工作区根目录不可用或不是目录。' }],
+    }
+  }
+  const workspaceFiles: string[] = []
+  const failures: WorkspaceScanFailure[] = []
+  await collectWorkspaceFiles(root, root, 0, workspaceFiles, failures)
+  const usedNames = new Set<string>()
+  const summaries: WorkspaceSummary[] = []
+  for (const workspaceFile of workspaceFiles.sort((left, right) => left.localeCompare(right))) {
+    const described = await describeWorkspaceFile(root, workspaceFile, usedNames)
+    if (described.failure) failures.push(described.failure)
+    else if (described.summary) summaries.push(described.summary)
+  }
   return {
-    name,
-    path: workspacePath,
-    workspaceFile,
-    ...(fileInfo ? { updatedAt: fileInfo.mtime.toISOString() } : {}),
-    missingProjects,
-    // 保持 `folders` 声明顺序：第一个项目是流水线的锚点，不能被字母序打乱
-    projects,
+    workspaces: summaries.sort((left, right) => left.name.localeCompare(right.name)),
+    complete: failures.length === 0,
+    failures,
   }
 }
 
 /**
  * 扫描工作区根目录下的所有 `*.code-workspace`，识别工作区及其声明的项目。
  * 一个配置文件即一个工作区，项目以 `folders[].path` 为准。
+ * 扫描不完整（含非法声明、遍历或根目录异常）时抛错，不返回部分结果。
  * @param workspacesRoot 工作区根目录
  * @returns 按名称排序的工作区摘要数组
  * @throws WorkspaceRegistryInputError 根目录不存在或不可访问
+ * @throws WorkspaceScanIncompleteError 遍历或声明解析失败
  */
 export async function listWorkspaces(workspacesRoot: string): Promise<WorkspaceSummary[]> {
   const root = resolve(workspacesRoot)
-  const rootInfo = await statOptional(root)
-  if (!rootInfo?.isDirectory()) {
+  const result = await scanWorkspaces(root)
+  if (result.complete) return result.workspaces
+  if (result.failures.some((failure) => failure.stage === 'root')) {
     throw new WorkspaceRegistryInputError(`工作区根目录不可用：${root}`)
   }
-  const workspaceFiles: string[] = []
-  await collectWorkspaceFiles(root, 0, workspaceFiles)
-  const usedNames = new Set<string>()
-  const summaries: WorkspaceSummary[] = []
-  for (const workspaceFile of workspaceFiles.sort((left, right) => left.localeCompare(right))) {
-    const summary = await describeWorkspaceFile(root, workspaceFile, usedNames)
-    if (summary) summaries.push(summary)
-  }
-  return summaries.sort((left, right) => left.name.localeCompare(right.name))
+  throw new WorkspaceScanIncompleteError('工作区扫描', result.failures)
 }
 
 /**

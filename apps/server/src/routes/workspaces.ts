@@ -15,7 +15,6 @@ import type { ConsoleSettingsView } from '../settings/console-settings-adapter.j
 import type { StoryServiceSupervisor } from '../services/story-service-supervisor.js'
 import {
   deleteWorkspace,
-  listWorkspaces,
   WorkspaceNotFoundError,
   WorkspaceRegistryInputError,
 } from '../workspaces/registry.js'
@@ -59,39 +58,6 @@ export interface WorkspaceRouteDeps {
   supervisor: Pick<StoryServiceSupervisor, 'get' | 'stop' | 'remove'>
   /** 工作区写操作成功后回调（失效收件箱/实例页页面缓存） */
   onWorkspaceChanged?: () => void
-}
-
-/**
- * 把扫描到的工作区元信息写入 `workspaces` 表，供看板与 TAPD 兜底读取。
- *
- * 写库是派生行为，失败只记日志，不能让工作区列表/绑定这些主流程失败。
- * @param store 工作区 store
- * @param summaries 本次扫描结果
- * @param request Fastify 请求，用于写错误日志
- * @returns Promise<void>
- */
-async function persistWorkspaceScan(
-  store: WorkspaceBindingStore,
-  summaries: Awaited<ReturnType<typeof listWorkspaces>>,
-  request: FastifyRequest,
-): Promise<void> {
-  try {
-    await store.syncScanRows(
-      summaries.map((summary) => ({
-        name: summary.name,
-        path: summary.path,
-        ...(summary.workspaceFile ? { workspaceFile: summary.workspaceFile } : {}),
-        projectsJson: JSON.stringify(summary.projects),
-        missingProjectsJson: JSON.stringify(summary.missingProjects),
-        ...(summary.updatedAt ? { updatedAt: summary.updatedAt } : {}),
-      })),
-    )
-  } catch (error) {
-    request.log.error(
-      { code: 'WORKSPACE_SCAN_PERSIST_FAILED', error },
-      'Unable to persist workspace scan results',
-    )
-  }
 }
 
 /**
@@ -192,10 +158,13 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
     if (!query.success) return invalidParameters(reply)
     try {
       if (query.data.refresh === '1') {
-        // 手动刷新：重扫磁盘并同步写 DB；分支/项目等外部变动只有此时才会同步
-        const summaries = await listWorkspaces(deps.workspacesRoot)
-        await persistWorkspaceScan(deps.bindings, summaries, request)
-        return summaries
+        // 手动刷新：重扫磁盘并同步写 DB；不完整或写库失败显式返回 503，不返回部分结果
+        return await syncWorkspaceRegistry(
+          deps.workspacesRoot,
+          deps.bindings,
+          (message) => request.log.warn(message),
+          { entry: 'HTTP 手动刷新' },
+        )
       }
       // 常规读：直接读 DB 派生数据，不扫盘、不写库
       return await deps.bindings.listWorkspaceSummaries()
@@ -317,8 +286,11 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
         // DB 未命中时兜底扫盘再查：工作区刚创建、派生表尚未同步时仍可绑定；
         // 扫盘异常吞掉并保持原有 404 WORKSPACE_NOT_FOUND 契约。
         try {
-          await syncWorkspaceRegistry(deps.workspacesRoot, deps.bindings, (message) =>
-            request.log.warn(message),
+          await syncWorkspaceRegistry(
+            deps.workspacesRoot,
+            deps.bindings,
+            (message) => request.log.warn(message),
+            { entry: 'HTTP 绑定补扫' },
           )
           workspaces = await deps.bindings.listWorkspaceSummaries()
           target = workspaces.find((workspace) => workspace.name === body.data.workspaceName)

@@ -95,6 +95,35 @@ describe('workspace listing read path', () => {
     ])
   })
 
+  it('rejects an incomplete manual refresh without exposing partial or stale data', async () => {
+    // 新增一个暂时写坏的声明：本轮扫描不完整，手动刷新必须显式失败并保留旧数据
+    await mkdir(join(workspacesRoot, 'broken'), { recursive: true })
+    await writeFile(
+      join(workspacesRoot, 'broken', 'broken.code-workspace'),
+      '{"folders":"broken"}',
+      'utf8',
+    )
+    const beforeRows = await bindings.listWorkspaces()
+
+    const response = await server.inject({
+      method: 'GET',
+      url: '/api/v1/workspaces?refresh=1',
+      headers,
+    })
+
+    expect(response.statusCode).toBe(503)
+    const body = response.json() as {
+      error?: { code?: string; message?: string }
+      workspaces?: unknown
+    }
+    expect(body.error?.code).toBe('WORKSPACE_LIST_UNAVAILABLE')
+    expect(body.error?.message).toContain('入口：HTTP 手动刷新')
+    expect(body.error?.message).toContain('broken/broken.code-workspace')
+    expect(body.error?.message).not.toContain(workspacesRoot)
+    expect(body.workspaces).toBeUndefined()
+    expect(await bindings.listWorkspaces()).toEqual(beforeRows)
+  })
+
   it('rejects an invalid refresh parameter', async () => {
     const response = await server.inject({
       method: 'GET',
