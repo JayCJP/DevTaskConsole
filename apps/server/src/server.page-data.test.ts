@@ -166,6 +166,76 @@ describe('page data endpoints', () => {
     expect(provider).toHaveBeenCalledWith('crons', true)
   })
 
+  it('passes requested story id and refresh flag to detail page builder', async () => {
+    const provider = buildPageServer()
+    await server.inject({
+      method: 'GET',
+      url: '/api/v1/pages/stories/S1/detail?refresh=1',
+      headers,
+    })
+
+    expect(provider).toHaveBeenCalledWith('detail', true, { storyId: 'S1' })
+  })
+
+  it('local pages do not probe global channels while topbar/gate/detail keep their channel dependency', async () => {
+    const workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-page-data-ws-'))
+    const channelProvider = vi.fn(async () => ({
+      channels: {
+        devops: { fetchedAt: null, ok: true, stale: false },
+        tapd: { fetchedAt: null, ok: true, stale: false },
+        gitlab: { fetchedAt: null, ok: true, stale: false },
+        codebuddy: { fetchedAt: null, ok: true, stale: false },
+        crons: { fetchedAt: null, ok: true, stale: false },
+        localHarness: { fetchedAt: null, ok: true, stale: false },
+        bearAgent: { fetchedAt: null, ok: true, stale: false },
+      },
+      fetchedAt: '2026-01-01T00:00:00.000Z',
+      stale: false,
+    }))
+    server = buildServer({
+      token,
+      logger: false,
+      dataDirectory,
+      workspacesRoot,
+      channelStatusProvider: channelProvider as never,
+    })
+    try {
+      for (const page of ['inbox', 'instances', 'crons']) {
+        const res = await server.inject({
+          method: 'GET',
+          url: `/api/v1/pages/${page}`,
+          headers,
+        })
+        expect(res.statusCode).toBe(200)
+        expect(res.json()).toHaveProperty('snapshotAt')
+      }
+      expect(channelProvider).not.toHaveBeenCalled()
+
+      const channels = await server.inject({ method: 'GET', url: '/api/v1/channels', headers })
+      expect(channels.statusCode).toBe(200)
+      expect(channelProvider).toHaveBeenCalledTimes(1)
+
+      const gate = await server.inject({
+        method: 'GET',
+        url: '/api/v1/pages/release-gate',
+        headers,
+      })
+      expect(gate.statusCode).toBe(200)
+      expect(channelProvider).toHaveBeenCalledTimes(2)
+
+      const detail = await server.inject({
+        method: 'GET',
+        url: '/api/v1/pages/stories/S1/detail',
+        headers,
+      })
+      expect(detail.statusCode).toBe(200)
+      expect(channelProvider).toHaveBeenCalledTimes(3)
+    } finally {
+      await server.close()
+      await rm(workspacesRoot, { recursive: true, force: true })
+    }
+  })
+
   it('snapshot no longer carries a jobs segment', async () => {
     buildPageServer()
     const response = await server.inject({ method: 'GET', url: '/api/v1/snapshot', headers })
@@ -283,5 +353,69 @@ describe('page data only builds required segments', () => {
   it('detail page loads local + tapd segment', async () => {
     const { calls } = await buildWithCountedLoaders('detail')
     expect(calls).toEqual({ local: 1, tapd: 1, runtime: 0, cron: 0, assemble: 0 })
+  })
+
+  it('detail page narrows TAPD aggregation and response fields to the requested story', async () => {
+    const channel = { fetchedAt: null, ok: true, stale: false } as ChannelState
+    const requirements = [
+      { storyId: 'S1', title: '需求一', tapdStoryId: 'T1' },
+      { storyId: 'S2', title: '需求二', tapdStoryId: 'T2' },
+    ]
+    const local = {
+      fetchedAt: '2026-01-01T00:00:00.000Z',
+      channel,
+      requirements,
+      harnessBugs: [
+        { storyId: 'S1', bugId: 'H1', title: '本地缺陷一', status: 'open' },
+        { storyId: 'S2', bugId: 'H2', title: '本地缺陷二', status: 'open' },
+      ],
+      openQuestions: [
+        { id: 'Q1', storyId: 'S1', question: '问题一', state: 'pending_confirmation' as const },
+        { id: 'Q2', storyId: 'S2', question: '问题二', state: 'pending_confirmation' as const },
+      ],
+      harnessActive: [],
+      workspaces: [],
+      localRootAvailable: true,
+    }
+    const tapdInputs: Snapshot['requirements'][] = []
+    const loaders: PageSegmentLoaders = {
+      loadLocalSegment: vi.fn(async () => local),
+      loadCronSnapshot: vi.fn(async () => ({ channel, crons: [] })),
+      loadTapdSegment: vi.fn(async (_fetchedAt, input) => {
+        tapdInputs.push(input)
+        return { fetchedAt: '2026-01-01T00:00:00.000Z', channel, enrichment: {} }
+      }),
+      loadRuntimeSegment: vi.fn(async () => ({
+        codebuddyChannel: channel,
+        cronsChannel: channel,
+        crons: [],
+      })),
+      loadConnectivitySegment: vi.fn(async () => {
+        throw new Error('页面级构建不应触发连通性段')
+      }),
+      assembleSnapshot: vi.fn(() => fullSnapshot),
+    }
+
+    const narrowed = await buildPageData('/ws', 'detail', {
+      storyId: 'S1',
+      channels: { tapd: channel },
+      loaders,
+    })
+    expect(tapdInputs[0]?.map((item) => item.storyId)).toEqual(['S1'])
+    expect(narrowed.requirements.map((item) => item.storyId)).toEqual(['S1'])
+    expect(narrowed.harnessBugs.map((item) => item.storyId)).toEqual(['S1'])
+    expect(narrowed.openQuestions.map((item) => item.storyId)).toEqual(['S1'])
+
+    // 未知需求 ID：不聚合任何需求，返回空集合
+    const unknown = await buildPageData('/ws', 'detail', {
+      storyId: 'S-unknown',
+      channels: { tapd: channel },
+      loaders,
+    })
+    expect(tapdInputs[1]).toEqual([])
+    expect(unknown.requirements).toEqual([])
+    expect(unknown.bugs).toEqual([])
+    expect(unknown.harnessBugs).toEqual([])
+    expect(unknown.openQuestions).toEqual([])
   })
 })

@@ -440,15 +440,16 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   }
   const pageDataBuild =
     options.pageDataProvider ??
-    (async (
-      page: PageKind,
-      force?: boolean,
-      _context?: PageDataCacheContext,
-    ): Promise<Snapshot> => {
-      const channels = (await channelStatusProvider(pageChannelForce(page, force))).channels
+    (async (page: PageKind, force?: boolean, context?: PageDataCacheContext): Promise<Snapshot> => {
+      // 本地页面（inbox/instances/crons）不等待全局通道探测；门控与详情保留各自通道依赖
+      const withChannels = page === 'release-gate' || page === 'detail'
+      const channels = withChannels
+        ? (await channelStatusProvider(pageChannelForce(page, force))).channels
+        : undefined
       return buildPageData(workspacesRoot, page, {
         force,
-        channels,
+        ...(channels ? { channels } : {}),
+        ...(context?.storyId ? { storyId: context.storyId } : {}),
         workspaceTapdIds: () =>
           readWorkspaceTapdIds(workspaceBindings, (message) => app.log.warn(message)),
         storyIndex,

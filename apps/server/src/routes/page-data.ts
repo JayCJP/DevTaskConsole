@@ -1,16 +1,21 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import type { Snapshot } from '@devtask/shared'
+import type { PageDataCacheContext } from '../aggregator/page-data-cache.js'
 import type { PageKind } from '../aggregator/snapshot.js'
 import { invalidParameters } from './support.js'
 
 /** 页面级路由依赖 */
 export interface PageDataRouteDeps {
   /**
-   * 页面级快照 provider（已套单飞，内部按页只构建必要段）。
+   * 页面级快照 provider（内部按页只构建必要段并处理缓存/同参去重）。
    * 页面接口只从结果中挑选本页字段，不重复实现聚合逻辑。
    */
-  pageDataProvider: (page: PageKind, force?: boolean) => Promise<Snapshot>
+  pageDataProvider: (
+    page: PageKind,
+    force?: boolean,
+    context?: PageDataCacheContext,
+  ) => Promise<Snapshot>
 }
 
 /** 手动刷新查询参数 */
@@ -139,7 +144,7 @@ export function registerPageDataRoutes(app: FastifyInstance, deps: PageDataRoute
     if (!params.success || force === undefined) return invalidParameters(reply)
     const storyId = params.data.id
     try {
-      const snapshot = await deps.pageDataProvider('detail', force)
+      const snapshot = await deps.pageDataProvider('detail', force, { storyId })
       return {
         bugs: snapshot.bugs.filter((item) => item.storyId === storyId),
         harnessBugs: snapshot.harnessBugs.filter((item) => item.storyId === storyId),

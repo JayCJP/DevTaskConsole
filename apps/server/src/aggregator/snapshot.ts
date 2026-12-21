@@ -578,6 +578,8 @@ const defaultPageLoaders: PageSegmentLoaders = {
 export interface PageDataBuildOptions extends Omit<SnapshotBuildOptions, 'channels'> {
   /** 通道缓存（来自 channel-status）；release-gate 只取 devops，detail 用于跳过探测 */
   channels?: Record<string, ChannelState>
+  /** 详情页路径中的需求 ID：只针对该需求做 TAPD 增强并返回该需求的数据 */
+  storyId?: string
   /** 可注入的段构建函数；缺省使用真实实现 */
   loaders?: PageSegmentLoaders
 }
@@ -743,20 +745,31 @@ export async function buildPageData(
     }
   }
 
-  // detail: local + TAPD 增强；不构建 runtime/connectivity
+  // detail: local + TAPD 增强；不构建 runtime/connectivity。
+  // 传入 storyId 时只针对该需求聚合 TAPD 并只返回该需求的数据；
+  // 未传时保留旧的整段聚合行为（HTTP 路由始终传入路径需求 ID）。
+  const detailRequirements = options.storyId
+    ? local.requirements.filter((requirement) => requirement.storyId === options.storyId)
+    : local.requirements
   const tapd = await loaders.loadTapdSegment(
     snapshotAt,
-    local.requirements,
+    detailRequirements,
     force,
     options.channels !== undefined,
   )
-  const merged = mergeTapdEnrichment(local.requirements, new Map(Object.entries(tapd.enrichment)))
+  const merged = mergeTapdEnrichment(detailRequirements, new Map(Object.entries(tapd.enrichment)))
+  const detailHarnessBugs = options.storyId
+    ? local.harnessBugs.filter((bug) => bug.storyId === options.storyId)
+    : local.harnessBugs
+  const detailOpenQuestions = options.storyId
+    ? local.openQuestions.filter((question) => question.storyId === options.storyId)
+    : local.openQuestions
   return {
     ...emptySnapshot(snapshotAt, options.channels),
     requirements: merged.requirements,
     bugs: merged.bugs,
-    harnessBugs: local.harnessBugs,
-    openQuestions: local.openQuestions,
+    harnessBugs: detailHarnessBugs,
+    openQuestions: detailOpenQuestions,
   }
 }
 
