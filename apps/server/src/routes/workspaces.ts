@@ -13,21 +13,11 @@ import type { ApplicationMappingStore } from '../integrations/application-mappin
 import type { GitLabAdapter } from '../integrations/gitlab.js'
 import type { ConsoleSettingsView } from '../settings/console-settings-adapter.js'
 import type { StoryServiceSupervisor } from '../services/story-service-supervisor.js'
-import { WorkspaceNotFoundError, WorkspaceRegistryInputError } from '../workspaces/registry.js'
-import {
-  WorkspaceConflictError,
-  WorkspaceDependencyError,
-  WorkspaceInitializer,
-  WorkspaceInputError,
-  WorkspaceJobNotFoundError,
-} from '../workspaces/initializer.js'
+import { WorkspaceNotFoundError } from '../workspaces/registry.js'
+import { WorkspaceInitializer, WorkspaceJobNotFoundError } from '../workspaces/initializer.js'
+import { mapWorkspaceDomainError } from '../protocol/error-mapping.js'
 import { createWorkspaceMergeRequests } from '../workspaces/merge-requests.js'
-import {
-  normalizeTapdStoryId,
-  WorkspaceBindingConflictError,
-  WorkspaceBindingInputError,
-  WorkspaceBindingStore,
-} from '../workspaces/bindings.js'
+import { normalizeTapdStoryId, WorkspaceBindingStore } from '../workspaces/bindings.js'
 import {
   deleteWorkspaceStory,
   unbindWorkspaceStory,
@@ -154,14 +144,10 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
     try {
       return await deleteWorkspaceStory(actionDepsOf(deps), params.data.name)
     } catch (error) {
-      if (error instanceof WorkspaceNotFoundError) {
-        return reply.code(404).send({
-          error: { code: 'WORKSPACE_NOT_FOUND', message: error.message },
-        })
-      }
-      if (error instanceof WorkspaceRegistryInputError) {
-        return reply.code(400).send({
-          error: { code: 'INVALID_WORKSPACE_REQUEST', message: error.message },
+      const mapped = mapWorkspaceDomainError('delete', error)
+      if (mapped) {
+        return reply.code(mapped.status).send({
+          error: { code: mapped.code, message: mapped.message },
         })
       }
       request.log.error({ code: 'WORKSPACE_DELETE_FAILED' }, 'Unable to delete workspace')
@@ -265,19 +251,10 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
       deps.onWorkspaceChanged?.()
       return bindings
     } catch (error) {
-      if (error instanceof WorkspaceBindingConflictError) {
-        return reply.code(409).send({
-          error: { code: 'WORKSPACE_BINDING_CONFLICT', message: error.message },
-        })
-      }
-      if (error instanceof WorkspaceBindingInputError) {
-        return reply.code(400).send({
-          error: { code: 'INVALID_WORKSPACE_BINDING', message: error.message },
-        })
-      }
-      if (error instanceof WorkspaceRegistryInputError) {
-        return reply.code(503).send({
-          error: { code: 'WORKSPACE_LIST_UNAVAILABLE', message: error.message },
+      const mapped = mapWorkspaceDomainError('bind', error)
+      if (mapped) {
+        return reply.code(mapped.status).send({
+          error: { code: mapped.code, message: mapped.message },
         })
       }
       request.log.error(
@@ -304,9 +281,10 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
         logs: result.logs,
       }
     } catch (error) {
-      if (error instanceof WorkspaceBindingInputError) {
-        return reply.code(400).send({
-          error: { code: 'INVALID_WORKSPACE_BINDING', message: error.message },
+      const mapped = mapWorkspaceDomainError('unbind', error)
+      if (mapped) {
+        return reply.code(mapped.status).send({
+          error: { code: mapped.code, message: mapped.message },
         })
       }
       request.log.error(
@@ -426,20 +404,11 @@ function workspaceInitializationError(
   reply: FastifyReply,
   error: unknown,
 ): FastifyReply {
-  if (error instanceof WorkspaceInputError) {
-    return reply
-      .code(400)
-      .send({ error: { code: 'INVALID_WORKSPACE_REQUEST', message: error.message } })
+  const mapped = mapWorkspaceDomainError('initialize', error)
+  if (mapped) {
+    return reply.code(mapped.status).send({ error: { code: mapped.code, message: mapped.message } })
   }
-  if (error instanceof WorkspaceConflictError) {
-    return reply
-      .code(409)
-      .send({ error: { code: 'WORKSPACE_JOB_CONFLICT', message: error.message } })
-  }
-  const dependency = error instanceof WorkspaceDependencyError
-  const code = dependency
-    ? 'WORKSPACE_DEPENDENCY_UNAVAILABLE'
-    : 'WORKSPACE_INITIALIZATION_UNAVAILABLE'
+  const code = 'WORKSPACE_INITIALIZATION_UNAVAILABLE'
   const message = error instanceof Error ? error.message : 'Workspace initialization failed.'
   request.log.error({ code }, 'Workspace initialization request failed')
   return reply.code(503).send({ error: { code, message } })

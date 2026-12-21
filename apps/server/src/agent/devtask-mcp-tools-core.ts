@@ -7,17 +7,8 @@ import {
   workspaceProjectRemoveRequestSchema,
   type StoryContextCard,
 } from '@devtask/shared'
-import {
-  normalizeTapdStoryId,
-  WorkspaceBindingConflictError,
-  WorkspaceBindingInputError,
-} from '../workspaces/bindings.js'
-import {
-  WorkspaceConflictError,
-  WorkspaceDependencyError,
-  WorkspaceInputError,
-} from '../workspaces/initializer.js'
-import { WorkspaceNotFoundError, WorkspaceRegistryInputError } from '../workspaces/registry.js'
+import { mapWorkspaceDomainError } from '../protocol/error-mapping.js'
+import { normalizeTapdStoryId, WorkspaceBindingInputError } from '../workspaces/bindings.js'
 import { resolveSourceRoot } from '../workspaces/repository-candidates.js'
 import { syncWorkspaceRegistry } from '../workspaces/scan-sync.js'
 import {
@@ -134,15 +125,8 @@ async function resolveTapdStoryIdInput(
  * @returns MCP 错误结果
  */
 function formatWorkspaceInitError(error: unknown) {
-  if (error instanceof WorkspaceInputError) {
-    return mcpError('INVALID_WORKSPACE_REQUEST', error.message)
-  }
-  if (error instanceof WorkspaceConflictError) {
-    return mcpError('WORKSPACE_JOB_CONFLICT', error.message)
-  }
-  if (error instanceof WorkspaceDependencyError) {
-    return mcpError('WORKSPACE_DEPENDENCY_UNAVAILABLE', error.message)
-  }
+  const mapped = mapWorkspaceDomainError('initialize', error)
+  if (mapped) return mcpError(mapped.mcpCode, mapped.message)
   return mcpError('WORKSPACE_INITIALIZATION_UNAVAILABLE', messageOf(error, '工作区初始化失败。'))
 }
 
@@ -705,12 +689,8 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
         const result = await deleteWorkspaceStory(actionDeps, args.workspaceName)
         return mcpOk(result)
       } catch (error) {
-        if (error instanceof WorkspaceNotFoundError) {
-          return mcpError('WORKSPACE_NOT_FOUND', error.message)
-        }
-        if (error instanceof WorkspaceRegistryInputError) {
-          return mcpError('INVALID_WORKSPACE_REQUEST', error.message)
-        }
+        const mapped = mapWorkspaceDomainError('delete', error)
+        if (mapped) return mcpError(mapped.mcpCode, mapped.message)
         return mcpError('WORKSPACE_DELETE_FAILED', messageOf(error, '删除工作区失败。'))
       }
     },
@@ -759,12 +739,8 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
         deps.onWorkspaceChanged?.()
         return mcpOk({ tapdStoryId, workspaceName: target.name, bindings })
       } catch (error) {
-        if (error instanceof WorkspaceBindingConflictError) {
-          return mcpError('WORKSPACE_BINDING_CONFLICT', error.message)
-        }
-        if (error instanceof WorkspaceBindingInputError) {
-          return mcpError('INVALID_WORKSPACE_BINDING', error.message)
-        }
+        const mapped = mapWorkspaceDomainError('bind', error)
+        if (mapped) return mcpError(mapped.mcpCode, mapped.message)
         return mcpError('WORKSPACE_BINDING_SAVE_FAILED', messageOf(error, '保存工作区绑定失败。'))
       }
     },
@@ -792,9 +768,8 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
           logs: result.logs,
         })
       } catch (error) {
-        if (error instanceof WorkspaceBindingInputError) {
-          return mcpError('INVALID_WORKSPACE_BINDING', error.message)
-        }
+        const mapped = mapWorkspaceDomainError('unbind', error)
+        if (mapped) return mcpError(mapped.mcpCode, mapped.message)
         return mcpError('WORKSPACE_BINDING_DELETE_FAILED', messageOf(error, '解除工作区绑定失败。'))
       }
     },
