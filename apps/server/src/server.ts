@@ -110,6 +110,7 @@ import {
 import { createDefaultAgentSdkRuntime, type AgentSdkRuntime } from './agent/runtime.js'
 import { StoryStore } from './storage/stories-store.js'
 import { TapdSourceStore } from './storage/tapd-source-store.js'
+import { acquireRuntimeOwnership } from './runtime/data-directory-ownership.js'
 
 export interface ServerOptions {
   /**
@@ -129,6 +130,11 @@ export interface ServerOptions {
   ) => Promise<Snapshot>
   /** 页面变更通知器就绪回调（供启动后的后台扫描/恢复接入统一通知） */
   onPageChangeReady?: (notifier: PageChangeNotifier) => void
+  /**
+   * 启动就绪判定（仅运行生命周期注入）：返回 false 时，除登录/初始化/健康检查外的
+   * 业务 API 返回 503 SERVER_STARTING；单独 buildServer 不传该选项，不产生副作用。
+   */
+  startupReady?: () => boolean
   /** 看板 provider；每次实时组装，注入后完全接管 */
   boardProvider?: (
     owner: string,
@@ -215,6 +221,22 @@ function isSetupWhitelisted(method: string, urlWithQuery: string): boolean {
   if (path === '/api/v1/setup-config') return method === 'GET'
   if (path === '/api/v1/setup') return method === 'POST'
   return (path === '/api/v1/health' || path === '/api/v1/channels') && method === 'GET'
+}
+
+/**
+ * 启动未就绪阶段允许访问的接口白名单：登录、初始化与健康检查。
+ * 其余业务 API 在恢复完成前返回 `503 SERVER_STARTING`。
+ * @param method HTTP 方法
+ * @param urlWithQuery 原始请求 URL
+ * @returns 命中白名单返回 true
+ */
+function isStartupWhitelisted(method: string, urlWithQuery: string): boolean {
+  const path = urlWithQuery.split('?')[0]
+  if (path === '/api/auth/login') return true
+  if (path === '/api/v1/setup-status' && method === 'GET') return true
+  if (path === '/api/v1/setup-config' && method === 'GET') return true
+  if (path === '/api/v1/setup' && method === 'POST') return true
+  return path === '/api/v1/health' && method === 'GET'
 }
 
 /**
@@ -351,17 +373,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   // 全局配置表：认证、setup/status 路由与所有配置读取端共用的唯一真源
   const appSettings = options.appSettingsStore ?? new AppSettingsStore(dataDirectory)
   const agentSessions = options.agentSessionStore ?? new AgentSessionStore(dataDirectory)
-  // 启动恢复扫描：将上次重启残留为 streaming / awaiting_approval 的会话与未完成消息标记为 aborted，防止幽灵锁
-  const agentRecovery = agentSessions.recoverInterruptedSessions()
-  if (agentRecovery.recoveredSessionIds.length || agentRecovery.recoveredMessageIds.length) {
-    app.log.info(
-      {
-        recoveredSessions: agentRecovery.recoveredSessionIds.length,
-        recoveredMessages: agentRecovery.recoveredMessageIds.length,
-      },
-      'Recovered interrupted Bear Agent sessions on startup',
-    )
-  }
+  // 注意：单独构建应用不执行会话恢复、不修改任何会话/消息状态，也不启动后台任务；
+  // 恢复由运行生命周期在取得目录运行权、构建应用并确认可监听之后执行（R06）。
   // 业务读取端统一的配置视图：底层读写 app_settings，忽略旧 JSON（Q17=B）；
   // options.settingsStore 仅为兼容既有测试签名保留，不再参与配置读取。
   const settings = createConsoleSettingsView(appSettings)
@@ -770,6 +783,16 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   app.addHook('onRequest', async (request, reply) => {
     // 非 API 请求（静态资源、SPA 路由）不参与权限边界
     if (!request.url.startsWith('/api/')) return
+    // 启动恢复期间：仅登录、初始化与健康检查白名单可用，其余业务 API 返回 503
+    if (
+      options.startupReady &&
+      !options.startupReady() &&
+      !isStartupWhitelisted(request.method, request.url)
+    ) {
+      return reply.code(503).send({
+        error: { code: 'SERVER_STARTING', message: '控制台正在启动恢复，请稍后重试。' },
+      })
+    }
     // 白名单放行：初始化状态接口、初始化提交、登录、健康检查、通道探测
     if (isSetupWhitelisted(request.method, request.url)) return
 
@@ -844,108 +867,213 @@ function createSingleFlight<TArgs extends unknown[], TResult>(
   }
 }
 
-export async function startServer(): Promise<void> {
-  // 不再读取/生成 control-panel-token 文件：密码来自配置表，由认证钩子实时读取。
-  // 启动顺序：settings 文件 → 数据目录 → 数据库文件。所有 store 已迁到 SQLite，
-  // 这里先把旧 JSON 备份改名、再建库；重复启动不会重复备份（见 initializeStorage）。
-  const { backup } = initializeStorage()
-  // 启动期字段统一从 app_settings 读取；DB 为空时回退环境变量/平台默认值。
-  const appSettings = new AppSettingsStore(getDataDirectory())
-  const workspacesRoot = getWorkspacesRoot(appSettings)
-  const cacheDirectory = resolveCacheDirectory(undefined, appSettings)
-  const storyServiceSupervisor = createStoryServiceSupervisor(
-    workspacesRoot,
-    getDataDirectory(),
-    appSettings,
-  )
-  // 启动扫描与业务路由共用同一 store 实例，确保启动时写入的派生数据立即可见
-  const workspaceBindings = new WorkspaceBindingStore(getDataDirectory())
-  const cronMappings = new CronMappingStore(getDataDirectory())
-  const codeBuddyApi = new CodeBuddyApi()
-  const scheduledTasks = new ScheduledTaskClient(codeBuddyApi)
-  const serviceMonitor = new ServiceMonitor({ supervisor: storyServiceSupervisor, workspacesRoot })
-  let pageNotifier: PageChangeNotifier | undefined
-  const app = buildServer({
-    storyServiceSupervisor,
-    workspacesRoot,
-    cronMappingStore: cronMappings,
-    workspaceBindingStore: workspaceBindings,
-    scheduledTaskClient: scheduledTasks,
-    codeBuddyApi,
-    serviceMonitor,
-    onPageChangeReady: (notifier) => {
-      pageNotifier = notifier
-    },
+/** 启动运行生命周期选项 */
+export interface StartConsoleServerOptions extends ServerOptions {
+  /** 监听端口；缺省读 PORT 或 7788（测试可传 0） */
+  port?: number
+  /** 监听地址；缺省读 HOST 或 127.0.0.1 */
+  host?: string
+  /** 目录运行权竞争重试窗口（毫秒），默认 2000 */
+  ownershipRetryWindowMs?: number
+  /** 目录运行权重试间隔（毫秒），默认 200 */
+  ownershipRetryIntervalMs?: number
+  /** 就绪后是否启动后台监控/扫描/恢复任务（生产 startServer 传 true；测试默认 false） */
+  backgroundTasks?: boolean
+}
+
+/** 运行中的控制台服务句柄 */
+export interface RunningConsoleServer {
+  /** Fastify 应用实例（已监听且已就绪） */
+  app: FastifyInstance
+  /** 实际监听端口 */
+  port: number
+  /** 监听地址 */
+  host: string
+  /** 数据目录 */
+  dataDirectory: string
+  /** 正常关闭：停止接收写入/后台调度、收敛在途工作与会话，再释放目录运行权 */
+  close(): Promise<void>
+}
+
+/**
+ * 以受控生命周期启动控制台服务：
+ * 取得**目录运行权** → 初始化存储、构建应用 → 监听确认端口 → 恢复遗留会话 → 开放业务请求。
+ *
+ * 就绪前仅登录/初始化/健康检查白名单可用，其余业务 API 返回 503 SERVER_STARTING；
+ * 竞争运行权、端口占用或会话恢复失败都会关闭应用并释放运行权，不改动活动会话。
+ *
+ * @param options 启动选项（继承 buildServer 的可注入依赖，可指定端口与后台任务开关）
+ * @returns 运行中的服务句柄
+ */
+export async function startConsoleServer(
+  options: StartConsoleServerOptions = {},
+): Promise<RunningConsoleServer> {
+  const dataDirectory = options.dataDirectory ?? getDataDirectory()
+  const ownership = await acquireRuntimeOwnership(dataDirectory, {
+    ...(options.ownershipRetryWindowMs !== undefined
+      ? { retryWindowMs: options.ownershipRetryWindowMs }
+      : {}),
+    ...(options.ownershipRetryIntervalMs !== undefined
+      ? { retryIntervalMs: options.ownershipRetryIntervalMs }
+      : {}),
   })
-  const port = Number(process.env.PORT ?? 7788)
-  const host = process.env.HOST ?? '127.0.0.1'
+  let app: FastifyInstance | undefined
+  let serviceMonitor: ServiceMonitor | undefined
+  let ready = false
+  try {
+    const { backup } = initializeStorage(dataDirectory)
+    const appSettings = options.appSettingsStore ?? new AppSettingsStore(dataDirectory)
+    const workspacesRoot = options.workspacesRoot ?? getWorkspacesRoot(appSettings)
+    const cacheDirectory = resolveCacheDirectory(undefined, appSettings)
+    const storyServiceSupervisor =
+      options.storyServiceSupervisor ??
+      createStoryServiceSupervisor(workspacesRoot, dataDirectory, appSettings)
+    const workspaceBindings =
+      options.workspaceBindingStore ?? new WorkspaceBindingStore(dataDirectory)
+    const cronMappings = options.cronMappingStore ?? new CronMappingStore(dataDirectory)
+    const codeBuddyApi = options.codeBuddyApi ?? new CodeBuddyApi()
+    const scheduledTasks = options.scheduledTaskClient ?? new ScheduledTaskClient(codeBuddyApi)
+    serviceMonitor =
+      options.serviceMonitor ??
+      new ServiceMonitor({ supervisor: storyServiceSupervisor, workspacesRoot })
+    const agentSessions = options.agentSessionStore ?? new AgentSessionStore(dataDirectory)
+    let pageNotifier: PageChangeNotifier | undefined
 
-  app.addHook('onClose', async () => {
-    serviceMonitor.stop()
-  })
+    app = buildServer({
+      ...options,
+      dataDirectory,
+      workspacesRoot,
+      appSettingsStore: appSettings,
+      storyServiceSupervisor,
+      workspaceBindingStore: workspaceBindings,
+      cronMappingStore: cronMappings,
+      codeBuddyApi,
+      scheduledTaskClient: scheduledTasks,
+      serviceMonitor,
+      agentSessionStore: agentSessions,
+      startupReady: () => ready,
+      onPageChangeReady: (notifier) => {
+        pageNotifier = notifier
+        options.onPageChangeReady?.(notifier)
+      },
+    })
+    const runningApp = app
+    runningApp.addHook('onClose', async () => {
+      if (typeof serviceMonitor?.stop === 'function') serviceMonitor.stop()
+      await ownership.release()
+    })
 
-  await app.listen({ port, host })
-  app.log.info(
-    {
-      host,
-      port,
-      dataDirectory: getDataDirectory(),
-      cacheDirectory,
-      backedUpLegacyFiles: backup.files,
-      storyServiceLauncher: resolveStoryServiceLauncherFromConfig(process.env, appSettings),
-    },
-    'DevTask Console server started',
-  )
-  serviceMonitor.start()
+    const port = options.port ?? Number(process.env.PORT ?? 7788)
+    const host = options.host ?? process.env.HOST ?? '127.0.0.1'
+    await runningApp.listen({ port, host })
+    const address = runningApp.server.address()
+    const listeningPort = address && typeof address === 'object' ? address.port : Number(port)
 
-  void (async () => {
-    // 启动后扫一次工作区目录并写 DB，作为常规读路径的派生数据来源；失败不阻塞监听；
-    // 内容变化并提交成功后触发统一页面失效
-    await syncWorkspaceScanOnStartup(workspacesRoot, workspaceBindings, app.log, () =>
-      pageNotifier?.workspaceChanged(),
-    )
-    try {
-      const recoverCandidates = (await storyServiceSupervisor.list()).some(
-        (service) => service.status !== 'stopped',
-      )
-      await storyServiceSupervisor.recoverPersistedServices(workspacesRoot)
-      if (recoverCandidates) pageNotifier?.serviceChanged()
-      // 恢复顺序固定：先恢复服务与 owner，再重新启用被停服暂停的任务
-      const result = await restoreCronOwners({
-        mappings: cronMappings,
-        supervisor: storyServiceSupervisor,
-        client: scheduledTasks,
-        // 恢复流程发现 owner 缺失时经 ACP 重建专属会话，不兜底主会话
-        api: codeBuddyApi,
-        log: (message) => app.log.info({ code: 'CRON_OWNER_RECOVERY' }, message),
-        onSessionMutated: ({ storyId, sessionId, created }) => {
-          pageNotifier?.cronChanged()
-          if (created) {
-            invalidateSessionsCache(storyId)
-            return
-          }
-          if (sessionId) {
-            invalidateSessionReplay(storyId, sessionId)
-            invalidateSessionCost(storyId, sessionId)
-          }
-          invalidateLiveSession(storyId)
+    // 取得运行权并确认可监听后才恢复遗留会话；恢复期间业务请求仍被就绪门槛挡住
+    const recovery = await Promise.resolve(agentSessions.recoverInterruptedSessions())
+    if (recovery.recoveredSessionIds.length || recovery.recoveredMessageIds.length) {
+      runningApp.log.info(
+        {
+          recoveredSessions: recovery.recoveredSessionIds.length,
+          recoveredMessages: recovery.recoveredMessageIds.length,
         },
-      })
-      if (result.restored.length || result.failed.length) {
-        pageNotifier?.cronChanged()
-        app.log.info(
-          {
-            restored: result.restored.length,
-            skipped: result.skipped.length,
-            failed: result.failed.length,
-          },
-          'Cron owner recovery finished',
-        )
-      }
-    } catch (error) {
-      app.log.error({ error }, 'Unable to recover persisted Story services')
+        'Recovered interrupted Bear Agent sessions on startup',
+      )
     }
-  })()
+    ready = true
+    runningApp.log.info(
+      {
+        host,
+        port: listeningPort,
+        dataDirectory,
+        cacheDirectory,
+        backedUpLegacyFiles: backup.files,
+        storyServiceLauncher: resolveStoryServiceLauncherFromConfig(process.env, appSettings),
+      },
+      'DevTask Console server started',
+    )
+
+    if (options.backgroundTasks) {
+      if (typeof serviceMonitor.start === 'function') serviceMonitor.start()
+      void (async () => {
+        await syncWorkspaceScanOnStartup(workspacesRoot, workspaceBindings, runningApp.log, () =>
+          pageNotifier?.workspaceChanged(),
+        )
+        try {
+          const recoverCandidates = (await storyServiceSupervisor.list()).some(
+            (service) => service.status !== 'stopped',
+          )
+          await storyServiceSupervisor.recoverPersistedServices(workspacesRoot)
+          if (recoverCandidates) pageNotifier?.serviceChanged()
+          const result = await restoreCronOwners({
+            mappings: cronMappings,
+            supervisor: storyServiceSupervisor,
+            client: scheduledTasks,
+            api: codeBuddyApi,
+            log: (message) => runningApp.log.info({ code: 'CRON_OWNER_RECOVERY' }, message),
+            onSessionMutated: ({ storyId, sessionId, created }) => {
+              pageNotifier?.cronChanged()
+              if (created) {
+                invalidateSessionsCache(storyId)
+                return
+              }
+              if (sessionId) {
+                invalidateSessionReplay(storyId, sessionId)
+                invalidateSessionCost(storyId, sessionId)
+              }
+              invalidateLiveSession(storyId)
+            },
+          })
+          if (result.restored.length || result.failed.length) {
+            pageNotifier?.cronChanged()
+            runningApp.log.info(
+              {
+                restored: result.restored.length,
+                skipped: result.skipped.length,
+                failed: result.failed.length,
+              },
+              'Cron owner recovery finished',
+            )
+          }
+        } catch (error) {
+          runningApp.log.error({ error }, 'Unable to recover persisted Story services')
+        }
+      })()
+    }
+
+    return {
+      app: runningApp,
+      port: listeningPort,
+      host,
+      dataDirectory,
+      close: async () => {
+        ready = false
+        if (typeof serviceMonitor?.stop === 'function') serviceMonitor.stop()
+        await runningApp.close()
+        await ownership.release()
+      },
+    }
+  } catch (error) {
+    ready = false
+    if (app) {
+      try {
+        await app.close()
+      } catch {
+        // 启动失败路径忽略关闭噪声
+      }
+    }
+    if (typeof serviceMonitor?.stop === 'function') serviceMonitor.stop()
+    await ownership.release()
+    throw error
+  }
+}
+
+/**
+ * 生产入口：启动控制台并运行后台监控/扫描/恢复任务（进程保持存活由监听句柄维持）。
+ * @returns 无返回值（监听期间保持）
+ */
+export async function startServer(): Promise<void> {
+  await startConsoleServer({ backgroundTasks: true })
 }
 
 const serverEntrypoint = fileURLToPath(import.meta.url)

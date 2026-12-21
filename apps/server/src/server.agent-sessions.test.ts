@@ -14,7 +14,7 @@ import {
   type AgentMessagePart,
   type AgentToolCall,
 } from '@devtask/shared'
-import { buildServer } from './server.js'
+import { buildServer, startConsoleServer } from './server.js'
 import { AppSettingsStore } from './settings/app-settings-store.js'
 import {
   AgentSessionStore,
@@ -24,6 +24,7 @@ import {
 import {
   ensureAgentMessagesPartsSchema,
   getDatabase,
+  initializeStorage,
   resetDatabaseForTests,
 } from './storage/database.js'
 
@@ -511,6 +512,7 @@ describe('Bear Agent sessions API', () => {
 
   it('recovers leftover streaming and awaiting_approval sessions/messages as aborted on server startup without touching idle sessions', async () => {
     const dataDirectory = await createTempDataDirectory()
+    initializeStorage(dataDirectory)
     const seedStore = new AgentSessionStore(dataDirectory)
 
     const streamingSession = await seedStore.createSession({
@@ -613,9 +615,16 @@ describe('Bear Agent sessions API', () => {
       createdAt: '2026-12-10T07:40:00.000Z',
     })
 
-    // 模拟进程重启：断开原数据库连接后重新 buildServer
+    // 模拟进程重启：断开原数据库连接后通过启动生命周期恢复（单独 buildServer 不恢复会话）
     resetDatabaseForTests()
-    const restartedApp = buildServer({ token: TOKEN, logger: false, dataDirectory })
+    const restarted = await startConsoleServer({
+      token: TOKEN,
+      logger: false,
+      dataDirectory,
+      port: 0,
+      backgroundTasks: false,
+    })
+    const restartedApp = restarted.app
 
     try {
       const streamingDetail = agentSessionDetailSchema.parse(
@@ -673,12 +682,19 @@ describe('Bear Agent sessions API', () => {
       expect(collectMessageText(idleDetail.messages[0]!)).toBe('一切正常。')
       expect(collectMessageToolCalls(idleDetail.messages[0]!)[0]?.status).toBe('done')
     } finally {
-      await restartedApp.close()
+      await restarted.close()
     }
 
     // 再次重启应完全幂等，不重复追加中断说明
     resetDatabaseForTests()
-    const restartedAgain = buildServer({ token: TOKEN, logger: false, dataDirectory })
+    const restartedAgainHandle = await startConsoleServer({
+      token: TOKEN,
+      logger: false,
+      dataDirectory,
+      port: 0,
+      backgroundTasks: false,
+    })
+    const restartedAgain = restartedAgainHandle.app
     try {
       const streamingAgain = agentSessionDetailSchema.parse(
         (
@@ -695,7 +711,7 @@ describe('Bear Agent sessions API', () => {
         ).length ?? 0
       expect(noticeCount).toBe(1)
     } finally {
-      await restartedAgain.close()
+      await restartedAgainHandle.close()
     }
   })
 
