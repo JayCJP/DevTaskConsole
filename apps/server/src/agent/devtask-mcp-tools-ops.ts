@@ -132,6 +132,7 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
           resolve(deps.workspacesRoot, requirement.workspacePath),
           deps.workspacesRoot,
         )
+        deps.onServiceChanged?.()
         return mcpOk(publicStoryService(service))
       } catch (error) {
         return mcpError('STORY_SERVICE_START_FAILED', messageOf(error, '启动实例失败。'))
@@ -169,6 +170,7 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
             `${messageOf(error)}（已尝试恢复 ${restored}/${pause.paused.length} 个被暂停的定时巡检，请确认后再重试。）`,
           )
         }
+        deps.onServiceChanged?.()
         return mcpOk({
           storyId: stopped.storyId,
           status: stopped.status,
@@ -193,6 +195,7 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
         const mappings = (await deps.cronMappings.list()).filter(
           (mapping) => mapping.storyId === args.storyId,
         )
+        deps.onServiceChanged?.()
         return mcpOk({
           storyId: removed.storyId,
           removed: true,
@@ -275,6 +278,7 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
           }
           return warning
         })
+        deps.onCronsChanged?.()
         return mcpOk({
           taskId: result.taskId,
           ownerSessionId: result.ownerSessionId,
@@ -322,6 +326,7 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
       }
       try {
         const result = await deps.cronService.updateTask(taskId, patch)
+        deps.onCronsChanged?.()
         return mcpOk(result)
       } catch (error) {
         return handleToolError(error, 'CRON_UPDATE_FAILED', '修改定时巡检失败。')
@@ -338,6 +343,7 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
     async (args) => {
       try {
         await deps.cronService.deleteTask(args.taskId)
+        deps.onCronsChanged?.()
         return mcpOk({ taskId: args.taskId, deleted: true })
       } catch (error) {
         return handleToolError(error, 'CRON_DELETE_FAILED', '删除定时巡检失败。')
@@ -354,6 +360,7 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
     async (args) => {
       try {
         const result = await deps.cronService.renewTask(args.taskId)
+        deps.onCronsChanged?.()
         return mcpOk(result ?? { taskId: args.taskId, renewed: true })
       } catch (error) {
         return handleToolError(error, 'CRON_RENEW_FAILED', '续期定时巡检失败。')
@@ -371,6 +378,7 @@ export function buildOpsDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
     async (args) => {
       try {
         const result = await deps.cronService.dispatchTask(args.taskId, args.prompt)
+        deps.onCronsChanged?.()
         return mcpOk(result)
       } catch (error) {
         return handleToolError(error, 'CRON_DISPATCH_FAILED', '派发定时巡检失败。')

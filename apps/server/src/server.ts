@@ -27,6 +27,10 @@ import {
   type PageDataCacheContext,
 } from './aggregator/page-data-cache.js'
 import {
+  createPageChangeNotifier,
+  type PageChangeNotifier,
+} from './aggregator/page-change-notifier.js'
+import {
   invalidateLiveSession,
   invalidateSessionCost,
   invalidateSessionReplay,
@@ -123,6 +127,8 @@ export interface ServerOptions {
     force?: boolean,
     context?: PageDataCacheContext,
   ) => Promise<Snapshot>
+  /** 页面变更通知器就绪回调（供启动后的后台扫描/恢复接入统一通知） */
+  onPageChangeReady?: (notifier: PageChangeNotifier) => void
   /** 看板 provider；每次实时组装，注入后完全接管 */
   boardProvider?: (
     owner: string,
@@ -371,16 +377,20 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   // 启动期字段只在此处读一次 DB（Q3：改动后需重启才会生效）；
   // 测试注入的 workspacesRoot 仍优先，保证原有注入能力不变。
   const workspacesRoot = options.workspacesRoot ?? getWorkspacesRoot(appSettings)
+  // 页面缓存按页失效通知器在页面 provider 创建后赋值；初始化同步等后台回调通过 holder 引用它
+  const pageChangeState: { notifier?: PageChangeNotifier } = {}
   const workspaceInitializer =
     options.workspaceInitializer ??
     new WorkspaceInitializer({
       settingsStore: settings,
       dataDirectory,
       listWorkspaces: () => workspaceBindings.listWorkspaceSummaries(),
-      // job 成功后扫盘写库：让所有读 DB 的绑定校验立即看到新工作区。
+      // job 成功后扫盘写库：让所有读 DB 的绑定校验立即看到新工作区；
+      // 仅在派生数据真实变化并提交后触发页面失效（202/终态不提前失效）
       syncWorkspacesAfterInit: async () => {
         await syncWorkspaceRegistry(workspacesRoot, workspaceBindings, (msg) => console.warn(msg), {
           entry: '工作区初始化同步',
+          onChanged: () => pageChangeState.notifier?.workspaceChanged(),
         })
       },
     })
@@ -464,15 +474,10 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     ttlMs: 3 * 60 * 60 * 1000,
     onError: (page, error) => app.log.warn({ page, error }, '页面数据后台重建失败，保留旧值'),
   })
-  /** 写操作后失效的页面集合（集中在一处，路由只声明它影响的数据类别） */
-  const invalidatePageCache = {
-    /** 定时任务写/派发后：只影响定时页（收件箱不读 crons） */
-    crons: () => pageDataProvider.invalidate('crons'),
-    /** 工作区/Story 变更后：影响收件箱与实例页（都吃本地工作区与流水线） */
-    workspace: () => pageDataProvider.invalidate('inbox', 'instances'),
-    /** Story 服务启停删后：影响实例页与定时页（crons 依赖运行中服务） */
-    service: () => pageDataProvider.invalidate('instances', 'crons'),
-  }
+  // 页面数据变更通知：集中维护“变更类别 → 页面集合”映射，HTTP/MCP/后台共用
+  const notifier = createPageChangeNotifier((...pages) => pageDataProvider.invalidate(...pages))
+  pageChangeState.notifier = notifier
+  options.onPageChangeReady?.(notifier)
   // 定时任务只读事实：并发去重，且完全不触达上游系统
   const cronFactsProvider = createSingleFlight(
     options.cronFactsProvider ??
@@ -564,6 +569,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     log: options.cronLog ?? ((message) => app.log.warn(message)),
     // 后台 ACP（派发 / 专属会话重建）改变会话回放/用量或新增会话时失效会话缓存
     onSessionMutated: ({ storyId, sessionId, created }) => {
+      notifier.cronChanged()
       if (created) {
         invalidateSessionsCache(storyId)
         return
@@ -614,6 +620,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     gitLab,
     applicationMappings,
     devOps,
+    onWorkspaceChanged: () => notifier.workspaceChanged(),
+    onServiceChanged: () => notifier.serviceChanged(),
+    onCronsChanged: () => notifier.cronChanged(),
     logWarn: (message: string) => app.log.warn(message),
   }
   const agentMcpServers =
@@ -652,7 +661,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   })
 
   // 定时巡检路由与 MCP 工具共用同一用例服务
-  registerCronRoutes(app, { cronService, onCronsChanged: invalidatePageCache.crons })
+  registerCronRoutes(app, { cronService, onCronsChanged: notifier.cronChanged })
   registerStoryServiceRoutes(app, {
     supervisor: storyServiceSupervisor,
     ...(options.serviceMonitor ? { monitor: options.serviceMonitor } : {}),
@@ -660,7 +669,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     client: scheduledTasks,
     workspacesRoot,
     snapshotProvider,
-    onServiceChanged: invalidatePageCache.service,
+    onServiceChanged: notifier.serviceChanged,
   })
   registerUploadRoutes(app, { ensureStoryService })
   registerFsSearchRoutes(app, { ensureStoryService, api: codeBuddyApi })
@@ -701,7 +710,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     gitLab,
     applicationMappings,
     supervisor: storyServiceSupervisor,
-    onWorkspaceChanged: invalidatePageCache.workspace,
+    onWorkspaceChanged: notifier.workspaceChanged,
   })
   registerSettingsRoutes(app, { settings })
   // 初始化状态与配置读写：与认证钩子共用同一 appSettings 实例，
@@ -733,7 +742,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   registerStoryRoutes(app, {
     workspacesRoot,
     workspaces: () => workspaceBindings.listWorkspaceSummaries(),
-    onWorkspaceChanged: invalidatePageCache.workspace,
+    onWorkspaceChanged: notifier.workspaceChanged,
     // 请求未带 TAPD 来源时按工作区绑定表反查，保证骨架一创建就带上需求 ID
     resolveWorkspaceBinding: async (workspaceName) => {
       const bindings = await workspaceBindings.list()
@@ -855,6 +864,7 @@ export async function startServer(): Promise<void> {
   const codeBuddyApi = new CodeBuddyApi()
   const scheduledTasks = new ScheduledTaskClient(codeBuddyApi)
   const serviceMonitor = new ServiceMonitor({ supervisor: storyServiceSupervisor, workspacesRoot })
+  let pageNotifier: PageChangeNotifier | undefined
   const app = buildServer({
     storyServiceSupervisor,
     workspacesRoot,
@@ -863,6 +873,9 @@ export async function startServer(): Promise<void> {
     scheduledTaskClient: scheduledTasks,
     codeBuddyApi,
     serviceMonitor,
+    onPageChangeReady: (notifier) => {
+      pageNotifier = notifier
+    },
   })
   const port = Number(process.env.PORT ?? 7788)
   const host = process.env.HOST ?? '127.0.0.1'
@@ -886,10 +899,17 @@ export async function startServer(): Promise<void> {
   serviceMonitor.start()
 
   void (async () => {
-    // 启动后扫一次工作区目录并写 DB，作为常规读路径的派生数据来源；失败不阻塞监听
-    await syncWorkspaceScanOnStartup(workspacesRoot, workspaceBindings, app.log)
+    // 启动后扫一次工作区目录并写 DB，作为常规读路径的派生数据来源；失败不阻塞监听；
+    // 内容变化并提交成功后触发统一页面失效
+    await syncWorkspaceScanOnStartup(workspacesRoot, workspaceBindings, app.log, () =>
+      pageNotifier?.workspaceChanged(),
+    )
     try {
+      const recoverCandidates = (await storyServiceSupervisor.list()).some(
+        (service) => service.status !== 'stopped',
+      )
       await storyServiceSupervisor.recoverPersistedServices(workspacesRoot)
+      if (recoverCandidates) pageNotifier?.serviceChanged()
       // 恢复顺序固定：先恢复服务与 owner，再重新启用被停服暂停的任务
       const result = await restoreCronOwners({
         mappings: cronMappings,
@@ -899,6 +919,7 @@ export async function startServer(): Promise<void> {
         api: codeBuddyApi,
         log: (message) => app.log.info({ code: 'CRON_OWNER_RECOVERY' }, message),
         onSessionMutated: ({ storyId, sessionId, created }) => {
+          pageNotifier?.cronChanged()
           if (created) {
             invalidateSessionsCache(storyId)
             return
@@ -911,6 +932,7 @@ export async function startServer(): Promise<void> {
         },
       })
       if (result.restored.length || result.failed.length) {
+        pageNotifier?.cronChanged()
         app.log.info(
           {
             restored: result.restored.length,

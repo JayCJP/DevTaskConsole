@@ -17,13 +17,14 @@ export async function syncWorkspaceScanOnStartup(
   workspacesRoot: string,
   store: WorkspaceBindingStore,
   log: FastifyInstance['log'],
+  onChanged?: () => void,
 ): Promise<void> {
   try {
     const summaries = await syncWorkspaceRegistry(
       workspacesRoot,
       store,
       (message) => log.warn(message),
-      { entry: '启动扫描' },
+      { entry: '启动扫描', ...(onChanged ? { onChanged } : {}) },
     )
     log.info(
       { code: 'WORKSPACE_SCAN_INIT', count: summaries.length },

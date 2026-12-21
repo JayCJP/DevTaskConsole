@@ -1,6 +1,6 @@
 import { resolve } from 'node:path'
 import type { WorkspaceSummary } from '@devtask/shared'
-import type { WorkspaceBindingStore, WorkspaceScanInput } from './bindings.js'
+import type { WorkspaceBindingStore, WorkspaceRecord, WorkspaceScanInput } from './bindings.js'
 import { scanWorkspaces, WorkspaceScanIncompleteError } from './registry.js'
 
 /**
@@ -66,6 +66,43 @@ export function toWorkspaceScanInputs(summaries: WorkspaceSummary[]): WorkspaceS
 export interface SyncWorkspaceRegistryOptions {
   /** 触发同步的入口描述（写入错误消息，例如“启动扫描”“HTTP 手动刷新”） */
   entry?: string
+  /** 同步写入成功且内容确实发生变化后的回调（用于失效页面缓存） */
+  onChanged?: () => void
+}
+
+/**
+ * 判断本次扫描内容与数据库既有派生数据是否不同。
+ * 只比较名称、路径、配置文件与项目/缺失项目派生列；占位行与时间戳不参与比较。
+ * @param previous 同步前的全部工作区记录
+ * @param next 本次扫描得到的写入参数
+ * @returns 是否发生变化
+ */
+function scanContentChanged(previous: WorkspaceRecord[], next: WorkspaceScanInput[]): boolean {
+  const previousSignatures = previous
+    .filter((row) => row.path !== '')
+    .map((row) =>
+      JSON.stringify([
+        row.name,
+        row.path,
+        row.workspaceFile ?? null,
+        row.projectsJson ?? null,
+        row.missingProjectsJson ?? null,
+      ]),
+    )
+    .sort()
+  const nextSignatures = next
+    .map((row) =>
+      JSON.stringify([
+        row.name.trim(),
+        row.path.trim(),
+        row.workspaceFile ?? null,
+        row.projectsJson ?? null,
+        row.missingProjectsJson ?? null,
+      ]),
+    )
+    .sort()
+  if (previousSignatures.length !== nextSignatures.length) return true
+  return previousSignatures.some((item, index) => item !== nextSignatures[index])
 }
 
 /**
@@ -96,8 +133,17 @@ export async function syncWorkspaceRegistry(
       logWarn?.(error.message)
       throw error
     }
+    let previousRows: WorkspaceRecord[] | undefined
     try {
-      await bindings.syncScanRows(toWorkspaceScanInputs(scanned.workspaces))
+      previousRows = await bindings.listWorkspaces()
+    } catch (error) {
+      logWarn?.(
+        `读取工作区现有派生数据失败（${error instanceof Error ? error.message : String(error)}），本次同步按已变化处理。`,
+      )
+    }
+    const scanInputs = toWorkspaceScanInputs(scanned.workspaces)
+    try {
+      await bindings.syncScanRows(scanInputs)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       const syncError = new Error(`工作区扫描结果写入失败（入口：${entry}）：${message}`, {
@@ -105,6 +151,14 @@ export async function syncWorkspaceRegistry(
       })
       logWarn?.(syncError.message)
       throw syncError
+    }
+    const changed = previousRows === undefined || scanContentChanged(previousRows, scanInputs)
+    if (changed && options?.onChanged) {
+      try {
+        options.onChanged()
+      } catch (error) {
+        logWarn?.(`工作区变更通知失败：${error instanceof Error ? error.message : String(error)}`)
+      }
     }
     return scanned.workspaces
   })

@@ -234,4 +234,30 @@ describe('workspace scan completeness', () => {
     expect(log.warn).toHaveBeenCalled()
     expect(await bindings.listWorkspaces()).toEqual(beforeRows)
   })
+
+  it('notifies only when synced derived data actually changes', async () => {
+    const root = await createRoot()
+    const { bindings } = await createBindings()
+    await createWorkspace(root, 'good')
+    const onChanged = vi.fn()
+
+    await syncWorkspaceRegistry(root, bindings, undefined, { entry: '启动扫描', onChanged })
+    expect(onChanged).toHaveBeenCalledTimes(1)
+
+    // 内容未变：不重复通知
+    await syncWorkspaceRegistry(root, bindings, undefined, { entry: 'HTTP 手动刷新', onChanged })
+    expect(onChanged).toHaveBeenCalledTimes(1)
+
+    // 新增工作区：内容变化后通知
+    await createWorkspace(root, 'good-2')
+    await syncWorkspaceRegistry(root, bindings, undefined, { entry: 'HTTP 手动刷新', onChanged })
+    expect(onChanged).toHaveBeenCalledTimes(2)
+
+    // 扫描不完整：失败且不触发通知
+    await createWorkspace(root, 'broken', { declaration: 'oops' })
+    await expect(
+      syncWorkspaceRegistry(root, bindings, undefined, { entry: 'HTTP 手动刷新', onChanged }),
+    ).rejects.toBeInstanceOf(WorkspaceScanIncompleteError)
+    expect(onChanged).toHaveBeenCalledTimes(2)
+  })
 })

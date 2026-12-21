@@ -78,6 +78,12 @@ export interface DevtaskMcpDeps {
   applicationMappings: ApplicationMappingStore
   /** DevOps 适配器 */
   devOps: DevOpsAdapter
+  /** 工作区同步/绑定/需求有效变化后的页面失效回调（与 HTTP 共用同一通知器） */
+  onWorkspaceChanged?: () => void
+  /** 实例有效状态变化后的页面失效回调 */
+  onServiceChanged?: () => void
+  /** 定时巡检有效变化后的页面失效回调 */
+  onCronsChanged?: () => void
   /** 告警日志回调 */
   logWarn?: (message: string) => void
 }

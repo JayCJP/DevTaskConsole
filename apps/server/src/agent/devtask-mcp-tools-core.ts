@@ -229,7 +229,10 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
           deps.workspacesRoot,
           deps.workspaceBindings,
           deps.logWarn,
-          { entry: 'MCP refresh_workspaces' },
+          {
+            entry: 'MCP refresh_workspaces',
+            ...(deps.onWorkspaceChanged ? { onChanged: deps.onWorkspaceChanged } : {}),
+          },
         )
         return mcpOk({
           workspaces: summaries,
@@ -718,6 +721,7 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
         await deps.workspaceBindings.deleteWorkspaceByName(args.workspaceName)
         // 主操作完成后按捕获目标清理实例；失败只告警，不回滚已删的工作区
         await cleanupCapturedWorkspaceService(cleanupDeps, captured, result.warnings, result.logs)
+        deps.onWorkspaceChanged?.()
         return mcpOk(result)
       } catch (error) {
         if (error instanceof WorkspaceNotFoundError) {
@@ -751,6 +755,7 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
           try {
             await syncWorkspaceRegistry(deps.workspacesRoot, deps.workspaceBindings, deps.logWarn, {
               entry: 'MCP 绑定补扫',
+              ...(deps.onWorkspaceChanged ? { onChanged: deps.onWorkspaceChanged } : {}),
             })
             workspaces = await deps.workspaceBindings.listWorkspaceSummaries()
             target = workspaces.find((workspace) => workspace.name === args.workspaceName)
@@ -770,6 +775,7 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
           ...(args.storyTitle ? { storyTitle: args.storyTitle } : {}),
           ...(args.tapdUrl ? { tapdUrl: args.tapdUrl } : {}),
         })
+        deps.onWorkspaceChanged?.()
         return mcpOk({ tapdStoryId, workspaceName: target.name, bindings })
       } catch (error) {
         if (error instanceof WorkspaceBindingConflictError) {
@@ -797,11 +803,20 @@ export function buildCoreDevtaskTools(deps: DevtaskMcpDeps): DevtaskToolList {
           bindings: deps.workspaceBindings,
           supervisor: deps.storyServiceSupervisor,
         }
+        let hadBinding = true
+        try {
+          hadBinding = (await deps.workspaceBindings.list()).some(
+            (item) => item.tapdStoryId === tapdStoryId,
+          )
+        } catch {
+          // 读取失败时保持保守：主操作若成功仍失效
+        }
         const warnings: string[] = []
         const logs: string[] = []
         const captured = await captureWorkspaceCleanup(cleanupDeps, { tapdStoryId }, warnings, logs)
         const bindings = await deps.workspaceBindings.remove(tapdStoryId)
         await cleanupCapturedWorkspaceService(cleanupDeps, captured, warnings, logs)
+        if (hadBinding) deps.onWorkspaceChanged?.()
         return mcpOk({ tapdStoryId, bindings, warnings, logs })
       } catch (error) {
         if (error instanceof WorkspaceBindingInputError) {

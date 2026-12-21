@@ -123,7 +123,10 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
           deps.workspacesRoot,
           deps.bindings,
           (message) => request.log.warn(message),
-          { entry: 'HTTP 手动刷新' },
+          {
+            entry: 'HTTP 手动刷新',
+            ...(deps.onWorkspaceChanged ? { onChanged: deps.onWorkspaceChanged } : {}),
+          },
         )
       }
       // 常规读：直接读 DB 派生数据，不扫盘、不写库
@@ -260,7 +263,10 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
             deps.workspacesRoot,
             deps.bindings,
             (message) => request.log.warn(message),
-            { entry: 'HTTP 绑定补扫' },
+            {
+              entry: 'HTTP 绑定补扫',
+              ...(deps.onWorkspaceChanged ? { onChanged: deps.onWorkspaceChanged } : {}),
+            },
           )
           workspaces = await deps.bindings.listWorkspaceSummaries()
           target = workspaces.find((workspace) => workspace.name === body.data.workspaceName)
@@ -318,6 +324,15 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
     const params = z.object({ tapdStoryId: z.string().min(1).max(200) }).safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
     try {
+      // 重复解绑已不存在的绑定属于无变化操作，不触发页面失效
+      let hadBinding = true
+      try {
+        hadBinding = (await deps.bindings.list()).some(
+          (item) => item.tapdStoryId === params.data.tapdStoryId,
+        )
+      } catch {
+        // 读取失败时保持保守：主操作若成功仍失效
+      }
       // 解绑前捕获绑定、工作区路径/项目、本地需求与实例登记，再执行解绑主操作
       const warnings: string[] = []
       const logs: string[] = []
@@ -329,7 +344,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
       )
       const bindings = await deps.bindings.remove(params.data.tapdStoryId)
       await cleanupCapturedWorkspaceService(cleanupDepsOf(deps), captured, warnings, logs)
-      deps.onWorkspaceChanged?.()
+      if (hadBinding) deps.onWorkspaceChanged?.()
       return { bindings, warnings, logs }
     } catch (error) {
       request.log.error(
@@ -356,8 +371,8 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
   app.post('/api/v1/workspaces/initialize', async (request, reply) => {
     try {
       const job = await deps.initializer.start(request.body)
-      // 初始化任务已提交（202，尚未落盘）：先失效一次，完成后的 GET job 状态变化也会再失效
-      deps.onWorkspaceChanged?.()
+      // 初始化任务仅已提交（202，尚未落盘）：不提前失效页面缓存；
+      // 由任务成功后的异步同步在派生数据变化提交后触发失效
       return reply.code(202).send(job)
     } catch (error) {
       return workspaceInitializationError(request, reply, error)
@@ -375,10 +390,8 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
           message: 'Workspace initialization job was not found.',
         },
       })
-    // 任务完成后工作区落盘：状态轮询到终态时失效页面缓存（保证任务完成即看到新工作区/Story）
-    if (job.status === 'succeeded' || job.status === 'failed') {
-      deps.onWorkspaceChanged?.()
-    }
+    // 仅返回任务状态；页面失效由初始化成功后的异步同步在内容变化提交后触发
+    // （返回 202 接受或仅任务终态不提前失效）
     return job
   })
 
