@@ -3,7 +3,11 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { PageKind } from './aggregator/snapshot.js'
-import { PAGE_CACHEABLE_PAGES, buildServer, createPageTtlCache } from './server.js'
+import {
+  createPageDataCache as createPageTtlCache,
+  PAGE_CACHEABLE_PAGES,
+} from './aggregator/page-data-cache.js'
+import { buildServer } from './server.js'
 import { resetDatabaseForTests } from './storage/database.js'
 
 describe('createPageTtlCache 页面级短缓存（SWR）', () => {
@@ -198,6 +202,137 @@ describe('createPageTtlCache 页面级短缓存（SWR）', () => {
     await stale
     // 旧任务晚到也不得写回覆盖新值
     expect(await cached('inbox')).toEqual({ n: 2 })
+  })
+
+  it('失效后的并发普通读取共享一次重建，失败时共同报错并可重试', async () => {
+    let resolveRebuild: ((value: { n: number }) => void) | undefined
+    const provider = vi
+      .fn<(page: PageKind, force?: boolean) => Promise<{ n: number }>>()
+      .mockResolvedValueOnce({ n: 1 })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRebuild = resolve
+          }),
+      )
+    const cached = createPageTtlCache(provider, {
+      cacheablePages: PAGE_CACHEABLE_PAGES,
+      ttlMs: 60_000,
+    })
+
+    expect(await cached('inbox')).toEqual({ n: 1 })
+    cached.invalidate('inbox')
+    const first = cached('inbox')
+    const second = cached('inbox')
+    expect(provider).toHaveBeenCalledTimes(2)
+    resolveRebuild?.({ n: 2 })
+    expect(await first).toEqual({ n: 2 })
+    expect(await second).toEqual({ n: 2 })
+
+    // 失效后再失败：等待读取都收到错误，下一次读取重试且不复活旧值
+    let rejectRebuild: ((error: Error) => void) | undefined
+    provider.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectRebuild = reject
+        }),
+    )
+    cached.invalidate('inbox')
+    const failA = cached('inbox')
+    const failB = cached('inbox')
+    rejectRebuild?.(new Error('rebuild failed'))
+    await expect(failA).rejects.toThrow('rebuild failed')
+    await expect(failB).rejects.toThrow('rebuild failed')
+    provider.mockResolvedValueOnce({ n: 3 })
+    expect(await cached('inbox')).toEqual({ n: 3 })
+  })
+
+  it('未失效时强刷失败返回旧缓存，失效后无缓存时强刷失败返回错误', async () => {
+    let call = 0
+    const provider = vi.fn(async (page: PageKind, force?: boolean) => {
+      call += 1
+      if (force && call === 2) throw new Error('force failed')
+      if (force && call === 3) throw new Error('force failed again')
+      if (page !== 'inbox') return { n: -1 }
+      return { n: call }
+    })
+    const cached = createPageTtlCache(provider, {
+      cacheablePages: PAGE_CACHEABLE_PAGES,
+      ttlMs: 60_000,
+    })
+
+    const first = await cached('inbox')
+    expect(first).toEqual({ n: 1 })
+    // 未失效：强刷失败降级返回旧值
+    expect(await cached('inbox', true)).toEqual({ n: 1 })
+    // 主动失效后强刷失败：没有有效缓存，按原错误契约返回
+    cached.invalidate('inbox')
+    await expect(cached('inbox', true)).rejects.toThrow('force failed again')
+  })
+
+  it('过期后台重建进行中到达强刷时，旧后台结果不覆盖强刷结果', async () => {
+    vi.useFakeTimers()
+    let resolveBackground: ((value: { n: number }) => void) | undefined
+    let call = 0
+    const provider = vi.fn(async (_page: PageKind) => {
+      call += 1
+      if (call === 1) return { n: 1 }
+      if (call === 2) {
+        return new Promise<{ n: number }>((resolve) => {
+          resolveBackground = resolve
+        })
+      }
+      return { n: 3 }
+    })
+    const cached = createPageTtlCache(provider, {
+      cacheablePages: PAGE_CACHEABLE_PAGES,
+      ttlMs: 1_000,
+    })
+
+    expect(await cached('inbox')).toEqual({ n: 1 })
+    vi.advanceTimersByTime(1_500)
+    // 过期返回旧值并触发后台重建（挂起）
+    expect(await cached('inbox')).toEqual({ n: 1 })
+    expect(provider).toHaveBeenCalledTimes(2)
+    // 强刷穿透并完成
+    expect(await cached('inbox', true)).toEqual({ n: 3 })
+    // 旧后台重建晚到：不得覆盖强刷结果
+    resolveBackground?.({ n: 2 })
+    await vi.runAllTimersAsync()
+    expect(await cached('inbox')).toEqual({ n: 3 })
+  })
+
+  it('不可缓存页面按上下文合并同参在途请求且不跨上下文共享', async () => {
+    let resolveFirst: ((value: { page: PageKind }) => void) | undefined
+    const provider = vi
+      .fn<
+        (
+          page: PageKind,
+          force?: boolean,
+          context?: { storyId?: string },
+        ) => Promise<{ page: PageKind }>
+      >()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve
+          }),
+      )
+      .mockResolvedValueOnce({ page: 'detail' })
+      .mockResolvedValueOnce({ page: 'detail' })
+    const cached = createPageTtlCache(provider, {
+      cacheablePages: PAGE_CACHEABLE_PAGES,
+      ttlMs: 60_000,
+    })
+
+    const storyA1 = cached('detail', false, { storyId: 'A' })
+    const storyA2 = cached('detail', false, { storyId: 'A' })
+    const storyB = cached('detail', false, { storyId: 'B' })
+    expect(provider).toHaveBeenCalledTimes(2)
+    resolveFirst?.({ page: 'detail' })
+    await expect(storyA1).resolves.toEqual({ page: 'detail' })
+    await expect(storyA2).resolves.toEqual({ page: 'detail' })
+    await expect(storyB).resolves.toEqual({ page: 'detail' })
   })
 })
 
