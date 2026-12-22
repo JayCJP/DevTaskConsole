@@ -138,6 +138,16 @@ interface AgentChunkDedupTracker {
   byMessagePostChunks: Map<string, string[]>
   /** 无 messageId 分片：最近一次计入的快照（按目标消息区分） */
   noId?: AgentChunkLastApplied & { messageKey: string }
+  /** toolCallId -> 已应用到 outputText 的 combinedOutput 精确集合（按内容精确去重，不看是否连续到达） */
+  toolOutputApplied: Map<string, ToolOutputAppliedEntry>
+}
+
+/** 单个 toolCallId 已应用的输出内容集合与最近更新时间（TTL 清理用） */
+interface ToolOutputAppliedEntry {
+  /** 已追加进 outputText 的 combinedOutput 精确内容（相同内容再次出现时跳过） */
+  applied: Set<string>
+  /** 最近一次应用/命中的时间戳（毫秒） */
+  updatedAt: number
 }
 
 /** 单个 messageId（或无 ID 目标消息）最近一次计入分片的去重快照 */
@@ -157,6 +167,11 @@ const AGENT_CHUNK_DEDUP_TTL_MS = 30_000
 
 /** 单字符助手分片（如「哈」「哈」「哈」）连续到达时允许保留的最大次数 */
 const AGENT_CHUNK_SINGLE_CHAR_RUN_LIMIT = 3
+
+/** 每个会话状态最多保留的工具输出去重记录数（超出淘汰最久未更新的 toolCallId，防止长会话无界增长） */
+const TOOL_OUTPUT_DEDUP_MAX_TOOL_CALLS = 200
+/** 单个 toolCallId 最多记录的已应用输出内容条数（超出淘汰最早记录，防止超大输出集合无界增长） */
+const TOOL_OUTPUT_DEDUP_MAX_ENTRIES_PER_TOOL = 200
 
 /** 按会话状态弱引用保存助手分片去重记录，避免污染 AcpConversationState 的可观察结构 */
 // 用 Symbol 挂在会话状态上：随状态生命周期释放，且不参与 JSON 序列化/响应式观察
@@ -661,6 +676,7 @@ function getAgentChunkDedupTracker(
       byMessageContentCount: new Map(),
       resetMessageIds: new Set(),
       byMessagePostChunks: new Map(),
+      toolOutputApplied: new Map(),
     }
     holder[AGENT_CHUNK_TRACKER] = tracker
   }
@@ -676,23 +692,77 @@ function getAgentChunkDedupTracker(
   if (tracker.noId && now - tracker.noId.updatedAt > AGENT_CHUNK_DEDUP_TTL_MS) {
     tracker.noId = undefined
   }
+  // 清理过期的工具输出去重记录（超出 TTL 的工具调用不再保留已应用内容集合）
+  for (const [toolCallId, entry] of tracker.toolOutputApplied) {
+    if (now - entry.updatedAt > AGENT_CHUNK_DEDUP_TTL_MS) {
+      tracker.toolOutputApplied.delete(toolCallId)
+    }
+  }
   return tracker
 }
 
 /**
- * 判断并记录一次带 messageId 的助手分片到达，返回本次是否允许计入内容。
+ * 判断某工具调用的本次输出内容是否已应用过，并在尚未应用时记录（精确内容去重）。
+ * 规则：同一 toolCallId 的相同 combinedOutput 只追加一次（无论是否连续到达、是否来自双流/回放重复）；
+ * 不同内容按到达顺序拼接；从未作为独立更新出现过的内容即使恰好是前文末尾的子串也会正常追加。
+ * @param tracker 去重记录
+ * @param toolCallId 工具调用 ID
+ * @param output 本次 combinedOutput 精确内容
+ * @param now 当前时间戳（毫秒）
+ * @returns 已应用过返回 true（应跳过追加）；首次应用返回 false（已记录）
+ */
+function isToolOutputAlreadyApplied(
+  tracker: AgentChunkDedupTracker,
+  toolCallId: string,
+  output: string,
+  now: number,
+): boolean {
+  let entry = tracker.toolOutputApplied.get(toolCallId)
+  if (entry?.applied.has(output)) {
+    entry.updatedAt = now
+    return true
+  }
+  if (!entry) {
+    // 超出会话级工具调用数上限：淘汰最久未更新的记录，控制内存
+    if (tracker.toolOutputApplied.size >= TOOL_OUTPUT_DEDUP_MAX_TOOL_CALLS) {
+      let oldestId: string | undefined
+      let oldestAt = Number.POSITIVE_INFINITY
+      for (const [id, candidate] of tracker.toolOutputApplied) {
+        if (candidate.updatedAt < oldestAt) {
+          oldestAt = candidate.updatedAt
+          oldestId = id
+        }
+      }
+      if (oldestId !== undefined) tracker.toolOutputApplied.delete(oldestId)
+    }
+    entry = { applied: new Set(), updatedAt: now }
+    tracker.toolOutputApplied.set(toolCallId, entry)
+  }
+  if (entry.applied.size >= TOOL_OUTPUT_DEDUP_MAX_ENTRIES_PER_TOOL) {
+    // Set 迭代顺序即插入顺序：淘汰最早记录的内容（仅极端长输出下触发）
+    const oldestOutput = entry.applied.values().next().value
+    if (oldestOutput !== undefined) entry.applied.delete(oldestOutput)
+  }
+  entry.applied.add(output)
+  entry.updatedAt = now
+  return false
+}
+
+/**
+ * 记录一次带 messageId 的助手分片到达并维护该消息的分片序列。
  * 去重规则（按 messageId + 去首尾空白的内容全量计数）：
- * - 相同的多字符分片（如「你好」「流式」「片段」）第二次到达视为双流/重连重复分片，丢弃不追加；
+ * - 相同的多字符分片（如「你好」「流式」「片段」）第二次到达视为双流/重连重复分片，不进入到达序列；
  * - 相同的单字符分片（如「哈」「哈」「哈」）按流式分片语义视为合法重复，最多保留 3 次；
  * - 不同内容各自计数并进入分片序列，保留同一消息的合法多分片拼接；
  * - POST 主数据源（source='post'）到达过的分片始终进入有序的 POST 序列，
  *   即使通知流已先到过同一分片，也保证双流交错时可按 POST 顺序重建正文。
+ * 恒不丢事件：重复分片虽不进入到达序列，仍会触发调用方按序列重建正文（POST 序列可能已补全顺序）。
  * @param tracker 去重记录
  * @param messageId 消息 ID
  * @param key 归一化后的分片内容
  * @param now 当前时间戳（毫秒）
  * @param source 事件来源（POST 响应流 / GET 通知流）
- * @returns 允许计入返回 true；重复到达返回 false
+ * @returns 无返回值
  */
 function recordAgentChunkArrival(
   tracker: AgentChunkDedupTracker,
@@ -700,7 +770,7 @@ function recordAgentChunkArrival(
   key: string,
   now: number,
   source?: 'post' | 'notify',
-): boolean {
+): void {
   let counts = tracker.byMessageContentCount.get(messageId)
   if (!counts) {
     counts = new Map()
@@ -717,8 +787,8 @@ function recordAgentChunkArrival(
     tracker.byMessagePostChunks.set(messageId, postList)
   }
   if (seenCount >= limit) {
-    // 重复分片不进入到达序列，但返回 true 让调用方仍触发一次重建（POST 序列可能已补全顺序）
-    return true
+    // 重复分片不进入到达序列；调用方仍会触发一次重建（返回类型为 void，调用方不依赖布尔结果）
+    return
   }
   counts.set(key, seenCount + 1)
   tracker.byMessageId.set(messageId, {
@@ -730,7 +800,6 @@ function recordAgentChunkArrival(
   const list = tracker.byMessageChunks.get(messageId) ?? []
   list.push(key)
   tracker.byMessageChunks.set(messageId, list)
-  return true
 }
 
 /**
@@ -740,14 +809,14 @@ function recordAgentChunkArrival(
  * @param messageKey 目标助手消息 id
  * @param text 分片文本
  * @param now 当前时间戳（毫秒）
- * @returns 恒为 true（不拦截）
+ * @returns 无返回值（恒不拦截）
  */
 function acceptAgentChunkWithoutId(
   tracker: AgentChunkDedupTracker,
   messageKey: string,
   text: string,
   now: number,
-): boolean {
+): void {
   const key = normalizeAgentChunkKey(text)
   const last = tracker.noId
   const same = Boolean(last) && last!.messageKey === messageKey && last!.text === key
@@ -757,7 +826,6 @@ function acceptAgentChunkWithoutId(
     runLength: same ? last!.runLength + 1 : 1,
     updatedAt: now,
   }
-  return true
 }
 
 /**
@@ -960,22 +1028,15 @@ export function applySessionUpdate(
         : ensureAssistantMessage(state)
     }
     const effectiveMessageId = messageId ?? target.messageId
-    // 3) 去重判定：有 messageId 按 messageId + 内容计数；无 messageId 按目标消息最近连续相同内容
-    let accepted = false
+    // 3) 去重记录：有 messageId 按 messageId + 内容计数；无 messageId 记录目标消息最近连续相同内容
     if (effectiveMessageId) {
       const contentKey = normalizeAgentChunkKey(chunkText)
-      accepted = recordAgentChunkArrival(
-        tracker,
-        effectiveMessageId,
-        contentKey,
-        now,
-        options.source,
-      )
+      recordAgentChunkArrival(tracker, effectiveMessageId, contentKey, now, options.source)
     } else {
-      accepted = acceptAgentChunkWithoutId(tracker, target.id, chunkText, now)
+      acceptAgentChunkWithoutId(tracker, target.id, chunkText, now)
     }
     // 4) 有 messageId 时：按该消息已计入的分片序列重建正文（双流交错到达时自动归并顺序、去重）
-    if (effectiveMessageId && accepted) {
+    if (effectiveMessageId) {
       const cur = state.messages.find((item) => item.id === target.id)
       if (cur) {
         // POST 响应流完整有序，优先以其分片序列重建；无 POST 序列时退回按到达顺序的序列
@@ -997,12 +1058,10 @@ export function applySessionUpdate(
       }
       return
     }
-    if (accepted) {
-      // 无 messageId：沿用累积拼接
-      const cur = state.messages.find((item) => item.id === target.id)
-      if (cur) {
-        cur.content = cur.content + chunkText
-      }
+    // 无 messageId：沿用累积拼接
+    const cur = state.messages.find((item) => item.id === target.id)
+    if (cur) {
+      cur.content = cur.content + chunkText
     }
     return
   }
@@ -1106,20 +1165,18 @@ export function applySessionUpdate(
     }
     const contentText = extractToolTextContent(update.content)
     const rawOutputText = extractRawOutputText(update.rawOutput, update.toolResult)
-    // 输出文本：结构化 content 与 rawOutput/toolResult 二选一拼接（都格式化会产生 JSON 与纯文本重复）
-    const resultText = rawOutputText
-      ? rawOutputText
-      : formatStructuredValue(update.toolResult ?? update.rawOutput)
+    // 输出文本口径：结构化 toolResult/rawOutput 优先格式化（字符串原样、对象 JSON），恢复原有展示口径
+    const resultText = formatStructuredValue(update.toolResult ?? update.rawOutput)
     // 输出拼接而非覆盖：同一工具可能分多条 update 逐步吐出 content
     const combinedOutput = [contentText, resultText].filter(Boolean).join('\n')
     if (rawOutputText) tc.rawOutputText = rawOutputText
     if (combinedOutput) {
       const previous = typeof tc.outputText === 'string' ? tc.outputText : ''
-      // 去重：同一 toolCallId 相同内容重复到达（双流/回放重复事件）时不重复拼接
-      const alreadyAppended =
-        previous === combinedOutput ||
-        (previous.length > 0 && previous.endsWith(`\n${combinedOutput}`))
-      if (!alreadyAppended) {
+      // 去重：同一 toolCallId 的相同 combinedOutput 精确去重（无论是否连续到达、是否来自双流/回放重复）；
+      // 不同内容按到达顺序拼接，前文末尾恰好包含的新内容不视为重复
+      const now = Date.now()
+      const tracker = getAgentChunkDedupTracker(state, now)
+      if (!isToolOutputAlreadyApplied(tracker, toolCallId, combinedOutput, now)) {
         tc.outputText = previous ? `${previous}\n${combinedOutput}` : combinedOutput
       }
     }

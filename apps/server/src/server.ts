@@ -36,6 +36,7 @@ import {
   invalidateSessionReplay,
   invalidateSessionsCache,
   invalidateStorySessionDetails,
+  getReplayLogSink,
   setReplayLogSink,
   type ReplayLogCode,
   type ReplayLogPayload,
@@ -89,7 +90,11 @@ import { registerCronRoutes } from './routes/crons.js'
 import { registerStoryServiceRoutes } from './routes/story-services.js'
 import { registerUploadRoutes } from './routes/uploads.js'
 import { registerCodeBuddySessionRoutes } from './routes/codebuddy-sessions.js'
-import { registerAcpRoutes, type AcpReplayErrorLog, type AcpRouteDeps } from './routes/acp.js'
+import {
+  registerAcpRoutes,
+  type AcpReplayErrorLog,
+  type AcpReplaySourceResolver,
+} from './routes/acp.js'
 import { registerFsSearchRoutes } from './routes/fs-search.js'
 import { registerDevOpsRoutes } from './routes/devops.js'
 import { registerGitLabRoutes } from './routes/gitlab.js'
@@ -146,8 +151,9 @@ export interface ServerOptions {
   logAcpReplayError?: (info: AcpReplayErrorLog) => void
   /**
    * 可选：请求范围内稳定的事件来源标签（透传给 ACP 回放采集日志的 `source`）；缺省 `acp` / `acp-get`。
+   * 与 ACP 路由的 `replaySource` 共用同一解析器类型。
    */
-  replaySource?: (input: Parameters<NonNullable<AcpRouteDeps['replaySource']>>[0]) => string
+  replaySource?: AcpReplaySourceResolver
   /** 快照构建器；每次实时组装，注入后完全接管 */
   snapshotProvider?: (force?: boolean) => Promise<Snapshot>
   /** 页面级数据构建器；按页只构建必要段，注入后完全接管 */
@@ -739,10 +745,12 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   // 回放可观测性：把缓存层的结构化回放日志接入应用日志器（只记录元信息，不含正文/凭据）。
   // 缓存模块通过可替换的全局 sink 输出日志，这里在装配时绑定到本 app 的日志器。
   const replayLogSink: ReplayLogSink = (code, payload) => logReplayEvent(app, code, payload)
-  setReplayLogSink(options.replayLogSink ?? replayLogSink)
+  const installedReplayLogSink = options.replayLogSink ?? replayLogSink
+  setReplayLogSink(installedReplayLogSink)
   app.addHook('onClose', async () => {
-    // 恢复全局回放日志 sink：避免多次 buildServer / 测试之间互相污染（后建的实例释放后仍指向已关闭的日志器）
-    setReplayLogSink(undefined)
+    // 恢复全局回放日志 sink：仅当当前 sink 仍是本 app 安装的那个时才清空，
+    // 避免多实例（如并发测试）关闭时误清另一个仍在运行的实例安装的 sink
+    if (getReplayLogSink() === installedReplayLogSink) setReplayLogSink(undefined)
   })
   const logAcpReplayError: (info: AcpReplayErrorLog) => void =
     options.logAcpReplayError ??

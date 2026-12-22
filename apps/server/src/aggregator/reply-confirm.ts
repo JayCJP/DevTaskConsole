@@ -13,7 +13,7 @@ export const LIGHT_REPLY_MESSAGE_ID_PREFIX = 'light:'
 /** 助手确认宽限窗口：默认 30 秒；窗口内收到助手消息分片或会话结束事件即确认，超时回退清空该会话回放 */
 export const REPLY_CONFIRM_GRACE_MS = 30_000
 
-/** 轻量回复确认结果：已确认 / 超时回退 / 被外部失效（删除、清空、回退）而取消 */
+/** 轻量回复确认结果：已确认 / 超时回退 / 被外部失效（删除、清空、回退）而作废 */
 export type ReplyConfirmOutcome = 'confirmed' | 'timeout' | 'invalidated'
 
 /** 合成用户消息事件的输入 */
@@ -86,7 +86,7 @@ export interface ReplyConfirmTrackerOptions {
   timers?: ReplyConfirmTimers
   /** 超时回退回调；缺省 `invalidateSessionReplay(storyId, sessionId)` */
   onTimeout?: (storyId: string, sessionId: string) => void
-  /** 确认结果观察回调（测试可断言 confirmed / timeout / cancelled） */
+  /** 确认结果观察回调（测试可断言 confirmed / timeout / invalidated） */
   onOutcome?: (info: { storyId: string; sessionId: string; outcome: ReplyConfirmOutcome }) => void
 }
 

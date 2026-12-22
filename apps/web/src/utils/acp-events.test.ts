@@ -369,7 +369,9 @@ describe('tool_call_update 去重', () => {
     applySessionUpdate(state, update)
     applySessionUpdate(state, update)
     const tc = state.messages[0]!.toolCalls[0]!
-    expect(tc.outputText).toBe('ok')
+    // 结构化 rawOutput 按原展示口径格式化为 JSON；rawOutputText 仍填充原始文本
+    expect(tc.outputText).toBe(JSON.stringify({ type: 'text', text: 'ok' }, null, 2))
+    expect(tc.rawOutputText).toBe('ok')
     expect(tc.status).toBe('completed')
   })
 
@@ -423,7 +425,135 @@ describe('tool_call_update 去重', () => {
     for (const event of events) {
       applySessionUpdate(state, event, { isReplay: true })
     }
-    expect(state.messages[0]!.toolCalls[0]!.outputText).toBe('done')
+    // 重复的 rawOutput 更新只拼接一次（结构化格式化口径），rawOutputText 仍填充原始文本
+    expect(state.messages[0]!.toolCalls[0]!.outputText).toBe(
+      JSON.stringify({ type: 'text', text: 'done' }, null, 2),
+    )
+    expect(state.messages[0]!.toolCalls[0]!.rawOutputText).toBe('done')
+  })
+
+  it('同一 toolCallId 相同 combinedOutput 精确去重：非连续重复也跳过，A/B 交错不重复追加', () => {
+    const state = buildState()
+    applySessionUpdate(state, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-dup',
+      toolName: 'Bash',
+      title: '执行',
+      kind: 'execute',
+      status: 'in_progress',
+    })
+    const output = (text: string) => ({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-dup',
+      content: [{ type: 'content', content: { type: 'text', text } }],
+    })
+    // A → B → A → B：A、B 各只追加一次（无论是否连续到达），拼接顺序为首次到达顺序
+    applySessionUpdate(state, output('A'))
+    applySessionUpdate(state, output('B'))
+    applySessionUpdate(state, output('A'))
+    applySessionUpdate(state, output('B'))
+    expect(state.messages[0]!.toolCalls[0]!.outputText).toBe('A\nB')
+  })
+
+  it('前文是 a\\nb、新更新是 b（此前未作为独立更新出现过）时仍追加，不被误判为重复', () => {
+    const state = buildState()
+    applySessionUpdate(state, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-sub',
+      toolName: 'Bash',
+      title: '执行',
+      kind: 'execute',
+      status: 'in_progress',
+    })
+    const output = (text: string) => ({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-sub',
+      content: [{ type: 'content', content: { type: 'text', text } }],
+    })
+    // 前文为 a\nb（前一条 combinedOutput 精确为 'a\nb'，末尾恰好包含 '\nb'）
+    applySessionUpdate(state, output('a\nb'))
+    // 新更新 combinedOutput 为 'b'：精确内容此前未应用过，必须追加
+    applySessionUpdate(state, output('b'))
+    expect(state.messages[0]!.toolCalls[0]!.outputText).toBe('a\nb\nb')
+    // 再次到达相同的 'b'：已应用过，跳过
+    applySessionUpdate(state, output('b'))
+    expect(state.messages[0]!.toolCalls[0]!.outputText).toBe('a\nb\nb')
+  })
+
+  it('buildConversationFromReplay 重建同样按精确内容去重（非连续重复与末尾子串均按规则处理）', () => {
+    const toolCall = replayEvent({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-replay',
+      toolName: 'Bash',
+      title: '执行',
+      kind: 'execute',
+      status: 'in_progress',
+    })
+    const output = (text: string) =>
+      replayEvent({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-replay',
+        content: [{ type: 'content', content: { type: 'text', text } }],
+      })
+    const state = buildConversationFromReplay([
+      toolCall,
+      output('a\nb'),
+      output('a\nb'), // 重复（跨流/重连）
+      output('b'), // 前文末尾子串，但从未作为独立更新出现过 → 追加
+    ])
+    expect(state.messages[0]!.toolCalls[0]!.outputText).toBe('a\nb\nb')
+  })
+
+  it('工具输出展示口径：结构化 toolResult/rawOutput 仍格式化为 JSON，同时填充 rawOutputText 供详情展示', () => {
+    const state = buildState()
+    applySessionUpdate(state, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-fmt',
+      toolName: 'Bash',
+      title: '执行',
+      kind: 'execute',
+      status: 'in_progress',
+    })
+    // 结构化 rawOutput（含 text 字段）：outputText 保持不变的结构化格式化口径（JSON 缩进）
+    applySessionUpdate(state, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-fmt',
+      rawOutput: { type: 'text', text: 'raw text' },
+    })
+    const tc = state.messages[0]!.toolCalls[0]!
+    expect(tc.outputText).toBe(JSON.stringify({ type: 'text', text: 'raw text' }, null, 2))
+    expect(tc.rawOutputText).toBe('raw text')
+  })
+
+  it('toolResult 为对象时格式化为 JSON，字符串时原样输出并填充 rawOutputText', () => {
+    const state = buildState()
+    applySessionUpdate(state, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-fmt-2',
+      toolName: 'Bash',
+      title: '执行',
+      kind: 'execute',
+      status: 'in_progress',
+    })
+    applySessionUpdate(state, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-fmt-2',
+      toolResult: { exitCode: 0, stdout: 'ok' },
+    })
+    const tc = state.messages[0]!.toolCalls[0]!
+    expect(tc.outputText).toBe(JSON.stringify({ exitCode: 0, stdout: 'ok' }, null, 2))
+    expect(tc.rawOutputText).toBeUndefined()
+
+    // 字符串 toolResult：原样输出，rawOutputText 同步填充
+    applySessionUpdate(state, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-fmt-2',
+      toolResult: 'plain result',
+    })
+    expect(tc.outputText).toBe(
+      `${JSON.stringify({ exitCode: 0, stdout: 'ok' }, null, 2)}\nplain result`,
+    )
+    expect(tc.rawOutputText).toBe('plain result')
   })
 })
 
