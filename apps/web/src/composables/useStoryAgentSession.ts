@@ -45,13 +45,80 @@ export function useStoryAgentSession() {
   const sessionCost = ref<CodeBuddySessionCost | null>(null)
 
   /**
+   * 订阅页面级 SSE：一条连接承载多需求多会话事件，按归属字段过滤后交给现有渲染函数。
+   */
+  function startConsoleEventStream(): void {
+    if (consoleEventsAbortController && !consoleEventsAbortController.signal.aborted) {
+      return
+    }
+    consoleEventsAbortController?.abort()
+    const controller = new AbortController()
+    consoleEventsAbortController = controller
+    const token = readConsoleToken()
+    const frame = createFrameCoalescer()
+    void (async () => {
+      try {
+        const response = await fetch('/api/v1/events', {
+          headers: {
+            accept: 'text/event-stream',
+            ...(token ? { 'x-devtask-token': token } : {}),
+          },
+          signal: controller.signal,
+        })
+        if (!response.ok || !response.body) return
+        await consumeAcpSseStream(
+          response,
+          (msg) => {
+            const event = msg as unknown as {
+              type?: string
+              storyId?: string
+              sessionId?: string
+              turnId?: string
+              update?: Record<string, unknown>
+              status?: string
+            }
+            if (!event.storyId || !event.sessionId || !event.type) return
+            // 带归属字段即证明对端为控制台事件流；旧代理流无这些字段，不启用托管路径。
+            consoleEventsAvailable = true
+            if (event.storyId !== activeStoryId.value) return
+            if (event.sessionId !== activeSessionId.value) return
+            if (event.type === 'session.update' && event.update) {
+              const update = event.update
+              frame.push(() => {
+                syncSessionResetId(update)
+                applySessionUpdate(conversation.value, update, { source: 'post' })
+              })
+            }
+            if (event.type === 'turn.finished' && event.turnId) {
+              frame.push(() => {
+                const managed = managedTurns.get(event.turnId!)
+                if (!managed) return
+                const target = conversation.value.messages.find(
+                  (msg) => msg.id === managed.assistantId && msg.status === 'streaming',
+                )
+                if (target) target.status = event.status === 'error' ? 'error' : 'done'
+                managedTurns.delete(event.turnId!)
+              })
+            }
+          },
+          controller.signal,
+        )
+      } catch {
+        // 页面级订阅断开不中止上游轮次；后续发送会尝试重建。
+      } finally {
+        frame.flushNow()
+      }
+    })()
+  }
+
+  /**
    * 同步 `/clear` 会话重置通知中的新 sessionId。
    * SDK 在清空上下文后会创建新 session 并通过 session_info_update 下发
    * `_meta["codebuddy.ai/sessionReset"]=true` 与 `newSessionId`；
    * 前端切换到新 id，保证后续 prompt 发往新会话而非已废弃的旧会话。
    * @param update 原始 ACP session/update 负载
    */
-  const syncSessionResetId = (update: Record<string, unknown>): void => {
+  function syncSessionResetId(update: Record<string, unknown>): void {
     if (update.sessionUpdate !== 'session_info_update') return
     const meta = update._meta as Record<string, unknown> | undefined
     if (meta?.['codebuddy.ai/sessionReset'] !== true) return
@@ -78,6 +145,10 @@ export function useStoryAgentSession() {
   let notifyAbortController: AbortController | null = null
   let notifyStoryId: string | null = null
   let promptAbortController: AbortController | null = null
+  let consoleEventsAbortController: AbortController | null = null
+  let consoleEventsAvailable: boolean | undefined
+  /** 已受理轮次：sendId → turnId，供终态事件精确定位乐观占位消息 */
+  const managedTurns = new Map<string, { turnId: string; assistantId: string }>()
   let openSequence = 0
   let rpcIdCounter = 1
   /** 轻量回复/提示词本地消息 id 的自增序，保证同一毫秒内多次发送也唯一 */
@@ -669,6 +740,79 @@ export function useStoryAgentSession() {
     }
 
     try {
+      // Node 托管能力探测：旧服务返回 404/空响应，继续走原有 POST /acp 路径。
+      if (consoleEventsAvailable === undefined) {
+        try {
+          const capabilities = (await apiRequest<{ managedPrompts?: boolean }>(
+            '/api/v1/console-capabilities',
+          )) as { managedPrompts?: boolean }
+          consoleEventsAvailable = capabilities?.managedPrompts === true
+        } catch {
+          consoleEventsAvailable = false
+        }
+      }
+      // 已有会话走托管路径；首次新会话仍沿用 session/new 以完成初始化。
+      if (consoleEventsAvailable && targetSessionId) {
+        const story = storyId
+        const session = targetSessionId
+        const now = Date.now()
+        const messages = conversation.value.messages
+        const echoExists = messages.some(
+          (msg) => msg.role === 'user' && msg.content.trim() === text,
+        )
+        if (!echoExists) {
+          messages.push({
+            id: nextLocalId('local-user'),
+            role: 'user',
+            content: text,
+            thought: '',
+            toolCalls: [],
+            plan: [],
+            interruptions: [],
+            status: 'done',
+            createdAt: now,
+          })
+        }
+        const optimisticAssistantId = nextLocalId('local-assistant')
+        messages.push({
+          id: optimisticAssistantId,
+          role: 'assistant',
+          content: '',
+          thought: '',
+          toolCalls: [],
+          plan: [],
+          interruptions: [],
+          status: 'streaming',
+          createdAt: now,
+        })
+        conversation.value.agentPhase = 'preparing'
+        conversation.value.lastPhase = { phase: 'preparing' }
+        startConsoleEventStream()
+        await new Promise<void>((resolve) => setTimeout(resolve, 0))
+        const sendId = `${Date.now()}-${nextLocalId('local-user')}`
+        const token = readConsoleToken()
+        const acceptResponse = await fetch(
+          `/api/v1/stories/${encodeURIComponent(story)}/sessions/${encodeURIComponent(session)}/prompt`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              ...(token ? { 'x-devtask-token': token } : {}),
+            },
+            body: JSON.stringify({ sendId, prompt: [{ type: 'text', text }] }),
+          },
+        )
+        if (!acceptResponse.ok) throw new Error(`托管发送失败（HTTP ${acceptResponse.status}）`)
+        const acceptance = (await acceptResponse.json()) as { turnId?: string }
+        if (acceptance.turnId) {
+          managedTurns.set(acceptance.turnId, {
+            turnId: acceptance.turnId,
+            assistantId: optimisticAssistantId,
+          })
+        }
+        return true
+      }
+
       const connectionId = await ensureAcpConnection(storyId)
       if (!targetSessionId) {
         const params: Record<string, unknown> = { mcpServers: [] }
@@ -728,6 +872,34 @@ export function useStoryAgentSession() {
       conversation.value.agentPhase = 'preparing'
       conversation.value.lastPhase = { phase: 'preparing' }
       optimisticCreated = true
+
+      if (consoleEventsAvailable) {
+        startConsoleEventStream()
+        await new Promise<void>((resolve) => setTimeout(resolve, 0))
+        const sendId = `${Date.now()}-${nextLocalId('local-user')}`
+        const token = readConsoleToken()
+        const acceptResponse = await fetch(
+          `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(targetSessionId)}/prompt`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              ...(token ? { 'x-devtask-token': token } : {}),
+            },
+            body: JSON.stringify({ sendId, prompt: [{ type: 'text', text }] }),
+          },
+        )
+        if (!acceptResponse.ok) throw new Error(`托管发送失败（HTTP ${acceptResponse.status}）`)
+        const acceptance = (await acceptResponse.json()) as { turnId?: string }
+        if (acceptance.turnId) {
+          managedTurns.set(acceptance.turnId, {
+            turnId: acceptance.turnId,
+            assistantId: optimisticAssistantId,
+          })
+        }
+        // 不等待整轮完成：终态由页面级 SSE 事件收尾乐观占位消息。
+        return true
+      }
 
       const { result } = await callAcpRpc(
         storyId,
@@ -1013,6 +1185,8 @@ export function useStoryAgentSession() {
     promptAbortController = null
     notifyAbortController?.abort()
     notifyAbortController = null
+    consoleEventsAbortController?.abort()
+    consoleEventsAbortController = null
     for (const storyId of [...connectionsByStory.keys()]) {
       void disconnectAcp(storyId, { keepalive: true })
     }
