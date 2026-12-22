@@ -7,7 +7,14 @@
  * 审批决策仍走既有 `submitApprovalDecision` → `resolveApproval` 链路（后端零改动）。
  */
 import { computed } from 'vue'
-import { ArrowDown, ArrowRight, Check, CopyDocument, WarningFilled } from '@element-plus/icons-vue'
+import {
+  ArrowDown,
+  ArrowRight,
+  Check,
+  Close,
+  CopyDocument,
+  WarningFilled,
+} from '@element-plus/icons-vue'
 import type { AgentAskAnswers, AgentAskQuestion, AgentToolCall } from '@devtask/shared'
 import AgentAskQuestionPanel from '../AgentAskQuestionPanel.vue'
 import { formatToolParamsDisplay, isEmptyToolParams } from '../../utils/agent-catalog'
@@ -232,7 +239,8 @@ const showToolSummary = computed(
             :disabled="decisionDisabled"
             @click="emit('submit-decision', 'approve')"
           >
-            {{ approveLabel }}
+            <el-icon aria-hidden="true"><Check /></el-icon>
+            <span>{{ approveLabel }}</span>
           </button>
           <button
             type="button"
@@ -240,7 +248,8 @@ const showToolSummary = computed(
             :disabled="decisionDisabled"
             @click="emit('submit-decision', 'reject')"
           >
-            {{ rejectLabel }}
+            <el-icon aria-hidden="true"><Close /></el-icon>
+            <span>{{ rejectLabel }}</span>
           </button>
         </div>
       </div>
@@ -430,6 +439,89 @@ const showToolSummary = computed(
 .va-approval-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+  padding-top: 2px;
+}
+
+/* 审批主按钮：确认操作用醒目实心（原生工具琥珀、MCP 写操作品牌蓝），带图标与 hover 反馈 */
+.va-btn-approve {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 34px;
+  min-width: 104px;
+  padding: 0 16px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: var(--brand);
+  color: var(--text-inverse);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    box-shadow 0.15s ease,
+    transform 0.15s ease;
+}
+.va-btn-approve .el-icon {
+  font-size: 15px;
+}
+.va-btn-approve.is-native {
+  background: var(--warning-strong);
+}
+.va-btn-approve:not(:disabled):hover {
+  filter: brightness(1.1);
+  box-shadow: 0 2px 10px color-mix(in oklch, var(--brand) 45%, transparent);
+}
+.va-btn-approve:not(:disabled):active {
+  transform: translateY(1px);
+}
+
+/* 审批次按钮：拒绝为明确描边危险色，避免被误认为次要弱化操作 */
+.va-btn-reject {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 34px;
+  min-width: 96px;
+  padding: 0 16px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    box-shadow 0.15s ease,
+    transform 0.15s ease;
+}
+.va-btn-reject .el-icon {
+  font-size: 15px;
+}
+.va-btn-reject:not(:disabled):hover {
+  background: color-mix(in oklch, var(--danger) 18%, var(--bg-surface));
+  box-shadow: 0 2px 10px color-mix(in oklch, var(--danger) 32%, transparent);
+}
+.va-btn-reject:not(:disabled):active {
+  transform: translateY(1px);
+}
+
+.va-btn-approve:disabled,
+.va-btn-reject:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.va-btn-approve:focus-visible,
+.va-btn-reject:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--brand) 35%, transparent);
+}
+.va-btn-reject:focus-visible {
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--danger) 35%, transparent);
 }
 </style>

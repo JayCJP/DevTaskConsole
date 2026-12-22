@@ -4604,32 +4604,6 @@ onBeforeUnmount(() => {
   border-top: 1px solid var(--line-subtle);
 }
 
-.va-reject-input {
-  width: 100%;
-  height: 30px;
-  padding: 0 9px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--bg-surface);
-  color: var(--text-strong);
-  font-size: var(--text-xs);
-}
-.va-reject-input::placeholder {
-  color: var(--text-faint);
-  opacity: 1;
-}
-.va-reject-input:focus-visible {
-  outline: none;
-  border-color: var(--brand);
-  box-shadow: 0 0 0 3px color-mix(in oklch, var(--brand) 24%, transparent);
-}
-
-.va-approval-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 .va-composer {
   position: relative;
   container-type: inline-size;
@@ -5581,42 +5555,6 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   cursor: pointer;
   flex-shrink: 0;
-}
-
-/* 审批主按钮按风险使用警告琥珀（原生工具）或品牌蓝（MCP 写操作），不使用成功绿 */
-.va-btn-approve {
-  height: 30px;
-  min-width: 96px;
-  padding: 0 12px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: var(--brand);
-  color: var(--text-inverse);
-  font-size: var(--text-xs);
-  font-weight: 600;
-  cursor: pointer;
-}
-.va-btn-approve.is-native {
-  background: var(--warning-strong);
-  color: var(--text-inverse);
-}
-.va-btn-approve:disabled,
-.va-btn-reject:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.va-btn-reject {
-  height: 30px;
-  min-width: 78px;
-  padding: 0 12px;
-  border: 1px solid var(--danger);
-  border-radius: var(--radius-sm);
-  background: var(--bg-surface);
-  color: var(--danger);
-  font-size: var(--text-xs);
-  font-weight: 500;
-  cursor: pointer;
 }
 
 .va-link-btn {
