@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  ACP_AGENT_PHASES,
   createFrameCoalescer,
   extractUsageInfo,
+  formatElapsed,
   formatUsagePercent,
   isActiveAgentPhase,
   resolveAgentPhaseLabel,
+  resolveTurnPhaseLabel,
 } from './acp-stream'
 import {
   applySessionUpdate,
@@ -479,5 +482,33 @@ describe('compact 内部消息标记', () => {
     expect(state.messages).toHaveLength(1)
     expect(state.messages[0]!.kind).toBeUndefined()
     expect(state.messages[0]!.content).toBe('你好世界')
+  })
+})
+
+describe('轮次执行状态与已用时间', () => {
+  it('按阶段/工具与起始时间生成阶段文案与已用时间', async () => {
+    expect(resolveTurnPhaseLabel('tool_executing', 'Bash')).toEqual({
+      label: '正在执行 Bash',
+      tone: 'brand',
+    })
+    expect(resolveTurnPhaseLabel('unknown_phase')).toBeNull()
+    expect(formatElapsed(1000, 1000)).toBe('0 秒')
+    expect(formatElapsed(1000, 65_000)).toBe('1 分 4 秒')
+    expect(formatElapsed(1000, 3_661_000)).toBe('1 小时 1 分')
+    expect(formatElapsed(undefined, 5000)).toBeNull()
+  })
+
+  it('已知阶段枚举包含九种上游阶段与空闲', () => {
+    expect(ACP_AGENT_PHASES).toEqual([
+      'preparing',
+      'model_requesting',
+      'model_streaming',
+      'model_done',
+      'tool_executing',
+      'waiting_for_permission',
+      'waiting_for_user',
+      'retrying',
+      'idle',
+    ])
   })
 })

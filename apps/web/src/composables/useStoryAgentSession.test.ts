@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 vi.mock('../api/client', () => ({ apiRequest: vi.fn(), readConsoleToken: vi.fn() }))
 
 import { apiRequest } from '../api/client'
+import { deriveSessionExecutionMark } from '../utils/acp-events'
+import { formatElapsed, resolveTurnPhaseLabel } from '../utils/acp-stream'
 import { useStoryAgentSession } from './useStoryAgentSession'
 
 const mockedRequest = vi.mocked(apiRequest)
@@ -731,11 +733,16 @@ describe('useStoryAgentSession 消息去重、轻量回复与回放触发边界'
   })
 })
 
-/** 控制台事件流 SSE 响应（带 storyId/sessionId/turnId/sequence 归属字段） */
-function consoleEventsResponse(events: Array<Record<string, unknown>>): Response {
-  const body = events
+/** 把控制台事件数组编码为 SSE 文本（带 storyId/sessionId/turnId/sequence 归属字段） */
+function consoleEventsPayload(events: Array<Record<string, unknown>>): string {
+  return events
     .map((event) => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`)
     .join('')
+}
+
+/** 控制台事件流 SSE 响应（带 storyId/sessionId/turnId/sequence 归属字段） */
+function consoleEventsResponse(events: Array<Record<string, unknown>>): Response {
+  const body = consoleEventsPayload(events)
   return new Response(body, {
     status: 200,
     headers: { 'content-type': 'text/event-stream' },
@@ -890,6 +897,400 @@ describe('useStoryAgentSession Node 托管发送与页面级 SSE', () => {
       ['user', '序号问题'],
       ['assistant', '一次'],
     ])
+    vi.unstubAllGlobals()
+  })
+})
+
+/** 托管轮次事件流：turn.accepted -> turn.status(模型输出) -> session.update(正文) -> turn.status / turn.finished */
+function managedPromptMocks(
+  events: Array<Record<string, unknown>>,
+  options: { live?: Record<string, unknown>; holdStream?: boolean } = {},
+) {
+  mockedRequest.mockImplementation(async (path: string) => {
+    if (path.endsWith('/sessions')) return sessionListPayload()
+    if (path.endsWith('/replay')) return { sessionId: 'session-exec', events: [] }
+    if (path.endsWith('/cost')) return { totalCost: 0 }
+    if (path.endsWith('/sessions/live'))
+      return options.live ?? { sessionId: 'session-exec', writerOccupied: false }
+    if (path === '/api/v1/console-capabilities')
+      return { managedPrompts: true, executionState: true }
+    if (path === '/api/v1/console/session-status') return { sessions: [] }
+    return {}
+  })
+  const fetchMock = vi.fn(async (url: string, init: { body?: string } = {}) => {
+    if (url === '/api/v1/events') {
+      if (options.holdStream) {
+        // 先推送已录制事件，再保持订阅开启（尚未断开）
+        const encoder = new TextEncoder()
+        const body = new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode(consoleEventsPayload(events)))
+          },
+        })
+        return new Response(body, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        })
+      }
+      return consoleEventsResponse(events)
+    }
+    if (url === '/api/v1/console/session-status') {
+      return new Response(JSON.stringify({ sessions: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (url.includes('/prompt') && !init.body?.includes('session/prompt')) {
+      return new Response(
+        JSON.stringify({ turnId: 'turn-exec', status: 'accepted', duplicate: false }),
+        { status: 202, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    if (url.endsWith('/status')) {
+      return new Response(
+        JSON.stringify({
+          storyId: 'story-exec',
+          sessionId: 'session-exec',
+          tracked: false,
+          pendingInteractions: [],
+        }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      )
+    }
+    return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
+describe('useStoryAgentSession 执行状态与终态收敛', () => {
+  beforeEach(() => {
+    mockedRequest.mockReset()
+  })
+
+  it('model_done 与 idle 不收敛轮次：占位消息保持 streaming，只有 session_end 终态才结束整轮', async () => {
+    const sessionId = 'session-exec'
+    managedPromptMocks(
+      [
+        {
+          type: 'turn.accepted',
+          sequence: 1,
+          sessionSequence: 1,
+          storyId: 'story-exec',
+          sessionId,
+          turnId: 'turn-exec',
+          status: 'accepted',
+          execution: { turnId: 'turn-exec', state: 'running', phase: 'preparing' },
+        },
+        {
+          type: 'turn.status',
+          sequence: 2,
+          sessionSequence: 2,
+          storyId: 'story-exec',
+          sessionId,
+          turnId: 'turn-exec',
+          status: 'running',
+          phase: 'model_streaming',
+          execution: { turnId: 'turn-exec', state: 'running', phase: 'model_streaming' },
+        },
+        {
+          type: 'session.update',
+          sequence: 3,
+          sessionSequence: 3,
+          storyId: 'story-exec',
+          sessionId,
+          turnId: 'turn-exec',
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'a-exec',
+            content: { type: 'text', text: '第一段输出' },
+          },
+        },
+        {
+          type: 'turn.status',
+          sequence: 4,
+          sessionSequence: 4,
+          storyId: 'story-exec',
+          sessionId,
+          turnId: 'turn-exec',
+          status: 'running',
+          phase: 'model_done',
+          execution: { turnId: 'turn-exec', state: 'running', phase: 'model_done' },
+        },
+      ],
+      { holdStream: true },
+    )
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', sessionId)
+    await flushAsync()
+    expect(await agent.sendPrompt('看下 README')).toBe(true)
+    await flushAsync(12)
+
+    const assistant = agent.conversation.value.messages.find((m) => m.role === 'assistant')
+    // 模型输出完成不等于整轮结束：仍是 streaming，不显示已完成
+    expect(assistant?.status).toBe('streaming')
+    expect(assistant?.content).toBe('第一段输出')
+    expect(agent.conversation.value.executionState).toBe('running')
+    // 等待阶段：activePhase 反映 model_done 但轮次未结束
+    expect(agent.turnExecution.value.active).toBe(true)
+    expect(agent.turnExecution.value.phase).toBe('model_done')
+    vi.unstubAllGlobals()
+  })
+
+  it('长工具执行无正文时展示当前工具与阶段；缺终态 EOF 进入结果待确认并保留最后阶段与时间', async () => {
+    const sessionId = 'session-tool-eof'
+    const startedAt = Date.now() - 5000
+    managedPromptMocks(
+      [
+        {
+          type: 'turn.accepted',
+          sequence: 1,
+          sessionSequence: 1,
+          storyId: 'story-exec',
+          sessionId,
+          turnId: 'turn-tool',
+          status: 'accepted',
+          execution: {
+            turnId: 'turn-tool',
+            state: 'running',
+            phase: 'preparing',
+            phaseStartedAt: startedAt,
+          },
+        },
+        {
+          type: 'turn.status',
+          sequence: 2,
+          sessionSequence: 2,
+          storyId: 'story-exec',
+          sessionId,
+          turnId: 'turn-tool',
+          status: 'running',
+          phase: 'tool_executing',
+          toolName: 'Bash',
+          phaseStartedAt: startedAt,
+          execution: {
+            turnId: 'turn-tool',
+            state: 'running',
+            phase: 'tool_executing',
+            toolName: 'Bash',
+            phaseStartedAt: startedAt,
+            lastEventAt: startedAt,
+          },
+        },
+      ],
+      { holdStream: true },
+    )
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', sessionId)
+    await flushAsync()
+    expect(await agent.sendPrompt('跑个长命令')).toBe(true)
+    await flushAsync(12)
+
+    const running = agent.turnExecution.value
+    expect(running.active).toBe(true)
+    expect(running.state).toBe('running')
+    expect(running.phase).toBe('tool_executing')
+    expect(running.toolName).toBe('Bash')
+    const label = resolveTurnPhaseLabel(running.phase, running.toolName)
+    expect(label?.label).toBe('正在执行 Bash')
+    const started = running.phaseStartedAt ?? running.lastEventAt
+    expect(formatElapsed(started, started! + 65_000)).toBe('1 分 5 秒')
+    // 长工具执行没有新正文：不误报成功或卡死
+    const assistant = agent.conversation.value.messages.find((m) => m.role === 'assistant')
+    expect(assistant?.status).toBe('streaming')
+
+    // 页面级 SSE 缺终态断开 -> 结果待确认（保留最后阶段与时间，不置成功）
+    agent.applyStreamDisconnected()
+    const pending = agent.turnExecution.value
+    expect(pending.state).toBe('unconfirmed')
+    expect(pending.phase).toBe('tool_executing')
+    expect(pending.toolName).toBe('Bash')
+    expect(pending.phaseStartedAt).toBe(startedAt)
+    expect(agent.conversation.value.executionState).toBe('unconfirmed')
+    const pendingAssistant = agent.conversation.value.messages.find((m) => m.role === 'assistant')
+    expect(pendingAssistant?.status).not.toBe('done')
+    expect(pendingAssistant?.errorMessage).toBe('结果待确认')
+    vi.unstubAllGlobals()
+  })
+
+  it('收到明确终态 session_end 后占位消息收敛为 done 且轮次退出执行中', async () => {
+    const sessionId = 'session-done'
+    let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null
+    managedPromptMocks([])
+    const fetchMock = vi.fn(async (url: string, init: { body?: string } = {}) => {
+      if (url === '/api/v1/events') {
+        const encoder = new TextEncoder()
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controllerRef = controller
+              controller.enqueue(
+                encoder.encode(
+                  consoleEventsPayload([
+                    {
+                      type: 'turn.accepted',
+                      sequence: 1,
+                      sessionSequence: 1,
+                      storyId: 'story-exec',
+                      sessionId,
+                      turnId: 'turn-done',
+                      status: 'accepted',
+                      execution: { turnId: 'turn-done', state: 'running', phase: 'preparing' },
+                    },
+                  ]),
+                ),
+              )
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        )
+      }
+      if (url === '/api/v1/console/session-status') {
+        return new Response(JSON.stringify({ sessions: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('/prompt') && !init.body?.includes('session/prompt')) {
+        return new Response(
+          JSON.stringify({ turnId: 'turn-done', status: 'accepted', duplicate: false }),
+          { status: 202, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', sessionId)
+    await flushAsync()
+    expect(await agent.sendPrompt('完成这轮')).toBe(true)
+    await flushAsync(12)
+    expect(agent.turnExecution.value.active).toBe(true)
+    expect(agent.turnExecution.value.phase).toBe('preparing')
+
+    const push = (event: Record<string, unknown>) => {
+      const encoder = new TextEncoder()
+      controllerRef?.enqueue(encoder.encode(consoleEventsPayload([event])))
+    }
+    push({
+      type: 'session.update',
+      sequence: 2,
+      sessionSequence: 2,
+      storyId: 'story-exec',
+      sessionId,
+      turnId: 'turn-done',
+      update: {
+        sessionUpdate: 'session_info_update',
+        _meta: { 'codebuddy.ai/agentPhase': { phase: 'model_done', startedAt: 1000 } },
+      },
+    })
+    push({
+      type: 'turn.status',
+      sequence: 3,
+      sessionSequence: 3,
+      storyId: 'story-exec',
+      sessionId,
+      turnId: 'turn-done',
+      status: 'running',
+      phase: 'model_done',
+      execution: {
+        turnId: 'turn-done',
+        state: 'running',
+        phase: 'model_done',
+        phaseStartedAt: 1000,
+      },
+    })
+    await flushAsync(12)
+    // model_done 不收敛：占位消息仍 streaming
+    const assistant = agent.conversation.value.messages.find((m) => m.role === 'assistant')
+    expect(assistant?.status).toBe('streaming')
+    expect(agent.turnExecution.value.active).toBe(true)
+    expect(agent.turnExecution.value.phase).toBe('model_done')
+
+    push({
+      type: 'turn.finished',
+      sequence: 4,
+      sessionSequence: 4,
+      storyId: 'story-exec',
+      sessionId,
+      turnId: 'turn-done',
+      status: 'completed',
+      execution: {
+        turnId: 'turn-done',
+        state: 'completed',
+        phase: 'model_done',
+        finishedAt: 2000,
+      },
+    })
+    await flushAsync(12)
+    const settled = agent.conversation.value.messages.find((m) => m.role === 'assistant')
+    expect(settled?.status).toBe('done')
+    expect(agent.conversation.value.executionState).toBe('completed')
+    expect(agent.turnExecution.value.active).toBe(false)
+    expect(
+      agent.sessionExecutionMarks.value[`story-exec${String.fromCharCode(0)}${sessionId}`],
+    ).toBeUndefined()
+    vi.unstubAllGlobals()
+  })
+
+  it('等待审批与等待回答派生会话列表标记；终态未到时列表仍保留待处理标记', async () => {
+    const sessionId = 'session-mark'
+    managedPromptMocks(
+      [
+        {
+          type: 'turn.accepted',
+          sequence: 1,
+          sessionSequence: 1,
+          storyId: 'story-exec',
+          sessionId,
+          turnId: 'turn-mark',
+          status: 'accepted',
+          execution: { turnId: 'turn-mark', state: 'running', phase: 'preparing' },
+        },
+        {
+          type: 'turn.status',
+          sequence: 2,
+          sessionSequence: 2,
+          storyId: 'story-exec',
+          sessionId,
+          turnId: 'turn-mark',
+          status: 'waiting_permission',
+          phase: 'waiting_for_permission',
+          toolName: 'Write',
+          execution: {
+            turnId: 'turn-mark',
+            state: 'waiting_permission',
+            phase: 'waiting_for_permission',
+            toolName: 'Write',
+          },
+        },
+      ],
+      { holdStream: true },
+    )
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', sessionId)
+    await flushAsync()
+    expect(await agent.sendPrompt('写文件')).toBe(true)
+    await flushAsync(12)
+
+    const markKey = `story-exec${String.fromCharCode(0)}${sessionId}`
+    expect(agent.sessionExecutionMarks.value[markKey]).toEqual({
+      kind: 'permission',
+      label: '待审批',
+    })
+    expect(deriveSessionExecutionMark(agent.turnExecution.value.state)).toEqual({
+      kind: 'permission',
+      label: '待审批',
+    })
+    expect(deriveSessionExecutionMark('waiting_answer')).toEqual({
+      kind: 'answer',
+      label: '等待回答',
+    })
+    // 活会话占位信息不是执行证据：即使上游 writerOccupied，也不改变标记来源
+    expect(agent.sessionExecutionMarks.value[markKey]?.kind).toBe('permission')
     vi.unstubAllGlobals()
   })
 })

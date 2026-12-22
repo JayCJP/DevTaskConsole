@@ -761,7 +761,34 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
   /** 能力探测：前端据此选择托管发送与页面级 SSE，旧代理行为保持不变 */
   app.get('/api/v1/console-capabilities', () => ({
     managedPrompts: Boolean(deps.turnManager),
+    executionState: Boolean(deps.turnManager),
   }))
+
+  /**
+   * 会话执行状态（控制台契约）：返回已跟踪轮次的执行状态与待处理交互，不唤醒已停止实例。
+   * 未知值不猜测：未跟踪会话返回 tracked=false，不附带推测阶段。
+   */
+  app.get('/api/v1/stories/:storyId/sessions/:id/status', async (request, reply) => {
+    const params = storyParamsSchema.safeParse(request.params)
+    if (!params.success) return invalidParameters(reply)
+    if (!deps.turnManager) {
+      return reply.code(404).send({ error: { message: 'Execution status is unavailable.' } })
+    }
+    const sessionId = (request.params as { id: string }).id
+    const status = deps.turnManager.getSessionStatus(params.data.storyId, sessionId)
+    return { ...status }
+  })
+
+  /**
+   * 已跟踪会话的执行标记（供会话列表展示执行中 / 待审批 / 等待回答）。
+   * 只读内存状态，不访问上游，避免误判或唤醒实例。
+   */
+  app.get('/api/v1/console/session-status', (_request, reply) => {
+    if (!deps.turnManager) {
+      return reply.code(404).send({ error: { message: 'Execution status is unavailable.' } })
+    }
+    return { sessions: deps.turnManager.listTrackedSessions() }
+  })
 
   /**
    * 页面级 SSE：一条连接承载多需求多会话的轮次事件。

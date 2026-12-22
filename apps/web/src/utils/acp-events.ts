@@ -101,6 +101,17 @@ export interface AcpChatMessage {
   createdAt: number | null
 }
 
+/** 前端轮次执行状态（与 node `turn.status` / `turn.finished` 的 status 对齐） */
+export type AcpExecutionState =
+  | 'running'
+  | 'waiting_permission'
+  | 'waiting_answer'
+  | 'completed'
+  | 'cancelled'
+  | 'refusal'
+  | 'error'
+  | 'unconfirmed'
+
 export interface AcpConversationState {
   messages: AcpChatMessage[]
   sessionTitle?: string
@@ -108,6 +119,16 @@ export interface AcpConversationState {
   agentPhase?: string
   /** 最近一次阶段事件携带的完整信息（含 toolName / startedAt），用于精细化文案 */
   lastPhase?: AcpPhaseInfo
+  /** 轮次执行状态；只有明确终态才收敛，缺终态进入 unconfirmed（结果待确认） */
+  executionState?: AcpExecutionState
+  /** 当前阶段开始时间（毫秒），用于展示已用时间 */
+  executionPhaseStartedAt?: number
+  /** 当前正在执行的工具名（仅 tool_executing / waiting_for_permission 有值） */
+  executionToolName?: string
+  /** 已落定的终态或待确认时间（毫秒） */
+  executionFinishedAt?: number
+  /** 直接驱动正文流式的托管轮次消息 id（由 useStoryAgentSession 维护，仅供渲染落点判断） */
+  managedAssistantId?: string
   /** 最近一次 usage_update 的上下文用量（used/size），用于展示进度与上下文占比 */
   usage?: { used: number; size: number }
   /** 当前流式输出所属的 turn 轮次（每次 prompt 自增），用于判断哪些旧消息需要归位 */
@@ -140,6 +161,8 @@ interface AgentChunkDedupTracker {
   noId?: AgentChunkLastApplied & { messageKey: string }
   /** toolCallId -> 已应用到 outputText 的 combinedOutput 精确集合（按内容精确去重，不看是否连续到达） */
   toolOutputApplied: Map<string, ToolOutputAppliedEntry>
+  /** 托管轮次：已计入的正文分片（到达顺序，含 GET 独有分片，按内容去重计数） */
+  managedChunks?: ManagedChunkRecord[]
 }
 
 /** 单个 toolCallId 已应用的输出内容集合与最近更新时间（TTL 清理用） */
@@ -873,6 +896,182 @@ function resolveReplayUserTargetIndex(state: AcpConversationState, matchedIndex:
   return matchedIndex === state.messages.length - 1 ? matchedIndex : -1
 }
 
+/** 已落定的执行终态：终态后迟到事件不再改写 */
+const EXECUTION_TERMINAL_STATES = new Set<AcpExecutionState>([
+  'completed',
+  'cancelled',
+  'refusal',
+  'error',
+  'unconfirmed',
+])
+
+/**
+ * 判断执行状态是否已落定为终态（只归并一次）。
+ * @param state 执行状态
+ * @returns 已落定返回 true
+ */
+export function isExecutionTerminal(state: AcpExecutionState | undefined): boolean {
+  return state !== undefined && EXECUTION_TERMINAL_STATES.has(state)
+}
+
+/**
+ * 把托管轮次中仍在 streaming 的助手消息收敛为终态消息状态（done / error / cancelled）。
+ * @param state 会话状态
+ * @param target 消息状态
+ * @param errorMessage 错误说明（仅 target=error 使用）
+ */
+function settleManagedStreamingMessages(
+  state: AcpConversationState,
+  target: 'done' | 'error' | 'cancelled',
+  errorMessage?: string,
+): void {
+  for (const msg of state.messages) {
+    if (msg.role !== 'assistant' || msg.status !== 'streaming') continue
+    if (msg.kind === 'compact') continue
+    msg.status = target
+    if (target === 'error' && errorMessage) msg.errorMessage = errorMessage
+    if (target !== 'done' || msg.content) {
+      for (const tc of msg.toolCalls) {
+        if (tc.status === 'pending' || tc.status === 'in_progress' || tc.status === 'running') {
+          tc.status = target === 'done' ? 'completed' : 'failed'
+        }
+      }
+    }
+  }
+}
+
+/**
+ * 缺少终态的流结束 / 断网 / 读取失败：进入「结果待确认」，保留最后已知阶段与工具。
+ * 不置成功：已收到的正文保留为 done，空白占位消息标为 error 并提示结果待确认。
+ * @param state 会话状态（原地更新）
+ */
+export function applyExecutionUnconfirmed(state: AcpConversationState): void {
+  if (isExecutionTerminal(state.executionState)) return
+  const hadPartialContent = state.messages.some(
+    (msg) => msg.role === 'assistant' && msg.status === 'streaming' && msg.content.trim(),
+  )
+  for (const msg of state.messages) {
+    if (msg.role !== 'assistant' || msg.status !== 'streaming') continue
+    if (msg.kind === 'compact') continue
+    if (msg.content.trim()) {
+      msg.status = 'done'
+    } else {
+      msg.status = 'error'
+      msg.errorMessage = '结果待确认'
+    }
+  }
+  void hadPartialContent
+  state.executionState = 'unconfirmed'
+  state.executionFinishedAt = Date.now()
+}
+
+/**
+ * 由执行状态派生会话列表标记（执行中 / 待审批 / 等待回答 / 结果待确认）。
+ * 明确终态成功或取消不显示标记；未跟踪（undefined）不猜测阶段。
+ * @param state 执行状态
+ * @returns 标记或 null
+ */
+export function deriveSessionExecutionMark(
+  state: AcpExecutionState | undefined,
+): { kind: 'running' | 'permission' | 'answer' | 'unconfirmed'; label: string } | null {
+  if (state === 'running') return { kind: 'running', label: '执行中' }
+  if (state === 'waiting_permission') return { kind: 'permission', label: '待审批' }
+  if (state === 'waiting_answer') return { kind: 'answer', label: '等待回答' }
+  if (state === 'unconfirmed') return { kind: 'unconfirmed', label: '结果待确认' }
+  return null
+}
+
+/**
+ * 取本轮最新一个仍在执行中的工具名（tool_executing 阶段未带 toolName 时兜底）。
+ * @param state 会话状态
+ * @returns 工具名；无则 undefined
+ */
+function resolveLatestToolName(state: AcpConversationState): string | undefined {
+  for (let i = state.messages.length - 1; i >= 0; i -= 1) {
+    const msg = state.messages[i]!
+    for (let j = msg.toolCalls.length - 1; j >= 0; j -= 1) {
+      const tc = msg.toolCalls[j]!
+      if (tc.status === 'in_progress' || tc.status === 'running' || tc.status === 'pending') {
+        return tc.toolName
+      }
+    }
+  }
+  return undefined
+}
+
+/** 托管轮次单条正文分片记录 */
+interface ManagedChunkRecord {
+  text: string
+  key: string
+  source: 'post' | 'notify' | undefined
+  /** GET 到达的独有分片：若之后 POST 序列覆盖了相同内容则丢弃，避免重复 */
+  notifyOnly: boolean
+}
+
+/**
+ * 托管轮次下把助手正文分片落入固定占位消息（managedAssistantId）。
+ * - 按归一化内容计数去重：同一多字符分片只计一次（双推/重连重复丢弃），单字符允许最多 3 次；
+ * - 保留不同内容与仅通知流（GET）独有分片，POST 主来源分片优先决定顺序；
+ * - 不新建消息、不提前收尾，整轮只由明确终态收敛（model_done 不是轮次结束）。
+ * @param state 会话状态
+ * @param target 落点消息
+ * @param chunkText 正文分片
+ * @param source 事件来源
+ */
+function consumeManagedChunk(
+  state: AcpConversationState,
+  target: AcpChatMessage,
+  chunkText: string,
+  source: 'post' | 'notify' | undefined,
+): void {
+  const now = Date.now()
+  const tracker = getAgentChunkDedupTracker(state, now)
+  const chunks = (tracker.managedChunks ??= [])
+  const key = normalizeAgentChunkKey(chunkText)
+  const limit = key.length <= 1 ? AGENT_CHUNK_SINGLE_CHAR_RUN_LIMIT : 1
+  const sameKeyCount = chunks.filter((item) => item.key === key).length
+  if (source !== 'post') {
+    // GET 通知流与 POST 双推同一内容：已经在 POST 序列中出现过则不重复追加
+    if (chunks.some((item) => item.key === key && item.source === 'post')) return
+    // 同一通知流重复推送（已存在且内容完全相同）不重复计数
+    if (chunks.some((item) => item.key === key && item.source !== 'post')) {
+      const existing = chunks.find((item) => item.key === key && item.source !== 'post')!
+      existing.text = chunkText
+      target.content = chunks.map((item) => item.text).join('')
+      return
+    }
+  }
+  if (sameKeyCount >= limit) {
+    // POST 补全顺序：带同内容 POST 分片到达时，把最早一条 GET 独有记录升级为 POST 来源
+    if (source === 'post') {
+      const notifyItem = chunks.find((item) => item.key === key && item.notifyOnly)
+      if (notifyItem) {
+        notifyItem.source = 'post'
+        notifyItem.notifyOnly = false
+        notifyItem.text = chunkText
+      }
+    }
+    target.content = chunks.map((item) => item.text).join('')
+    return
+  }
+  chunks.push({ text: chunkText, key, source, notifyOnly: source !== 'post' && !key.length })
+  // 单字符合法重复分片（哈/哈/哈）需要逐条计入，notifyOnly 标记仅用于普通分片
+  if (chunks.length > 0) chunks[chunks.length - 1]!.notifyOnly = source !== 'post'
+  target.content = chunks.map((item) => item.text).join('')
+}
+
+/**
+ * 托管轮次（node 持续持有 POST/GET 双流）下的助手消息落点：
+ * 始终复用 `managedAssistantId` 对应的乐观占位消息，避免同一轮多段正文被拆成多条消息，
+ * 确保只有明确终态才收敛整轮。
+ * @param state 会话状态
+ * @returns 落点消息；未标记托管轮次返回 undefined
+ */
+function resolveManagedAssistant(state: AcpConversationState): AcpChatMessage | undefined {
+  if (!state.managedAssistantId) return undefined
+  return state.messages.find((msg) => msg.id === state.managedAssistantId)
+}
+
 /**
  * 将单条 `SessionUpdate`（来自实时 SSE 或历史 Replay）合并进对话状态（原地可变更新以保持 Vue 响应式性能）。
  * @param state 会话状态（原地更新）
@@ -1001,6 +1200,13 @@ export function applySessionUpdate(
     const chunkText = content.text
     if (!chunkText) return
     const messageId = resolveMessageId(update, meta)
+    // 托管轮次：正文统一落入固定占位消息，不新建消息、不提前收尾（只有终态收敛整轮）
+    const managedTarget = options.isReplay ? undefined : resolveManagedAssistant(state)
+    if (managedTarget) {
+      void messageId
+      consumeManagedChunk(state, managedTarget, chunkText, options.source)
+      return
+    }
     const lastAssistant = state.messages[state.messages.length - 1]
     const reusingLastStreaming =
       lastAssistant?.role === 'assistant' && lastAssistant.status === 'streaming'
@@ -1069,7 +1275,9 @@ export function applySessionUpdate(
   if (kind === 'agent_thought_chunk') {
     const content = isRecord(update.content) ? update.content : undefined
     if (!content || typeof content.text !== 'string') return
-    const target = ensureAssistantMessage(state)
+    const target =
+      (options.isReplay ? undefined : resolveManagedAssistant(state)) ??
+      ensureAssistantMessage(state)
     target.thought += content.text
     return
   }
@@ -1077,7 +1285,9 @@ export function applySessionUpdate(
   if (kind === 'tool_call') {
     const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : ''
     if (!toolCallId) return
-    const target = ensureAssistantMessage(state)
+    const target =
+      (options.isReplay ? undefined : resolveManagedAssistant(state)) ??
+      ensureAssistantMessage(state)
     const rawToolName =
       typeof update.toolName === 'string'
         ? update.toolName
@@ -1141,7 +1351,13 @@ export function applySessionUpdate(
   if (kind === 'tool_call_update') {
     const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : ''
     if (!toolCallId) return
-    const target = ensureAssistantMessage(state)
+    // 托管轮次下工具记录归属轮次占位消息；未命中时再按既有逻辑兜底
+    const managedToolTarget = options.isReplay ? undefined : resolveManagedAssistant(state)
+    const target =
+      managedToolTarget &&
+      managedToolTarget.toolCalls.some((item) => item.toolCallId === toolCallId)
+        ? managedToolTarget
+        : (managedToolTarget ?? ensureAssistantMessage(state))
     let tc = target.toolCalls.find((item) => item.toolCallId === toolCallId)
     if (!tc) {
       const fallbackName =
@@ -1209,7 +1425,9 @@ export function applySessionUpdate(
         },
       ]
     })
-    const target = ensureAssistantMessage(state)
+    const target =
+      (options.isReplay ? undefined : resolveManagedAssistant(state)) ??
+      ensureAssistantMessage(state)
     target.plan = entries
     return
   }
@@ -1217,7 +1435,9 @@ export function applySessionUpdate(
   if (kind === 'interruption_request') {
     const interruptionId = typeof update.interruptionId === 'string' ? update.interruptionId : ''
     if (!interruptionId) return
-    const target = ensureAssistantMessage(state)
+    const target =
+      (options.isReplay ? undefined : resolveManagedAssistant(state)) ??
+      ensureAssistantMessage(state)
     if (target.interruptions.some((item) => item.interruptionId === interruptionId)) return
     const rawOptions = Array.isArray(update.options) ? update.options : []
     const validOptions = rawOptions.filter(
@@ -1226,6 +1446,12 @@ export function applySessionUpdate(
     )
     const linkedToolCallId =
       pickString(update.toolCallId) ?? pickString(meta?.['codebuddy.ai/toolCallId'])
+    if (!isExecutionTerminal(state.executionState)) {
+      state.executionState = 'waiting_permission'
+      if (typeof update.toolName === 'string' && update.toolName) {
+        state.executionToolName = update.toolName
+      }
+    }
     target.interruptions.push({
       interruptionId,
       ...(linkedToolCallId ? { toolCallId: linkedToolCallId } : {}),
@@ -1239,10 +1465,17 @@ export function applySessionUpdate(
 
   if (kind === 'session_end') {
     const stopReason = update.stopReason
+    // 明确终态只归并一次：已落定的终态不被迟到的 session_end 改写。
+    if (isExecutionTerminal(state.executionState)) {
+      state.agentPhase = 'idle'
+      state.lastPhase = { phase: 'idle' }
+      return
+    }
     if (stopReason === 'cancelled' || stopReason === 'refusal') {
       // 中止/拒绝：把所有仍在 streaming 的助手消息归位（可能多条，如回放残留）
       for (const msg of state.messages) {
         if (msg.role !== 'assistant' || msg.status !== 'streaming') continue
+        if (msg.kind === 'compact') continue
         msg.status = stopReason === 'cancelled' ? 'cancelled' : 'error'
         if (stopReason === 'refusal' && typeof update.errorMessage === 'string') {
           msg.errorMessage = update.errorMessage
@@ -1253,6 +1486,16 @@ export function applySessionUpdate(
           }
         }
       }
+      state.executionState = stopReason === 'cancelled' ? 'cancelled' : 'refusal'
+      state.executionFinishedAt = Date.now()
+      delete state.executionToolName
+      state.agentPhase = 'idle'
+      state.lastPhase = { phase: 'idle' }
+      return
+    }
+    if (typeof stopReason === 'string' && stopReason !== 'end_turn') {
+      // 枚举外的 stopReason 不当成成功：保留最后已知阶段，提示结果待确认。
+      applyExecutionUnconfirmed(state)
       state.agentPhase = 'idle'
       state.lastPhase = { phase: 'idle' }
       return
@@ -1261,6 +1504,11 @@ export function applySessionUpdate(
     if (last && last.role === 'assistant' && last.status === 'streaming') {
       last.status = 'done'
     }
+    // 托管轮次下归位本轮所有仍 streaming 的助手消息（含工具调用收尾）。
+    settleManagedStreamingMessages(state, 'done')
+    state.executionState = 'completed'
+    state.executionFinishedAt = Date.now()
+    delete state.executionToolName
     // 阶段回到空闲，避免残留「等待确认/执行工具」文案
     state.agentPhase = 'idle'
     state.lastPhase = { phase: 'idle' }
@@ -1299,13 +1547,40 @@ export function applySessionUpdate(
     }
     const phaseInfo = meta?.['codebuddy.ai/agentPhase']
     if (isRecord(phaseInfo) && typeof phaseInfo.phase === 'string') {
-      state.agentPhase = phaseInfo.phase
+      const phase = phaseInfo.phase
+      const toolName =
+        typeof phaseInfo.toolName === 'string' && phaseInfo.toolName
+          ? phaseInfo.toolName
+          : undefined
+      const startedAt =
+        typeof phaseInfo.startedAt === 'number' && Number.isFinite(phaseInfo.startedAt)
+          ? phaseInfo.startedAt
+          : Date.now()
+      state.agentPhase = phase
       state.lastPhase = {
-        phase: phaseInfo.phase,
-        ...(typeof phaseInfo.toolName === 'string' && phaseInfo.toolName
-          ? { toolName: phaseInfo.toolName }
-          : {}),
+        phase,
+        ...(toolName ? { toolName } : {}),
         ...(typeof phaseInfo.startedAt === 'number' ? { startedAt: phaseInfo.startedAt } : {}),
+      }
+      // 执行事实：model_done 只表示后处理，不是轮次结束；只有明确终态才收敛。
+      if (!isExecutionTerminal(state.executionState)) {
+        state.executionPhaseStartedAt = startedAt
+        if (phase === 'waiting_for_permission') {
+          state.executionState = 'waiting_permission'
+          if (toolName) state.executionToolName = toolName
+        } else if (phase === 'waiting_for_user') {
+          state.executionState = 'waiting_answer'
+          delete state.executionToolName
+        } else {
+          state.executionState = 'running'
+          if (phase === 'tool_executing') {
+            const fallbackTool = resolveLatestToolName(state)
+            const nextTool = toolName ?? fallbackTool
+            if (nextTool) state.executionToolName = nextTool
+          } else {
+            delete state.executionToolName
+          }
+        }
       }
     }
     // 权限已解决：优先按 toolCallId 精确匹配；仅当带 decision 时放宽到最近一条未解决审批
@@ -1321,6 +1596,13 @@ export function applySessionUpdate(
             if (decision && !intr.decision) intr.decision = decision
           }
         }
+      }
+      if (
+        !isExecutionTerminal(state.executionState) &&
+        (state.executionState === 'waiting_permission' || state.executionState === 'waiting_answer')
+      ) {
+        state.executionState = 'running'
+        delete state.executionToolName
       }
     }
     return
