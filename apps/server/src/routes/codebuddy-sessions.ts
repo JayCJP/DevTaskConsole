@@ -63,6 +63,8 @@ export interface CodeBuddySessionRouteDeps {
   deleteSession?: (port: number, sessionId: string, cwd?: string) => Promise<void>
   /** 会话列表缓存失效回调：仅删除会话成功后按 Story 失效（其余写操作不清缓存） */
   invalidateSessionsCache?: (storyId: string) => void
+  /** 可选：会话删除成功后的通知（供 ACP 通知流清理该会话监听，不重连） */
+  onSessionDeleted?: (input: { storyId: string; sessionId: string }) => void
 }
 
 /**
@@ -358,6 +360,8 @@ export function registerCodeBuddySessionRoutes(
         )
       }
       deps.invalidateSessionsCache?.(storyId)
+      // 会话已删除：停止该会话的 ACP 通知流监听（主动清理不重连）
+      deps.onSessionDeleted?.({ storyId, sessionId })
       // 删除会话会全量清空该需求缓存：同时清理该会话与该需求的轻量回复待确认标记与定时器，避免超时后误回退/记日志
       clearReplyConfirmation(storyId, sessionId)
       clearStoryReplyConfirmations(storyId)
