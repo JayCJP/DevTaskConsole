@@ -2445,12 +2445,14 @@ describe('useStoryAgentSession 权限审批与用户提问恢复', () => {
     await vi.advanceTimersByTimeAsync(500)
     expect(decisionCalls()).toBe(1)
     expect(item.resolved).toBe(true)
-    // 重新进入会话：Node 已移除已处理的待审批项（/status.pendingInteractions 为空），卡片不重新恢复为待处理
+    // 重新进入会话：Node 已移除已处理的待审批项（/status.pendingInteractions 为空），
+    // 该会话桶内已收起的卡片保持已处理，不重新恢复为待处理、不重发决策
     mockApprovalApi({ pendingInteractions: [], turnState: 'running' })
     await agent.openSession('story-exec', 'session-exec')
     await vi.advanceTimersByTimeAsync(30)
     const after = agent.conversation.value.messages.flatMap((m) => m.interruptions)
-    expect(after).toHaveLength(0)
+    expect(after).toHaveLength(1)
+    expect(after[0]).toMatchObject({ interruptionId: 'intr-reconnect', resolved: true })
     // 重连 / 重新进入全程没有重发审批决策
     expect(decisionCalls()).toBe(1)
     agent.stopConsoleEventStream({ reset: true })
