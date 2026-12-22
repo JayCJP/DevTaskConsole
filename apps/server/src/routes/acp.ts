@@ -102,6 +102,25 @@ export interface AcpReplayUpdateAppliedInput extends AcpCollectedSessionUpdate {
   fallback?: string
 }
 
+/** 日志码：SSE 帧解析异常 */
+const ACP_REPLAY_FRAME_ERROR = 'ACP_REPLAY_FRAME_ERROR'
+/** 日志码：采集回调异常 */
+const ACP_REPLAY_CALLBACK_ERROR = 'ACP_REPLAY_CALLBACK_ERROR'
+
+/** 回放采集错误日志入参：只含元信息与错误本身，不含请求/响应载荷（避免正文与凭据外泄） */
+export interface AcpReplayErrorLog {
+  /** 日志码：`ACP_REPLAY_FRAME_ERROR` 或 `ACP_REPLAY_CALLBACK_ERROR` */
+  code: string
+  /** 需求（Story）ID */
+  storyId: string
+  /** 请求方法；通知流为固定标签 `notification` */
+  method: string
+  /** 流方向 */
+  source: AcpStreamSource
+  /** 原始错误对象（由日志装配方决定记录的字段） */
+  error?: unknown
+}
+
 /** ACP 路由依赖 */
 export interface AcpRouteDeps {
   /** 确保某 Story 的 CodeBuddy 服务在运行并返回 */
@@ -135,13 +154,7 @@ export interface AcpRouteDeps {
    */
   onReplayUpdateApplied?: (input: AcpReplayUpdateAppliedInput) => void
   /** 可选：追加失败或回调异常时的日志器；缺省静默（不引入对 request.log 的强依赖） */
-  logReplayError?: (info: {
-    code: string
-    storyId: string
-    method: string
-    source: AcpStreamSource
-    error?: unknown
-  }) => void
+  logReplayError?: (info: AcpReplayErrorLog) => void
 }
 
 /** 对流式响应逐条观察时的可选参数 */
@@ -577,7 +590,7 @@ function createExchangeCollector(
   const recordError = (error: unknown, context: { phase: 'parse' | 'callback' }): void => {
     try {
       deps.logReplayError?.({
-        code: context.phase === 'parse' ? 'ACP_REPLAY_FRAME_ERROR' : 'ACP_REPLAY_CALLBACK_ERROR',
+        code: context.phase === 'parse' ? ACP_REPLAY_FRAME_ERROR : ACP_REPLAY_CALLBACK_ERROR,
         storyId,
         method,
         source,

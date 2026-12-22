@@ -125,6 +125,8 @@ async function buildAcpApp(
   options: {
     onAcpExchange?: NonNullable<AcpRouteDeps['onAcpExchange']>
     onReplayUpdateApplied?: NonNullable<AcpRouteDeps['onReplayUpdateApplied']>
+    logReplayError?: NonNullable<AcpRouteDeps['logReplayError']>
+    replaySource?: NonNullable<AcpRouteDeps['replaySource']>
   } = {},
 ): Promise<Fastify.FastifyInstance> {
   // forceCloseConnections：abort 用例中客户端已断开的长连接否则会让 close 等到 keep-alive 超时（约 4s）
@@ -160,6 +162,8 @@ async function buildAcpApp(
     ...(options.onReplayUpdateApplied
       ? { onReplayUpdateApplied: options.onReplayUpdateApplied }
       : {}),
+    ...(options.logReplayError ? { logReplayError: options.logReplayError } : {}),
+    ...(options.replaySource ? { replaySource: options.replaySource } : {}),
   })
   await instance.ready()
   app = instance
@@ -722,5 +726,58 @@ describe('ACP 默认 append 路径的只读观察回调（onReplayUpdateApplied�
 
     expect(custom).toHaveBeenCalledTimes(1)
     expect(onReplayUpdateApplied).not.toHaveBeenCalled()
+  })
+})
+
+describe('回放采集错误日志（logReplayError）', () => {
+  beforeEach(() => {
+    invalidateSessionsCache()
+    resetReplayCacheStats()
+  })
+
+  it('采集回调异常经 logReplayError 记录 ACP_REPLAY_CALLBACK_ERROR（含 storyId/method/source），不中断透传', async () => {
+    await loadSessionReplay(STORY_ID, 'sess-1', async () => ({ events: [] }))
+    const errors: Array<Parameters<NonNullable<AcpRouteDeps['logReplayError']>>[0]> = []
+    const body = sseText([
+      sessionUpdateMessage('sess-1', chunkUpdate('msg-cb', '回调异常前')),
+      { jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn' } },
+    ])
+    streamHandler = () =>
+      new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    const instance = await buildAcpApp({
+      logReplayError: (info) => errors.push(info),
+      replaySource: () => {
+        throw new Error('source label failed')
+      },
+    })
+
+    const res = await postAcp(instance, 'session/prompt', { sessionId: 'sess-1' })
+    // 回调异常不中断透传
+    expect(res.statusCode).toBe(200)
+    expect(res.body).toBe(body)
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toMatchObject({
+      code: 'ACP_REPLAY_CALLBACK_ERROR',
+      storyId: STORY_ID,
+      method: 'session/prompt',
+      source: 'post',
+    })
+    expect(errors[0]?.error).toBeInstanceOf(Error)
+  })
+
+  it('未注入 logReplayError 时回调异常静默忽略，不影响透传与采集', async () => {
+    await loadSessionReplay(STORY_ID, 'sess-1', async () => ({ events: [] }))
+    const body = sseText([sessionUpdateMessage('sess-1', chunkUpdate('msg-quiet', '静默异常'))])
+    streamHandler = () =>
+      new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    const instance = await buildAcpApp({
+      replaySource: () => {
+        throw new Error('source label failed')
+      },
+    })
+
+    const res = await postAcp(instance, 'session/prompt', { sessionId: 'sess-1' })
+    expect(res.statusCode).toBe(200)
+    expect(res.body).toBe(body)
   })
 })
