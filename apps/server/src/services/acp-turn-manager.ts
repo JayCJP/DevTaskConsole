@@ -40,6 +40,10 @@ export type UpstreamReconnectLog = {
   delayMs?: number
   recoveredCount?: number
   phase?: UpstreamRecoveryPhase
+  /** 明确终态的收敛来源（仅落定终态时记录，不含正文） */
+  terminalSource?: TurnTerminalSource
+  /** 终态停止原因（如 end_turn / cancelled / error，不含正文） */
+  stopReason?: string
 }
 
 /** 上游 agentPhase 枚举（与 OpenAPI AgentPhaseInfo.phase 一致） */
@@ -140,6 +144,8 @@ export interface ConsoleEvent {
   cursor?: { sequence: number; generation: number }
   /** 重新同步控制事件携带：请求的旧游标（已过期或代次不符） */
   requestedCursor?: { sequence: number; generation?: number }
+  /** 事件发出时间（毫秒；用于增量缓存保留时间判定，不参与 SSE 持久化语义） */
+  emittedAt?: number
 }
 
 /** 订阅选项：携带本地游标时只补发游标之后的事件，跳过与快照重复的旧事件 */
@@ -148,6 +154,8 @@ export interface SubscribeOptions {
   after?: { sequence: number; generation?: number }
   /** 是否发送快照控制事件（默认 true） */
   snapshot?: boolean
+  /** 订阅者观察回调：慢/溢出/断开时通知（不含正文） */
+  observer?: ConsoleSubscriberObserver
 }
 
 /** 外部采集入口的单条更新：复用路由层已归一化的回放事件形状 */
@@ -176,6 +184,12 @@ export interface TurnManagerDeps {
   connectionOwner: AcpConnectionOwner
   /** 可选：断线恢复日志记录器（不含正文/审批内容/凭据） */
   logReconnect?: (entry: UpstreamReconnectLog) => void
+  /** 可选：增量缓存/订阅者溢出日志（脱敏，不含正文） */
+  logOverflow?: (entry: AcpCacheOverflowLog) => void
+  /** 可选：页面级 SSE 订阅者诊断日志（慢/溢出/断开，不含正文） */
+  logSubscriber?: (entry: AcpSubscriberLog) => void
+  /** 可选：轮次管理器自己的代次（缺省用 Date.now()；测试可注入固定值区分「旧进程」与「新进程」） */
+  generation?: number
 }
 
 /**
@@ -305,6 +319,89 @@ const AGENT_PHASES = new Set<TurnAgentPhase>([
 /** 页面级 SSE 首次快照保留的事件数（供晚订阅者了解已受理轮次与最新更新） */
 const SNAPSHOT_LIMIT = 200
 
+/** 增量缓存默认上限：按条数 / 字节 / 保留时间（三者任一超限即淘汰并显式要求重新同步） */
+export const ACP_TRACE_LIMITS = {
+  maxEvents: SNAPSHOT_LIMIT,
+  maxBytes: 4 * 1024 * 1024,
+  retentionMs: 10 * 60 * 1000,
+} as const
+
+/** 增量缓存上限（三者均可注入短值用于测试） */
+export type AcpTraceLimits = {
+  maxEvents: number
+  maxBytes: number
+  retentionMs: number
+}
+
+/** 增量缓存溢出原因：条数 / 字节 / 保留时间 / 订阅者写队列溢出（慢订阅者） */
+export type AcpCacheOverflowReason =
+  'count_limit' | 'byte_limit' | 'retention' | 'subscriber_overflow'
+
+/**
+ * 增量缓存/订阅者溢出日志：只含条数、字节等元信息，不含正文、审批内容或凭据。
+ */
+export type AcpCacheOverflowLog = {
+  code: 'ACP_CACHE_OVERFLOW'
+  storyId: string
+  reason: AcpCacheOverflowReason
+  /** 溢出后缓存保留的事件条数（或溢出被丢弃的订阅者事件数量） */
+  retainedCount: number
+  retainedBytes?: number
+  droppedCount?: number
+}
+
+/**
+ * 订阅者诊断日志：只记录动作与原因，不含事件正文。
+ */
+export type AcpSubscriberLog = {
+  code: 'ACP_EVENT_SUBSCRIBER'
+  action: 'overflow' | 'slow' | 'closed'
+  outcome: 'dropped' | 'resubscribing' | 'closed'
+  reason?: 'queue_full' | 'write_backpressure' | 'client_gone'
+}
+
+/** 日志：增量缓存/订阅者溢出（脱敏，不含正文） */
+export type AcpCacheOverflowLogEntry = AcpCacheOverflowLog
+
+/** 终态来源：POST 主来源 / GET 通知 / 回放校准 / 服务收敛 */
+export type TurnTerminalSource = 'post' | 'get' | 'replay' | 'shutdown'
+
+/** 订阅者溢出 / 慢连接诊断观察回调（路由层用于记录日志与关闭/重同步） */
+export interface ConsoleSubscriberObserver {
+  onOverflow?: (info: { droppedCount: number; reason: AcpCacheOverflowReason }) => void
+  onSlow?: (info: { reason: string }) => void
+  onClosed?: (info: { reason: string }) => void
+}
+
+/** 页面级 SSE 订阅者：各自独占同步边界、有界队列与排空计时器（慢订阅者只影响自己） */
+interface Subscriber {
+  /** 下层事件监听器（路由层负责写 SSE 帧） */
+  listener: (event: ConsoleEvent) => void
+  /** 有界实时队列（仅在下层回调抛错/背压时使用） */
+  queue: ConsoleEvent[]
+  /** 是否处于慢状态（队列非空或排空计时器挂起） */
+  active: boolean
+  /** 是否已解除订阅（之后不再接收任何事件） */
+  closed: boolean
+  /** 是否已安排排空计时器 */
+  draining: boolean
+  /** 排空计时器（解除订阅时清理，不残留） */
+  drainTimer: NodeJS.Timeout | undefined
+  /** 观察回调：溢出时通知路由层要求重新同步 */
+  observer?: ConsoleSubscriberObserver
+  /** 该订阅者当前看到的事件归属的需求集合（用于实例停止时按归属结束订阅） */
+  stories: Set<string>
+}
+
+/** 估算单条事件的字节数（JSON 序列化长度，用于字节上限判定） */
+function eventByteSize(event: ConsoleEvent): number {
+  try {
+    return Buffer.byteLength(JSON.stringify(event), 'utf8')
+  } catch {
+    return 0
+  }
+}
+
 /** 取消不匹配 / 已结束时的显式拒绝错误，路由层映射为 409 且不得转发上游 */
 export class TurnCancelMismatchError extends Error {
   readonly code = 'TURN_MISMATCH'
@@ -378,7 +475,7 @@ function sortKeys(value: unknown): unknown {
  * 按需查询活会话与新鲜回放校准，绝不自动重发提示词，也不把 session/resume 当作重新附着原输出流。
  */
 export class AcpTurnManager {
-  private readonly listeners = new Set<(event: ConsoleEvent) => void>()
+  private readonly listeners = new Set<Subscriber>()
   private readonly turns = new Map<string, ManagedTurn>()
   private readonly sessionSlots = new Map<string, TurnSlot>()
   /** 暂存的通知缓冲：按会话键；POST 读取期间或尚未找到归属槽时先入缓冲 */
@@ -403,25 +500,114 @@ export class AcpTurnManager {
   private readonly notifyRetryResolvers = new Map<string, () => void>()
   private sequence = 0
   /** 进程内控制台代次；服务重启后递增，供后续游标恢复识别旧代次 */
-  private readonly generation = Date.now()
+  private readonly generation: number
   /** 服务是否已关闭：关闭后不再重连 */
   private closed = false
   /** 主动停止的会话（DELETE /acp 等）：不因停止而重连通知流 */
   private readonly stoppedSessions = new Set<string>()
+  /** 按归属键（storyId\u0000sessionId）登记的退役窗口计时器：停止/删除/关闭时清理，避免残留 */
+  private readonly retentionTimers = new Map<string, NodeJS.Timeout>()
+  /** 各实例代次：实例停止/重新启动时递增，旧代次游标与旧回调一律失效 */
+  private readonly instanceGenerations = new Map<string, number>()
+  /** 实例停止时已结束的旧订阅（等待新代次事件流重新连接）：旧游标属于旧代次，需要重新同步 */
+  private readonly retiredSubscribers = new Map<string, { oldGeneration: number }>()
+  /** 当前活跃页面级 SSE 订阅者（实例停止/服务关闭时按归属结束这些订阅，不遗留旧代次连接） */
+  private readonly subscriberStories = new Map<Subscriber, Set<string>>()
+
+  /**
+   * 读取当前控制台代次（供能力探测与状态接口判断本地游标是否属于旧代次）。
+   * @returns 进程内代次
+   */
+  getGeneration(): number {
+    return this.generation
+  }
+
+  /**
+   * 计算当前有效的事件流代次：进程代次 × 实例代次的组合值（同一进程内实例重启后变化，
+   * 进程重启后也因 Date.now() 变化）。用于让旧游标在实例代次变化后失效，不串代。
+   * @returns 当前页级事件流代次（正整数）
+   */
+  getStreamGeneration(): number {
+    let combined = this.generation
+    for (const instanceGeneration of this.instanceGenerations.values()) {
+      if (instanceGeneration <= 1) continue
+      // 用 16 位实例代次与进程代次拼接成一个大整数（保持单调与唯一性；不会与普通时间戳混淆）
+      combined = combined + instanceGeneration * 1_000_000_007
+    }
+    return combined
+  }
+
+  /**
+   * 读取某实例当前代次（未变更时默认 1）。
+   * @param storyId 需求 ID
+   * @returns 实例代次
+   */
+  getInstanceGeneration(storyId: string): number {
+    return this.instanceGenerations.get(storyId) ?? 1
+  }
+
+  /**
+   * 实例停止：标记当前代次失效（旧游标与新订阅不再被当作同代），并清理该实例全部归属资源。
+   * 不发起任何上游请求。
+   * @param storyId 需求 ID
+   */
+  onStoryStopped(storyId: string): void {
+    this.stopNotificationStream(storyId)
+    const previousGeneration = this.getStreamGeneration()
+    this.instanceGenerations.set(storyId, this.getInstanceGeneration(storyId) + 1)
+    // 记录旧代次：停止时结束的订阅在新代次重连时，旧游标必须被判为旧代次（resync.required）
+    this.retiredSubscribers.set(storyId, { oldGeneration: previousGeneration })
+    // 实例停止：正在执行的轮次收敛为「已取消」（终态来源 shutdown）；不自动重发、不谎报成功
+    for (const slot of [...this.sessionSlots.values()]) {
+      for (const turn of [slot.active, slot.retired]) {
+        if (!turn || turn.key.storyId !== storyId || turn.settled) continue
+        this.finishTurn(turn, { state: 'cancelled', stopReason: 'cancelled' }, 'shutdown')
+      }
+    }
+    // 按归属结束看到该实例的页面级 SSE 订阅：不把旧代次连接挂在已停止实例上；浏览器重连时会得到 resync.required
+    for (const subscriber of [...this.listeners]) {
+      if (!subscriber.stories.has(storyId)) continue
+      this.removeSubscriber(subscriber)
+      try {
+        subscriber.observer?.onClosed?.({ reason: 'story_stopped' })
+      } catch {
+        // 观察回调异常不影响清理
+      }
+    }
+    this.cleanupStory(storyId)
+  }
 
   /** 最近事件缓冲上限（按会话与全局各保留一份，供断线续传与过期判定） */
   private readonly recentEvents: ConsoleEvent[] = []
+  /** 增量缓存当前占用字节（粗粒度估算；用于字节上限判定与淘汰） */
+  private traceBytes = 0
   private readonly traceLimit: number
+  /** 增量缓存上限（条数 / 字节 / 保留时间），三者任一超限即淘汰并显式要求重新同步 */
+  private readonly traceLimits: AcpTraceLimits
 
   /**
    * @param deps 轮次管理器依赖
-   * @param options.traceLimit 全局增量缓冲上限（默认与单会话快照上限一致）
+   * @param options.traceLimit 全局增量缓冲条数上限（默认 SNAPSHOT_LIMIT）
+   * @param options.trace 增量缓存上限覆盖（条数 / 字节 / 保留时间；测试可注入短值）
    */
   constructor(
     private readonly deps: TurnManagerDeps,
-    options: { traceLimit?: number } = {},
+    options: { traceLimit?: number; trace?: Partial<AcpTraceLimits>; generation?: number } = {},
   ) {
-    this.traceLimit = Math.max(1, options.traceLimit ?? SNAPSHOT_LIMIT)
+    // 选项来自构造第二参数；部分测试/装配合并写法会把 trace/generation 挂在 deps 上，这里兼容读取
+    const depsLike = this.deps as TurnManagerDeps & {
+      trace?: Partial<AcpTraceLimits>
+      generation?: number
+    }
+    const trace = options.trace ?? depsLike.trace
+    const generation = options.generation ?? depsLike.generation
+    this.traceLimit = Math.max(1, options.traceLimit ?? ACP_TRACE_LIMITS.maxEvents)
+    this.traceLimits = {
+      maxEvents: Math.max(1, trace?.maxEvents ?? this.traceLimit),
+      maxBytes: Math.max(64, trace?.maxBytes ?? ACP_TRACE_LIMITS.maxBytes),
+      retentionMs: Math.max(1, trace?.retentionMs ?? ACP_TRACE_LIMITS.retentionMs),
+    }
+    this.generation = generation ?? Date.now()
   }
 
   /** 服务关闭时等待宿主最终确定终态的异步句柄（后续工单可接入，关闭流程不阻塞） */
@@ -436,19 +622,33 @@ export class AcpTurnManager {
     this.hostFinish = promise
   }
 
-  /** 清空待处理交互与归属窗口定时器（服务关闭时调用，不发起上游请求） */
+  /** 清空待处理交互并清理全部计时器（服务关闭时调用，不发起上游请求） */
   close(): void {
     this.closed = true
     // 服务关闭：清理所有通知通道、计时器与退避等待，不再重连
     for (const storyId of [...this.notifyChannels.keys()]) this.stopNotificationStream(storyId)
     for (const wake of [...this.notifyRetryResolvers.values()]) wake()
     this.notifyRetryResolvers.clear()
+    // 归属清理：退役窗口计时器、订阅者、暂存缓冲与交互状态一并清空，不残留定时器
+    for (const timer of this.retentionTimers.values()) clearTimeout(timer)
+    this.retentionTimers.clear()
+    for (const subscriber of this.listeners) this.removeSubscriber(subscriber)
+    this.subscriberStories.clear()
+    this.notifyBuffers.clear()
+    this.notifyLineState.clear()
     this.pendingInteractionsBySession.clear()
     this.cancelStates.clear()
+    this.gapsBySession.clear()
+    this.recentEvents.length = 0
+    this.recentEventsBySession.clear()
+    this.sessionSlots.clear()
+    this.turns.clear()
+    this.calibrations.clear()
   }
 
   /**
    * 读取最近事件缓冲（供页面 SSE 在同一序列边界发送快照与增量；不暴露内部数组，返回副本）。
+   * 读取前先按保留时间淘汰过期事件，保证过期游标被判定为失效（要求重新同步）而非静默续传。
    * @param minSequenceExclusive 仅返回序号大于该值的事件；缺省返回全部缓冲
    * @returns 当前边界序号、代次与事件副本
    */
@@ -457,9 +657,10 @@ export class AcpTurnManager {
     generation: number
     events: ConsoleEvent[]
   } {
+    this.pruneTraceByRetention()
     return {
       boundary: this.sequence,
-      generation: this.generation,
+      generation: this.getStreamGeneration(),
       events: this.recentEvents.filter(
         (event) => minSequenceExclusive === undefined || event.sequence > minSequenceExclusive,
       ),
@@ -472,37 +673,49 @@ export class AcpTurnManager {
    * - 携带当前代次且仍在缓冲内的游标：跳过已应用事件，只补发游标之后的增量，不发快照；
    * - 代次不符、游标领先或早于缓冲起点：先发 `resync.required` 控制事件（说明缺口），再按无游标发快照与缓冲。
    * 发送与登记监听处于同一同步块，中间无 await，因此边界之后的新事件只会以增量送达一次。
+   * 实时段对每个订阅者独立隔离：单个订阅者的回调阻塞/缓慢不会阻塞事件生产循环与其他订阅者。
    * @param listener 事件监听器
-   * @param options 续传游标与是否发送快照
+   * @param options 续传游标、是否发送快照与订阅者观察回调
    * @returns 取消订阅函数
    */
   subscribe(listener: (event: ConsoleEvent) => void, options: SubscribeOptions = {}): () => void {
-    const safeListener = (event: ConsoleEvent): void => {
-      try {
-        listener(event)
-      } catch {
-        // 单个慢订阅者/异常订阅者不影响其他观察者与上游消费
-      }
+    this.pruneTraceByRetention()
+    const subscriber: Subscriber = {
+      listener,
+      queue: [],
+      active: false,
+      closed: false,
+      draining: false,
+      drainTimer: undefined,
+      observer: options.observer,
+      stories: new Set<string>(),
     }
     const boundary = this.sequence
     const after = options.after
     const sendSnapshot = options.snapshot ?? true
+    const deliverBoundary = (event: ConsoleEvent): void => {
+      try {
+        listener(event)
+      } catch {
+        // 边界包回调异常不影响订阅建立
+      }
+    }
     if (after) {
       const generationMatches =
-        after.generation === undefined || after.generation === this.generation
+        after.generation === undefined || after.generation === this.getStreamGeneration()
       // 游标不能领先于当前边界（伪造或来自其它实例）：按过期处理，强制快照重新同步
       const sequenceValid = after.sequence >= 0 && after.sequence <= boundary
       const oldest = this.recentEvents[0]?.sequence ?? boundary + 1
       if (generationMatches && sequenceValid && after.sequence >= oldest - 1) {
         for (const event of this.recentEvents) {
-          if (event.sequence > after.sequence) safeListener(event)
+          if (event.sequence > after.sequence) deliverBoundary(event)
         }
-        this.listeners.add(safeListener)
-        return () => this.listeners.delete(safeListener)
+        this.listeners.add(subscriber)
+        return () => this.removeSubscriber(subscriber)
       }
-      // 游标过旧或代次变化：明确通知缺口，随后以同一边界快照自动重新同步
+      // 游标过旧、已过期或代次变化：明确通知缺口，随后以同一边界快照自动重新同步
       if (sendSnapshot) {
-        safeListener(
+        deliverBoundary(
           this.controlEvent('resync.required', boundary, {
             requestedCursor: {
               sequence: after.sequence,
@@ -513,14 +726,301 @@ export class AcpTurnManager {
       }
     }
     if (sendSnapshot) {
-      safeListener(this.controlEvent('snapshot', boundary))
+      deliverBoundary(this.controlEvent('snapshot', boundary))
     }
     // 与发送快照处于同一同步块：边界之后的新事件尚未发出，交给下方监听按增量送达一次
+    this.listeners.add(subscriber)
+    this.subscriberStories.set(subscriber, subscriber.stories)
     for (const event of this.recentEvents) {
-      if (event.sequence > boundary) safeListener(event)
+      if (event.storyId) subscriber.stories.add(event.storyId)
     }
-    this.listeners.add(safeListener)
-    return () => this.listeners.delete(safeListener)
+    return () => this.removeSubscriber(subscriber)
+  }
+
+  /**
+   * 解除订阅并清理该订阅者的队列与计时器（主动退订/连接关闭，不触发重连）。
+   * @param subscriber 订阅者
+   */
+  private removeSubscriber(subscriber: Subscriber): void {
+    if (subscriber.closed) return
+    subscriber.closed = true
+    this.listeners.delete(subscriber)
+    this.subscriberStories.delete(subscriber)
+    this.clearSubscriberTimers(subscriber)
+    subscriber.queue.length = 0
+  }
+
+  /**
+   * 清空订阅者队列对应的计时器。
+   * @param subscriber 订阅者
+   */
+  private clearSubscriberTimers(subscriber: Subscriber): void {
+    if (subscriber.drainTimer) clearTimeout(subscriber.drainTimer)
+    subscriber.drainTimer = undefined
+  }
+
+  /**
+   * 把事件投递给某个订阅者：
+   * - 快路径（队列为空且未暂停）：尝试同步回调，保持既有即时行为；
+   * - 回调抛错（典型：慢浏览器导致写背压）或已处于慢状态：进入该订阅者有界队列，
+   *   由排空计时器异步重试，队列满时丢弃最旧事件并标记需重新同步（不阻塞上游消费与其他订阅者）。
+   * @param subscriber 订阅者
+   * @param event 事件
+   */
+  private deliverToSubscriber(subscriber: Subscriber, event: ConsoleEvent): void {
+    if (subscriber.closed) return
+    if (!subscriber.active && subscriber.queue.length === 0) {
+      try {
+        subscriber.listener(event)
+        return
+      } catch {
+        // 转换到慢订阅者：本次事件入队；标记慢并通知观察者，不向生产循环抛错
+        this.markSubscriberSlow(subscriber)
+      }
+    }
+    this.enqueueForSubscriber(subscriber, event)
+  }
+
+  /**
+   * 标记订阅者为「慢」并记录脱敏诊断日志（只发生一次过渡，避免刷屏）。
+   * @param subscriber 订阅者
+   */
+  private markSubscriberSlow(subscriber: Subscriber): void {
+    if (subscriber.active) return
+    subscriber.active = true
+    this.deps.logSubscriber?.({
+      code: 'ACP_EVENT_SUBSCRIBER',
+      action: 'slow',
+      outcome: 'dropped',
+      reason: 'write_backpressure',
+    })
+    try {
+      subscriber.observer?.onSlow?.({ reason: 'write_backpressure' })
+    } catch {
+      // 观察回调异常不影响投递
+    }
+  }
+
+  /**
+   * 把事件放入订阅者的有界队列；队列满时丢弃最旧事件并要求该订阅者重新同步。
+   * 队列容量随增量缓存条数上限缩放（慢订阅者不能无限排队）。
+   * @param subscriber 订阅者
+   * @param event 事件
+   */
+  private enqueueForSubscriber(subscriber: Subscriber, event: ConsoleEvent): void {
+    const maxQueue = Math.max(1, this.traceLimits.maxEvents)
+    subscriber.queue.push(event)
+    if (subscriber.queue.length > maxQueue) {
+      const dropped = subscriber.queue.length - maxQueue
+      subscriber.queue.splice(0, dropped)
+      this.logOverflow({
+        storyId: event.storyId,
+        reason: 'subscriber_overflow',
+        retainedCount: subscriber.queue.length,
+        droppedCount: dropped,
+      })
+      this.deps.logSubscriber?.({
+        code: 'ACP_EVENT_SUBSCRIBER',
+        action: 'overflow',
+        outcome: 'dropped',
+        reason: 'queue_full',
+      })
+      try {
+        subscriber.observer?.onOverflow?.({ droppedCount: dropped, reason: 'subscriber_overflow' })
+      } catch {
+        // 观察回调异常不影响其他订阅者
+      }
+    }
+    this.scheduleDrain(subscriber)
+  }
+
+  /**
+   * 安排订阅者队列排空：按宏任务节奏重试，写缓冲恢复后继续投递；
+   * 队列清空后恢复快路径（重新变为同步投递）。
+   * @param subscriber 订阅者
+   */
+  private scheduleDrain(subscriber: Subscriber): void {
+    if (subscriber.closed || subscriber.draining) return
+    subscriber.draining = true
+    subscriber.drainTimer = setTimeout(() => {
+      subscriber.drainTimer = undefined
+      subscriber.draining = false
+      if (subscriber.closed) return
+      while (subscriber.queue.length > 0) {
+        const next = subscriber.queue[0]!
+        try {
+          subscriber.listener(next)
+        } catch {
+          // 仍处于慢状态：稍后重试（有界队列，不会无限增长）
+          this.scheduleDrain(subscriber)
+          return
+        }
+        subscriber.queue.shift()
+      }
+      subscriber.active = false
+    }, 5)
+    subscriber.drainTimer.unref?.()
+  }
+
+  /**
+   * 记录增量缓存溢出（脱敏日志：只含实例、原因、保留/丢弃条数与字节）。
+   * @param entry 日志字段
+   */
+  private logOverflow(entry: Omit<AcpCacheOverflowLog, 'code'>): void {
+    try {
+      this.deps.logOverflow?.({ code: 'ACP_CACHE_OVERFLOW', ...entry })
+    } catch {
+      // 日志异常不影响主流程
+    }
+  }
+
+  /**
+   * 按保留时间淘汰过期事件；被淘汰时记录脱敏溢出日志（retention）。
+   * 只要发生过淘汰，早先的游标即失效，后续订阅会得到 resync.required。
+   */
+  private pruneTraceByRetention(): void {
+    const cutoff = Date.now() - this.traceLimits.retentionMs
+    let removed = 0
+    let removedBytes = 0
+    while (this.recentEvents.length > 0) {
+      const oldest = this.recentEvents[0]!
+      if (oldest.emittedAt === undefined || oldest.emittedAt >= cutoff) break
+      removedBytes += eventByteSize(oldest)
+      this.recentEvents.shift()
+      removed += 1
+    }
+    if (removed === 0) return
+    this.traceBytes = Math.max(0, this.traceBytes - removedBytes)
+    const oldest = this.recentEvents[0]?.sequence ?? this.sequence + 1
+    for (const events of this.recentEventsBySession.values()) {
+      while (events.length > 0 && events[0]!.sequence < oldest) events.shift()
+    }
+    this.logOverflow({
+      storyId: '',
+      reason: 'retention',
+      retainedCount: this.recentEvents.length,
+      retainedBytes: this.traceBytes,
+      droppedCount: removed,
+    })
+  }
+
+  /**
+   * 按归属清理一个会话：停止/移除该会话的轮次归属、暂存缓冲、交互、缺口与退役窗口计时器。
+   * 不影响同一需求下的其他会话。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   */
+  private clearSessionResources(storyId: string, sessionId: string): void {
+    const key = `${storyId}\u0000${sessionId}`
+    this.sessionSlots.delete(key)
+    this.notifyBuffers.delete(key)
+    this.pendingInteractionsBySession.delete(key)
+    this.gapsBySession.delete(key)
+    this.recentEventsBySession.delete(key)
+    const timer = this.retentionTimers.get(key)
+    if (timer) clearTimeout(timer)
+    this.retentionTimers.delete(key)
+    for (const [turnKey, turn] of [...this.turns.entries()]) {
+      if (turn.key.storyId === storyId && turn.key.sessionId === sessionId) {
+        this.turns.delete(turnKey)
+        this.cancelStates.delete(turn.turnId)
+      }
+    }
+    // 按会话的最近事件一并清理（避免长期运行时按会话数组持续累积）
+    for (let index = this.recentEvents.length - 1; index >= 0; index -= 1) {
+      const event = this.recentEvents[index]!
+      if (event.storyId === storyId && event.sessionId === sessionId) {
+        this.traceBytes = Math.max(0, this.traceBytes - eventByteSize(event))
+        this.recentEvents.splice(index, 1)
+      }
+    }
+  }
+
+  /**
+   * 清理某实例（需求）归属的全部资源：轮次归属、暂存缓冲、交互、缺口、退役计时器、通知通道。
+   * 实例停止/重新启动时调用；不发起任何上游请求。
+   * @param storyId 需求 ID
+   */
+  cleanupStory(storyId: string): void {
+    const prefix = `${storyId}\u0000`
+    for (const key of [...this.sessionSlots.keys()]) {
+      if (key.startsWith(prefix)) this.clearSessionResources(storyId, key.slice(prefix.length))
+    }
+    for (const key of [...this.notifyBuffers.keys()]) {
+      if (key.startsWith(prefix)) this.notifyBuffers.delete(key)
+    }
+    for (const key of [...this.pendingInteractionsBySession.keys()]) {
+      if (key.startsWith(prefix)) this.pendingInteractionsBySession.delete(key)
+    }
+    for (const key of [...this.gapsBySession.keys()]) {
+      if (key.startsWith(prefix)) this.gapsBySession.delete(key)
+    }
+    for (const key of [...this.recentEventsBySession.keys()]) {
+      if (key.startsWith(prefix)) this.recentEventsBySession.delete(key)
+    }
+    for (const key of [...this.retentionTimers.keys()]) {
+      if (key.startsWith(prefix)) {
+        const timer = this.retentionTimers.get(key)
+        if (timer) clearTimeout(timer)
+        this.retentionTimers.delete(key)
+      }
+    }
+    for (const [turnKey, turn] of [...this.turns.entries()]) {
+      if (turn.key.storyId === storyId) {
+        this.turns.delete(turnKey)
+        this.cancelStates.delete(turn.turnId)
+      }
+    }
+    this.stopNotificationStream(storyId)
+    this.notifyRetryResolvers.delete(storyId)
+  }
+
+  /**
+   * 清理某会话归属的全部资源（会话删除时调用）：
+   * 清除该会话的轮次归属、暂存缓冲、待处理交互、取消记录、缺口提示、退役计时器与广播缓冲，
+   * 并停止该会话的跟踪；同一需求仍有其他活动会话时保留通知流。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   */
+  cleanupSession(storyId: string, sessionId: string): void {
+    this.markSessionStopped(sessionId, storyId)
+    this.stoppedSessions.delete(`${storyId}\u0000${sessionId}`)
+    const slot = this.sessionSlots.get(`${storyId}\u0000${sessionId}`)
+    if (slot?.active) {
+      // 已删除会话的轮次不再视为活动（记录已移除，不会再广播该会话事件）
+      slot.active = undefined
+      slot.retired = undefined
+    }
+    // 清理该会话归属的全部缓冲、计时器与交互状态（不影响同需求其他会话）
+    this.clearSessionResources(storyId, sessionId)
+  }
+
+  /**
+   * 按代次清理：实例停止/重启时清理该需求旧代次的订阅、计时器与缓冲，不串到新代次。
+   * @param storyId 需求 ID
+   */
+  onStoryRestarted(storyId: string): void {
+    this.cleanupStory(storyId)
+  }
+
+  /**
+   * 生成终态来源的脱敏日志：记录终止来源（post/get/replay/shutdown）与 stopReason，
+   * 不记录正文、审批内容或凭据。
+   * @param turn 轮次
+   * @param source 终态来源
+   */
+  private logTerminal(turn: ManagedTurn, source: TurnTerminalSource): void {
+    const direction: UpstreamRecoveryDirection = source === 'get' ? 'get' : 'post'
+    this.logReconnect({
+      storyId: turn.key.storyId,
+      sessionId: turn.key.sessionId,
+      turnId: turn.turnId,
+      direction,
+      reason: source,
+      outcome: 'recovered',
+      terminalSource: source,
+      ...(turn.execution.stopReason ? { stopReason: turn.execution.stopReason } : {}),
+    })
   }
 
   /**
@@ -539,12 +1039,12 @@ export class AcpTurnManager {
       type: 'heartbeat',
       stream,
       sequence: boundarySequence,
-      generation: this.generation,
+      generation: this.getStreamGeneration(),
       sessionSequence: 0,
       storyId: '',
       sessionId: '',
       turnId: '',
-      cursor: { sequence: boundarySequence, generation: this.generation },
+      cursor: { sequence: boundarySequence, generation: this.getStreamGeneration() },
       ...extra,
     }
   }
@@ -564,6 +1064,10 @@ export class AcpTurnManager {
     sendId: string,
     prompt: unknown[],
   ): Promise<PromptAcceptance> {
+    // 实例已停止：不接受新的轮次（不发起任何上游请求，避免唤醒已停止实例或写入旧代次）
+    if (this.closed || this.deps.connectionOwner.isStopped(storyId)) {
+      throw new Error('Story service is stopped; prompt was not accepted.')
+    }
     const content = JSON.stringify(prompt)
     const dedupeKey = `${storyId}\u0000${sessionId}\u0000${sendId}`
     const existing = this.turns.get(dedupeKey)
@@ -760,10 +1264,19 @@ export class AcpTurnManager {
       this.updateExecution(turn, { live: false })
       // 宿主若登记了最终确认句柄，先等其落定（限时），避免过早把可确认结果标成待确认。
       if (this.hostFinish && !turn.settled) {
-        await Promise.race([
-          this.hostFinish.catch(() => undefined),
-          new Promise<void>((resolve) => setTimeout(resolve, HOST_FINISH_TIMEOUT_MS)),
-        ])
+        // 限时等待：计时器不阻止进程退出，等待结束即清理，避免残留句柄
+        let hostTimer: NodeJS.Timeout | undefined
+        try {
+          await Promise.race([
+            this.hostFinish.catch(() => undefined),
+            new Promise<void>((resolve) => {
+              hostTimer = setTimeout(resolve, HOST_FINISH_TIMEOUT_MS)
+              hostTimer.unref?.()
+            }),
+          ])
+        } finally {
+          if (hostTimer) clearTimeout(hostTimer)
+        }
       }
       // POST 已结束：停止把新通知继续暂存为「POST 读取中」；暂存的 GET 更新按顺序归并
       const slot = this.sessionSlots.get(`${storyId}\u0000${sessionId}`)
@@ -777,13 +1290,20 @@ export class AcpTurnManager {
         if (!slot.active) this.sessionSlots.delete(slot.key)
         const retiredTurn = turn
         const retiredSlot = slot
-        setTimeout(() => {
+        const slotKey = slot.key
+        // 同一会话重复退役时只保留一个计时器；计时器登记在册，停止/删除/关闭时统一清理
+        const existingTimer = this.retentionTimers.get(slotKey)
+        if (existingTimer) clearTimeout(existingTimer)
+        const retentionTimer = setTimeout(() => {
+          this.retentionTimers.delete(slotKey)
           if (retiredSlot.retired === retiredTurn) {
             retiredSlot.retired = undefined
             retiredSlot.retiredAt = undefined
             if (!retiredSlot.active) this.sessionSlots.delete(retiredSlot.key)
           }
-        }, TURN_RETENTION_MS).unref?.()
+        }, TURN_RETENTION_MS)
+        retentionTimer.unref?.()
+        this.retentionTimers.set(slotKey, retentionTimer)
       }
       if (flushedNotify > 0) {
         // 补齐数量写入脱敏日志：仅数量与方向，不记录正文
@@ -916,19 +1436,33 @@ export class AcpTurnManager {
     if (!resolvedStory) return
     this.stoppedSessions.add(`${resolvedStory}\u0000${sessionId}`)
     this.gapsBySession.delete(`${resolvedStory}\u0000${sessionId}`)
+    // 归属清理：移除该会话的归属槽、暂存缓冲、待处理交互、退役计时器与该会话的最近事件
+    const key = `${resolvedStory}\u0000${sessionId}`
+    this.sessionSlots.delete(key)
+    this.notifyBuffers.delete(key)
+    this.pendingInteractionsBySession.delete(key)
+    this.recentEventsBySession.delete(key)
+    const timer = this.retentionTimers.get(key)
+    if (timer) clearTimeout(timer)
+    this.retentionTimers.delete(key)
+    for (const [turnKey, turn] of [...this.turns.entries()]) {
+      if (turn.key.storyId === resolvedStory && turn.key.sessionId === sessionId) {
+        this.turns.delete(turnKey)
+        this.cancelStates.delete(turn.turnId)
+      }
+    }
+    for (let index = this.recentEvents.length - 1; index >= 0; index -= 1) {
+      const event = this.recentEvents[index]!
+      if (event.storyId === resolvedStory && event.sessionId === sessionId) {
+        this.traceBytes = Math.max(0, this.traceBytes - eventByteSize(event))
+        this.recentEvents.splice(index, 1)
+      }
+    }
     const hasOtherActive = [...this.sessionSlots.values()].some(
       (slot) =>
         slot.active?.key.storyId === resolvedStory && slot.active.key.sessionId !== sessionId,
     )
     if (!hasOtherActive) this.stopNotificationStream(resolvedStory)
-  }
-
-  /**
-   * 实例停止/服务释放：停止该需求的通知流，清理计时器且不重连。
-   * @param storyId 需求 ID
-   */
-  onStoryStopped(storyId: string): void {
-    this.stopNotificationStream(storyId)
   }
 
   /**
@@ -1518,7 +2052,7 @@ export class AcpTurnManager {
       const stopReason = typeof update.stopReason === 'string' ? update.stopReason : undefined
       if (stopReason && STOP_REASONS.has(stopReason)) {
         turn.calibratedApplied = true
-        this.applyStopReason(turn, stopReason, update)
+        this.applyStopReason(turn, stopReason, update, 'replay')
         break
       }
     }
@@ -1590,19 +2124,24 @@ export class AcpTurnManager {
     turn: ManagedTurn,
     stopReason: string,
     result: Record<string, unknown>,
+    terminalSource: TurnTerminalSource = 'post',
   ): void {
     // 已落定且不是「结果待确认」时不再改写终态
     if (turn.settled && turn.execution.state !== 'unconfirmed') return
     if (stopReason === 'cancelled') {
-      this.finishTurn(turn, { state: 'cancelled', stopReason: 'cancelled' })
+      this.finishTurn(turn, { state: 'cancelled', stopReason: 'cancelled' }, terminalSource)
     } else if (stopReason === 'refusal') {
       const errorMessage =
         typeof result.errorMessage === 'string' && result.errorMessage
           ? result.errorMessage
           : '模型拒绝执行该请求'
-      this.finishTurn(turn, { state: 'refusal', stopReason: 'refusal', errorMessage })
+      this.finishTurn(
+        turn,
+        { state: 'refusal', stopReason: 'refusal', errorMessage },
+        terminalSource,
+      )
     } else {
-      this.finishTurn(turn, { state: 'completed', stopReason: 'end_turn' })
+      this.finishTurn(turn, { state: 'completed', stopReason: 'end_turn' }, terminalSource)
     }
   }
 
@@ -1674,7 +2213,7 @@ export class AcpTurnManager {
       turnId: turn.turnId,
     }
     // 执行状态推进在回放去重之前按事件语义处理：重复事件的终态只归并一次，状态推进本身幂等。
-    this.applyUpdateToExecution(turn, update)
+    this.applyUpdateToExecution(turn, update, source)
     let appendResult: ReturnType<typeof appendSessionReplayEvents>
     try {
       appendResult = appendSessionReplayEvents(storyId, sessionId, [event], { source })
@@ -1820,7 +2359,11 @@ export class AcpTurnManager {
    * @param turn 轮次
    * @param update 归一化后的 SessionUpdate 体
    */
-  private applyUpdateToExecution(turn: ManagedTurn, update: Record<string, unknown>): void {
+  private applyUpdateToExecution(
+    turn: ManagedTurn,
+    update: Record<string, unknown>,
+    source: TurnTerminalSource = 'post',
+  ): void {
     const now = Date.now()
     // 已落定轮次：迟到事件不改写终态、不重广播动画状态。
     // 唯一例外：结果待确认（缺终态）的轮次补到了明确 session_end 终态，允许升级一次。
@@ -1828,15 +2371,19 @@ export class AcpTurnManager {
       if (turn.execution.state === 'unconfirmed' && update.sessionUpdate === 'session_end') {
         const reason = typeof update.stopReason === 'string' ? update.stopReason : undefined
         if (reason && STOP_REASONS.has(reason)) {
-          this.applyStopReason(turn, reason, update)
+          this.applyStopReason(turn, reason, update, source)
           return
         }
         if (typeof update.errorMessage === 'string' && update.errorMessage) {
-          this.finishTurn(turn, {
-            state: 'error',
-            stopReason: 'error',
-            errorMessage: update.errorMessage,
-          })
+          this.finishTurn(
+            turn,
+            {
+              state: 'error',
+              stopReason: 'error',
+              errorMessage: update.errorMessage,
+            },
+            source,
+          )
           return
         }
       }
@@ -1851,16 +2398,20 @@ export class AcpTurnManager {
       turn.execution.lastEventAt = now
       const stopReason = typeof update.stopReason === 'string' ? update.stopReason : undefined
       if (stopReason && STOP_REASONS.has(stopReason)) {
-        this.applyStopReason(turn, stopReason, update)
+        this.applyStopReason(turn, stopReason, update, source)
       } else if (typeof update.errorMessage === 'string' && update.errorMessage) {
-        this.finishTurn(turn, {
-          state: 'error',
-          stopReason: 'error',
-          errorMessage: update.errorMessage,
-        })
+        this.finishTurn(
+          turn,
+          {
+            state: 'error',
+            stopReason: 'error',
+            errorMessage: update.errorMessage,
+          },
+          source,
+        )
       } else {
         // stopReason 缺失或未知：不猜测成功，保持结果待确认。
-        this.finishTurn(turn, { state: 'unconfirmed', stopReason: 'missing_stop_reason' })
+        this.finishTurn(turn, { state: 'unconfirmed', stopReason: 'missing_stop_reason' }, source)
       }
       return
     }
@@ -2048,6 +2599,7 @@ export class AcpTurnManager {
   private finishTurn(
     turn: ManagedTurn,
     terminal: Pick<TurnExecutionSnapshot, 'state' | 'stopReason' | 'errorMessage'>,
+    terminalSource: TurnTerminalSource = 'post',
   ): void {
     if (turn.settled) {
       // 结果待确认（缺终态）经新鲜回放补齐了明确终态：允许升级一次；其它已落定终态不再改写
@@ -2084,6 +2636,8 @@ export class AcpTurnManager {
     const key = `${turn.key.storyId}\u0000${turn.key.sessionId}`
     this.pendingInteractionsBySession.delete(key)
     const { storyId, sessionId } = turn.key
+    // 终态来源脱敏日志：记录终态由哪个来源收敛（post/get/replay/shutdown），不含正文
+    this.logTerminal(turn, terminalSource)
     // 迟到结果可更新远端事实（终态）；取消请求曾未确认时，终态不代表远端确认了取消，
     // 取消观察记录保留供前端展示「远端未确认 / 迟到结果」并保持本地中断标记不被改写。
     this.emit('turn.finished', storyId, sessionId, turn.turnId, {
@@ -2129,27 +2683,65 @@ export class AcpTurnManager {
     const event: ConsoleEvent = {
       type,
       sequence: this.sequence,
-      generation: this.generation,
+      generation: this.getStreamGeneration(),
       sessionSequence,
       storyId,
       sessionId,
       turnId,
       ...payload,
     }
+    // 事件带发出时间：增量缓存按保留时间淘汰时据此判断过期
+    event.emittedAt = Date.now()
+    const size = eventByteSize(event)
     const recent = this.recentEventsBySession.get(sessionKey) ?? []
     recent.push(event)
     if (recent.length > SNAPSHOT_LIMIT) recent.shift()
     this.recentEventsBySession.set(sessionKey, recent)
     this.recentEvents.push(event)
-    if (this.recentEvents.length > this.traceLimit) {
-      this.recentEvents.splice(0, this.recentEvents.length - this.traceLimit)
+    this.traceBytes += size
+    // 增量缓存设限：条数 / 字节 / 保留时间任一超限即淘汰最旧事件并记录脱敏日志；
+    // 被淘汰的事件不再可恢复，旧游标将在订阅时得到 resync.required（要求重新同步）
+    this.pruneTraceByRetention()
+    let trimmed = 0
+    if (this.recentEvents.length > this.traceLimits.maxEvents) {
+      trimmed += this.recentEvents.length - this.traceLimits.maxEvents
+      this.recentEvents.splice(0, trimmed)
+      this.logOverflow({
+        storyId,
+        reason: 'count_limit',
+        retainedCount: this.recentEvents.length,
+        retainedBytes: this.traceBytes,
+        droppedCount: trimmed,
+      })
     }
-    for (const listener of this.listeners) {
-      try {
-        listener(event)
-      } catch {
-        // 单个慢订阅者/异常订阅者不影响其他观察者与上游消费
+    let byteTrimmed = 0
+    while (this.traceBytes > this.traceLimits.maxBytes && this.recentEvents.length > 1) {
+      // 至少保留最新一条（单条超大事件仍对实时订阅者可见，但不作为可恢复历史无限保留）
+      const oldest = this.recentEvents.shift()!
+      this.traceBytes = Math.max(0, this.traceBytes - eventByteSize(oldest))
+      byteTrimmed += 1
+    }
+    if (byteTrimmed > 0) {
+      this.logOverflow({
+        storyId,
+        reason: 'byte_limit',
+        retainedCount: this.recentEvents.length,
+        retainedBytes: this.traceBytes,
+        droppedCount: byteTrimmed,
+      })
+    }
+    if (trimmed > 0 || byteTrimmed > 0) {
+      // 按会话的最近事件与全局缓冲保持同步裁剪
+      const oldest = this.recentEvents[0]?.sequence ?? this.sequence + 1
+      for (const events of this.recentEventsBySession.values()) {
+        while (events.length > 0 && events[0]!.sequence < oldest) events.shift()
       }
+    }
+    // 投递：每个订阅者独立隔离，单个慢订阅者不阻塞生产循环与其他订阅者
+    for (const subscriber of [...this.listeners]) {
+      if (subscriber.closed) continue
+      if (storyId) subscriber.stories.add(storyId)
+      this.deliverToSubscriber(subscriber, event)
     }
   }
 }

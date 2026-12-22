@@ -7,6 +7,7 @@ import { AcpConnectionOwner } from '../services/acp-connection-owner.js'
 import {
   AcpTurnManager,
   TurnCancelMismatchError,
+  type AcpSubscriberLog,
   type ConsoleEvent,
 } from '../services/acp-turn-manager.js'
 import type { StoryService } from '../services/story-service-supervisor.js'
@@ -188,6 +189,8 @@ export interface AcpRouteDeps {
   onReplayUpdateApplied?: (input: AcpReplayUpdateAppliedInput) => void
   /** 可选：追加失败或回调异常时的日志器；缺省静默（不引入对 request.log 的强依赖） */
   logReplayError?: (info: AcpReplayErrorLog) => void
+  /** 可选：页面 SSE 订阅者诊断日志（慢订阅者/写背压/断开；脱敏，不含事件正文） */
+  logAcpSubscriber?: (entry: AcpSubscriberLog) => void
 }
 
 /** 对流式响应逐条观察时的可选参数 */
@@ -226,7 +229,11 @@ function isReplyAborted(reply: FastifyReply): boolean {
  * @param event 控制台事件（含可选 stream 控制标记）
  * @returns 完整 SSE 帧文本
  */
-function formatConsoleSseFrame(event: { type: string; stream?: string }): string {
+function formatConsoleSseFrame(event: {
+  type: string
+  stream?: string
+  [key: string]: unknown
+}): string {
   const id = event.stream ? `${event.type}:${event.stream}` : event.type
   return `event: ${event.type}\nid: ${id}\ndata: ${JSON.stringify(event)}\n\n`
 }
@@ -295,45 +302,115 @@ interface ConsoleSseSubscription {
   unsubscribe: () => void
 }
 
+/** 慢订阅者判定阈值（字节）：连续写缓冲积压超过此值判为慢订阅者（不再硬截断健康/瞬时抖动连接） */
+const SSE_SLOW_SUBSCRIBER_BYTES = 4 * 1024 * 1024
+/** 短时间内单连接积压超过阈值的次数达到该值，持续慢则断开（瞬时抖动仅走有界读者队列，不丢事件） */
+const SSE_SLOW_STRIKES_LIMIT = 3
+
+/**
+ * 向单个 SSE 响应写一帧的函数；处理写背压与已关闭连接：
+ * - 连接已销毁/已结束/已关闭：返回 false（调用方据此退订，不触发重连）；
+ * - 写缓冲超过慢订阅者阈值：计数一次，累计达到上限判定为持续慢订阅者，返回 false（路由层关闭该连接，它重连后重新同步）；
+ *   瞬时抖动不会直接丢帧，有界读者队列负责缓冲。
+ * @param raw 底层响应
+ * @returns 写帧函数；返回 false 表示该连接已不可继续写入（应退订并关闭）
+ */
+function createSseFrameWriter(
+  raw: Writable,
+): (event: ConsoleEvent | Record<string, unknown>) => boolean {
+  let overflowed = false
+  let slowStrikes = 0
+  return (event: ConsoleEvent | Record<string, unknown>): boolean => {
+    if (overflowed) return false
+    if (raw.destroyed || raw.writableEnded || raw.closed) return false
+    if (raw.writableLength > SSE_SLOW_SUBSCRIBER_BYTES) {
+      slowStrikes += 1
+      if (slowStrikes >= SSE_SLOW_STRIKES_LIMIT) {
+        overflowed = true
+        return false
+      }
+    } else {
+      slowStrikes = 0
+    }
+    try {
+      raw.write(formatConsoleSseFrame(event as { type: string; stream?: string }))
+      return true
+    } catch {
+      return false
+    }
+  }
+}
+
 /**
  * 在页面 SSE 连接上建立一次「同边界」订阅。
- * 服务端首包（snapshot + 既有内容）与实时增量分开：边界包同步直接写出，下一事件循环（首包刷出后）
- * 再以边界游标登记实时监听并补发等待期间的新事件，避免首包把「快照控制事件 + 既有内容」合并导致
- * 边界判定误跳过既有内容，也避免等待期间漏事件。
+ * - 边界判定与首包在同一个同步块内完成（先按游标决定续传 / 重新同步 + 快照 + 缓冲内既有内容）；
+ * - 随后在同一同步块内直接登记实时监听，避免「先写首包再登记」之间漏事件；
+ * - 实时段每个事件经写函数输出；写函数返回 false（连接关闭 / 写背压超限 / 慢订阅者）时立即退订。
  * @param turnManager 轮次管理器
  * @param after 浏览器携带的续传游标（空为首次订阅）
- * @param write 向当前连接写一帧事件
+ * @param write 向当前连接写一帧事件（返回 false 表示连接不可继续写）
  * @returns 取消句柄
  */
 function startConsoleSubscription(
   turnManager: AcpTurnManager,
   after: { sequence: number; generation?: number } | undefined,
-  write: (event: unknown) => void,
+  write: (event: ConsoleEvent) => boolean,
+  onEnd?: (reason: 'overflow' | 'closed') => void,
 ): ConsoleSseSubscription {
-  let active = true
-  let live = false
-  let liveUnsubscribe: (() => void) | undefined
-  const pending: unknown[] = []
-  const send = (event: unknown): void => {
-    if (active) write(event)
-  }
   const plan = planConsoleSubscription(turnManager, after)
-  for (const event of plan.boundaryEvents) send(event)
-  setImmediate(() => {
-    if (!active) return
-    live = true
+  let stopped = false
+  let liveUnsubscribe: (() => void) | undefined
+  const finish = (reason: 'overflow' | 'closed'): void => {
+    if (stopped) return
+    stopped = true
+    liveUnsubscribe?.()
+    liveUnsubscribe = undefined
+    onEnd?.(reason)
+  }
+  const writeOrStop = (event: ConsoleEvent): boolean => {
+    if (stopped) return false
+    if (!write(event)) {
+      // 连接不可写（慢浏览器/已关闭）：立即退订并通知路由层关闭连接，不继续向该连接投递
+      finish('overflow')
+      return false
+    }
+    return true
+  }
+  for (const event of plan.boundaryEvents) {
+    if (!writeOrStop(event)) break
+  }
+  if (!stopped) {
+    // 与边界包处于同一同步块：中间没有 await，边界之后的新事件只会以增量送达一次。
+    // 以「已确认的边界游标」登记实时订阅，避免订阅入参里的旧游标再次触发缺口判定。
+    const liveCursor = {
+      sequence: Math.max(
+        plan.liveAfter.sequence,
+        plan.boundaryEvents.length > 0 ? plan.boundaryEvents[0]!.sequence : plan.liveAfter.sequence,
+      ),
+      generation: plan.liveAfter.generation,
+    }
     liveUnsubscribe = turnManager.subscribe(
       (event) => {
-        if (live) send(event)
-        else pending.push(event)
+        writeOrStop(event)
       },
-      { after: plan.liveAfter },
+      {
+        after: liveCursor,
+        snapshot: false,
+        observer: {
+          // 实例停止等归属清理：结束该订阅（浏览器重连时会按新代次重新同步）
+          onClosed: () => finish('closed'),
+          onOverflow: () => {
+            // 订阅者队列溢出（慢订阅者）：要求该连接重新同步 —— 断开连接，浏览器自动重连带旧游标
+            finish('overflow')
+          },
+        },
+      },
     )
-    for (const event of pending.splice(0)) send(event)
-  })
+  }
   return {
     unsubscribe: () => {
-      active = false
+      if (stopped) return
+      stopped = true
       liveUnsubscribe?.()
       liveUnsubscribe = undefined
     },
@@ -925,6 +1002,8 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
   app.get('/api/v1/console-capabilities', () => ({
     managedPrompts: Boolean(deps.turnManager),
     executionState: Boolean(deps.turnManager),
+    // 当前服务代次：页面据此判断本地缓存/游标是否属于旧代（Node 重启/实例代次变化后失效）
+    ...(deps.turnManager ? { generation: deps.turnManager.getGeneration() } : {}),
   }))
 
   /**
@@ -939,7 +1018,14 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
     }
     const sessionId = (request.params as { id: string }).id
     const status = deps.turnManager.getSessionStatus(params.data.storyId, sessionId)
-    return { ...status }
+    // 连接只读信息：上游连接状态与实例代次（不发起上游请求、不唤醒已停止实例）
+    const connection = deps.connectionOwner?.getConnectionInfo(params.data.storyId)
+    const instanceGeneration = deps.turnManager.getInstanceGeneration(params.data.storyId)
+    return {
+      ...status,
+      ...(connection ? { connection } : {}),
+      instanceGeneration,
+    }
   })
 
   /**
@@ -972,30 +1058,69 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
       connection: 'keep-alive',
     })
     reply.raw.flushHeaders()
+    // 关闭 Nagle：SSE 帧小块即时下发，缩短测试与真实浏览器的收包延迟
+    const socket = (reply.raw as Writable & { socket?: { setNoDelay?: (on: boolean) => void } })
+      .socket
+    socket?.setNoDelay?.(true)
     sseResponses.add(reply.raw)
-    // 写失败 / 连接关闭共用的停止句柄：同步阶段若写失败只做标记，订阅建立后立即释放
     let streamClosed = false
-    const stop = (): void => {
+    let subscription: ConsoleSseSubscription | undefined
+    const writeFrame = createSseFrameWriter(reply.raw)
+    /** 结束该 SSE 连接并清理订阅（幂等）；reason 为 overflow 时记录脱敏诊断日志 */
+    const closeConnection = (reason: 'overflow' | 'closed' | 'client_gone'): void => {
       if (streamClosed) return
       streamClosed = true
+      subscription?.unsubscribe()
+      subscription = undefined
       sseResponses.delete(reply.raw)
-    }
-    const writeEvent = (event: unknown): void => {
-      if (streamClosed || reply.raw.destroyed || reply.raw.writableEnded) return
+      if (reason === 'overflow' || reason === 'client_gone') {
+        // 慢订阅者/写失败：记录脱敏诊断日志并断开该连接（它重连时会收到 resync.required）
+        deps.logAcpSubscriber?.({
+          code: 'ACP_EVENT_SUBSCRIBER',
+          action: 'overflow',
+          outcome: 'dropped',
+          reason: reason === 'overflow' ? 'write_backpressure' : 'client_gone',
+        })
+      }
+      // 写失败 / 慢订阅者 / 归属清理：主动结束该 SSE 响应（浏览器自动重连并携带游标，必要时重新同步）
       try {
-        reply.raw.write(formatConsoleSseFrame(event as { type: string; stream?: string }))
+        if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+          if (reason === 'overflow') {
+            // 慢订阅者被隔离：明确告知该连接需要重新同步（浏览器据此清空本地游标、重新同步并重连）
+            const latest = turnManager.readTrace()
+            reply.raw.write(
+              formatConsoleSseFrame({
+                type: 'heartbeat',
+                stream: 'resync.required',
+                sequence: latest.boundary,
+                generation: latest.generation,
+                sessionSequence: 0,
+                storyId: '',
+                sessionId: '',
+                turnId: '',
+                cursor: { sequence: latest.boundary, generation: latest.generation },
+                message: 'subscriber overflow: resync required',
+              }),
+            )
+          }
+          reply.raw.end()
+        }
       } catch {
-        stop()
+        // 已关闭的连接忽略
       }
     }
-    const subscription = startConsoleSubscription(turnManager, after, writeEvent)
-    if (streamClosed) subscription.unsubscribe()
-    const onClose = (): void => {
-      streamClosed = true
-      subscription.unsubscribe()
-      sseResponses.delete(reply.raw)
+    const writeEvent = (event: ConsoleEvent): boolean => {
+      if (streamClosed) return false
+      return writeFrame(event)
     }
-    reply.raw.once('close', onClose)
+    subscription = startConsoleSubscription(turnManager, after, writeEvent, (endReason) => {
+      closeConnection(endReason)
+    })
+    if (streamClosed) {
+      subscription?.unsubscribe()
+      subscription = undefined
+    }
+    reply.raw.once('close', () => closeConnection('closed'))
     return reply
   })
 
