@@ -4,9 +4,84 @@ import { pipeline } from 'node:stream/promises'
 import { acpConnectResponseSchema, acpJsonRpcRequestSchema } from '@devtask/shared'
 import { CodeBuddyApi, CodeBuddyApiError, unwrapCodeBuddyData } from '../services/codebuddy-api.js'
 import type { StoryService } from '../services/story-service-supervisor.js'
+import { appendSessionReplayEvents, type ReplayAppendResult } from '../aggregator/sessions-cache.js'
 import { codeBuddyError, StoryWorkspaceUnavailableError } from './errors.js'
 import { acpConnectionIdSchema, storyParamsSchema } from './schemas.js'
 import { invalidParameters } from './support.js'
+
+/** ACP 上游流的方向：`post` 为 JSON-RPC 请求响应流（如 session/prompt），`get` 为通知流 */
+export type AcpStreamSource = 'post' | 'get'
+
+/** 通知流（GET /acp）没有请求方法，统一以固定标签作为流方法供过滤规则使用 */
+const ACP_NOTIFICATION_METHOD = 'notification'
+
+/** 会话恢复请求（session/resume）的初始化/配置类通知：属于接管运行态的通知，不写入回放缓存 */
+const RESUME_SKIPPED_UPDATE_KINDS = new Set([
+  'config_option_update',
+  'session_info_update',
+  'available_commands_update',
+  'model_update',
+  'mode_update',
+  'current_mode_update',
+])
+
+/** 传输层发现、可交给调用方再次追加的 session/update（已通过 historyReplay 等过滤） */
+export interface AcpCollectedSessionUpdate {
+  /** 流方向 */
+  source: AcpStreamSource
+  /** 流所属的请求方法；通知流为固定标签 `notification` */
+  method: string
+  /** 事件所属会话 */
+  sessionId: string
+  /** 归一化后的规范回放事件：`{ type:'sessionUpdate', sessionId, update, _meta? }` */
+  event: Record<string, unknown>
+  /** 原始 JSON-RPC 消息（只读引用，便于调用方按需取其它字段） */
+  message: Record<string, unknown>
+}
+
+/** 单条流式响应结束后的采集统计（由 `pipeAcpUpstreamResponse` 返回给路由层） */
+export interface AcpStreamCollectionResult {
+  /** 是否为 SSE 事件流；非 SSE 响应不会采集，恒为 false */
+  sse: boolean
+  /** 通过过滤、已交给 `onSessionUpdate`（或调用方）的更新条数 */
+  collected: number
+  /** append 实际写入/暂存待合并的事件数（含去重后仍成功的部分） */
+  appendedCount: number
+  /** 被每会话去重集合丢弃的事件数（跨 POST/GET 双流重复只写一次） */
+  droppedCount: number
+  /** 最近一次 append 返回的异常回退原因（归一化失败 / 超限）；正常为 undefined */
+  fallback?: string
+  /** 流输出侧是否异常结束（客户端中断 / 上游断开 / pipeline 抛错） */
+  failed: boolean
+  /** 是否因客户端主动断开（abort）而结束 */
+  aborted: boolean
+}
+
+/**
+ * ACP 交互结束回调的入参：在既有 storyId/method/sessionId 之上附带本次流的采集结果，
+ * 供装配层决定“保留回放增量”还是“回退清空回放”。旧回调只读前三个字段仍完全兼容。
+ * 判定保留增量的条件：`collected && appendedCount > 0 && !fallback && !failed`（见 server.ts 装配）。
+ */
+export interface AcpExchangeInput {
+  /** 需求（Story）ID */
+  storyId: string
+  /** JSON-RPC 请求方法 */
+  method: string
+  /** 本次交互解析到的会话 ID（请求 params、session/new result 或流内 session/update） */
+  sessionId?: string
+  /** 本次流是否采集到并通过过滤的会话更新（session/update） */
+  collected: boolean
+  /** append 实际写入/暂存待合并的事件数 */
+  appendedCount: number
+  /** 被去重集合丢弃的事件数 */
+  droppedCount: number
+  /** 最近一次 append 的异常回退原因（归一化失败 / 超限） */
+  fallback?: string
+  /** 流是否异常结束（客户端中断 / 上游断开 / pipeline 抛错） */
+  failed: boolean
+  /** 是否客户端主动中断导致结束 */
+  aborted: boolean
+}
 
 /** ACP 路由依赖 */
 export interface AcpRouteDeps {
@@ -19,11 +94,57 @@ export interface AcpRouteDeps {
   api: CodeBuddyApi
   /**
    * 一次 ACP 交互结束后的回调（正常结束 / 上游报错 / 客户端 abort 都会调用，放在 finally 里）。
-   * 用于失效会话相关缓存：sessionId 能拿到时精确清，拿不到时由回调按 method 退化处理。
-   * @param input storyId、JSON-RPC method 与解析出的 sessionId（可能为空）
+   * 用于失效会话相关缓存与回放写切换：session/new 全量清；有 sessionId 的写操作在采集成功时保留回放增量，
+   * 未采集到事件、流异常或追加 fallback 时回退清空该会话回放。
+   * @param input storyId、JSON-RPC method、解析出的 sessionId（可能为空）与本次流的采集结果
    * @returns 无返回值
    */
-  onAcpExchange?: (input: { storyId: string; method: string; sessionId?: string }) => void
+  onAcpExchange?: (input: AcpExchangeInput) => void
+  /**
+   * 可选：在流代理外层自定义处理 session/update（例如直接控制是否追加、或替换默认追加逻辑）。
+   * 不提供时路由层默认把过滤后的事件按 `appendSessionReplayEvents` 写入会话回放缓存。
+   */
+  onSessionUpdate?: (input: AcpCollectedSessionUpdate) => void
+  /** 可选：请求范围内稳定的事件来源标签（日志用）；缺省使用 `acp` / `acp-get` */
+  replaySource?: (input: { source: AcpStreamSource; method: string; sessionId: string }) => string
+  /** 可选：追加失败或回调异常时的日志器；缺省静默（不引入对 request.log 的强依赖） */
+  logReplayError?: (info: {
+    code: string
+    storyId: string
+    method: string
+    source: AcpStreamSource
+    error?: unknown
+  }) => void
+}
+
+/** 对流式响应逐条观察时的可选参数 */
+export interface PipeAcpUpstreamOptions {
+  /** 流方向 */
+  source: AcpStreamSource
+  /** POST 请求的 JSON-RPC method；缺省 `unknown`（GET 通知流由调用方传 notification 或用通知流默认值） */
+  method?: string
+  /** 回调：收到一条通过过滤的 `session/update` 时调用；由调用方负责追加或忽略 */
+  onSessionUpdate?: (input: AcpCollectedSessionUpdate) => void
+  /** 回调：SSE 帧解析或回调本身抛错时调用（不影响透传），供记录日志 */
+  onError?: (error: unknown, context: { phase: 'parse' | 'callback' }) => void
+}
+
+/** 取普通对象（排除 null 与数组） */
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+}
+
+/**
+ * 判断服务端是否因客户端断开而中止（reply.raw 已关闭但尚未正常结束），
+ * 用于在 pipeline 抛错后区分“客户端主动中断”与“上游/网络错误”。
+ * @param reply Fastify 响应对象
+ * @returns 客户端已中断返回 true
+ */
+function isReplyAborted(reply: FastifyReply): boolean {
+  const raw = reply.raw
+  return raw.destroyed || raw.closed
 }
 
 function readConnectionId(request: FastifyRequest): string | undefined {
@@ -51,34 +172,186 @@ function acpUpstreamError(
 }
 
 /**
- * 代理上游 SSE 响应流到浏览器客户端；若上游返回非 SSE（如通知类请求返回 JSON/204），则直接透传。
+ * 单条流式响应内维护的 historyReplay 过滤状态。
+ * historyReplay 边界按会话维护（同一会话在单条流内出现 start 置位、end 复位、区间内全部丢弃）。
+ */
+interface AcpHistoryReplayFilter {
+  /** 某会话的历史回放区间是否处于进行中 */
+  activeSessions: Set<string>
+}
+
+/**
+ * 归一化一条 ACP `session/update` 通知为与上游 `/sessions/:id/replay` 一致的规范事件形状：
+ * `{ type:'sessionUpdate', sessionId, update, _meta? }`（`_meta` 取 `update._meta`，缺省不写）。
+ * @param sessionId 事件所属会话
+ * @param update `params.update` 对象（SessionUpdate）
+ * @returns 规范回放事件；更新体不是对象或缺少 sessionId 时返回 undefined
+ */
+function toReplayEvent(
+  sessionId: string,
+  update: Record<string, unknown>,
+): Record<string, unknown> {
+  const meta = asRecord(update._meta)
+  return {
+    type: 'sessionUpdate',
+    sessionId,
+    update,
+    ...(meta ? { _meta: meta } : {}),
+  }
+}
+
+/**
+ * 判断一条更新是否应被过滤（不进入回放采集）。过滤规则（按设计 §3.6）：
+ * 1. historyReplay 边界标记：`start` 置该会话区间进行中并丢弃；`end` 复位该会话并丢弃；区间内事件全部丢弃；
+ * 2. `session/load` 响应流 v1 采用保守策略整段过滤（不 append），
+ *    待上线日志确认 end 标记之后是否仍有实时事件，再决定是否放行；
+ * 3. `session/resume` 不整段过滤：只丢弃区间内事件以及配置/会话信息等初始化通知，放行其他实时更新；
+ * 4. 其它 method 只按 historyReplay 区间过滤。
+ * @param filter 当前流的历史回放过滤状态
+ * @param method 当前流所属方法（POST 请求 method；GET 通知流为 notification）
+ * @param sessionId 事件所属会话
+ * @param update `params.update` 对象
+ * @returns 应丢弃返回 true；应采集返回 false
+ */
+function shouldDropReplayUpdate(
+  filter: AcpHistoryReplayFilter,
+  method: string,
+  sessionId: string,
+  update: Record<string, unknown>,
+): boolean {
+  const meta = asRecord(update._meta)
+  const historyBoundary = meta?.['codebuddy.ai/historyReplay']
+  if (historyBoundary === 'start') {
+    filter.activeSessions.add(sessionId)
+    return true
+  }
+  if (historyBoundary === 'end') {
+    filter.activeSessions.delete(sessionId)
+    return true
+  }
+  // 区间内的历史事件一律丢弃；未出现 start 的孤立历史事件由下面的 method 规则兜底
+  if (filter.activeSessions.has(sessionId)) return true
+  // session/load 响应流 v1 保守整段过滤：其内容都是历史重建，不追加到回放增量（避免与全量快照重复）。
+  // 后续若确认 end 之后存在实时事件，可在此处改为“仅允许 end 之后的非回放标记事件”。
+  if (method === 'session/load') return true
+  // session/resume 不整段过滤，但初始化配置/会话信息等通知不写入回放（前端由 result 更新设置）
+  if (method === 'session/resume') {
+    const kind = update.sessionUpdate
+    if (typeof kind === 'string' && RESUME_SKIPPED_UPDATE_KINDS.has(kind)) return true
+  }
+  return false
+}
+
+/**
+ * 处理一条 SSE `data:` 载荷：解析 JSON-RPC 消息并交给 sessionId 提取与 `session/update` 采集。
+ * 仅由观察流调用；任何解析/回调异常都在内部消化，不向外抛出，确保透传不中断。
+ * @param payload `data:` 行拼接后的文本
+ * @param sessionIdOut 输出：首次解析到的 sessionId
+ * @param options 采集参数（source/method/onSessionUpdate/onError）
+ * @param filter 当前流的历史回放过滤状态
+ * @returns 本帧采集到的 `session/update` 数量（0 或 1）
+ */
+function processAcpSsePayload(
+  payload: string,
+  sessionIdOut: { value?: string } | undefined,
+  options: Pick<PipeAcpUpstreamOptions, 'source' | 'method' | 'onSessionUpdate' | 'onError'>,
+  filter: AcpHistoryReplayFilter,
+): number {
+  const text = payload.trim()
+  if (!text || text === '[DONE]') return 0
+  let msg: Record<string, unknown>
+  try {
+    const parsed = JSON.parse(text) as unknown
+    const record = asRecord(parsed)
+    if (!record) return 0
+    msg = record
+  } catch {
+    // 心跳注释 / 非 JSON 损坏帧：静默忽略，不影响透传
+    return 0
+  }
+  try {
+    const found = extractSessionIdFromMessage(msg)
+    if (found && sessionIdOut && !sessionIdOut.value) sessionIdOut.value = found
+  } catch (error) {
+    options.onError?.(error, { phase: 'parse' })
+  }
+  if (msg.method !== 'session/update') return 0
+  const params = asRecord(msg.params)
+  const update = params ? asRecord(params.update) : undefined
+  if (!params || !update) return 0
+  // 事件缺少 params.sessionId 时回退到本次流已解析到的会话（请求 params / 流内首条消息）
+  const explicitSessionId =
+    typeof params.sessionId === 'string' && params.sessionId ? params.sessionId : ''
+  const sessionId = explicitSessionId || sessionIdOut?.value
+  if (!sessionId) return 0
+  const method = options.method ?? ACP_NOTIFICATION_METHOD
+  let drop = false
+  try {
+    drop = shouldDropReplayUpdate(filter, method, sessionId, update)
+  } catch (error) {
+    // 过滤逻辑内部异常按保守策略丢弃该条，不中断透传
+    options.onError?.(error, { phase: 'parse' })
+    return 0
+  }
+  if (drop) return 0
+  if (!options.onSessionUpdate) return 0
+  try {
+    options.onSessionUpdate({
+      source: options.source,
+      method,
+      sessionId,
+      event: toReplayEvent(sessionId, update),
+      message: msg,
+    })
+    return 1
+  } catch (error) {
+    // 回调异常（如 append 内部抛错）吞掉并记录，不中断透传
+    options.onError?.(error, { phase: 'callback' })
+    return 0
+  }
+}
+
+/**
+ * 代理上游 SSE 响应流到浏览器客户端；若上游返回非 SSE（如通知类请求返回 JSON/204），则直接透传且不采集。
  * 顺带从 SSE 的 JSON-RPC 消息里提取本次交互涉及的 sessionId（session/new 的 result、session/update 的
  * params、或请求 params 中的 sessionId），写入 `sessionIdOut` 供调用方在流结束后清理缓存。
+ * 传入 options 时，逐条解析 SSE data JSON-RPC 消息，对通过 historyReplay 过滤的 `session/update`
+ * 调用 `onSessionUpdate`（回调/解析异常被吞掉，不中断透传），并返回采集统计供调用方判定回退。
  * @param upstream 上游响应
  * @param reply Fastify 响应
- * @param sessionIdOut 输出：解析到的 sessionId（可选）
- * @returns 无返回值
+ * @param sessionIdOut 输出：解析到的 sessionId（可选；不传且提供 options 时仍会观察 SSE）
+ * @param options 采集选项（source/method/onSessionUpdate/onError）
+ * @returns 采集统计
  */
 async function pipeAcpUpstreamResponse(
   upstream: Response,
   reply: FastifyReply,
   sessionIdOut?: { value?: string },
-): Promise<void> {
+  options?: PipeAcpUpstreamOptions,
+): Promise<AcpStreamCollectionResult> {
+  const result: AcpStreamCollectionResult = {
+    sse: false,
+    collected: 0,
+    appendedCount: 0,
+    droppedCount: 0,
+    failed: false,
+    aborted: false,
+  }
   const contentType = upstream.headers.get('content-type') ?? ''
   if (!contentType.includes('text/event-stream')) {
     if (upstream.status === 204) {
       reply.code(204).send()
-      return
+      return result
     }
     const text = await upstream.text()
     if (!text) {
       reply.code(upstream.status).send()
-      return
+      return result
     }
     if (contentType.includes('application/json')) {
       try {
         reply.code(upstream.status).send(JSON.parse(text) as unknown)
-        return
+        return result
       } catch {
         // 无法解析 JSON 则原样发送文本
       }
@@ -87,7 +360,7 @@ async function pipeAcpUpstreamResponse(
       .code(upstream.status)
       .type(contentType || 'text/plain')
       .send(text)
-    return
+    return result
   }
 
   if (!upstream.body) {
@@ -100,41 +373,123 @@ async function pipeAcpUpstreamResponse(
     connection: 'keep-alive',
   })
   reply.raw.flushHeaders()
-  // 观察流（不改变透传内容）：按行解析 SSE data 提取 sessionId，由 sessionIdOut 带回给调用方
+  result.sse = true
+  // 观察流（不改变透传内容）：需要提取 sessionId 或配置了采集回调时，按行解析 SSE data 分帧
+  const needsInspect = Boolean(sessionIdOut || options?.onSessionUpdate || options?.onError)
+  if (!needsInspect) {
+    try {
+      await pipeline(Readable.from(upstream.body), reply.raw)
+    } catch (error) {
+      result.failed = true
+      result.aborted = isReplyAborted(reply)
+      throw error
+    }
+    return result
+  }
+
+  const filter: AcpHistoryReplayFilter = { activeSessions: new Set<string>() }
+  const decodeOptions: Pick<
+    PipeAcpUpstreamOptions,
+    'source' | 'method' | 'onSessionUpdate' | 'onError'
+  > = {
+    source: options?.source ?? 'post',
+    ...(options?.method !== undefined ? { method: options.method } : {}),
+    ...(options?.onSessionUpdate ? { onSessionUpdate: options.onSessionUpdate } : {}),
+    ...(options?.onError ? { onError: options.onError } : {}),
+  }
+  const decoder = new TextDecoder('utf-8', { fatal: false })
   let buffer = ''
+  let pendingDataLines: string[] = []
+  let lineMode: 'unknown' | 'ndjson' | 'sse' = 'unknown'
+
+  /**
+   * 处理一行文本：标准 SSE 以空行分隔事件（同一事件可多行 data 拼接）；无空行的 NDJSON 流每条 data 行独立成事件。
+   * @param rawLine 原始行（不含换行符）
+   */
+  const processLine = (rawLine: string): void => {
+    const line = rawLine.replace(/\r$/, '')
+    if (line === '') {
+      if (pendingDataLines.length > 0) {
+        const joined = pendingDataLines.join('\n')
+        pendingDataLines = []
+        result.collected += processAcpSsePayload(joined, sessionIdOut, decodeOptions, filter)
+      }
+      if (lineMode === 'unknown') lineMode = 'sse'
+      return
+    }
+    if (
+      line.startsWith(':') ||
+      line.startsWith('event:') ||
+      line.startsWith('id:') ||
+      line.startsWith('retry:')
+    ) {
+      return
+    }
+    if (!line.startsWith('data:')) return
+    const value = line.slice('data:'.length).trimStart()
+    if (lineMode === 'ndjson' || (lineMode === 'unknown' && pendingDataLines.length === 0)) {
+      // 尚无空行分隔：按每条 data 行独立事件处理（NDJSON 兼容）
+      lineMode = 'ndjson'
+      result.collected += processAcpSsePayload(value, sessionIdOut, decodeOptions, filter)
+      return
+    }
+    lineMode = 'sse'
+    pendingDataLines.push(value)
+  }
+
   const inspectChunk = (chunk: Uint8Array | string): void => {
-    if (!sessionIdOut) return
-    buffer += typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk)
+    buffer += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true })
     const lines = buffer.split(/\r?\n/)
     buffer = lines.pop() ?? ''
-    for (const rawLine of lines) {
-      const line = rawLine.trim()
-      if (!line.startsWith('data:')) continue
-      const text = line.slice('data:'.length).trim()
-      if (!text || text === '[DONE]') continue
-      try {
-        const msg = JSON.parse(text) as Record<string, unknown>
-        const found = extractSessionIdFromMessage(msg)
-        if (found && !sessionIdOut.value) sessionIdOut.value = found
-      } catch {
-        // 心跳或非 JSON 注释块忽略
-      }
-    }
+    for (const line of lines) processLine(line)
   }
-  if (!sessionIdOut) {
-    await pipeline(Readable.from(upstream.body), reply.raw)
-    return
-  }
+
   const observer = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
-      inspectChunk(chunk)
+      try {
+        inspectChunk(chunk)
+      } catch (error) {
+        // 观察层任何异常都不得影响透传
+        try {
+          options?.onError?.(error, { phase: 'parse' })
+        } catch {
+          // 日志回调异常亦忽略
+        }
+      }
       controller.enqueue(chunk)
     },
     flush() {
-      if (buffer) inspectChunk('\n')
+      try {
+        // 文本解码头：排空残留解码字节（不完整 UTF-8 序列被替换，不影响透传）
+        const rest = decoder.decode()
+        if (rest) buffer += rest
+        if (buffer) {
+          const tail = buffer
+          buffer = ''
+          inspectChunk(tail + '\n')
+        }
+        if (pendingDataLines.length > 0) {
+          const joined = pendingDataLines.join('\n')
+          pendingDataLines = []
+          result.collected += processAcpSsePayload(joined, sessionIdOut, decodeOptions, filter)
+        }
+      } catch (error) {
+        try {
+          options?.onError?.(error, { phase: 'parse' })
+        } catch {
+          // 忽略
+        }
+      }
     },
   })
-  await pipeline(Readable.from(upstream.body.pipeThrough(observer)), reply.raw)
+  try {
+    await pipeline(Readable.from(upstream.body.pipeThrough(observer)), reply.raw)
+  } catch (error) {
+    result.failed = true
+    result.aborted = isReplyAborted(reply)
+    throw error
+  }
+  return result
 }
 
 /**
@@ -158,9 +513,112 @@ function extractSessionIdFromMessage(msg: Record<string, unknown>): string | und
   return undefined
 }
 
+/** 路由内部持有的单次流采集上下文：累计回调结果供 onAcpExchange 使用 */
+interface ExchangeCollectionTracker {
+  appendedCount: number
+  droppedCount: number
+  /** 回调成功处理的更新条数（appended + dropped 累计，不含异常） */
+  handled: number
+  fallback?: string
+}
+
+/**
+ * 创建单次 ACP 流式交互的采集上下文。
+ * 若装配层未注入 `onSessionUpdate`，默认把过滤后的更新按 `appendSessionReplayEvents` 写入该 Story/会话的回放缓存，
+ * 并汇总 appended/dropped/fallback 供 finally 中的 `onAcpExchange` 判定是否保留增量。
+ * @param deps 路由依赖
+ * @param storyId 需求 ID
+ * @param source 流方向
+ * @param method 请求方法（通知流为 notification）
+ * @returns 采集上下文与给 `pipeAcpUpstreamResponse` 用的回调
+ */
+function createExchangeCollector(
+  deps: AcpRouteDeps,
+  storyId: string,
+  source: AcpStreamSource,
+  method: string,
+): {
+  tracker: ExchangeCollectionTracker
+  onSessionUpdate: (input: AcpCollectedSessionUpdate) => void
+  onError: (error: unknown, context: { phase: 'parse' | 'callback' }) => void
+} {
+  const tracker: ExchangeCollectionTracker = {
+    appendedCount: 0,
+    droppedCount: 0,
+    handled: 0,
+  }
+  const recordError = (error: unknown, context: { phase: 'parse' | 'callback' }): void => {
+    try {
+      deps.logReplayError?.({
+        code: context.phase === 'parse' ? 'ACP_REPLAY_FRAME_ERROR' : 'ACP_REPLAY_CALLBACK_ERROR',
+        storyId,
+        method,
+        source,
+        error,
+      })
+    } catch {
+      // 日志回调异常不影响透传与采集
+    }
+  }
+  const onSessionUpdate = (input: AcpCollectedSessionUpdate): void => {
+    const customHandler = deps.onSessionUpdate
+    if (customHandler) {
+      customHandler(input)
+      tracker.handled += 1
+      tracker.appendedCount += 1
+      return
+    }
+    const label =
+      deps.replaySource?.({ source, method, sessionId: input.sessionId }) ??
+      (source === 'get' ? 'acp-get' : 'acp')
+    let appendResult: ReplayAppendResult
+    try {
+      appendResult = appendSessionReplayEvents(storyId, input.sessionId, [input.event], {
+        source: label,
+      })
+    } catch (error) {
+      // 缓存层理论上是同步纯函数，异常时记录但不确定为 fallback：标记 handled 失败以便回退
+      tracker.fallback = tracker.fallback ?? 'append_threw'
+      recordError(error, { phase: 'callback' })
+      throw error
+    }
+    tracker.handled += 1
+    tracker.appendedCount += appendResult.appended
+    tracker.droppedCount += appendResult.dropped
+    if (appendResult.status === 'fallback') {
+      tracker.fallback = appendResult.fallback ?? tracker.fallback ?? 'fallback'
+    }
+  }
+  return { tracker, onSessionUpdate, onError: recordError }
+}
+
+/**
+ * 把流采集结果合并进 onAcpExchange 入参。
+ * @param base storyId/method/sessionId
+ * @param outcome 流代理返回的采集统计或抛错时的降级统计
+ * @param tracker 单次交互累计的追加/丢弃/回退信息
+ * @returns 完整的 AcpExchangeInput
+ */
+function buildExchangeInput(
+  base: { storyId: string; method: string; sessionId?: string },
+  outcome: { failed: boolean; aborted: boolean; collected: number },
+  tracker: ExchangeCollectionTracker,
+): AcpExchangeInput {
+  return {
+    ...base,
+    collected: outcome.collected > 0,
+    appendedCount: tracker.appendedCount,
+    droppedCount: tracker.droppedCount,
+    ...(tracker.fallback ? { fallback: tracker.fallback } : {}),
+    failed: outcome.failed,
+    aborted: outcome.aborted,
+  }
+}
+
 /**
  * 注册 Story 专属的 CodeBuddy ACP（Agent Client Protocol）代理路由。
- * 支持建立连接、SSE 通知订阅、JSON-RPC 请求转发（含流式输出）与断开连接。
+ * 支持建立连接、SSE 通知订阅、JSON-RPC 请求转发（含流式输出）与断开连接；
+ * POST 响应流与 GET 通知流都采集 `session/update` 并写入会话回放缓存（双流共享去重集合）。
  */
 export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): void {
   app.post('/api/v1/stories/:storyId/acp/connect', async (request, reply) => {
@@ -194,7 +652,19 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
         method: 'GET',
         headers: { 'acp-connection-id': connectionId },
       })
-      await pipeAcpUpstreamResponse(upstream, reply)
+      // 通知流同样采集 session/update：POST/GET 共享同一会话去重集合，外部 writer / 轻量 reply 的增量从此进入回放
+      const collector = createExchangeCollector(
+        deps,
+        params.data.storyId,
+        'get',
+        ACP_NOTIFICATION_METHOD,
+      )
+      await pipeAcpUpstreamResponse(upstream, reply, undefined, {
+        source: 'get',
+        method: ACP_NOTIFICATION_METHOD,
+        onSessionUpdate: collector.onSessionUpdate,
+        onError: collector.onError,
+      })
     } catch (error) {
       if (reply.sent) return
       return acpUpstreamError(request, reply, error)
@@ -211,8 +681,14 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
     reply.raw.once('close', () => {
       if (!reply.raw.writableEnded) controller.abort()
     })
+    const storyId = params.data.storyId
+    const method = body.data.method
+    const sessionIdOut: { value?: string } = {}
+    const requestSessionId =
+      typeof body.data.params?.sessionId === 'string' ? body.data.params.sessionId : undefined
+    const collector = createExchangeCollector(deps, storyId, 'post', method)
     try {
-      const service = await deps.ensureStoryService(params.data.storyId)
+      const service = await deps.ensureStoryService(storyId)
       const upstream = await deps.api.openStream(service.port, '/api/v1/acp', controller.signal, {
         method: 'POST',
         body: body.data,
@@ -223,19 +699,46 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
       })
       // 先取请求 params 里的 sessionId（session/prompt、session/resume 等都有），
       // 再补 SSE 响应里解析出的（session/new 的 result）；两者都没有时回调按 method 退化处理
-      const sessionIdOut: { value?: string } = {}
-      const requestSessionId =
-        typeof body.data.params?.sessionId === 'string' ? body.data.params.sessionId : undefined
       if (requestSessionId) sessionIdOut.value = requestSessionId
+      let outcome: { failed: boolean; aborted: boolean; collected: number } = {
+        failed: false,
+        aborted: false,
+        collected: 0,
+      }
       try {
-        await pipeAcpUpstreamResponse(upstream, reply, sessionIdOut)
+        const result = await pipeAcpUpstreamResponse(upstream, reply, sessionIdOut, {
+          source: 'post',
+          method,
+          onSessionUpdate: collector.onSessionUpdate,
+          onError: collector.onError,
+        })
+        outcome = {
+          failed: result.failed,
+          aborted: result.aborted,
+          collected: result.collected,
+        }
+      } catch (error) {
+        // 流异常（上游断开 / 客户端 abort / pipeline 抛错）：标记 failed/aborted 供回调回退清空回放；
+        // 已采集到的事件仍计入 collected，由装配层结合 failed 判定回退
+        outcome = {
+          failed: true,
+          aborted: isReplyAborted(reply),
+          collected: collector.tracker.handled,
+        }
+        throw error
       } finally {
         // 正常完成 / 上游报错 / 客户端 abort（pipeline 抛错）都执行：确保会话缓存不会长期陈旧
-        deps.onAcpExchange?.({
-          storyId: params.data.storyId,
-          method: body.data.method,
-          ...(sessionIdOut.value ? { sessionId: sessionIdOut.value } : {}),
-        })
+        deps.onAcpExchange?.(
+          buildExchangeInput(
+            {
+              storyId,
+              method,
+              ...(sessionIdOut.value ? { sessionId: sessionIdOut.value } : {}),
+            },
+            outcome,
+            collector.tracker,
+          ),
+        )
       }
     } catch (error) {
       if (reply.sent) return
