@@ -403,4 +403,93 @@ describe('轮次精确取消与停止生成', () => {
     const wrongType = await postCancel(baseUrl, 'sess-done', { turnId: 123 })
     expect(wrongType.status).toBe(400)
   }, 15000)
+
+  it('取消失败（未确认）后可用同一 turnId 重试：重试成功后重复取消幂等不再重发上游', async () => {
+    let fail = true
+    onCancel = (response) => {
+      if (fail) {
+        response.writeHead(500, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ error: { message: 'cancel exploded' } }))
+        return
+      }
+      response.writeHead(204)
+      response.end()
+    }
+    const { baseUrl } = await startEnvironment(['sess-retry'])
+    const accepted = await acceptPrompt(baseUrl, 'sess-retry', 'send-retry')
+    await waitFor(() => upstreamBodies.some((body) => body.method === 'session/prompt'))
+    const first = await postCancel(baseUrl, 'sess-retry', { turnId: accepted.turnId })
+    expect(first.status).toBe(200)
+    expect(first.body).toMatchObject({ status: 'unconfirmed', duplicate: false })
+    expect(cancelRequests()).toHaveLength(1)
+    // 未确认后再次取消（同一 turnId）：不是 duplicate 短路，而是重新发往上游
+    fail = false
+    const retried = await postCancel(baseUrl, 'sess-retry', { turnId: accepted.turnId })
+    expect(retried.status).toBe(200)
+    expect(retried.body).toMatchObject({ status: 'requested', duplicate: false })
+    expect(cancelRequests()).toHaveLength(2)
+    // 确认请求成功后再取消幂等（duplicate），不再向上游重发
+    const again = await postCancel(baseUrl, 'sess-retry', { turnId: accepted.turnId })
+    expect(again.status).toBe(200)
+    expect(again.body).toMatchObject({ status: 'requested', duplicate: true })
+    expect(cancelRequests()).toHaveLength(2)
+    // 取消状态以重试后的确认结果为准
+    const status = await fetchStatus(baseUrl, 'sess-retry')
+    expect(status.cancel?.status).toBe('requested')
+  }, 15000)
+
+  it('同一会话有未落定活动轮次时拒绝不同 sendId 的重叠写入（409），不退休在途轮次、不发第二次 POST', async () => {
+    const { baseUrl, events, finish } = await startEnvironment(['sess-overlap'])
+    const payload = (sendId: string, text: string) => ({
+      method: 'POST',
+      headers: { 'x-devtask-token': accessToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ sendId, prompt: [{ type: 'text', text }] }),
+    })
+    const firstRes = await fetch(
+      `${baseUrl}/api/v1/stories/STORY-1/sessions/sess-overlap/prompt`,
+      payload('send-a', '第一轮'),
+    )
+    expect(firstRes.status).toBe(202)
+    const first = (await firstRes.json()) as { turnId: string }
+    await waitFor(() => upstreamBodies.some((body) => body.method === 'session/prompt'))
+    // 同 sendId 重复提交：幂等返回原受理
+    const duplicateRes = await fetch(
+      `${baseUrl}/api/v1/stories/STORY-1/sessions/sess-overlap/prompt`,
+      payload('send-a', '第一轮'),
+    )
+    expect(duplicateRes.status).toBe(202)
+    expect(((await duplicateRes.json()) as { turnId: string; duplicate: boolean }).turnId).toBe(
+      first.turnId,
+    )
+    // 不同 sendId 的第二次写入：拒绝（409），不发出第二次上游 POST
+    const overlapRes = await fetch(
+      `${baseUrl}/api/v1/stories/STORY-1/sessions/sess-overlap/prompt`,
+      payload('send-b', '第二轮'),
+    )
+    expect(overlapRes.status).toBe(409)
+    const overlapBody = (await overlapRes.json()) as { error?: { message?: string } }
+    expect(overlapBody.error?.message).toContain('active turn')
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(upstreamBodies.filter((body) => body.method === 'session/prompt')).toHaveLength(1)
+    // 在途轮次仍是原轮次（未被退休 / 替换）
+    const status = await fetchStatus(baseUrl, 'sess-overlap')
+    expect(status.turn?.turnId).toBe(first.turnId)
+    expect(status.turn?.state).toBe('running')
+    // 上一轮落定终态后才接受新一轮
+    finish('sess-overlap')
+    await waitFor(() =>
+      events.some((event) => event.type === 'turn.finished' && event.turnId === first.turnId),
+    )
+    const nextRes = await fetch(
+      `${baseUrl}/api/v1/stories/STORY-1/sessions/sess-overlap/prompt`,
+      payload('send-b', '第二轮'),
+    )
+    expect(nextRes.status).toBe(202)
+    const next = (await nextRes.json()) as { turnId: string; duplicate: boolean }
+    expect(next.turnId).not.toBe(first.turnId)
+    expect(next.duplicate).toBe(false)
+    await waitFor(
+      () => upstreamBodies.filter((body) => body.method === 'session/prompt').length === 2,
+    )
+  }, 15000)
 })

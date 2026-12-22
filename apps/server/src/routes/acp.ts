@@ -482,20 +482,6 @@ function readConnectionId(request: FastifyRequest): string | undefined {
   return parsed.success ? parsed.data : undefined
 }
 
-/**
- * 按会话读取最近的回放缓存内容（不访问上游、不写入缓存）。
- * 仅用于状态接口附带历史事件；缓存缺失/过期时返回 undefined。
- * @param storyId 需求 ID
- * @param sessionId 会话 ID
- * @returns 规范回放事件数组或 undefined
- */
-function readCachedReplayEvents(
-  storyId: string,
-  sessionId: string,
-): Array<Record<string, unknown>> | undefined {
-  return peekSessionReplayEvents(storyId, sessionId)
-}
-
 function acpUpstreamError(
   request: FastifyRequest,
   reply: FastifyReply,
@@ -1057,19 +1043,19 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
       return reply.code(404).send({ error: { message: 'Execution status is unavailable.' } })
     }
     const sessionId = (request.params as { id: string }).id
+    // 结果待确认期间读取状态即触发一次幂等后台校准（合并同一轮次在途校准，已收敛后不再访问上游）
     const status = deps.turnManager.getSessionStatus(params.data.storyId, sessionId)
-    // 查询参数 `replay=1` 时附带可恢复的历史事件（来自当前回放缓存，不触发上游代理），
+    // 查询参数 `replay=1` 时附带可恢复的历史事件（直接读取当前回放缓存，不触发上游代理、不写缓存），
     // 供历史会话首次打开时与活动轮次状态一起展示，同时避免调用方再走一次完整 /replay 请求。
     const query = (request.query ?? {}) as Record<string, unknown>
     const withReplay = query.replay === '1' || query.replay === 1
-    const history = withReplay ? readCachedReplayEvents(params.data.storyId, sessionId) : undefined
+    const history = withReplay ? peekSessionReplayEvents(params.data.storyId, sessionId) : undefined
     // 连接只读信息：上游连接状态与实例代次（不发起上游请求、不唤醒已停止实例）
     const connection = deps.connectionOwner?.getConnectionInfo(params.data.storyId)
-    const instanceGeneration = deps.turnManager.getInstanceGeneration(params.data.storyId)
     return {
       ...status,
       ...(connection ? { connection } : {}),
-      instanceGeneration,
+      ...(connection ? { instanceGeneration: connection.instanceGeneration } : {}),
       ...(history ? { history } : {}),
     }
   })

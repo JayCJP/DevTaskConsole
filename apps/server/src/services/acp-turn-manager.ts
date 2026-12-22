@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto'
-import { parseConfigOptions, type AcpConfigValue } from '@devtask/shared'
+import {
+  consoleScopedKey,
+  consoleSessionKey,
+  consoleStoryKeyPrefix,
+  parseConfigOptions,
+  parseConsoleSessionKey,
+  type AcpConfigValue,
+} from '@devtask/shared'
 import { appendSessionReplayEvents } from '../aggregator/sessions-cache.js'
 import { isAcpConnectionInvalidError, type AcpConnectionOwner } from './acp-connection-owner.js'
 import { CodeBuddyApiError, type CodeBuddyApi } from './codebuddy-api.js'
@@ -265,13 +272,17 @@ export interface TurnManagerDeps {
 }
 
 /**
- * 退避序列（毫秒）：1、2、4、8、16、30 秒，封顶 30 秒；成功后重置。
+ * 通知流（GET /acp）意外断开后的退避序列（毫秒）：1、2、4、8、16、30 秒，封顶 30 秒；稳定恢复后重置。
  * 与浏览器订阅（ticket 07）同口径，但两段连接各自独立计时。
  */
-export const ACP_RECONNECT_BACKOFF_MS: readonly number[] = [1000, 2000, 4000, 8000, 16000, 30000]
+const ACP_RECONNECT_BACKOFF_MS: readonly number[] = [1000, 2000, 4000, 8000, 16000, 30000]
 
-/** 一次断线后等待的退避时长（超出序列取封顶值） */
-export function reconnectDelayMs(attempt: number): number {
+/**
+ * 一次断线后等待的退避时长（超出序列取封顶值）。
+ * @param attempt 连续失败次数（从 0 起）
+ * @returns 等待毫秒数
+ */
+function reconnectDelayMs(attempt: number): number {
   const index = Math.max(0, Math.min(attempt, ACP_RECONNECT_BACKOFF_MS.length - 1))
   return ACP_RECONNECT_BACKOFF_MS[index] ?? 30000
 }
@@ -289,7 +300,7 @@ const GAP_FINAL_UNKNOWN =
   '提示词流已意外结束但未收到明确终态，也无法从回放确认结果；不会自动重发提示词'
 const GAP_CALIBRATION_FAILED = '断线后的回放校准失败，结果仍待确认；不会自动重发提示词'
 
-/** 去重键：同一需求、会话与发送标识唯一确定一个轮次 */
+/** 去重键：同一需求、会话与发送标识唯一确定一个轮次（`storyId\0sessionId\0sendId`） */
 interface TurnKey {
   storyId: string
   sessionId: string
@@ -302,14 +313,14 @@ interface ManagedTurn {
   turnId: string
   key: TurnKey
   execution: TurnExecutionSnapshot
-  /** 明确终态已落定后，迟到事件不再改写执行事实，也不重复广播终态 */
+  /** 明确终态已落定后，迟到事件不再改写执行事实，也不重复广播终态；结果待确认可升级一次 */
   settled: boolean
   /** 最近一条 session.update 事件携带的 update，供 POST 结束后的归属窗口读取 */
   lastUpdate?: Record<string, unknown>
   /** 当前轮次的 POST 流是否仍在读取：通知先暂存，POST 结束后按序归并 */
   postActive?: boolean
-  /** 校准得到的明确终态（回放补齐）：由 runRecalibration 消费一次 */
-  calibratedApplied?: boolean
+  /** 在本轮之后被「会话清理 / 实例停止 / 服务关闭」失效：旧流回调一律忽略，不再写入或广播 */
+  invalidated?: boolean
   /** 本轮已实际入账的更新数量（用于日志中的补齐数量统计） */
   receivedCount?: number
 }
@@ -322,8 +333,10 @@ interface BufferedNotifyUpdate {
 
 /** 会话归属槽：指向当前活动轮次，并保留最近退役轮次（只读归属窗口） */
 interface TurnSlot {
-  /** 归属键：storyId + 会话 ID */
+  /** 归属键：`storyId\0sessionId`（见 `consoleSessionKey`） */
   key: string
+  /** 槽代次：会话清理后重建新槽时递增；旧轮次回调持有旧槽引用，不再生效 */
+  generation: number
   active?: ManagedTurn
   /** 最近退役轮次（POST 已结束，窗口内迟到的通知仍归并到它） */
   retired?: ManagedTurn
@@ -441,9 +454,6 @@ export type AcpSubscriberLog = {
   reason?: 'queue_full' | 'write_backpressure' | 'client_gone'
 }
 
-/** 日志：增量缓存/订阅者溢出（脱敏，不含正文） */
-export type AcpCacheOverflowLogEntry = AcpCacheOverflowLog
-
 /** 终态来源：POST 主来源 / GET 通知 / 回放校准 / 服务收敛 */
 export type TurnTerminalSource = 'post' | 'get' | 'replay' | 'shutdown'
 
@@ -483,6 +493,66 @@ function eventByteSize(event: ConsoleEvent): number {
   }
 }
 
+/**
+ * 错误是否表明「请求目标已冲突/失效」：轮次冲突（409）、参数/上游错误（400）、连接或会话不存在（404）。
+ * 这类 HTTP 错误说明上游按协议拒绝了请求，流读取层应按读取失败收敛，而不是当作网络抖动抛出。
+ * @param error 捕获的错误
+ * @returns 需要按上游 HTTP 错误处理返回 true
+ */
+function isUpstreamHttpFailure(error: unknown): boolean {
+  return error instanceof CodeBuddyApiError && [400, 404, 409].includes(error.status)
+}
+
+/**
+ * 读取标准 ReadableStream（Web Streams）的异步分片迭代器；用于读取上游响应体。
+ * @param body 响应体
+ * @param signal 中止信号（abort 时取消读取）
+ * @returns 分片异步迭代器
+ */
+async function* iterateStreamBody(
+  body: ReadableStream<Uint8Array>,
+  signal?: AbortSignal,
+): AsyncGenerator<Uint8Array, void, void> {
+  const reader = body.getReader()
+  const onAbort = (): void => {
+    void reader.cancel().catch(() => undefined)
+  }
+  signal?.addEventListener('abort', onAbort, { once: true })
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) return
+      if (value) yield value
+    }
+  } finally {
+    signal?.removeEventListener('abort', onAbort)
+    reader.releaseLock()
+  }
+}
+
+/**
+ * 判断执行状态是否为「已落定的明确终态」（不含结果待确认）。
+ * @param state 执行状态
+ * @returns 明确终态（completed / cancelled / refusal / error）返回 true
+ */
+function isExplicitTerminalState(
+  state: TurnExecutionSnapshot['state'],
+): state is 'completed' | 'cancelled' | 'refusal' | 'error' {
+  return state === 'completed' || state === 'cancelled' || state === 'refusal' || state === 'error'
+}
+
+/**
+ * 判断字符串是否为上游 session_end 的明确 stopReason。
+ * @param value 待判定值
+ * @returns 是 end_turn / cancelled / refusal 返回 true
+ */
+function isExplicitStopReason(value: unknown): value is 'end_turn' | 'cancelled' | 'refusal' {
+  return value === 'end_turn' || value === 'cancelled' || value === 'refusal'
+}
+
+/** 执行状态补丁：键限定为快照字段名，undefined 表示清除该字段（由 `applyExecutionPatch` 落定） */
+type ExecutionPatch = Partial<Record<keyof TurnExecutionSnapshot, unknown>>
+
 /** 取消不匹配 / 已结束时的显式拒绝错误，路由层映射为 409 且不得转发上游 */
 export class TurnCancelMismatchError extends Error {
   readonly code = 'TURN_MISMATCH'
@@ -498,6 +568,18 @@ export interface TurnCancelOutcome {
   status: TurnCancelStatus
   duplicate: boolean
   errorMessage?: string
+  /** 仅服务端内部使用：本次取消通知是否仍在发送（并发重复取消据此幂等；不对外序列化） */
+  inFlight?: boolean
+}
+
+/**
+ * 生成对外返回的取消观察结果（去除仅内部使用的 `inFlight` 标记）。
+ * @param outcome 内部取消观察记录
+ * @returns 可对外序列化的取消观察结果
+ */
+function cloneCancelOutcome(outcome: TurnCancelOutcome): TurnCancelOutcome {
+  const { inFlight: _inFlight, ...rest } = outcome
+  return rest
 }
 
 /** 服务关闭后等待宿主最终确定终态的最长时间（毫秒） */
@@ -534,21 +616,41 @@ function readAcpRpcReply(raw: unknown): { result?: unknown; error?: string } {
 }
 
 /**
+ * 判断记录是否为普通对象（键值映射，排除数组与 null）。
+ * @param value 待判定值
+ * @returns 是对象记录返回 true
+ */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * 把执行状态补丁写回轮次快照：`undefined` 值表示清除该字段，其余按原类型覆盖；
+ * 键被约束为快照字段名（`ExecutionPatch`），无需双重断言。
+ * @param current 当前执行快照
+ * @param patch 需覆盖的字段
+ * @returns 新快照（不修改原对象）
+ */
+function applyExecutionPatch(
+  current: TurnExecutionSnapshot,
+  patch: ExecutionPatch,
+): TurnExecutionSnapshot {
+  const next: TurnExecutionSnapshot = { ...current }
+  for (const key of Object.keys(patch) as Array<keyof TurnExecutionSnapshot>) {
+    const value = patch[key]
+    if (value === undefined) delete next[key]
+    else Object.assign(next, { [key]: value })
+  }
+  return next
+}
+
+/**
  * 判断字符串是否为已知 agentPhase。
  * @param value 待判定值
  * @returns 是已知阶段返回 true
  */
 function isAgentPhase(value: unknown): value is TurnAgentPhase {
   return typeof value === 'string' && AGENT_PHASES.has(value as TurnAgentPhase)
-}
-
-/**
- * 判断内容是否为对象记录。
- * @param value 待判定值
- * @returns 是对象返回 true
- */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 /**
@@ -618,8 +720,8 @@ export class AcpTurnManager {
   private readonly interactionDecisions = new Map<string, InteractionDecisionOutcome>()
   /** 最近的缺口提示（随状态接口暴露，订阅者可重复读取） */
   private readonly gapsBySession = new Map<string, string>()
-  /** 结果待确认期间按会话串行校准（同一会话并发读取合并） */
-  private readonly calibrations = new Map<string, Promise<void>>()
+  /** 结果待确认期间按轮次（`storyId\0sessionId\0turnId`）串行校准：同一轮次并发校准合并为一次 */
+  private readonly calibrations = new Map<string, Promise<boolean>>()
   /** 轮次取消观察结果：仅在途/已请求轮次记录，终态保留供多窗口回读 */
   private readonly cancelStates = new Map<string, TurnCancelOutcome>()
   /** 每个需求当前持有的通知流通道（独立于任何单个轮次） */
@@ -638,7 +740,7 @@ export class AcpTurnManager {
   private closed = false
   /** 主动停止的会话（DELETE /acp 等）：不因停止而重连通知流 */
   private readonly stoppedSessions = new Set<string>()
-  /** 按归属键（storyId\u0000sessionId）登记的退役窗口计时器：停止/删除/关闭时清理，避免残留 */
+  /** 按归属键（`consoleSessionKey`：storyId\0sessionId）登记的退役窗口计时器：停止/删除/关闭时清理，避免残留 */
   private readonly retentionTimers = new Map<string, NodeJS.Timeout>()
   /** 各实例代次：实例停止/重新启动时递增，旧代次游标与旧回调一律失效 */
   private readonly instanceGenerations = new Map<string, number>()
@@ -697,6 +799,8 @@ export class AcpTurnManager {
         this.finishTurn(turn, { state: 'cancelled', stopReason: 'cancelled' }, 'shutdown')
       }
     }
+    // 归属清理前先按需求一次性使全部旧轮次失效（含在途 POST：其迟到回调不得写入或广播）
+    this.invalidateStoryTurns(storyId)
     // 按归属结束看到该实例的页面级 SSE 订阅：不把旧代次连接挂在已停止实例上；浏览器重连时会得到 resync.required
     for (const subscriber of [...this.listeners]) {
       if (!subscriber.stories.has(storyId)) continue
@@ -755,9 +859,28 @@ export class AcpTurnManager {
     this.hostFinish = promise
   }
 
-  /** 清空待处理交互并清理全部计时器（服务关闭时调用，不发起上游请求） */
+  /**
+   * 服务关闭：收敛全部在途轮次为「已取消」（终态来源 shutdown），清理全部通知通道、计时器、
+   * 订阅者与内存状态，不再重连。不发起任何上游请求。
+   */
   close(): void {
     this.closed = true
+    // 先收敛尚未落定的轮次：关闭后旧 POST 流回调不再生效，不能把在途轮次晾成执行中
+    for (const [turnKey, turn] of [...this.turns.entries()]) {
+      if (turn.invalidated) continue
+      if (!turn.settled) {
+        this.finishTurn(turn, { state: 'cancelled', stopReason: 'cancelled' }, 'shutdown')
+      }
+      turn.invalidated = true
+      this.turns.delete(turnKey)
+    }
+    for (const slot of this.sessionSlots.values()) {
+      if (slot.active) slot.active.invalidated = true
+      if (slot.retired) slot.retired.invalidated = true
+      slot.active = undefined
+      slot.retired = undefined
+      slot.retiredAt = undefined
+    }
     // 服务关闭：清理所有通知通道、计时器与退避等待，不再重连
     for (const storyId of [...this.notifyChannels.keys()]) this.stopNotificationStream(storyId)
     for (const wake of [...this.notifyRetryResolvers.values()]) wake()
@@ -775,6 +898,7 @@ export class AcpTurnManager {
     this.cancelStates.clear()
     this.gapsBySession.clear()
     this.recentEvents.length = 0
+    this.traceBytes = 0
     this.recentEventsBySession.clear()
     this.sessionSlots.clear()
     this.turns.clear()
@@ -1040,17 +1164,95 @@ export class AcpTurnManager {
   }
 
   /**
-   * 按归属清理一个会话：停止/移除该会话的轮次归属、暂存缓冲、交互、缺口与退役窗口计时器。
-   * 不影响同一需求下的其他会话。
+   * 读取某会话归属槽（不创建）：按 `storyId\0sessionId` 精确命中。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @returns 归属槽；未登记返回 undefined
+   */
+  private getSessionSlot(storyId: string, sessionId: string): TurnSlot | undefined {
+    return this.sessionSlots.get(consoleSessionKey(storyId, sessionId))
+  }
+
+  /**
+   * 原地退役并移除一个轮次：标记失效（旧流回调一律忽略），从轮次表移除其发送去重记录。
+   * 仅在轮次仍归当前会话时调用；不发起上游请求。
+   * @param turn 待移除轮次
+   */
+  private dropTurn(turn: ManagedTurn): void {
+    turn.invalidated = true
+    const turnKey = this.turnKeyOf(turn.key)
+    if (this.turns.get(turnKey) === turn) this.turns.delete(turnKey)
+  }
+
+  /**
+   * 使某会话当前归属槽及其活动 / 退役轮次立即失效（会话清理时调用）：
+   * 旧槽代次递增、旧轮次标记 invalidated，在途 POST 流的迟到回调不得再写入或广播。
    * @param storyId 需求 ID
    * @param sessionId 会话 ID
    */
-  private clearSessionResources(storyId: string, sessionId: string): void {
-    const key = `${storyId}\u0000${sessionId}`
-    this.sessionSlots.delete(key)
+  private invalidateSessionTurns(storyId: string, sessionId: string): void {
+    const slot = this.getSessionSlot(storyId, sessionId)
+    if (slot) {
+      slot.generation += 1
+      for (const turn of [slot.active, slot.retired]) {
+        if (turn) this.dropTurn(turn)
+      }
+      slot.active = undefined
+      slot.retired = undefined
+      slot.retiredAt = undefined
+    }
+    for (const [turnKey, turn] of [...this.turns.entries()]) {
+      if (turn.key.storyId === storyId && turn.key.sessionId === sessionId) {
+        turn.invalidated = true
+        this.turns.delete(turnKey)
+      }
+    }
+  }
+
+  /**
+   * 使某需求下全部会话轮次失效（实例停止时调用）：含在途 POST 与归属窗口内退役轮次。
+   * @param storyId 需求 ID
+   */
+  private invalidateStoryTurns(storyId: string): void {
+    for (const slot of this.sessionSlots.values()) {
+      const story = parseConsoleSessionKey(slot.key)?.storyId
+      if (story !== storyId) continue
+      slot.generation += 1
+      for (const turn of [slot.active, slot.retired]) {
+        if (turn) this.dropTurn(turn)
+      }
+      slot.active = undefined
+      slot.retired = undefined
+      slot.retiredAt = undefined
+    }
+    for (const [turnKey, turn] of [...this.turns.entries()]) {
+      if (turn.key.storyId !== storyId) continue
+      turn.invalidated = true
+      this.turns.delete(turnKey)
+    }
+  }
+
+  /**
+   * 按归属清理一个会话（单一清理入口：会话删除、实例清理与按需求清理都汇聚到这里）：
+   * 1. 先使该会话的轮次（含在途 POST）与归属槽失效；
+   * 2. 清除轮次去重记录、暂存缓冲、待处理交互、缺口、取消观察、最近事件、退役窗口计时器与按会话缓冲。
+   * 不影响同一需求下的其他会话。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param options.keepState 仅清理归属与缓冲（实例停止 / 服务关闭时保留取消观察等只读事实）
+   */
+  private clearSessionResources(
+    storyId: string,
+    sessionId: string,
+    options: { keepState?: boolean } = {},
+  ): void {
+    this.invalidateSessionTurns(storyId, sessionId)
+    const key = consoleSessionKey(storyId, sessionId)
     this.notifyBuffers.delete(key)
-    this.pendingInteractionsBySession.delete(key)
-    this.gapsBySession.delete(key)
+    if (!options.keepState) {
+      this.pendingInteractionsBySession.delete(key)
+      this.gapsBySession.delete(key)
+    }
     this.recentEventsBySession.delete(key)
     const timer = this.retentionTimers.get(key)
     if (timer) clearTimeout(timer)
@@ -1072,60 +1274,55 @@ export class AcpTurnManager {
   }
 
   /**
-   * 清理某实例（需求）归属的全部资源：轮次归属、暂存缓冲、交互、缺口、退役计时器、通知通道。
-   * 实例停止/重新启动时调用；不发起任何上游请求。
+   * 清理某实例（需求）归属的全部资源：该需求下每个会话的轮次归属、暂存缓冲、交互、缺口、
+   * 退役计时器与最近事件，并停止通知通道。
+   * 实例停止 / 重新启动 / 连接释放时调用；不发起任何上游请求。
    * @param storyId 需求 ID
    */
   cleanupStory(storyId: string): void {
-    const prefix = `${storyId}\u0000`
+    const prefix = consoleStoryKeyPrefix(storyId)
+    const sessionIds = new Set<string>()
     for (const key of [...this.sessionSlots.keys()]) {
-      if (key.startsWith(prefix)) this.clearSessionResources(storyId, key.slice(prefix.length))
+      if (!key.startsWith(prefix)) continue
+      const sessionId = key.slice(prefix.length)
+      sessionIds.add(sessionId)
+      this.clearSessionResources(storyId, sessionId, { keepState: true })
     }
-    for (const key of [...this.notifyBuffers.keys()]) {
-      if (key.startsWith(prefix)) this.notifyBuffers.delete(key)
-    }
-    for (const key of [...this.pendingInteractionsBySession.keys()]) {
-      if (key.startsWith(prefix)) this.pendingInteractionsBySession.delete(key)
-    }
-    for (const key of [...this.gapsBySession.keys()]) {
-      if (key.startsWith(prefix)) this.gapsBySession.delete(key)
-    }
-    for (const key of [...this.recentEventsBySession.keys()]) {
-      if (key.startsWith(prefix)) this.recentEventsBySession.delete(key)
-    }
-    for (const key of [...this.retentionTimers.keys()]) {
-      if (key.startsWith(prefix)) {
-        const timer = this.retentionTimers.get(key)
-        if (timer) clearTimeout(timer)
-        this.retentionTimers.delete(key)
+    this.invalidateStoryTurns(storyId)
+    for (const map of [
+      this.notifyBuffers,
+      this.pendingInteractionsBySession,
+      this.gapsBySession,
+      this.recentEventsBySession,
+    ]) {
+      for (const key of [...map.keys()]) {
+        if (key.startsWith(prefix)) map.delete(key)
       }
+    }
+    for (const [key, timer] of [...this.retentionTimers.entries()]) {
+      if (!key.startsWith(prefix)) continue
+      clearTimeout(timer)
+      this.retentionTimers.delete(key)
     }
     for (const [turnKey, turn] of [...this.turns.entries()]) {
-      if (turn.key.storyId === storyId) {
-        this.turns.delete(turnKey)
-        this.cancelStates.delete(turn.turnId)
-      }
+      if (turn.key.storyId !== storyId) continue
+      turn.invalidated = true
+      this.turns.delete(turnKey)
+      this.cancelStates.delete(turn.turnId)
     }
     this.stopNotificationStream(storyId)
     this.notifyRetryResolvers.delete(storyId)
   }
 
   /**
-   * 清理某会话归属的全部资源（会话删除时调用）：
-   * 清除该会话的轮次归属、暂存缓冲、待处理交互、取消记录、缺口提示、退役计时器与广播缓冲，
-   * 并停止该会话的跟踪；同一需求仍有其他活动会话时保留通知流。
+   * 清理某会话归属的全部资源（会话删除时调用）：使该会话在途轮次失效并清除其归属、缓冲、
+   * 待处理交互、取消记录、缺口提示、退役计时器与最近事件；同一需求仍有其他活动会话时保留通知通道。
    * @param storyId 需求 ID
    * @param sessionId 会话 ID
    */
   cleanupSession(storyId: string, sessionId: string): void {
     this.markSessionStopped(sessionId, storyId)
-    this.stoppedSessions.delete(`${storyId}\u0000${sessionId}`)
-    const slot = this.sessionSlots.get(`${storyId}\u0000${sessionId}`)
-    if (slot?.active) {
-      // 已删除会话的轮次不再视为活动（记录已移除，不会再广播该会话事件）
-      slot.active = undefined
-      slot.retired = undefined
-    }
+    this.stoppedSessions.delete(consoleSessionKey(storyId, sessionId))
     // 清理该会话归属的全部缓冲、计时器与交互状态（不影响同需求其他会话）
     this.clearSessionResources(storyId, sessionId)
   }
@@ -1193,6 +1390,30 @@ export class AcpTurnManager {
    * @param prompt 消息内容
    * @returns 受理响应
    */
+  /**
+   * 生成轮次发送去重键：`storyId\0sessionId\0sendId`（同一服务代次、同一会话、同一发送标识唯一）。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param sendId 客户端发送标识
+   * @returns 去重键
+   */
+  private turnKeyOf(key: { storyId: string; sessionId: string; sendId: string }): string {
+    return consoleScopedKey(key.storyId, key.sessionId, key.sendId)
+  }
+
+  /**
+   * 受理一次发送，立即返回轮次标识并登记为「准备中」。
+   * - 同一 sendId + 同一内容：幂等返回原轮次（duplicate=true），不重复执行；
+   * - 同一 sendId + 不同内容：拒绝（409 冲突）；
+   * - 同一会话已有尚未落定终态的活动轮次（执行中、等待交互或结果待确认）：拒绝（409 冲突），
+   *   不退休在途轮次、不发出第二次上游 POST；上一个轮次落定后才接受新一轮；
+   * - 上游 POST 消费在后台进行，不自动重发；通知流独立于提示词流建立与重连。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param sendId 客户端发送标识
+   * @param prompt 消息内容
+   * @returns 受理响应；冲突时抛出带说明的错误（路由层映射为 409）
+   */
   async accept(
     storyId: string,
     sessionId: string,
@@ -1204,7 +1425,7 @@ export class AcpTurnManager {
       throw new Error('Story service is stopped; prompt was not accepted.')
     }
     const content = JSON.stringify(prompt)
-    const dedupeKey = `${storyId}\u0000${sessionId}\u0000${sendId}`
+    const dedupeKey = this.turnKeyOf({ storyId, sessionId, sendId })
     const existing = this.turns.get(dedupeKey)
     if (existing) {
       if (existing.key.content !== content) {
@@ -1213,10 +1434,18 @@ export class AcpTurnManager {
       return { turnId: existing.turnId, status: 'accepted', duplicate: true }
     }
 
+    const slot = this.slotFor(storyId, sessionId)
+    // 同一主会话只允许一个未落定的主动轮次：拒绝重叠写入，不退休在途轮次，也绝不发出第二个上游 POST。
+    // 页面已做全局互斥；这里是服务端归属校验（多窗口 / 其他客户端并发提交同一主会话时的兜底）。
+    if (slot.active && !slot.active.settled) {
+      throw new Error(
+        `session ${sessionId} already has an active turn ${slot.active.turnId}; overlapping prompts are rejected`,
+      )
+    }
+
     const turnId = randomUUID()
     const now = Date.now()
-    const slot = this.slotFor(storyId, sessionId)
-    // 新一轮次开始前：上一轮次（通常在归属窗口内）转为只读退役，迟到通知仍归并到原轮次
+    // 新一轮次开始前：上一轮次（已落定，通常在归属窗口内）转为只读退役，迟到通知仍归并到原轮次
     if (slot.active) slot.retired = slot.active
     this.gapsBySession.delete(slot.key)
     const turn: ManagedTurn = {
@@ -1247,6 +1476,7 @@ export class AcpTurnManager {
     // 通知流独立于提示词流建立：若尚未建立则在后台拉起（失败自行退避，不阻塞发送）。
     this.ensureNotificationStream(storyId)
     void this.consume(turn, prompt).catch((error: unknown) => {
+      if (!this.isTurnLive(turn)) return
       const message = error instanceof Error ? error.message : 'unknown upstream error'
       this.finishTurn(turn, {
         state: 'error',
@@ -1259,17 +1489,18 @@ export class AcpTurnManager {
 
   /**
    * 按目标轮次（turnId）向当前持有者发送 `session/cancel` 通知。
-   * - 仅在目标轮次仍是该会话当前活动轮次（且尚未落定终态）时转发；
-   * - 同一轮次的取消幂等，已请求/未确认时重复调用返回 duplicate，不再发上游；
-   * - 通知发送成功只表示「已请求」，不等于远端已停止；发送失败/未确认时返回 unconfirmed 并保留重新核对入口。
+   * - 仅在目标轮次仍是该会话当前活动轮次（且尚未落定终态）时转发；不匹配/过期/已结束抛 409 语义错误；
+   * - 同一轮次已确认发送（requested）或正在发送（在途）：重复调用幂等返回 duplicate，不再发上游；
+   * - 上一次取消发送失败（unconfirmed）：保留未确认事实与重新核对入口，允许用同一 turnId 显式重试
+   *   （重试仍按轮次幂等，同一时刻只向上游发送一次）；
+   * - 通知发送成功只表示「已请求」，不等于远端已停止；失败返回 unconfirmed，不谎报远端已停止。
    * @param storyId 需求 ID
    * @param sessionId 会话 ID
    * @param turnId 客户端指定的目标轮次（过期/不匹配时必须拒绝，不得作用于新一轮）
    * @returns 取消受理结果；轮次不匹配或已结束时抛出 TurnCancelMismatchError
    */
   async cancel(storyId: string, sessionId: string, turnId: string): Promise<TurnCancelOutcome> {
-    const key = `${storyId}\u0000${sessionId}`
-    const active = this.sessionSlots.get(key)?.active
+    const active = this.getSessionSlot(storyId, sessionId)?.active
     if (!active || active.turnId !== turnId) {
       throw new TurnCancelMismatchError(
         active
@@ -1281,11 +1512,19 @@ export class AcpTurnManager {
       throw new TurnCancelMismatchError(`cancel rejected: turn ${turnId} has already finished`)
     }
     const existing = this.cancelStates.get(turnId)
-    // 同一轮次重复取消：即使上次发送失败（unconfirmed）也不再重复发送；多窗口与重复点击都幂等，统一标 duplicate。
-    if (existing) return { ...existing, duplicate: true }
+    // 同一轮次重复取消：已请求（requested）或正在发送（inFlight）时幂等返回 duplicate，不再发上游；
+    // 上次发送失败（unconfirmed）且不在途时允许显式重试（同一 turnId，仍幂等）。
+    if (existing && !(existing.status === 'unconfirmed' && existing.inFlight !== true)) {
+      return { ...cloneCancelOutcome(existing), duplicate: true }
+    }
 
     // 先登记请求中状态并广播：多窗口立刻看到「取消已请求」（仍不等于远端已停止），避免并发重复发送。
-    const pending: TurnCancelOutcome = { turnId, status: 'requested', duplicate: false }
+    const pending: TurnCancelOutcome = {
+      turnId,
+      status: 'requested',
+      duplicate: false,
+      inFlight: true,
+    }
     this.cancelStates.set(turnId, pending)
 
     try {
@@ -1306,11 +1545,16 @@ export class AcpTurnManager {
           accept: 'application/json, text/event-stream',
         },
       )
+      const requested: TurnCancelOutcome = { turnId, status: 'requested', duplicate: false }
+      // 轮次在取消发送期间已落定终态（取消观察记录被清理）：仍返回本次结果，不重新登记过期记录
+      if (this.cancelStates.get(turnId) === pending) {
+        this.cancelStates.set(turnId, requested)
+      }
       this.emit('turn.cancel_requested', storyId, sessionId, turnId, {
         status: 'requested',
         execution: { ...active.execution },
       })
-      return { ...pending }
+      return requested
     } catch (error) {
       const message = error instanceof Error ? error.message : 'cancel request failed'
       const failed: TurnCancelOutcome = {
@@ -1319,8 +1563,10 @@ export class AcpTurnManager {
         duplicate: false,
         errorMessage: message,
       }
-      // 失败仍保留远端未确认事实：不自动重发，保留远程未确认提示与重新核对入口。
-      this.cancelStates.set(turnId, failed)
+      // 失败仍保留远端未确认事实：不自动重发，保留远程未确认提示与重新核对 / 显式重试入口。
+      if (this.cancelStates.get(turnId) === pending) {
+        this.cancelStates.set(turnId, failed)
+      }
       this.emit('turn.cancel_requested', storyId, sessionId, turnId, {
         status: 'unconfirmed',
         message,
@@ -1444,7 +1690,8 @@ export class AcpTurnManager {
       }
     }
     return {
-      configOptions: parsed.options as unknown as unknown[],
+      // 归一化后的配置项列表原样回传（共享类型由 parseConfigOptions 产出，无需断言）
+      configOptions: parsed.options,
       ...(unique.length ? { skippedSubItems: unique } : {}),
     }
   }
@@ -1526,14 +1773,38 @@ export class AcpTurnManager {
    */
   getCancelState(turnId: string): TurnCancelOutcome | undefined {
     const state = this.cancelStates.get(turnId)
-    return state ? { ...state } : undefined
+    return state ? cloneCancelOutcome(state) : undefined
+  }
+
+  /**
+   * 本轮次是否仍有效（未被会话清理 / 实例停止 / 服务关闭失效，且服务仍开启）。
+   * 旧 POST 流的迟到回调、日志与状态广播一律以此为准，避免污染新轮次或已清理会话。
+   * @param turn 轮次
+   * @returns 仍有效返回 true
+   */
+  private isTurnLive(turn: ManagedTurn): boolean {
+    return !this.closed && turn.invalidated !== true
+  }
+
+  /**
+   * 读取并校验某轮次当前的归属槽：槽仍是登记中的同一对象、代次一致、轮次未失效。
+   * 会话清理 / 重新登记槽后旧槽与旧轮次校验失败。
+   * @param turn 轮次
+   * @returns 归属槽；已失效或已被清理替换时返回 undefined
+   */
+  private currentSlotOf(turn: ManagedTurn): TurnSlot | undefined {
+    if (!this.isTurnLive(turn)) return undefined
+    const slot = this.getSessionSlot(turn.key.storyId, turn.key.sessionId)
+    if (!slot) return undefined
+    return slot.active === turn || slot.retired === turn ? slot : undefined
   }
 
   /**
    * 消费上游 POST 响应流，逐条转换并广播 ACP session/update，同时驱动轮次执行状态。
-   * 只有明确终态（session_end 或匹配的 stopReason 结果）才收敛轮次；
-   * 缺终态的 EOF / 读取失败进入「结果待确认」：保持通知流，按需查询活会话与新鲜回放校准，
-   * 绝不自动重发提示词。POST 不会被通知流的断开中断。
+   * - 只有明确终态（session_end 或匹配的 stopReason 结果）才收敛轮次；
+   * - 缺终态的 EOF / 读取失败进入「结果待确认」：保持通知流，按需查询活会话与新鲜回放校准，
+   *   绝不自动重发提示词（POST 只发一次，连 4xx/连接失效也不重放，避免上游已受理时重复执行）；
+   * - POST 不会被通知流的断开中断；会话清理 / 实例停止后本流的迟到回调一律忽略。
    * @param turn 已登记轮次
    * @param prompt 消息内容
    */
@@ -1546,19 +1817,25 @@ export class AcpTurnManager {
     let terminalReason: string | undefined
     turn.postActive = true
     try {
-      // 只有确认 connectionId 失效时才重建连接后重试 POST 一次；
-      // 同一轮次不重复创建 POST（绝不在网络抖动后自动重发 prompt）。
+      // 提示词请求不自动重放：上游可能已受理，连接失效 / 4xx 响应重试会导致同一提示词执行两次。
+      // 连接失效只进入结果待确认并依赖 sendId 幂等与显式重试；POST 流读取期间连接续用当前代次连接。
       let upstream: Response | undefined
       try {
-        upstream = await this.deps.connectionOwner.runWithConnection(storyId, (connectionId) =>
+        upstream = await this.deps.connectionOwner.withConnection(storyId, (connectionId) =>
           this.openPromptStream(turn, prompt, controller.signal, connectionId),
         )
       } catch (error) {
         if (isAcpConnectionInvalidError(error)) {
-          // 重连后仍被判定连接失效：不重发 prompt，按读取失败进入结果待确认
+          // 连接失效（400/404/409）：不重建连接、不重发 prompt，按读取失败进入结果待确认
           readFailed = true
           terminalReason = 'connection_invalid'
           terminalFailure = error instanceof Error ? error.message : 'ACP connection is invalid.'
+        } else if (isUpstreamHttpFailure(error)) {
+          // 其他上游拒绝（如 409 轮次冲突）：同样不重放，进入结果待确认
+          readFailed = true
+          terminalReason = 'upstream_rejected'
+          terminalFailure =
+            error instanceof Error ? error.message : 'ACP prompt request was rejected.'
         } else {
           throw error
         }
@@ -1571,102 +1848,128 @@ export class AcpTurnManager {
         } else {
           const decoder = new TextDecoder('utf-8')
           let buffer = ''
-          for await (const chunk of upstream.body) {
-            buffer += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true })
+          for await (const chunk of iterateStreamBody(upstream.body)) {
+            if (!this.isTurnLive(turn)) break
+            buffer += decoder.decode(chunk, { stream: true })
             const lines = buffer.split(/\r?\n/)
             buffer = lines.pop() ?? ''
             for (const line of lines) {
+              if (!this.isTurnLive(turn)) break
               this.handlePostLine(turn, line)
             }
           }
-          const tail = buffer + decoder.decode()
-          this.handlePostLine(turn, tail)
+          if (this.isTurnLive(turn)) {
+            const tail = buffer + decoder.decode()
+            this.handlePostLine(turn, tail)
+          }
         }
       }
     } catch (error) {
       // 读取失败 / 上游连接异常：保留最后已知阶段，交由下方进入结果待确认。
       readFailed = true
-      terminalReason = isAcpConnectionInvalidError(error) ? 'connection_invalid' : 'read_failed'
+      terminalReason = isAcpConnectionInvalidError(error)
+        ? 'connection_invalid'
+        : isUpstreamHttpFailure(error)
+          ? 'upstream_rejected'
+          : 'read_failed'
       terminalFailure = error instanceof Error ? error.message : 'upstream stream failed'
     } finally {
-      this.updateExecution(turn, { live: false })
-      // 宿主若登记了最终确认句柄，先等其落定（限时），避免过早把可确认结果标成待确认。
-      if (this.hostFinish && !turn.settled) {
-        // 限时等待：计时器不阻止进程退出，等待结束即清理，避免残留句柄
-        let hostTimer: NodeJS.Timeout | undefined
-        try {
-          await Promise.race([
-            this.hostFinish.catch(() => undefined),
-            new Promise<void>((resolve) => {
-              hostTimer = setTimeout(resolve, HOST_FINISH_TIMEOUT_MS)
-              hostTimer.unref?.()
-            }),
-          ])
-        } finally {
-          if (hostTimer) clearTimeout(hostTimer)
+      try {
+        // 轮次已被清理 / 失效（会话删除、实例停止、服务关闭）：迟到收尾不得写入任何集合或广播
+        let liveAfterHost = this.isTurnLive(turn)
+        if (liveAfterHost) {
+          this.updateExecution(turn, { live: false })
+          // 宿主若登记了最终确认句柄，先等其落定（限时），避免过早把可确认结果标成待确认。
+          if (this.hostFinish && !turn.settled) {
+            // 限时等待：计时器不阻止进程退出，等待结束即清理，避免残留句柄
+            let hostTimer: NodeJS.Timeout | undefined
+            try {
+              await Promise.race([
+                this.hostFinish.catch(() => undefined),
+                new Promise<void>((resolve) => {
+                  hostTimer = setTimeout(resolve, HOST_FINISH_TIMEOUT_MS)
+                  hostTimer.unref?.()
+                }),
+              ])
+            } finally {
+              if (hostTimer) clearTimeout(hostTimer)
+            }
+          }
+          liveAfterHost = this.isTurnLive(turn)
+        }
+        if (liveAfterHost) {
+          // POST 已结束：停止把新通知继续暂存为「POST 读取中」；暂存的 GET 更新按顺序归并
+          turn.postActive = false
+          const slot = this.getSessionSlot(storyId, sessionId)
+          // 保留归属窗口：迟到的通知仍归并到原轮次（不改写已落定终态），不进入后续新轮次
+          if (slot && slot.active === turn) {
+            slot.retired = turn
+            slot.retiredAt = Date.now()
+            this.scheduleRetirementCleanup(slot, slot.key)
+          }
+          // 暂存的 GET 更新先归并（仍归属到原轮次）
+          const flushedNotify = this.flushNotifyBuffer(storyId, sessionId)
+          if (flushedNotify > 0) {
+            // 补齐数量写入脱敏日志：仅数量与方向，不记录正文
+            this.logReconnect({
+              storyId,
+              sessionId,
+              turnId: turn.turnId,
+              direction: 'get',
+              reason: 'post_ended',
+              outcome: 'recovered',
+              recoveredCount: flushedNotify,
+            })
+          }
+          // POST 缺少终态就结束：保持 GET，标记结果待确认，并按需查询活会话与新鲜回放校准
+          if (!turn.settled) {
+            const reason = readFailed || terminalFailure ? (terminalReason ?? 'read_failed') : 'eof'
+            this.finishTurn(turn, {
+              state: 'unconfirmed',
+              stopReason: reason,
+              ...(terminalFailure ? { errorMessage: terminalFailure } : {}),
+            })
+            this.logReconnect({
+              storyId,
+              sessionId,
+              turnId: turn.turnId,
+              direction: 'post',
+              reason,
+              outcome: 'gap',
+            })
+            // 恢复：不重发 prompt、不用 session/resume 重新附着原输出流；
+            // 校准在后台进行，GET 通知流保持原样继续接收补充事件
+            void this.recalibrateUnconfirmed(turn).catch(() => undefined)
+          }
+        }
+      } finally {
+        releaseUse()
+      }
+    }
+  }
+
+  /**
+   * 为退役轮次安排归属窗口清理：窗口到期后只释放与登记时相同的退役槽，不误删后续新槽。
+   * @param slot 退役时的归属槽
+   * @param slotKey 槽键
+   */
+  private scheduleRetirementCleanup(slot: TurnSlot, slotKey: string): void {
+    // 同一会话重复退役时只保留一个计时器；计时器登记在册，停止/删除/关闭时统一清理
+    const existingTimer = this.retentionTimers.get(slotKey)
+    if (existingTimer) clearTimeout(existingTimer)
+    const retiredTurn = slot.retired
+    const timer = setTimeout(() => {
+      this.retentionTimers.delete(slotKey)
+      if (slot.retired === retiredTurn && slot.retired !== undefined) {
+        slot.retired = undefined
+        slot.retiredAt = undefined
+        if (!slot.active && this.sessionSlots.get(slot.key) === slot) {
+          this.sessionSlots.delete(slot.key)
         }
       }
-      // POST 已结束：停止把新通知继续暂存为「POST 读取中」；暂存的 GET 更新按顺序归并
-      const slot = this.sessionSlots.get(`${storyId}\u0000${sessionId}`)
-      turn.postActive = false
-      // 暂存的 GET 更新先归并（仍归属到本活动轮次）
-      const flushedNotify = this.flushNotifyBuffer(storyId, sessionId)
-      // 保留归属窗口：迟到的通知仍归并到原轮次（不改写已落定终态），不进入后续新轮次
-      if (slot && slot.active === turn) {
-        slot.retired = turn
-        slot.retiredAt = Date.now()
-        if (!slot.active) this.sessionSlots.delete(slot.key)
-        const retiredTurn = turn
-        const retiredSlot = slot
-        const slotKey = slot.key
-        // 同一会话重复退役时只保留一个计时器；计时器登记在册，停止/删除/关闭时统一清理
-        const existingTimer = this.retentionTimers.get(slotKey)
-        if (existingTimer) clearTimeout(existingTimer)
-        const retentionTimer = setTimeout(() => {
-          this.retentionTimers.delete(slotKey)
-          if (retiredSlot.retired === retiredTurn) {
-            retiredSlot.retired = undefined
-            retiredSlot.retiredAt = undefined
-            if (!retiredSlot.active) this.sessionSlots.delete(retiredSlot.key)
-          }
-        }, TURN_RETENTION_MS)
-        retentionTimer.unref?.()
-        this.retentionTimers.set(slotKey, retentionTimer)
-      }
-      if (flushedNotify > 0) {
-        // 补齐数量写入脱敏日志：仅数量与方向，不记录正文
-        this.logReconnect({
-          storyId,
-          sessionId,
-          turnId: turn.turnId,
-          direction: 'get',
-          reason: 'post_ended',
-          outcome: 'recovered',
-          recoveredCount: flushedNotify,
-        })
-      }
-      // POST 缺少终态就结束：保持 GET，标记结果待确认，并按需查询活会话与新鲜回放校准
-      if (!turn.settled) {
-        const reason = readFailed || terminalFailure ? (terminalReason ?? 'read_failed') : 'eof'
-        this.finishTurn(turn, {
-          state: 'unconfirmed',
-          stopReason: reason,
-          ...(terminalFailure ? { errorMessage: terminalFailure } : {}),
-        })
-        this.logReconnect({
-          storyId,
-          sessionId,
-          turnId: turn.turnId,
-          direction: 'post',
-          reason,
-          outcome: 'gap',
-        })
-        // 恢复：不重发 prompt、不用 session/resume 重新附着原输出流；
-        // 校准在后台进行，GET 通知流保持原样继续接收补充事件
-        void this.recalibrateUnconfirmed(turn).catch(() => undefined)
-      }
-      releaseUse()
-    }
+    }, TURN_RETENTION_MS)
+    timer.unref?.()
+    this.retentionTimers.set(slotKey, timer)
   }
 
   /**
@@ -1685,7 +1988,7 @@ export class AcpTurnManager {
   ): Promise<Response> {
     const { storyId, sessionId } = turn.key
     const service = await this.deps.ensureStoryService(storyId)
-    this.updateExecution(turn, { live: true })
+    if (this.isTurnLive(turn)) this.updateExecution(turn, { live: true })
     return this.deps.api.openStream(service.port, '/api/v1/acp', signal, {
       method: 'POST',
       body: { jsonrpc: '2.0', id: 1, method: 'session/prompt', params: { sessionId, prompt } },
@@ -1718,8 +2021,9 @@ export class AcpTurnManager {
     reason: string,
     gap: string,
   ): void {
+    if (!this.isTurnLive(turn)) return
     const { storyId, sessionId } = turn.key
-    this.gapsBySession.set(`${storyId}\u0000${sessionId}`, gap)
+    this.gapsBySession.set(consoleSessionKey(storyId, sessionId), gap)
     this.logReconnect({
       storyId,
       sessionId,
@@ -1754,7 +2058,7 @@ export class AcpTurnManager {
   }
 
   /**
-   * 主动停止某会话的通知流监听（例如会话被删除）：清理计时器且不重连。
+   * 主动停止某会话的监听（例如会话被删除）：安排该会话归属清理且不重连通知流；
    * 若同一需求下仍有其他未结束的活动轮次，则保留通知流继续服务它们。
    * @param sessionId 会话 ID
    * @param storyId 需求 ID（可省略，按当前活动轮次反查）
@@ -1762,30 +2066,9 @@ export class AcpTurnManager {
   markSessionStopped(sessionId: string, storyId?: string): void {
     const resolvedStory = storyId ?? this.activeStoryIdForSession(sessionId)
     if (!resolvedStory) return
-    this.stoppedSessions.add(`${resolvedStory}\u0000${sessionId}`)
-    this.gapsBySession.delete(`${resolvedStory}\u0000${sessionId}`)
-    // 归属清理：移除该会话的归属槽、暂存缓冲、待处理交互、退役计时器与该会话的最近事件
-    const key = `${resolvedStory}\u0000${sessionId}`
-    this.sessionSlots.delete(key)
-    this.notifyBuffers.delete(key)
-    this.pendingInteractionsBySession.delete(key)
-    this.recentEventsBySession.delete(key)
-    const timer = this.retentionTimers.get(key)
-    if (timer) clearTimeout(timer)
-    this.retentionTimers.delete(key)
-    for (const [turnKey, turn] of [...this.turns.entries()]) {
-      if (turn.key.storyId === resolvedStory && turn.key.sessionId === sessionId) {
-        this.turns.delete(turnKey)
-        this.cancelStates.delete(turn.turnId)
-      }
-    }
-    for (let index = this.recentEvents.length - 1; index >= 0; index -= 1) {
-      const event = this.recentEvents[index]!
-      if (event.storyId === resolvedStory && event.sessionId === sessionId) {
-        this.traceBytes = Math.max(0, this.traceBytes - eventByteSize(event))
-        this.recentEvents.splice(index, 1)
-      }
-    }
+    this.stoppedSessions.add(consoleSessionKey(resolvedStory, sessionId))
+    // 归属清理统一走单一入口（清除该会话的槽、缓冲、交互、计时器与最近事件）
+    this.clearSessionResources(resolvedStory, sessionId)
     const hasOtherActive = [...this.sessionSlots.values()].some(
       (slot) =>
         slot.active?.key.storyId === resolvedStory && slot.active.key.sessionId !== sessionId,
@@ -1810,7 +2093,7 @@ export class AcpTurnManager {
    * @returns 缺口说明
    */
   getGapNotice(storyId: string, sessionId: string): string | undefined {
-    return this.gapsBySession.get(`${storyId}\u0000${sessionId}`)
+    return this.gapsBySession.get(consoleSessionKey(storyId, sessionId))
   }
 
   /** 找到某会话当前登记的活动需求 ID */
@@ -2003,9 +2286,9 @@ export class AcpTurnManager {
   ): Promise<void> {
     const decoder = new TextDecoder('utf-8')
     let buffer = ''
-    for await (const chunk of body as unknown as AsyncIterable<Uint8Array | string>) {
+    for await (const chunk of iterateStreamBody(body, channel.controller.signal)) {
       if (!this.isChannelLive(channel, generation)) return
-      const text = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true })
+      const text = decoder.decode(chunk, { stream: true })
       if (!text) continue
       // 连接失效时上游可能以 JSON 错误体（而非 SSE）结束响应：识别后按连接失效重建
       if (!channel.receivedData) {
@@ -2221,7 +2504,7 @@ export class AcpTurnManager {
   ): void {
     const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
     if (!SETTING_UPDATE_KINDS.has(kind)) return
-    if (!this.sessionSlots.has(`${storyId}\u0000${sessionId}`)) return
+    if (!this.sessionSlots.has(consoleSessionKey(storyId, sessionId))) return
     this.broadcastSettingUpdate('get', storyId, sessionId, update)
   }
 
@@ -2230,83 +2513,113 @@ export class AcpTurnManager {
   // ---------------------------------------------------------------------------
 
   /**
-   * 结果待确认后的按需校准（同一会话串行/合并）：不重发提示词、不调用 session/resume；
+   * 结果待确认后的按需校准（同一轮次串行/合并）：不重发提示词、不调用 session/resume；
    * 只做两件事：
    * 1. 查询活会话（sessions/live）仅作为辅助信息（不作为完成证据）；
-   * 2. 读取新鲜回放（绕过旧缓存），把缺失的可靠事件按原文回放归并一次，
-   *    若回放中出现与本轮匹配的明确终态（session_end 带 stopReason、或在 POST 结束之后新增的 session_end），
-   *    则只归并一次该终态；否则保持「结果待确认」并明确提示缺口。
-   * 通知流保持开启，期间仍继续接收补充事件。
+   * 2. 读取新鲜回放（绕过旧缓存），把缺失的可靠事件按原文回放归并一次；
+   *    若回放中出现与本轮匹配的明确终态（session_end 带合法 stopReason 或非空 errorMessage，
+   *    或在 POST 结束之后新增的 session_end），则只收敛一次该终态；否则保持「结果待确认」并明确提示缺口。
+   * 通知流保持开启，期间仍继续接收补充事件；同一轮次已有校准在途时加入等待同一结果，
+   * 已升级为明确终态后再次调用为空操作（不访问上游）。
    * @param turn 待确认轮次
+   * @returns 该轮次是否已由本次或并发的在途校准升级为明确终态
    */
-  private async recalibrateUnconfirmed(turn: ManagedTurn): Promise<void> {
-    const { storyId, sessionId } = turn.key
-    const key = `${storyId}\u0000${sessionId}`
+  private async recalibrateUnconfirmed(turn: ManagedTurn): Promise<boolean> {
+    if (!this.turnNeedsCalibration(turn)) return false
+    const key = consoleScopedKey(turn.key.storyId, turn.key.sessionId, turn.turnId)
     const running = this.calibrations.get(key)
-    if (running) {
-      await running
-      return
-    }
-    const task = this.runRecalibration(turn).catch(() => undefined)
+    if (running) return running
+    const task = this.runRecalibration(turn).catch(() => false)
     this.calibrations.set(key, task)
     try {
-      await task
+      return await task
     } finally {
       if (this.calibrations.get(key) === task) this.calibrations.delete(key)
     }
   }
 
   /**
+   * 判断某轮次是否仍需要校准：仍有效、已落定在「结果待确认」且仍归属当前会话槽的当前 / 退役轮次。
+   * @param turn 轮次
+   * @returns 需要校准返回 true
+   */
+  private turnNeedsCalibration(turn: ManagedTurn): boolean {
+    if (!this.isTurnLive(turn)) return false
+    if (!turn.settled || turn.execution.state !== 'unconfirmed') return false
+    return this.currentSlotOf(turn) !== undefined
+  }
+
+  /**
+   * 状态接口读取时的按需校准触发点：仅当该会话当前 / 退役轮次仍为「结果待确认」时，
+   * 在后台发起一次（或加入在途的）校准；已落定明确终态或无需校准时不做任何上游访问。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   */
+  private triggerCalibrationIfUnconfirmed(storyId: string, sessionId: string): void {
+    if (this.closed) return
+    const slot = this.getSessionSlot(storyId, sessionId)
+    const turn = slot?.active ?? slot?.retired
+    if (!turn || !this.turnNeedsCalibration(turn)) return
+    void this.recalibrateUnconfirmed(turn).catch(() => undefined)
+  }
+
+  /**
    * 执行一次校准：活会话探测（辅助）+ 新鲜回放合并；失败时记录缺口提示，不猜测终态。
    * @param turn 待确认轮次
+   * @returns 回放补齐了明确终态（从 unconfirmed 升级为 completed/cancelled/refusal/error）返回 true
    */
-  private async runRecalibration(turn: ManagedTurn): Promise<void> {
+  private async runRecalibration(turn: ManagedTurn): Promise<boolean> {
     const { storyId, sessionId } = turn.key
+    if (!this.turnNeedsCalibration(turn)) return false
+    const service = await this.deps.ensureStoryService(storyId, { allowStopped: false })
+    // 1) 活会话与写入占用：只是辅助信息，不作为正在生成或已完成的证据
+    let live: { sessionId: string | null; writerOccupied: boolean } | undefined
     try {
-      const service = await this.deps.ensureStoryService(storyId, { allowStopped: false })
-      // 1) 活会话与写入占用：只是辅助信息，不作为正在生成或已完成的证据
-      let live: { sessionId: string | null; writerOccupied: boolean } | undefined
-      try {
-        const rawLive = await this.deps.api.request(service.port, '/api/v1/sessions/live', 'GET')
-        const unwrapped = rawLive as Record<string, unknown> | undefined
-        const data = isRecord(unwrapped?.data)
+      const rawLive = await this.deps.api.request(service.port, '/api/v1/sessions/live', 'GET')
+      const unwrapped = isRecord(rawLive) ? rawLive : undefined
+      const data =
+        unwrapped && isRecord(unwrapped.data)
           ? unwrapped.data
-          : isRecord(unwrapped)
+          : unwrapped && ('sessionId' in unwrapped || 'writerOccupied' in unwrapped)
             ? unwrapped
             : undefined
-        if (data) {
-          live = {
-            sessionId: typeof data.sessionId === 'string' && data.sessionId ? data.sessionId : null,
-            writerOccupied: data.writerOccupied === true,
-          }
+      if (data) {
+        live = {
+          sessionId: typeof data.sessionId === 'string' && data.sessionId ? data.sessionId : null,
+          writerOccupied: data.writerOccupied === true,
         }
-      } catch {
-        live = undefined
       }
-      if (live) {
-        const isLive = live.sessionId === sessionId && live.writerOccupied
-        this.updateExecution(turn, { live: isLive, writerOccupied: live.writerOccupied })
-      }
-      // 2) 新鲜回放：绕过旧缓存读取当前权威事件，合并本轮尚未收到的可靠事件
+    } catch {
+      live = undefined
+    }
+    if (!this.turnNeedsCalibration(turn)) return false
+    if (live) {
+      const isLive = live.sessionId === sessionId && live.writerOccupied
+      this.updateExecution(turn, { live: isLive, writerOccupied: live.writerOccupied })
+    }
+    // 2) 新鲜回放：绕过旧缓存读取当前权威事件，合并本轮尚未收到的可靠事件
+    let replayData: Array<Record<string, unknown>> | undefined
+    try {
       const rawReplay = await this.deps.api.request(
         service.port,
         `/api/v1/sessions/${encodeURIComponent(sessionId)}/replay`,
         'GET',
       )
-      const replayData = this.extractReplayEvents(rawReplay)
-      if (replayData) {
-        this.replayFromSnapshot(turn, replayData)
-      }
+      replayData = this.extractReplayEvents(rawReplay)
     } catch {
       // 校准失败：保留最后已知阶段与待确认标记，明确提示缺口
       this.reportGap(turn, 'post', 'calibration_failed', GAP_CALIBRATION_FAILED)
-      return
+      return false
     }
+    if (!this.turnNeedsCalibration(turn)) return false
+    let upgraded = false
+    if (replayData) upgraded = this.replayFromSnapshot(turn, replayData)
     // 校准结果：
     // - 回放补齐了明确终态（结果从 unconfirmed 升级为 completed/cancelled/refusal/error）：记录恢复结果；
     // - 仍无终态：保持结果待确认，明确提示缺口（只提示一次，避免重复）
-    if (turn.calibratedApplied) {
-      turn.calibratedApplied = false
+    if (upgraded) {
+      // 明确终态已收敛：此前的缺口提示不再适用（未收到终态的事实已解决）
+      this.gapsBySession.delete(consoleSessionKey(storyId, sessionId))
       this.logReconnect({
         storyId,
         sessionId,
@@ -2316,15 +2629,15 @@ export class AcpTurnManager {
         outcome: 'recovered',
         recoveredCount: turn.receivedCount ?? 0,
       })
-      return
+      return true
     }
-    // 仍为结果待确认（回放也未能确认终态）：保持待确认并明确提示缺口，不猜测成功
     if (!turn.settled || turn.execution.state === 'unconfirmed') {
       const gap = turn.execution.stopReason === 'eof' ? GAP_FINAL_UNKNOWN : GAP_CALIBRATION_FAILED
-      if (this.gapsBySession.get(`${storyId}\u0000${sessionId}`) !== gap) {
+      if (this.gapsBySession.get(consoleSessionKey(storyId, sessionId)) !== gap) {
         this.reportGap(turn, 'post', turn.execution.stopReason ?? 'unconfirmed', gap)
       }
     }
+    return false
   }
 
   /**
@@ -2350,16 +2663,20 @@ export class AcpTurnManager {
   /**
    * 把新鲜回放中的事件按原文归并到当前轮次：
    * - 已知的最后更新之前的事件视为本轮已收到（不重复写入、不重新广播）；
-   * - 之后的新增事件按顺序交给统一归并（回放去重集合保证与 POST/GET 重复只出现一次）；
-   * - 若回放中出现明确终态（带合法 stopReason 的 session_end），在归并后只落定一次。
+   * - 之后的新增事件按顺序交给统一归并（回放去重集合保证与 POST/GET 重复只出现一次），
+   *   若本轮已落定为「结果待确认」，其中的明确 session_end 终态会把结果幂等升级一次；
+   * - 若回放末尾出现明确 session_end 但本轮此前未收到任何更新（无锚点），在归并后只落定一次。
    * @param turn 轮次
    * @param replayEvents 回放事件
+   * @returns 本次回放是否把结果待确认升级为明确终态
    */
   private replayFromSnapshot(
     turn: ManagedTurn,
     replayEvents: Array<Record<string, unknown>>,
-  ): void {
+  ): boolean {
+    if (!this.isTurnLive(turn)) return false
     const { storyId, sessionId } = turn.key
+    const wasUnconfirmed = turn.execution.state === 'unconfirmed'
     // 定位本轮已知事件的尾部：以最后一条已知的 agentPhase/正文分片内容为锚点
     const anchor = this.findReplayAnchor(turn)
     let start = 0
@@ -2385,6 +2702,7 @@ export class AcpTurnManager {
           update,
         },
         update,
+        storyId,
       )
       if (appended) recovered += 1
     }
@@ -2396,17 +2714,14 @@ export class AcpTurnManager {
         recoveredCount: recovered,
       })
     }
-    // 回放中出现明确终态：只落定一次（settled 守卫防止重复收敛）
-    if (turn.settled) return
-    for (const update of tail) {
-      if (update.sessionUpdate !== 'session_end') continue
-      const stopReason = typeof update.stopReason === 'string' ? update.stopReason : undefined
-      if (stopReason && STOP_REASONS.has(stopReason)) {
-        turn.calibratedApplied = true
-        this.applyStopReason(turn, stopReason, update, 'replay')
-        break
+    // 回放中出现明确终态：只落定一次（settled 守卫与 unconfirmed 升级规则防止重复收敛）
+    if (!turn.settled) {
+      for (const update of tail) {
+        if (update.sessionUpdate !== 'session_end') continue
+        if (this.applySessionEndFromReplay(turn, update)) break
       }
     }
+    return wasUnconfirmed && turn.execution.state !== 'unconfirmed'
   }
 
   /**
@@ -2420,10 +2735,12 @@ export class AcpTurnManager {
 
   /**
    * 处理 POST 响应流中的一行：解析 session/update 或匹配的 JSON-RPC 结果。
+   * 轮次已失效（会话清理 / 实例停止 / 服务关闭）时直接忽略，不写入新轮次。
    * @param turn 当前轮次
    * @param rawLine 原始行
    */
   private handlePostLine(turn: ManagedTurn, rawLine: string): void {
+    if (!this.isTurnLive(turn)) return
     const line = rawLine.trim()
     if (!line.startsWith('data:')) return
     let message: Record<string, unknown>
@@ -2434,16 +2751,18 @@ export class AcpTurnManager {
     } catch {
       return
     }
-    const { sessionId } = turn.key
+    const { storyId, sessionId } = turn.key
     if (message.method === 'session/update') {
       const update = this.parseUpdate(message)
       if (!update) return
-      this.collect({
-        source: 'post',
-        sessionId,
+      // 只归并到本轮自身：不按当前活动轮次重归属（避免旧 POST 的迟到事件污染新轮次）
+      this.applyCollectedUpdate(
+        turn,
+        'post',
+        { type: 'sessionUpdate', sessionId, update },
         update,
-        event: { type: 'sessionUpdate', sessionId, update },
-      })
+        storyId,
+      )
       return
     }
     if (message.id === 1) {
@@ -2466,10 +2785,11 @@ export class AcpTurnManager {
   }
 
   /**
-   * 按明确 stopReason 收敛轮次；禁止重复收敛。
+   * 按明确 stopReason 收敛轮次；禁止重复收敛（结果待确认可升级一次，其它已落定终态不改写）。
    * @param turn 轮次
    * @param stopReason end_turn / cancelled / refusal
    * @param result 结果对象（可能携带 errorMessage）
+   * @param terminalSource 终态来源
    */
   private applyStopReason(
     turn: ManagedTurn,
@@ -2477,6 +2797,7 @@ export class AcpTurnManager {
     result: Record<string, unknown>,
     terminalSource: TurnTerminalSource = 'post',
   ): void {
+    if (!this.isTurnLive(turn)) return
     // 已落定且不是「结果待确认」时不再改写终态
     if (turn.settled && turn.execution.state !== 'unconfirmed') return
     if (stopReason === 'cancelled') {
@@ -2497,17 +2818,14 @@ export class AcpTurnManager {
   }
 
   /**
-   * 判断某会话是否存在可归属的活动轮次。
+   * 判断某会话是否存在可归属的活动轮次（含已落定但仍在退役窗口内被读取 / 取消的当前轮次）。
+   * 通知流是否交给轮次管理器统一归并只看槽是否存在（`hasActiveTurn` 或设置同步）。
    * @param sessionId 会话 ID
-   * @returns 存在返回 true
+   * @param storyId 需求 ID（可选）
+   * @returns 存在可归属轮次返回 true
    */
   hasActiveTurn(sessionId: string, storyId?: string): boolean {
-    return [...this.sessionSlots.values()].some(
-      (slot) =>
-        slot.active !== undefined &&
-        slot.active.key.sessionId === sessionId &&
-        (storyId === undefined || slot.active.key.storyId === storyId),
-    )
+    return this.findSlotForUpdate(sessionId, storyId)?.active !== undefined
   }
 
   /**
@@ -2535,7 +2853,10 @@ export class AcpTurnManager {
     const turn = slot?.active
     if (!turn) {
       // 设置类更新不依赖活动轮次：需求下登记过该会话即实时同步到页面设置区，未知会话不写入
-      if (input.storyId && this.sessionSlots.has(`${input.storyId}\u0000${input.sessionId}`)) {
+      if (
+        input.storyId &&
+        this.sessionSlots.has(consoleSessionKey(input.storyId, input.sessionId))
+      ) {
         return this.broadcastSettingUpdate(
           input.source,
           input.storyId,
@@ -2545,7 +2866,7 @@ export class AcpTurnManager {
       }
       return false
     }
-    return this.applyCollectedUpdate(turn, input.source, input.event, input.update)
+    return this.applyCollectedUpdate(turn, input.source, input.event, input.update, input.storyId)
   }
 
   /**
@@ -2556,25 +2877,36 @@ export class AcpTurnManager {
    */
   syncSettingUpdate(input: CollectedTurnUpdate & { storyId?: string }): boolean {
     if (!input.storyId) return false
-    if (!this.sessionSlots.has(`${input.storyId}\u0000${input.sessionId}`)) return false
+    if (!this.sessionSlots.has(consoleSessionKey(input.storyId, input.sessionId))) return false
     return this.broadcastSettingUpdate(input.source, input.storyId, input.sessionId, input.update)
   }
 
-  /** 按会话 ID（与可选需求 ID）查找归属槽 */
+  /**
+   * 按会话 ID（与可选需求 ID）查找归属槽。
+   * @param sessionId 会话 ID
+   * @param storyId 需求 ID（缺省时按会话键反查）
+   * @returns 归属槽；未登记返回 undefined
+   */
   private findSlotForUpdate(sessionId: string, storyId?: string): TurnSlot | undefined {
-    if (storyId !== undefined) return this.sessionSlots.get(`${storyId}\u0000${sessionId}`)
+    if (storyId !== undefined) return this.sessionSlots.get(consoleSessionKey(storyId, sessionId))
     for (const slot of this.sessionSlots.values()) {
-      if (slot.key.endsWith(`\u0000${sessionId}`)) return slot
+      const parsed = parseConsoleSessionKey(slot.key)
+      if (parsed?.sessionId === sessionId) return slot
     }
     return undefined
   }
 
-  /** 获取或创建会话归属槽 */
+  /**
+   * 获取或创建会话归属槽；新建槽从代次 1 开始，清理后重新登记的槽代次递增。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @returns 归属槽
+   */
   private slotFor(storyId: string, sessionId: string): TurnSlot {
-    const key = `${storyId}\u0000${sessionId}`
+    const key = consoleSessionKey(storyId, sessionId)
     let slot = this.sessionSlots.get(key)
     if (!slot) {
-      slot = { key }
+      slot = { key, generation: 1 }
       this.sessionSlots.set(key, slot)
     }
     return slot
@@ -2582,23 +2914,24 @@ export class AcpTurnManager {
 
   /**
    * 把一条已归属的更新应用到指定轮次：推进执行状态、写入回放（共享去重）并在实际新增时广播页面 SSE。
+   * 轮次已失效（会话清理 / 实例停止 / 服务关闭）或归属槽已被替换时一律忽略，避免旧事件污染新轮次。
    * @param turn 目标轮次
    * @param source 来源方向（post 主来源 / get 通知流）
    * @param event 规范化回放事件
    * @param update 归一化后的 SessionUpdate
-   * @returns 是否实际写入回放（重复或写入失败返回 false）
+   * @param storyId 回放写入用的需求 ID（缺省取轮次自身归属）
+   * @returns 是否实际写入回放（重复、失效或写入失败返回 false）
    */
   private applyCollectedUpdate(
     turn: ManagedTurn,
     source: 'post' | 'get',
     event: Record<string, unknown>,
     update: Record<string, unknown>,
+    storyId: string = turn.key.storyId,
   ): boolean {
-    const { storyId, sessionId, turnId } = {
-      storyId: turn.key.storyId,
-      sessionId: turn.key.sessionId,
-      turnId: turn.turnId,
-    }
+    if (!this.isTurnLive(turn)) return false
+    const sessionId = turn.key.sessionId
+    const turnId = turn.turnId
     // 执行状态推进在回放去重之前按事件语义处理：重复事件的终态只归并一次，状态推进本身幂等。
     this.applyUpdateToExecution(turn, update, source)
     let appendResult: ReturnType<typeof appendSessionReplayEvents>
@@ -2626,7 +2959,7 @@ export class AcpTurnManager {
    * 避免通知更新抢占主来源顺序；轮次归属不明时先入缓冲，待归属明确后按序归并。
    * @param sessionId 会话 ID
    * @param entry 通知更新
-   * @param options.storyId 归属需求（同一需求优先匹配）
+   * @param storyId 归属需求（同一需求优先匹配）
    */
   private receiveNotifyUpdate(
     sessionId: string,
@@ -2636,7 +2969,7 @@ export class AcpTurnManager {
     const slot = this.findSlotForUpdate(sessionId, storyId)
     if (!slot) {
       // 归属槽尚未登记（例如通知早于 POST 握手到达）：暂存到该会话缓冲，待轮次登记后归并
-      const key = `${storyId ?? ''}\u0000${sessionId}`
+      const key = consoleSessionKey(storyId ?? '', sessionId)
       const buffer = this.notifyBuffers.get(key) ?? []
       buffer.push(entry)
       this.notifyBuffers.set(key, buffer)
@@ -2645,7 +2978,7 @@ export class AcpTurnManager {
     const active = slot.active
     if (active) {
       if (active.postActive) {
-        const key = `${active.key.storyId}\u0000${sessionId}`
+        const key = consoleSessionKey(active.key.storyId, sessionId)
         const buffer = this.notifyBuffers.get(key) ?? []
         if (buffer.length < MAX_NOTIFY_BUFFER) buffer.push(entry)
         this.notifyBuffers.set(key, buffer)
@@ -2662,9 +2995,10 @@ export class AcpTurnManager {
    * 把 POST 读取期间暂存的通知按到达顺序归并；POST 结束后或轮次退役时调用。
    * @param storyId 需求 ID
    * @param sessionId 会话 ID
+   * @returns 实际归并入账的通知条数
    */
   private flushNotifyBuffer(storyId: string, sessionId: string): number {
-    const key = `${storyId}\u0000${sessionId}`
+    const key = consoleSessionKey(storyId, sessionId)
     const buffer = this.notifyBuffers.get(key)
     if (!buffer?.length) {
       this.notifyBuffers.delete(key)
@@ -2729,8 +3063,8 @@ export class AcpTurnManager {
       toolCallId?: string
     },
   ): Promise<InteractionDecisionOutcome> {
-    const key = `${storyId}\u0000${sessionId}`
-    const inflightKey = `${key}\u0000${input.interruptionId}`
+    const key = consoleSessionKey(storyId, sessionId)
+    const inflightKey = consoleScopedKey(storyId, sessionId, input.interruptionId)
     // 1) 已有在途或已成功提交的同一待处理项：多窗口 / 并发只提交一次，返回同一结果（不重复访问上游）
     const inflight = this.interactionDecisions.get(inflightKey)
     if (inflight) {
@@ -2917,7 +3251,7 @@ export class AcpTurnManager {
    * @param resolved 已处理记录
    */
   private emitResolved(storyId: string, sessionId: string, resolved: ResolvedInteraction): void {
-    const turnId = this.sessionSlots.get(`${storyId}\u0000${sessionId}`)?.active?.turnId ?? ''
+    const turnId = this.getSessionSlot(storyId, sessionId)?.active?.turnId ?? ''
     this.emit('interaction.resolved', storyId, sessionId, turnId, {
       interactionId: resolved.interruptionId,
       toolCallId: resolved.toolCallId,
@@ -2933,7 +3267,7 @@ export class AcpTurnManager {
    * @param items 当前待处理项
    */
   private emitInteractions(storyId: string, sessionId: string, items: PendingInteraction[]): void {
-    const turnId = this.sessionSlots.get(`${storyId}\u0000${sessionId}`)?.active?.turnId ?? ''
+    const turnId = this.getSessionSlot(storyId, sessionId)?.active?.turnId ?? ''
     this.emit('turn.interaction', storyId, sessionId, turnId, {
       pendingInteractions: this.clonePending(items),
     })
@@ -2945,7 +3279,7 @@ export class AcpTurnManager {
    */
   private emitInteractionsForTurn(turn: ManagedTurn): void {
     const { storyId, sessionId } = turn.key
-    const items = this.pendingInteractionsBySession.get(`${storyId}\u0000${sessionId}`) ?? []
+    const items = this.pendingInteractionsBySession.get(consoleSessionKey(storyId, sessionId)) ?? []
     this.emit('turn.interaction', storyId, sessionId, turn.turnId, {
       pendingInteractions: this.clonePending(items),
     })
@@ -2964,6 +3298,46 @@ export class AcpTurnManager {
   }
 
   /**
+   * 按 session_end 的明确终态收敛轮次：合法 stopReason（end_turn / cancelled / refusal）或非空 errorMessage 才收敛；
+   * 缺失或不认识的 stopReason 不猜测成功（返回 false，由调用方按场景保持待确认）。
+   * 结果待确认轮次可经此幂等升级一次；其它已落定终态由 `finishTurn` 守卫拒绝改写。
+   * @param turn 轮次
+   * @param update session_end 更新体
+   * @param source 终态来源
+   * @returns 已按明确终态收敛返回 true
+   */
+  private applySessionEndTerminal(
+    turn: ManagedTurn,
+    update: Record<string, unknown>,
+    source: TurnTerminalSource,
+  ): boolean {
+    const reason = update.stopReason
+    if (isExplicitStopReason(reason)) {
+      this.applyStopReason(turn, reason, update, source)
+      return true
+    }
+    if (typeof update.errorMessage === 'string' && update.errorMessage) {
+      this.finishTurn(
+        turn,
+        { state: 'error', stopReason: 'error', errorMessage: update.errorMessage },
+        source,
+      )
+      return true
+    }
+    return false
+  }
+
+  /**
+   * 把回放里的 session_end 按明确终态收敛（终态来源记为回放校准）。
+   * @param turn 轮次
+   * @param update session_end 更新体
+   * @returns 本次是否收敛了明确终态
+   */
+  private applySessionEndFromReplay(turn: ManagedTurn, update: Record<string, unknown>): boolean {
+    return this.applySessionEndTerminal(turn, update, 'replay')
+  }
+
+  /**
    * 处理一条有归属的 session/update 对应的待处理交互新增（审批 `interruption_request` 或携带
    * `codebuddy.ai/interruptionRequest` 扩展的用户提问）：
    * - 记录所属轮次（提交决策时校验轮次匹配）与原始载荷（用户提问的 toolInput）；
@@ -2974,7 +3348,7 @@ export class AcpTurnManager {
    */
   private syncInteractionsFromUpdate(turn: ManagedTurn, update: Record<string, unknown>): boolean {
     const { storyId, sessionId } = turn.key
-    const key = `${storyId}\u0000${sessionId}`
+    const key = consoleSessionKey(storyId, sessionId)
     const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
     const meta = isRecord(update._meta) ? update._meta : undefined
     if (kind === 'interruption_request') {
@@ -3090,8 +3464,9 @@ export class AcpTurnManager {
         source: match.origin,
       }
       this.recordResolved(key, resolved)
-      const [storyId, sessionId] = key.split('\u0000')
-      if (storyId && sessionId) {
+      const parsedKey = parseConsoleSessionKey(key)
+      if (parsedKey) {
+        const { storyId, sessionId } = parsedKey
         const turnId = this.sessionSlots.get(key)?.active?.turnId ?? ''
         this.emit('interaction.resolved', storyId, sessionId, turnId, {
           interactionId: resolved.interruptionId,
@@ -3106,23 +3481,26 @@ export class AcpTurnManager {
 
   /**
    * 读取某会话的当前执行状态快照（不唤醒已停止实例，不发起上游请求）。
+   * 若当前 / 退役轮次仍为「结果待确认」，顺带在后台触发一次幂等校准（同一会话 / 轮次合并，
+   * 可重复校准；已收敛为明确终态后不再访问上游），校准结果通过事件流广播。
    * @param storyId 需求 ID
    * @param sessionId 会话 ID
    * @returns 会话执行状态；未跟踪返回 tracked=false 且不含猜测值
    */
   getSessionStatus(storyId: string, sessionId: string): SessionExecutionStatus {
-    const key = `${storyId}\u0000${sessionId}`
+    const key = consoleSessionKey(storyId, sessionId)
     const sessionEvents = this.recentEventsBySession.get(key)
     const lastEventSequence = sessionEvents?.[sessionEvents.length - 1]?.sessionSequence
     const active = this.sessionSlots.get(key)?.active
     const gap = this.gapsBySession.get(key)
     const cancel = active ? this.cancelStates.get(active.turnId) : undefined
+    this.triggerCalibrationIfUnconfirmed(storyId, sessionId)
     return {
       storyId,
       sessionId,
       tracked: Boolean(active),
       ...(active ? { turn: { ...active.execution } } : {}),
-      ...(cancel ? { cancel: { ...cancel } } : {}),
+      ...(cancel ? { cancel: cloneCancelOutcome(cancel) } : {}),
       pendingInteractions: this.clonePending(this.pendingInteractionsBySession.get(key) ?? []),
       ...(lastEventSequence !== undefined ? { lastEventSequence } : {}),
       ...(gap ? { gapNotice: gap } : {}),
@@ -3149,28 +3527,13 @@ export class AcpTurnManager {
     update: Record<string, unknown>,
     source: TurnTerminalSource = 'post',
   ): void {
+    if (!this.isTurnLive(turn)) return
     const now = Date.now()
     // 已落定轮次：迟到事件不改写终态、不重广播动画状态。
-    // 唯一例外：结果待确认（缺终态）的轮次补到了明确 session_end 终态，允许升级一次。
+    // 唯一例外：结果待确认（缺终态）的轮次补到了明确 session_end 终态，允许幂等升级一次。
     if (turn.settled) {
       if (turn.execution.state === 'unconfirmed' && update.sessionUpdate === 'session_end') {
-        const reason = typeof update.stopReason === 'string' ? update.stopReason : undefined
-        if (reason && STOP_REASONS.has(reason)) {
-          this.applyStopReason(turn, reason, update, source)
-          return
-        }
-        if (typeof update.errorMessage === 'string' && update.errorMessage) {
-          this.finishTurn(
-            turn,
-            {
-              state: 'error',
-              stopReason: 'error',
-              errorMessage: update.errorMessage,
-            },
-            source,
-          )
-          return
-        }
+        if (this.applySessionEndTerminal(turn, update, source)) return
       }
       turn.execution.lastEventAt = now
       return
@@ -3180,23 +3543,9 @@ export class AcpTurnManager {
 
     if (kind === 'session_end') {
       turn.execution.lastEventAt = now
-      const stopReason = typeof update.stopReason === 'string' ? update.stopReason : undefined
-      if (stopReason && STOP_REASONS.has(stopReason)) {
-        this.applyStopReason(turn, stopReason, update, source)
-      } else if (typeof update.errorMessage === 'string' && update.errorMessage) {
-        this.finishTurn(
-          turn,
-          {
-            state: 'error',
-            stopReason: 'error',
-            errorMessage: update.errorMessage,
-          },
-          source,
-        )
-      } else {
-        // stopReason 缺失或未知：不猜测成功，保持结果待确认。
-        this.finishTurn(turn, { state: 'unconfirmed', stopReason: 'missing_stop_reason' }, source)
-      }
+      if (this.applySessionEndTerminal(turn, update, source)) return
+      // stopReason 缺失或未知：不猜测成功，保持结果待确认。
+      this.finishTurn(turn, { state: 'unconfirmed', stopReason: 'missing_stop_reason' }, source)
       return
     }
 
@@ -3355,7 +3704,7 @@ export class AcpTurnManager {
     toolCallId: string,
     options: { origin: 'upstream' | 'turn'; decision?: string },
   ): boolean {
-    const key = `${storyId}\u0000${sessionId}`
+    const key = consoleSessionKey(storyId, sessionId)
     const changed = this.resolveMatchingPending(key, {
       toolCallId,
       decision: options.decision,
@@ -3369,17 +3718,12 @@ export class AcpTurnManager {
   }
 
   /**
-   * 更新轮次执行快照字段。
+   * 更新轮次执行快照字段（字段名受限为快照键，undefined 表示清除该字段）。
    * @param turn 轮次
-   * @param patch 需覆盖的字段（undefined 值表示清除该字段）
+   * @param patch 需覆盖的字段
    */
-  private updateExecution(turn: ManagedTurn, patch: Partial<TurnExecutionSnapshot>): void {
-    const next = { ...turn.execution } as Record<string, unknown>
-    for (const [field, value] of Object.entries(patch)) {
-      if (value === undefined) delete next[field]
-      else next[field] = value
-    }
-    turn.execution = next as unknown as TurnExecutionSnapshot
+  private updateExecution(turn: ManagedTurn, patch: ExecutionPatch): void {
+    turn.execution = applyExecutionPatch(turn.execution, patch)
   }
 
   /**
@@ -3401,25 +3745,25 @@ export class AcpTurnManager {
   }
 
   /**
-   * 落定明确终态（只归并一次）并广播 turn.finished；终态后清除待处理交互。
+   * 落定终态并广播 turn.finished；终态后清除待处理交互。
+   * - 同一轮次只归并一次：已落定的明确终态不会被迟到事件改写；
+   * - 唯一例外：结果待确认（缺终态）的轮次收到明确终态（completed / cancelled / refusal / error）时
+   *   幂等升级一次，其它已落定终态不再广播；失效轮次（已清理 / 实例停止 / 服务关闭）不再写入或广播；
+   * - 结果待确认的 stopReason 保留 POST 结束原因（如 eof），供缺口提示区分。
    * @param turn 轮次
    * @param terminal 终态字段
+   * @param terminalSource 终态来源
    */
   private finishTurn(
     turn: ManagedTurn,
     terminal: Pick<TurnExecutionSnapshot, 'state' | 'stopReason' | 'errorMessage'>,
     terminalSource: TurnTerminalSource = 'post',
   ): void {
+    if (!this.isTurnLive(turn)) return
     if (turn.settled) {
-      // 结果待确认（缺终态）经新鲜回放补齐了明确终态：允许升级一次；其它已落定终态不再改写
-      const isUnconfirmed = turn.execution.state === 'unconfirmed'
-      const isExplicitTerminal =
-        terminal.state !== 'unconfirmed' &&
-        (terminal.state === 'completed' ||
-          terminal.state === 'cancelled' ||
-          terminal.state === 'refusal' ||
-          terminal.state === 'error')
-      if (!isUnconfirmed || !isExplicitTerminal) return
+      // 结果待确认（缺终态）补齐了明确终态：允许升级一次；其它已落定终态不再改写
+      const wasUnconfirmed = turn.execution.state === 'unconfirmed'
+      if (!wasUnconfirmed || !isExplicitTerminalState(terminal.state)) return
     }
     const now = Date.now()
     turn.settled = true
@@ -3486,7 +3830,7 @@ export class AcpTurnManager {
     payload: Record<string, unknown>,
   ): void {
     this.sequence += 1
-    const sessionKey = `${storyId}\u0000${sessionId}`
+    const sessionKey = consoleSessionKey(storyId, sessionId)
     const sessionSequence = (this.sessionSequences.get(sessionKey) ?? 0) + 1
     this.sessionSequences.set(sessionKey, sessionSequence)
     const event: ConsoleEvent = {

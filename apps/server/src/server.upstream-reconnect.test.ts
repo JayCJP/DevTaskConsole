@@ -240,7 +240,6 @@ describe('Node 与上游断线恢复', () => {
             return
           }
           if (rpcMethod === 'session/prompt' && behavior.onPrompt) {
-            response.writeHead(200, { 'content-type': 'text/event-stream' })
             behavior.onPrompt(response, body)
             return
           }
@@ -431,6 +430,7 @@ describe('Node 与上游断线恢复', () => {
     const sessionId = 'sess-get-eof'
     let finishPost: (() => void) | undefined
     behavior.onPrompt = (response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
       response.write(chunkFrame('断线前', sessionId, 'm-1'))
       new Promise<void>((resolve) => {
         finishPost = resolve
@@ -550,6 +550,7 @@ describe('Node 与上游断线恢复', () => {
     let finishPost: (() => void) | undefined
     let notifyCount = 0
     behavior.onPrompt = (response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
       response.write(chunkFrame('进行中', sessionId, 'm-start'))
       new Promise<void>((resolve) => {
         finishPost = resolve
@@ -635,6 +636,7 @@ describe('Node 与上游断线恢复', () => {
     const { baseUrl, events, calls, behavior } = await startEnvironment()
     const sessionId = 'sess-post-eof'
     behavior.onPrompt = (response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
       // 只发一段正文与阶段，随后缺少终态直接 EOF
       response.write(chunkFrame('开始输出', sessionId, 'm-post-1'))
       response.write(phaseFrame('model_streaming', sessionId))
@@ -710,6 +712,7 @@ describe('Node 与上游断线恢复', () => {
     const { baseUrl, events, calls, behavior } = await startEnvironment()
     const sessionId = 'sess-post-gap'
     behavior.onPrompt = (response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
       response.write(phaseFrame('tool_executing', sessionId, { toolName: 'Grep' }))
       realSetTimeout(() => response.end(), 80)
     }
@@ -752,6 +755,7 @@ describe('Node 与上游断线恢复', () => {
     const sessionId = 'sess-independent'
     let finishPost: (() => void) | undefined
     behavior.onPrompt = (response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
       response.write(chunkFrame('POST一', sessionId, 'm-p1'))
       new Promise<void>((resolve) => {
         finishPost = resolve
@@ -804,6 +808,7 @@ describe('Node 与上游断线恢复', () => {
     const { baseUrl, calls, behavior, notifyResponses } = await startEnvironment()
     const sessionId = 'sess-stop'
     behavior.onPrompt = (response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
       response.write(phaseFrame('model_streaming', sessionId))
       realSetTimeout(() => response.end(), 80)
     }
@@ -835,6 +840,7 @@ describe('Node 与上游断线恢复', () => {
     const sessionId = 'sess-backoff'
     const connectTimes: number[] = []
     behavior.onPrompt = (response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
       response.write(phaseFrame('model_streaming', sessionId))
       realSetTimeout(() => response.end(), 5000)
     }
@@ -868,5 +874,123 @@ describe('Node 与上游断线恢复', () => {
     ).toHaveLength(1)
     void accepted
     void events
+  }, 20000)
+
+  it('结果待确认无收敛路径：POST 缺终态后回放无终态保持待确认；随后状态查询触发再次校准，可升级为明确终态一次', async () => {
+    const { baseUrl, events, calls, behavior } = await startEnvironment()
+    const sessionId = 'sess-calibrate'
+    behavior.onPrompt = (response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      response.write(chunkFrame('先输出', sessionId, 'm-cal-1'))
+      response.write(phaseFrame('model_streaming', sessionId))
+      realSetTimeout(() => response.end(), 80)
+    }
+    behavior.onNotify = (response) => {
+      response.write(': keepalive\n\n')
+    }
+    // 第一次回放只有正文、没有终态：校准无法确认，保持 unconfirmed 并提示缺口
+    behavior.replayEvents = [
+      {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-cal-1',
+        content: { type: 'text', text: '先输出' },
+      },
+    ]
+    const accepted = await acceptPrompt(baseUrl, sessionId, 'send-calibrate')
+    await waitFor(() =>
+      events.some((event) => event.type === 'turn.finished' && event.turnId === accepted.turnId),
+    )
+    await waitFor(async () => {
+      const current = await fetchStatus(baseUrl, sessionId)
+      return current.turn?.state === 'unconfirmed' && typeof current.gapNotice === 'string'
+    })
+    const whileUnconfirmed = await fetchStatus(baseUrl, sessionId)
+    expect(whileUnconfirmed.turn.state).toBe('unconfirmed')
+    expect(whileUnconfirmed.gapNotice.length).toBeGreaterThan(0)
+
+    // 上游随后落库明确终态（回放末尾出现 session_end）：状态查询触发再次校准，结果从待确认升级一次
+    behavior.replayEvents = [
+      {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-cal-1',
+        content: { type: 'text', text: '先输出' },
+      },
+      {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-cal-2',
+        content: { type: 'text', text: '补齐的结尾' },
+      },
+      { sessionUpdate: 'session_end', stopReason: 'end_turn' },
+    ]
+    await waitFor(() => {
+      void fetchStatus(baseUrl, sessionId).catch(() => undefined)
+      return (
+        events.filter((event) => event.type === 'turn.finished' && event.turnId === accepted.turnId)
+          .length >= 2
+      )
+    }, 5000)
+    const finals = events.filter(
+      (event) => event.type === 'turn.finished' && event.turnId === accepted.turnId,
+    )
+    expect(finals.map((event) => event.status)).toEqual(['unconfirmed', 'completed'])
+    const settled = await fetchStatus(baseUrl, sessionId)
+    expect(settled.turn.state).toBe('completed')
+    expect(settled.gapNotice).toBeUndefined()
+    // 已收敛后重复状态查询 / 校准为空操作：不重复广播终态、不重发提示词、不再读取上游回放
+    const replayReads = calls.filter(
+      (call) => call.url === `/api/v1/sessions/${sessionId}/replay`,
+    ).length
+    for (let index = 0; index < 3; index += 1) {
+      const again = await fetchStatus(baseUrl, sessionId)
+      expect(again.turn.state).toBe('completed')
+    }
+    await new Promise((resolve) => realSetTimeout(resolve, 120))
+    expect(
+      events.filter((event) => event.type === 'turn.finished' && event.turnId === accepted.turnId),
+    ).toHaveLength(2)
+    expect(
+      calls.filter((call) => call.method === 'POST' && call.rpcMethod === 'session/prompt'),
+    ).toHaveLength(1)
+    expect(calls.filter((call) => call.url === `/api/v1/sessions/${sessionId}/replay`).length).toBe(
+      replayReads,
+    )
+    expect(
+      events.some(
+        (event) =>
+          event.type === 'session.update' &&
+          event.update?.messageId === 'm-cal-2' &&
+          event.update?.content?.text === '补齐的结尾',
+      ),
+    ).toBe(true)
+  }, 20000)
+
+  it('POST 返回 4xx（上游按协议拒绝）：不自动重放 prompt、不重建连接，标记结果待确认', async () => {
+    const { baseUrl, events, calls, behavior } = await startEnvironment()
+    const sessionId = 'sess-post-rejected'
+    behavior.onPrompt = (response) => {
+      // 上游按协议拒绝（JSON 错误体，非 SSE；409 属于连接失效判定之外的上游冲突）：不是可安全重放的情况
+      response.writeHead(409, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({ error: { message: 'session busy' } }))
+    }
+    behavior.onNotify = (response) => {
+      response.write(': keepalive\n\n')
+    }
+    const accepted = await acceptPrompt(baseUrl, sessionId, 'send-rejected')
+    await waitFor(() =>
+      events.some((event) => event.type === 'turn.finished' && event.turnId === accepted.turnId),
+    )
+    const finished = events.find(
+      (event) => event.type === 'turn.finished' && event.turnId === accepted.turnId,
+    )
+    expect(finished?.status).toBe('unconfirmed')
+    // 上游拒绝（409）：按读取失败进入结果待确认，不置成功
+    expect(typeof finished?.execution?.stopReason).toBe('string')
+    // 只发过一次 prompt（连接失效 4xx 也不再自动重放，避免上游已受理时重复执行）；连接未重建
+    await new Promise((resolve) => realSetTimeout(resolve, 120))
+    expect(
+      calls.filter((call) => call.method === 'POST' && call.rpcMethod === 'session/prompt'),
+    ).toHaveLength(1)
+    expect(calls.filter((call) => call.url === '/api/v1/acp/connect')).toHaveLength(1)
+    expect(calls.filter((call) => call.rpcMethod === 'initialize')).toHaveLength(1)
   }, 20000)
 })

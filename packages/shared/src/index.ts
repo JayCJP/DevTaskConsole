@@ -2323,5 +2323,55 @@ export type AgentPromptTemplate = z.infer<typeof agentPromptTemplateSchema>
 export type AgentModelCapability = z.infer<typeof agentModelCapabilitySchema>
 export type AgentCatalogResponse = z.infer<typeof agentCatalogResponseSchema>
 
+// ---------------------------------------------------------------------------
+// 控制台会话复合键：需求 + 会话（+ 可选子标识），服务端与前端共用同一分隔口径
+// ---------------------------------------------------------------------------
+
+/** 复合键分隔符（NUL，不会出现在需求 / 会话 / 轮次等标识中） */
+const CONSOLE_KEY_SEPARATOR = '\u0000'
+
+/**
+ * 生成控制台会话复合键：`storyId \0 sessionId`（与后端归属键、前端会话桶键同口径）。
+ * @param storyId 需求（Story）ID
+ * @param sessionId 会话 ID
+ * @returns 复合键
+ */
+export function consoleSessionKey(storyId: string, sessionId: string): string {
+  return `${storyId}${CONSOLE_KEY_SEPARATOR}${sessionId}`
+}
+
+/**
+ * 生成带附加标识的会话复合键：`storyId \0 sessionId \0 extra`（如发送标识、交互 ID）。
+ * @param storyId 需求（Story）ID
+ * @param sessionId 会话 ID
+ * @param extra 附加标识
+ * @returns 复合键
+ */
+export function consoleScopedKey(storyId: string, sessionId: string, extra: string): string {
+  return `${consoleSessionKey(storyId, sessionId)}${CONSOLE_KEY_SEPARATOR}${extra}`
+}
+
+/**
+ * 某需求下全部会话键的公共前缀：`storyId \0`（用于按需求清理会话归属）。
+ * @param storyId 需求（Story）ID
+ * @returns 前缀
+ */
+export function consoleStoryKeyPrefix(storyId: string): string {
+  return `${storyId}${CONSOLE_KEY_SEPARATOR}`
+}
+
+/**
+ * 拆分 `consoleSessionKey` 生成的复合键。
+ * @param key 复合键
+ * @returns 需求与会话 ID；非本模块生成的键返回 undefined
+ */
+export function parseConsoleSessionKey(
+  key: string,
+): { storyId: string; sessionId: string } | undefined {
+  const index = key.indexOf(CONSOLE_KEY_SEPARATOR)
+  if (index < 0) return undefined
+  return { storyId: key.slice(0, index), sessionId: key.slice(index + 1) }
+}
+
 export * from './tapd-status.js'
 export * from './acp-config-options.js'

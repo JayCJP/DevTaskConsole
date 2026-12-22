@@ -5,6 +5,10 @@ import {
   codeBuddySessionCostSchema,
   codeBuddySessionListResponseSchema,
   codeBuddySessionReplaySchema,
+  consoleScopedKey,
+  consoleSessionKey,
+  consoleStoryKeyPrefix,
+  parseConsoleSessionKey,
   type CodeBuddyLiveSession,
   type CodeBuddySession,
   type CodeBuddySessionCost,
@@ -26,6 +30,7 @@ import {
   isExecutionTerminal,
   parseConfigOptions,
   resolveManagedAssistant,
+  type AcpChatMessage,
   type AcpConfigValue,
   type AcpConversationState,
   type AcpExecutionState,
@@ -142,9 +147,28 @@ interface SessionNodeStatusPayload {
   history?: Array<Record<string, unknown>>
 }
 
-/** ACP JSON-RPC 错误对象：数值错误码用于恢复能力判断 */
+/** ACP JSON-RPC 错误对象：数值错误码用于恢复能力判断（-32601 方法不存在等） */
 interface AcpRpcError extends Error {
   code?: number
+}
+
+/**
+ * 带数值错误码的 ACP/RPC 调用错误。
+ * 用于需要按错误码分支的场景（如仅数值 `-32601` 才允许回退 `session/load`）；
+ * 无错误码的控制台接口错误（HTTP 状态码 / 托管发送失败）同样以此类型抛出，`code` 缺省。
+ */
+class AcpRpcCallError extends Error implements AcpRpcError {
+  /** JSON-RPC 数值错误码（仅上游明确返回时存在；HTTP 层错误缺省） */
+  code?: number
+  /**
+   * @param message 错误说明（可直接展示给用户）
+   * @param code JSON-RPC 数值错误码（可选）
+   */
+  constructor(message: string, code?: number) {
+    super(message)
+    this.name = 'AcpRpcCallError'
+    if (code !== undefined) this.code = code
+  }
 }
 
 /** 控制台 SSE 事件负载（按归属字段过滤） */
@@ -516,24 +540,30 @@ export function useStoryAgentSession() {
    */
   function resolveInterruptionTurnId(storyId: string, sessionId: string): string | undefined {
     const key = sessionExecKey(storyId, sessionId)
-    const lastManaged = lastManagedTurnBySession.get(key)
+    const lastManaged = lastManagedTurnBySession.get(key)?.turnId
     if (lastManaged) return lastManaged
     const tracked = turnExecutionBySession.value[key]
     if (tracked?.turnId) return tracked.turnId
     return turnIdBySession.get(key)
   }
 
-  /** 会话执行键分隔符：与后端归属键一致，避免需求/会话 ID 中冒号造成歧义 */
-  const EXEC_KEY_SEPARATOR = '\u0000'
-
   /**
-   * 轮次执行键：需求与会话共同确定归属，避免跨会话同名串话。
+   * 轮次执行键：`storyId \0 sessionId`（与共享键、后端归属键同口径，见 `consoleSessionKey`）。
    * @param storyId 需求 ID
    * @param sessionId 会话 ID
    * @returns 组合键
    */
   function sessionExecKey(storyId: string, sessionId: string): string {
-    return `${storyId}${EXEC_KEY_SEPARATOR}${sessionId}`
+    return consoleSessionKey(storyId, sessionId)
+  }
+
+  /**
+   * 拆分本模块使用的会话执行键（`sessionExecKey` / `consoleSessionKey` 的产物）。
+   * @param key 组合键
+   * @returns 需求 ID 与会话 ID；非法键返回 undefined
+   */
+  function parseSessionExecKey(key: string): { storyId: string; sessionId: string } | undefined {
+    return parseConsoleSessionKey(key)
   }
 
   /**
@@ -657,6 +687,165 @@ export function useStoryAgentSession() {
   }
 
   /**
+   * 判断某托管轮次当前是否仍在途（尚未收到终态且未被本地中断）：
+   * - 有页面 SSE 跟踪状态：以跟踪状态为准（执行中 / 等待交互为在途，终态或 locally_cancelled 不在途）；
+   * - 尚无跟踪状态（已受理未收到首个事件）：视为在途。
+   * @param key 会话执行键
+   * @param record 最近托管轮次记录
+   * @returns 仍在途返回 true
+   */
+  function isManagedTurnInflight(
+    key: string,
+    record: { turnId: string; state: 'active' | 'locally_cancelled' },
+  ): boolean {
+    if (record.state !== 'active') return false
+    const tracked = turnExecutionBySession.value[key]
+    if (!tracked) return true
+    if (tracked.state === 'locally_cancelled') return false
+    if (isExecutionTerminal(tracked.state)) return false
+    return true
+  }
+
+  /**
+   * 计算未确认托管发送的保留键：同一会话 + 同一内容（`storyId \0 sessionId \0 send \0 内容`）。
+   * 同一会话同一内容只保留一个发送标识，供响应丢失或重新调用时复用。
+   * @param sessionKey 会话执行键
+   * @param prompt 发送内容（已规范化的提示词 JSON）
+   * @returns 保留键
+   */
+  function managedSendKey(sessionKey: string, prompt: string): string {
+    return consoleScopedKey(sessionKey, 'send', prompt)
+  }
+
+  /**
+   * 清理某会话相关的发送标识记录（会话删除时释放该会话的未确认发送与已受理发送记录）。
+   * @param sessionKey 会话执行键（`storyId \0 sessionId`）
+   */
+  function clearSessionSendRecords(sessionKey: string): void {
+    for (const [key, record] of [...pendingManagedSends.entries()]) {
+      if (record.sessionKey === sessionKey) pendingManagedSends.delete(key)
+    }
+    acceptedManagedSends.delete(sessionKey)
+  }
+
+  /**
+   * 清理某需求下全部发送标识记录（需求清理时释放该需求的未确认发送与已受理发送记录）。
+   * @param storyId 需求 ID
+   */
+  function clearStorySendRecords(storyId: string): void {
+    const prefix = consoleStoryKeyPrefix(storyId)
+    for (const [key, record] of [...pendingManagedSends.entries()]) {
+      if (record.sessionKey.startsWith(prefix)) pendingManagedSends.delete(key)
+    }
+    for (const key of [...acceptedManagedSends.keys()]) {
+      if (key.startsWith(prefix)) acceptedManagedSends.delete(key)
+    }
+  }
+
+  /**
+   * 轮次落定终态后清理本窗口对该轮次的本地跟踪：最近托管轮次与取消请求记录随轮次结束失效；
+   * 页面 SSE 的取消观察记录保留（供迟到事实展示），仅在会话删除 / 需求清理时移除。
+   * @param sessionKey 会话执行键
+   * @param turnId 已落定轮次 ID
+   */
+  function clearTurnLocalTracking(sessionKey: string, turnId?: string): void {
+    const last = lastManagedTurnBySession.get(sessionKey)
+    if (last && (turnId === undefined || last.turnId === turnId)) {
+      lastManagedTurnBySession.delete(sessionKey)
+    }
+    if (!turnId) return
+    requestedCancelTurns.delete(turnId)
+    // 轮次明确终态后，该轮次的取消观察（未确认 / 不存在）不再适用
+    if (cancelObservationByTurn.value[turnId]) {
+      const next = { ...cancelObservationByTurn.value }
+      delete next[turnId]
+      cancelObservationByTurn.value = next
+    }
+  }
+
+  /**
+   * 结果待确认时把该会话最近一次托管发送恢复为「未确认」：保留原 sendId 与内容，
+   * 用户显式重试同一内容时复用它（服务端按 sendId 幂等返回原轮次，不重复执行）。
+   * @param sessionKey 会话执行键
+   */
+  function holdPendingSendAfterUnconfirmed(sessionKey: string): void {
+    const accepted = acceptedManagedSends.get(sessionKey)
+    if (!accepted) return
+    pendingManagedSends.set(managedSendKey(sessionKey, accepted.prompt), {
+      sendId: accepted.sendId,
+      sessionKey,
+      sessionId: accepted.sessionId,
+    })
+  }
+
+  /**
+   * 记录本窗口最近受理（并已得到 Node 受理回执）的托管轮次，取消 / 审批提交时优先作为目标轮次。
+   * 标记为 active；本地中断或终态后不再优先（回退到页面 SSE 跟踪的执行轮次）。
+   * @param sessionKey 会话执行键
+   * @param turnId 控制台轮次 ID
+   * @param state 记录状态（受理即 active；本地中断时为 locally_cancelled）
+   */
+  function rememberManagedTurn(
+    sessionKey: string,
+    turnId: string,
+    state: 'active' | 'locally_cancelled' = 'active',
+  ): void {
+    lastManagedTurnBySession.set(sessionKey, { turnId, state })
+  }
+
+  /**
+   * 查找指定需求下仍有未落定在途活动轮次的会话键（用于打开其他会话时避免并发 session/resume / load）：
+   * 1. 本窗口正在流式输出的托管轮次（`streamingSessionKey`，尚未落定终态）；
+   * 2. 已受理且仍在途的最近托管轮次；
+   * 3. 页面 SSE 跟踪到的同需求活动 / 等待中轮次（可能来自其他窗口）；
+   * 4. Node 内存状态快照中同需求的未落定跟踪会话（可能来自其他窗口）。
+   * 已落定终态（含本地受理失败兜底、本地中断）的轮次不算在途，不阻断其他会话的恢复。
+   * @param storyId 需求 ID
+   * @param allowSessionId 允许返回的会话 ID（缺省表示任意会话）
+   * @returns 在途会话键；不存在返回 undefined
+   */
+  function findInflightSessionKeyInStory(
+    storyId: string,
+    allowSessionId?: string,
+  ): string | undefined {
+    const streaming = streamingSessionKey.value
+    if (streaming) {
+      const parsed = parseSessionExecKey(streaming)
+      if (
+        parsed?.storyId === storyId &&
+        (allowSessionId === undefined || parsed.sessionId === allowSessionId)
+      ) {
+        const tracked = turnExecutionBySession.value[streaming]
+        if (!tracked || !isExecutionTerminal(tracked.state)) return streaming
+      }
+    }
+    for (const [key, record] of lastManagedTurnBySession) {
+      const parsed = parseSessionExecKey(key)
+      if (
+        parsed?.storyId !== storyId ||
+        (allowSessionId !== undefined && parsed.sessionId !== allowSessionId)
+      ) {
+        continue
+      }
+      if (isManagedTurnInflight(key, record)) return key
+    }
+    for (const [key, tracked] of Object.entries(turnExecutionBySession.value)) {
+      const parsed = parseSessionExecKey(key)
+      if (parsed?.storyId !== storyId) continue
+      if (allowSessionId !== undefined && parsed.sessionId !== allowSessionId) continue
+      if (isExecutionActive(tracked.state)) return key
+    }
+    for (const status of serverSessionStatus.value) {
+      if (status.storyId !== storyId) continue
+      if (allowSessionId !== undefined && status.sessionId !== allowSessionId) continue
+      if (isExecutionStateValue(status.turn?.state) && isExecutionActive(status.turn.state)) {
+        return sessionExecKey(status.storyId, status.sessionId)
+      }
+    }
+    return undefined
+  }
+
+  /**
    * 从所有会话桶中清除指定需求下的某个会话状态（删除会话只清对应状态）。
    * @param storyId 需求 ID
    * @param sessionId 会话 ID
@@ -680,6 +869,7 @@ export function useStoryAgentSession() {
     lastManagedTurnBySession.delete(key)
     settingSeqBySession.delete(key)
     receivedSettingSeqBySession.delete(key)
+    clearSessionSendRecords(key)
     if (streamingSessionKey.value === key) streamingSessionKey.value = null
   }
 
@@ -688,7 +878,7 @@ export function useStoryAgentSession() {
    * @param storyId 需求 ID
    */
   function purgeStoryState(storyId: string): void {
-    const prefix = `${storyId}${EXEC_KEY_SEPARATOR}`
+    const prefix = consoleStoryKeyPrefix(storyId)
     const sweep = <T>(record: Record<string, T>): Record<string, T> => {
       const next: Record<string, T> = {}
       for (const [key, value] of Object.entries(record)) {
@@ -715,6 +905,7 @@ export function useStoryAgentSession() {
     for (const key of [...receivedSettingSeqBySession.keys()]) {
       if (key.startsWith(prefix)) receivedSettingSeqBySession.delete(key)
     }
+    clearStorySendRecords(storyId)
     if (streamingSessionKey.value?.startsWith(prefix)) streamingSessionKey.value = null
     if (inFlightSendKey.value?.startsWith(prefix)) inFlightSendKey.value = null
   }
@@ -895,6 +1086,21 @@ export function useStoryAgentSession() {
         if (streamingSessionKey.value === key) streamingSessionKey.value = null
       }
     }
+    if (isTerminal) {
+      // 终态：清理本窗口的轮次跟踪（最近托管轮次不再作为取消/审批目标；已请求的取消随轮次结束失效）
+      clearTurnLocalTracking(key, nextTurnId)
+      if (state === 'completed' || state === 'cancelled' || state === 'refusal') {
+        // 明确终态：该会话未确认的发送已确定受理结果，清理发送标识记录
+        const accepted = acceptedManagedSends.get(key)
+        if (accepted) pendingManagedSends.delete(managedSendKey(key, accepted.prompt))
+        acceptedManagedSends.delete(key)
+      } else if (state === 'unconfirmed') {
+        // 结果待确认：恢复为「未确认发送」，保留原 sendId 供显式重试复用（服务端幂等返回原轮次）
+        holdPendingSendAfterUnconfirmed(key)
+      }
+      // 轮次落定后兑现延后的运行态恢复（仅当有在途轮次曾阻断另一会话的 resume 时）
+      if (state !== 'unconfirmed') tryDeferredResume(storyId, sessionId)
+    }
   }
 
   /**
@@ -917,6 +1123,8 @@ export function useStoryAgentSession() {
         ...(status === 'unconfirmed' && event.message ? { message: event.message } : {}),
       },
     }
+    // 远端未确认（他窗口请求失败 / 上游未确认）：解除本窗口的已请求拦截，允许再次显式重试（仍幂等）
+    if (status === 'unconfirmed') requestedCancelTurns.delete(turnId)
     // 仅写入该会话自己的桶：其他窗口的会话只更新观察记录，不串话改写当前展示的会话
     const bucket = getConversation(storyId, sessionId)
     if (bucket) {
@@ -965,7 +1173,7 @@ export function useStoryAgentSession() {
     const sessionId = activeSessionId.value
     if (!storyId || !sessionId) return undefined
     const key = sessionExecKey(storyId, sessionId)
-    const lastManaged = lastManagedTurnBySession.get(key)
+    const lastManaged = lastManagedTurnBySession.get(key)?.turnId
     if (lastManaged) return lastManaged
     const tracked = turnExecutionBySession.value[key]
     if (tracked && isExecutionActive(tracked.state)) return tracked.turnId
@@ -1009,43 +1217,161 @@ export function useStoryAgentSession() {
   }
 
   /**
-   * 页面级 SSE 意外断开（缺终态）：当前正在执行或等待交互的轮次进入「结果待确认」，
-   * 保留最后已知阶段与时间；不置成功、不自动重发。明确终态已落定的轮次不受影响。
+   * 判断某会话当前是否处于可被「缺终态」收敛的运行 / 等待态：已跟踪状态或对话桶仍在执行 / 等待，
+   * 或仍有流式助手占位消息。已落定终态（含刚收到的 completed/cancelled）不受订阅断开影响。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @returns 需要进入结果待确认或可被 Node 状态校准返回 true
    */
-  function applyStreamDisconnected(): void {
-    const storyId = activeStoryId.value
-    const sessionId = activeSessionId.value
-    if (!storyId || !sessionId) return
+  function isSessionPendingTerminal(storyId: string, sessionId: string): boolean {
     const tracked = getTrackedExecution(storyId, sessionId)
-    const conversationState = conversation.value
-    // 已落定的终态（含刚收到的 completed/cancelled）不受订阅断开影响
-    if (tracked && isExecutionTerminal(tracked.state)) return
-    if (isExecutionTerminal(conversationState.executionState)) return
-    const conversationStreaming = conversationState.messages.some(
-      (msg) => msg.role === 'assistant' && msg.status === 'streaming',
-    )
+    const bucket = getConversation(storyId, sessionId)
+    if (tracked && isExecutionTerminal(tracked.state)) return false
+    if (bucket && isExecutionTerminal(bucket.executionState)) return false
     const trackedPending =
       tracked !== undefined &&
       (tracked.state === 'running' ||
         tracked.state === 'waiting_permission' ||
         tracked.state === 'waiting_answer')
-    if (!trackedPending && !conversationStreaming) return
+    const conversationStreaming = Boolean(
+      bucket?.messages.some((msg) => msg.role === 'assistant' && msg.status === 'streaming'),
+    )
+    return trackedPending || conversationStreaming
+  }
+
+  /**
+   * 把某会话的未落定轮次标记为「结果待确认」（缺明确终态）：保留最后已知阶段与时间，
+   * 不置成功、不自动重发。仅对仍处于运行 / 等待态或仍有流式占位的会话生效；可重复调用（幂等）。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   */
+  function markSessionUnconfirmed(storyId: string, sessionId: string): void {
+    if (!isSessionPendingTerminal(storyId, sessionId)) return
+    const tracked = getTrackedExecution(storyId, sessionId)
+    const bucket = getConversation(storyId, sessionId)
     const now = Date.now()
     setSessionExecution(storyId, sessionId, {
       ...(tracked ?? {
         storyId,
         sessionId,
         state: 'running' as AcpExecutionState,
-        phase: conversationState.agentPhase,
-        toolName: conversationState.executionToolName,
-        phaseStartedAt: conversationState.executionPhaseStartedAt,
+        ...(bucket?.agentPhase ? { phase: bucket.agentPhase } : {}),
+        ...(bucket?.executionToolName ? { toolName: bucket.executionToolName } : {}),
+        ...(bucket?.executionPhaseStartedAt !== undefined
+          ? { phaseStartedAt: bucket.executionPhaseStartedAt }
+          : {}),
       }),
       state: 'unconfirmed',
       finishedAt: now,
       lastEventAt: tracked?.lastEventAt ?? now,
     })
-    applyExecutionUnconfirmed(conversationState)
-    conversationState.executionFinishedAt = now
+    if (bucket) {
+      applyExecutionUnconfirmed(bucket)
+      bucket.executionFinishedAt = now
+    }
+  }
+
+  /**
+   * 页面级 SSE 意外断开（缺终态）：仅当前选中、正在执行或等待交互的轮次进入「结果待确认」，
+   * 保留最后已知阶段与时间；不置成功、不自动重发。明确终态已落定的轮次不受影响。
+   * SSE 断开本身只说明浏览器 ↔ 控制台这条边异常：订阅层在断开时先以「正在恢复连接」+ Node 状态核对
+   * （见 `reconcileAfterStreamDisconnect`），只有 Node 也无法确认时才由本函数兜底标为待确认；
+   * 也可供外部直接调用。
+   */
+  function applyStreamDisconnected(): void {
+    const storyId = activeStoryId.value
+    const sessionId = activeSessionId.value
+    if (!storyId || !sessionId) return
+    markSessionUnconfirmed(storyId, sessionId)
+  }
+
+  /**
+   * 用 Node 给出的执行事实收敛某会话的本地执行状态（明确终态 / 结果待确认 / 运行中均可）：
+   * 统一走 `handleExecutionEvent`，确保终态只归并一次、本地中断标记不被改写。
+   * @param target 需求与会话
+   * @param turn Node 返回的轮次执行快照
+   */
+  function applyNodeTurnExecution(
+    target: { storyId: string; sessionId: string },
+    turn: SessionNodeStatusPayload['turn'],
+  ): void {
+    if (!turn || !isExecutionStateValue(turn.state)) return
+    const state = turn.state
+    handleExecutionEvent({
+      type: state === 'unconfirmed' ? 'turn.finished' : 'turn.status',
+      storyId: target.storyId,
+      sessionId: target.sessionId,
+      ...(typeof turn.turnId === 'string' && turn.turnId ? { turnId: turn.turnId } : {}),
+      status: state,
+      execution: {
+        ...(typeof turn.turnId === 'string' && turn.turnId ? { turnId: turn.turnId } : {}),
+        state,
+        ...(typeof turn.phase === 'string' && turn.phase ? { phase: turn.phase } : {}),
+        ...(typeof turn.toolName === 'string' && turn.toolName ? { toolName: turn.toolName } : {}),
+        ...(typeof turn.phaseStartedAt === 'number' ? { phaseStartedAt: turn.phaseStartedAt } : {}),
+        ...(typeof turn.lastEventAt === 'number' ? { lastEventAt: turn.lastEventAt } : {}),
+        ...(typeof turn.finishedAt === 'number' ? { finishedAt: turn.finishedAt } : {}),
+      },
+    })
+  }
+
+  /**
+   * SSE 意外断开后的状态核对：SSE 断开不等于轮次失去终态——Node 可能仍在正常跟踪。
+   * 1. 读取 Node 跟踪状态（`/api/v1/console/session-status`，只读内存）：仍被跟踪且未落定的会话以 Node 状态为准，
+   *    由重连后的增量 / 快照继续推进，不要仅因 SSE 断开误标「结果待确认」；
+   * 2. 已不再被 Node 跟踪、本地仍未落定的会话：查其 `/status`，Node 明确给出终态或结果待确认则以 Node 为准；
+   * 3. 仅当 Node 确实无法确认（会话已清理 / 状态不可读）时，才进入「结果待确认」。
+   * @returns 核对是否成功完成（Node 状态接口可读）
+   */
+  async function reconcileAfterStreamDisconnect(): Promise<boolean> {
+    let statuses: ConsoleSessionsStatusPayload[] | undefined
+    try {
+      const payload = (await apiRequest<{ sessions?: ConsoleSessionsStatusPayload[] }>(
+        '/api/v1/console/session-status',
+      )) as { sessions?: ConsoleSessionsStatusPayload[] }
+      statuses = Array.isArray(payload?.sessions) ? payload.sessions : []
+    } catch {
+      // Node 状态不可读：无法确认，按当前会话兜底进入结果待确认
+      applyStreamDisconnected()
+      return false
+    }
+    if (statuses.length) serverSessionStatus.value = statuses
+    const trackedKeys = new Set<string>()
+    for (const status of statuses) {
+      if (!status?.storyId || !status.sessionId || !status.turn?.state) continue
+      const target = { storyId: status.storyId, sessionId: status.sessionId }
+      trackedKeys.add(sessionExecKey(target.storyId, target.sessionId))
+      // 仍被跟踪的会话以 Node 状态为准（不因 SSE 断开误标待确认）
+      applyNodeTurnExecution(target, status.turn)
+      const pending = Array.isArray(status.pendingInteractions) ? status.pendingInteractions : []
+      if (pending.length > 0) handlePendingInteractions(target.storyId, target.sessionId, pending)
+    }
+    // 本地仍显示未落定、但 Node 已不再跟踪的会话：以 Node 的最终执行事实或有界兜底为准
+    const candidates = new Set<string>()
+    for (const item of Object.values(turnExecutionBySession.value)) {
+      if (!isExecutionActive(item.state)) continue
+      const key = sessionExecKey(item.storyId, item.sessionId)
+      if (!trackedKeys.has(key)) candidates.add(key)
+    }
+    for (const key of candidates) {
+      const parsed = parseSessionExecKey(key)
+      if (!parsed) continue
+      const nodeStatus = await fetchSessionNodeStatus(parsed.storyId, parsed.sessionId)
+      const nodeTurn = nodeStatus?.turn
+      if (nodeStatus?.tracked && nodeTurn) {
+        // Node 仍跟踪该会话：以 Node 状态为准
+        applyNodeTurnExecution(parsed, nodeTurn)
+        continue
+      }
+      if (nodeTurn && isExecutionStateValue(nodeTurn.state)) {
+        // Node 已给出最终执行事实（明确终态或结果待确认）：同步后不再兜底
+        applyNodeTurnExecution(parsed, nodeTurn)
+        continue
+      }
+      // Node 已不再跟踪且没有给出终态（无法确认）：才进入结果待确认
+      markSessionUnconfirmed(parsed.storyId, parsed.sessionId)
+    }
+    return true
   }
 
   /** 页面级 SSE 在途连接控制器：同一目标最多一个在途连接 */
@@ -1054,8 +1380,6 @@ export function useStoryAgentSession() {
   let consoleSseRetryTimer: ReturnType<typeof setTimeout> | null = null
   /** 连续重连序号（退避数组下标），连接稳定后重置 */
   let consoleSseRetryAttempt = 0
-  /** 当前连接是否已收到首帧（区分「连上」与「连不上」） */
-  let consoleSseReceivedFrame = false
   /**
    * 本地页面级事件游标：服务端为整个控制台分配全局单调 sequence 与进程代次 generation，
    * 重连时携带，服务端据此在同一个序列边界只补发游标之后的事件。
@@ -1243,7 +1567,6 @@ export function useStoryAgentSession() {
     const token = readConsoleToken()
     const frame = createFrameCoalescer()
     const url = buildConsoleEventsUrl()
-    consoleSseReceivedFrame = false
     void (async () => {
       try {
         const response = await fetch(url, {
@@ -1254,7 +1577,7 @@ export function useStoryAgentSession() {
           signal: controller.signal,
         })
         if (!response.ok || !response.body) {
-          throw new Error(`Console events unavailable (HTTP ${response.status}).`)
+          throw new AcpRpcCallError(`Console events unavailable (HTTP ${response.status}).`)
         }
         consoleConnection.value = 'open'
         void refreshConsoleSessionStatus()
@@ -1268,7 +1591,6 @@ export function useStoryAgentSession() {
           await consumeAcpSseStream(
             response,
             (msg) => {
-              if (!consoleSseReceivedFrame) consoleSseReceivedFrame = true
               const event = msg as unknown as ConsoleEventPayload
               const streamControl = (event as { stream?: string }).stream
               // 订阅控制事件：快照边界游标 / 需要重新同步（缺口提示）；不占会话序号
@@ -1333,7 +1655,6 @@ export function useStoryAgentSession() {
                 event.type === 'turn.cancel_requested'
               if (event.type === 'turn.cancel_requested') {
                 // 多窗口共享的取消观察：requested 表示已请求，unconfirmed 表示远端未确认（不得宣称已停止）
-                sawTurnActivity = true
                 frame.push(() => handleCancelRequestedEvent(event))
                 return
               }
@@ -1344,18 +1665,15 @@ export function useStoryAgentSession() {
               }
               if (event.type === 'interaction.resolved') {
                 // 多窗口共享的审批/提问处理结果：同步收起已处理项，不重发决策
-                sawTurnActivity = true
                 frame.push(() => handleInteractionResolvedEvent(event))
                 return
               }
               if (event.type === 'turn.interaction') {
                 // Node 保存的待处理交互增量（新增 / 变化 / 空列表）：与恢复共用同一列表同步
-                sawTurnActivity = true
                 frame.push(() => handleTurnInteractionEvent(event))
                 return
               }
               if (isExecutionEvent) {
-                sawTurnActivity = true
                 frame.push(() => handleExecutionEvent(event))
               }
               // 记录该会话所属轮次（恢复后提交审批决策时校验轮次所属）
@@ -1401,19 +1719,20 @@ export function useStoryAgentSession() {
         } finally {
           clearTimeout(stabilityTimer)
         }
-        // 先把队列中的终态/阶段事件落定，再判断是否有未收敛轮次
+        // 先把队列中照常落定的终态/阶段事件，再以 Node 跟踪状态校准未收敛轮次的真实执行状态
         frame.flushNow()
-        // 流正常结束（无异常抛出）但仍有未收敛轮次：同样进入结果待确认
-        if (!controller.signal.aborted && sawTurnActivity) {
-          applyStreamDisconnected()
+        // 流正常结束（无异常抛出）但仍有未收敛轮次：SSE 断开不直接判定成功或待确认，
+        // 以 Node 跟踪状态 / 单会话状态核对后再决定是否进入结果待确认
+        if (!controller.signal.aborted) {
+          void reconcileAfterStreamDisconnect()
         }
       } catch {
-        // 页面级订阅断开不中止上游轮次：进入「正在恢复连接」，不推断为上游停止；
-        // 仅当连接之前正常打开过（非从未连上）时把未收敛轮次标为结果待确认，不误标成功。
+        // 页面级订阅断开不中止上游轮次：先显示「正在恢复连接」并保留既有内容；
+        // 以 Node 跟踪状态 / 状态快照校准，只有 Node 确实无法确认时才进入「结果待确认」
         frame.flushNow()
         if (!controller.signal.aborted) {
           consoleConnection.value = 'reconnecting'
-          if (consoleSseReceivedFrame) applyStreamDisconnected()
+          void reconcileAfterStreamDisconnect()
         }
       } finally {
         frame.flushNow()
@@ -1496,16 +1815,47 @@ export function useStoryAgentSession() {
   const inFlightCancelTurns = new Set<string>()
   /** 已发出取消请求的轮次（按 turnId）：本窗口不再重复 POST /cancel；多窗口由 Node 幂等保证 */
   const requestedCancelTurns = new Set<string>()
-  /** 当前窗口最后受理的托管轮次（按 `storyId:sessionId` 键）：取消时优先作为目标轮次 */
-  const lastManagedTurnBySession = new Map<string, string>()
+  /** 当前窗口最后受理的托管轮次（按会话执行键）：取消时优先作为目标轮次；随轮次终态清理 */
+  const lastManagedTurnBySession = new Map<
+    string,
+    { turnId: string; state: 'active' | 'locally_cancelled' }
+  >()
+  /**
+   * 未确认的托管发送：同一会话 + 同一内容保留发送标识直到明确受理 / 明确冲突，供响应丢失或重新调用时复用，
+   * 避免重试时换新 sendId 导致上游重复执行。
+   */
+  const pendingManagedSends = new Map<
+    string,
+    { sendId: string; sessionKey: string; sessionId: string; accepted?: boolean }
+  >()
+  /**
+   * 已受理托管发送记录（按会话执行键）：结果待确认时据此恢复「未确认发送」，供显式重试复用原 sendId；
+   * 覆盖写入同一会话的较新受理记录（同一会话同一时刻只有一个主动轮次）。
+   */
+  const acceptedManagedSends = new Map<
+    string,
+    { sendId: string; prompt: string; sessionId: string }
+  >()
   /** 已受理托管轮次 → 乐观助手占位消息 id，按会话键分组（删除/清理需求会话时一并释放） */
   const managedTurnsBySession = new Map<string, Map<string, string>>()
   /** 本窗口已用 /replay 初始化过的会话键：再次切回时保留桶内实时内容，不用旧历史覆盖 */
   const openSessionFreshKeys = new Set<string>()
-  /** 未能确认的取消观察（按 turnId）：供页面展示「远端未确认」与重新核对入口 */
+  /** 未能确认的取消观察（按 turnId）：供页面展示「远端未确认」与重新核对 / 重试入口 */
   const cancelObservationByTurn = ref<
     Record<string, { status: 'requested' | 'unconfirmed'; message?: string }>
   >({})
+  /**
+   * 当前视图会话的取消观察（响应式，随取消接口返回 / SSE turn.cancel_requested / 重新核对更新）：
+   * 供页面在「本地已中断」横幅上展示「重试取消」入口（仅远端未确认时可重试）。
+   */
+  const activeCancelObservation = computed(() => {
+    const storyId = activeStoryId.value
+    const sessionId = activeSessionId.value
+    if (!storyId || !sessionId) return undefined
+    const turnId = resolveCancelTurnId()
+    if (!turnId) return undefined
+    return cancelObservationByTurn.value[turnId]
+  })
   /** 轮次 `storyId:sessionId` → 最后一次已知执行状态（跨会话保留，供会话列表标记） */
   const turnExecutionBySession = ref<Record<string, TrackedSessionExecution>>({})
   /** 服务端已跟踪的会话执行标记（来自 /api/v1/console/session-status，内存状态不唤醒实例） */
@@ -1517,13 +1867,18 @@ export function useStoryAgentSession() {
       pendingInteractions?: Array<{ kind?: string }>
     }>
   >([])
-  /** 页面级 SSE 已收到过托管轮次终态（用于缺终态断开时判断是否进入结果待确认） */
-  let sawTurnActivity = false
   /** 每会话设置修改的请求序号：迟到结果（过期序号）不得覆盖较新设置或写入其他会话 */
   const settingSeqBySession = new Map<string, number>()
   /** 页面级 SSE 设置事件按会话的接收顺序（`seq` 缺省时按到达顺序）：过期设置事件不覆盖较新结果 */
   const receivedSettingSeqBySession = new Map<string, number>()
   let openSequence = 0
+  /** 延后运行态恢复请求：在途轮次占用连接时打开其他会话，仅回放渲染、待轮次落定后最多尝试一次 resume */
+  let pendingResumeAfterIdle: {
+    storyId: string
+    sessionId: string
+    conflictKey: string
+    attempts: number
+  } | null = null
   let rpcIdCounter = 1
   /** 轻量回复/提示词本地消息 id 的自增序，保证同一毫秒内多次发送也唯一 */
   let localIdSeq = 0
@@ -1697,18 +2052,13 @@ export function useStoryAgentSession() {
   }
 
   /**
-   * 判断 recover 结果是否为 JSON-RPC 的「方法不存在」数值错误码 `-32601`。
-   * 只有数值错误码才允许回退 session/load；其他错误不得切换路径。
+   * 判断错误是否为 ACP/RPC 的「方法不存在」数值错误码 `-32601`。
+   * 只有数值错误码才允许回退 session/load；其他错误（含无错误码的 HTTP 错误）不得切换路径。
    * @param error 抛出的错误对象
    * @returns 是 -32601 返回 true
    */
   function isMethodNotFoundError(error: unknown): boolean {
-    return (
-      typeof error === 'object' &&
-      error !== null &&
-      'code' in error &&
-      (error as AcpRpcError).code === -32601
-    )
+    return error instanceof AcpRpcCallError && error.code === -32601
   }
 
   /**
@@ -1770,6 +2120,17 @@ export function useStoryAgentSession() {
 
   /**
    * 底层调用 `POST /api/v1/stories/:storyId/acp` 并解析 SSE 流中的 JSON-RPC 响应。
+   * 错误出口：
+   * - HTTP 非 2xx：抛 `AcpRpcCallError`（无 JSON-RPC 错误码，code 缺省；上游错误消息优先）；
+   * - 响应带 JSON-RPC `error`（流内 result 或非 SSE JSON 回执）：抛 `AcpRpcCallError`，数值 `code` 原样保留
+   *   （供 `isMethodNotFoundError` 仅在 `-32601` 时回退 `session/load`）；
+   * - 网络异常 / 中止：原样抛出（调用方按 AbortError 收尾）。
+   * @param storyId 需求 ID
+   * @param connectionId 本次使用的 ACP 连接 ID
+   * @param method JSON-RPC 方法名
+   * @param params 方法参数
+   * @param options 中止信号 / 是否通知（无 id）/ 更新归属会话
+   * @returns JSON-RPC result 载荷
    */
   async function callAcpRpc(
     storyId: string,
@@ -1804,7 +2165,7 @@ export function useStoryAgentSession() {
       } catch {
         // 忽略非 JSON 错误体
       }
-      throw new Error(detail)
+      throw new AcpRpcCallError(detail)
     }
 
     if (options.notification || response.status === 204) {
@@ -1814,6 +2175,11 @@ export function useStoryAgentSession() {
     const contentType = response.headers.get('content-type') ?? ''
     if (!contentType.includes('text/event-stream')) {
       const payload = (await response.json().catch(() => ({}))) as AcpRpcResult
+      // 非 SSE 回执里的 JSON-RPC 错误与流内错误同口径：保留数值错误码抛出
+      const rpcError = payload.error
+      if (rpcError && (rpcError.message || typeof rpcError.code === 'number')) {
+        throw new AcpRpcCallError(rpcError.message || 'ACP RPC failed.', rpcError.code)
+      }
       return payload
     }
 
@@ -1876,9 +2242,10 @@ export function useStoryAgentSession() {
     }
 
     if (rpcResult.error && (rpcResult.error.message || typeof rpcResult.error.code === 'number')) {
-      const error = new Error(rpcResult.error.message || 'ACP RPC failed.') as AcpRpcError
-      if (typeof rpcResult.error.code === 'number') error.code = rpcResult.error.code
-      throw error
+      throw new AcpRpcCallError(
+        rpcResult.error.message || 'ACP RPC failed.',
+        typeof rpcResult.error.code === 'number' ? rpcResult.error.code : undefined,
+      )
     }
     return rpcResult
   }
@@ -1964,6 +2331,23 @@ export function useStoryAgentSession() {
     }
   }
 
+  /**
+   * 判断 `/acp/connect` 响应是否为 Node 托管连接（`{ connectionId, managed: true }`）。
+   * 托管响应不含标准 connect 的 `instanceId` 等字段，因此不走完整 `acpConnectResponseSchema`
+   * （旧代理响应仍按标准 schema 校验，保持原有错误语义）。
+   * @param raw 接口原始响应
+   * @returns 是托管连接响应（且带有效 connectionId）返回 true
+   */
+  function isManagedConnectPayload(raw: unknown): raw is { connectionId: string; managed: true } {
+    if (typeof raw !== 'object' || raw === null) return false
+    const record = raw as Record<string, unknown>
+    return (
+      record.managed === true &&
+      typeof record.connectionId === 'string' &&
+      record.connectionId.length > 0
+    )
+  }
+
   async function ensureAcpConnection(storyId: string): Promise<string> {
     const cached = connectionsByStory.get(storyId)
     if (cached?.initialized) {
@@ -1978,14 +2362,16 @@ export function useStoryAgentSession() {
         `/api/v1/stories/${encodeURIComponent(storyId)}/acp/connect`,
         { method: 'POST' },
       )
-      const parsedConnect = acpConnectResponseSchema.parse(rawConnect)
-      const { connectionId } = parsedConnect
-      // 托管连接（Node 已完成 connect + initialize）：不再重复 initialize（真实实例会回 400 already initialized），
+      // 先识别托管连接（Node 已完成 connect + initialize）：此时响应只含 `connectionId + managed`，
+      // 不再重复 initialize（真实实例会回 400 already initialized），
       // 也不再启动旧浏览器通知流（上游只允许一个 ACP 客户端连接，重复 GET 会触发 409 导致连接被重建）。
-      if (parsedConnect.managed === true) {
+      if (isManagedConnectPayload(rawConnect)) {
+        const connectionId = rawConnect.connectionId
         connectionsByStory.set(storyId, { connectionId, initialized: true, managed: true })
         return connectionId
       }
+      const parsedConnect = acpConnectResponseSchema.parse(rawConnect)
+      const { connectionId } = parsedConnect
       connectionsByStory.set(storyId, { connectionId, initialized: false })
       await callAcpRpc(storyId, connectionId, 'initialize', {
         protocolVersion: 1,
@@ -2109,7 +2495,6 @@ export function useStoryAgentSession() {
     actionError.value = ''
     unseenUpdateCount.value = 0
     scrollAtBottom.value = true
-    sawTurnActivity = false
     // 切换 / 重置会话：清理本窗口滞留在途的审批提交标记，避免影响后续会话
     submittingInterruptions.clear()
   }
@@ -2145,7 +2530,7 @@ export function useStoryAgentSession() {
         result && typeof result === 'object' && 'sessionId' in result
           ? String((result as { sessionId: unknown }).sessionId ?? '')
           : ''
-      if (!sessionId) throw new Error('ACP session/new did not return a sessionId.')
+      if (!sessionId) throw new AcpRpcCallError('ACP session/new did not return a sessionId.')
       activeSessionId.value = sessionId
       ensureConversation(storyId, sessionId).settings = applySessionInitResult(
         createEmptyAcpSettings(),
@@ -2163,12 +2548,21 @@ export function useStoryAgentSession() {
    * 打开并恢复一个已有会话：
    * 1. 拉取 `/replay` 渲染历史；`/cost` 单独异步回填，不参与 historyLoading，超时也不阻塞消息渲染；
    * 2. 查询 Node 是否正在持续跟踪该会话的活动轮次：已跟踪时直接复用 Node 状态，不重复 resume/load；
-   * 3. 确需恢复运行态时先 `session/resume`，仅数值错误码 `-32601` 回退一次 `session/load`；
+   * 3. 同一 ACP 连接上存在在途活动轮次（本窗口或其他窗口 / 其他会话）时，不触发会打断在途 POST 的
+   *    `session/resume` / `session/load`，本次只读回放渲染，运行态恢复延后到在途轮次落定之后；
+   * 4. 确需恢复运行态时先 `session/resume`，仅数值错误码 `-32601` 回退一次 `session/load`；
    *    其他错误保留已显示历史并提示，不切换路径、不清空当前内容。
    * 切换只改变当前展示的会话桶：不中断原会话在途轮次、不清空任一草稿、不影响其它桶的执行状态。
    */
   async function openSession(storyId: string, sessionId: string, cwd = ''): Promise<void> {
     const seq = ++openSequence
+    // 打开其他会话：此前延后的运行态恢复只对原目标会话有效，切走后放弃（避免对用户已离开的会话发 resume）
+    if (
+      pendingResumeAfterIdle &&
+      (pendingResumeAfterIdle.storyId !== storyId || pendingResumeAfterIdle.sessionId !== sessionId)
+    ) {
+      pendingResumeAfterIdle = null
+    }
     activeStoryId.value = storyId
     if (cwd) activeCwd.value = cwd
     activeSessionId.value = sessionId
@@ -2246,61 +2640,17 @@ export function useStoryAgentSession() {
         return
       }
 
-      // 接管 ACP 运行态以支持流式追问与模型/模式切换
-      const connectionId = await ensureAcpConnection(storyId)
-      if (seq !== openSequence) return
-      const resumeParams: Record<string, unknown> = { sessionId }
-      if (activeCwd.value) resumeParams.cwd = activeCwd.value
-      try {
-        const { result } = await callAcpRpc(storyId, connectionId, 'session/resume', resumeParams, {
-          sessionId,
-        })
-        if (seq !== openSequence) return
-        bucket.settings = applySessionInitResult(bucket.settings, result)
-      } catch (resumeError) {
-        // 仅数值错误码 -32601（方法不支持）时回退一次 session/load；其他错误保留历史并提示
-        if (seq !== openSequence) return
-        if (!isMethodNotFoundError(resumeError)) {
-          if (seq === openSequence) {
-            actionError.value =
-              resumeError instanceof Error ? resumeError.message : '恢复会话运行态失败。'
-          }
-          return
-        }
-        // 若远端仅支持 session/load，则用 load 接管并覆盖回放结果；load 失败时回滚到已回放的快照
-        const replaySnapshot = getConversation(storyId, sessionId) ?? bucket
-        const loadParams: Record<string, unknown> = { sessionId, mcpServers: [] }
-        if (activeCwd.value) loadParams.cwd = activeCwd.value
-        // 保留已显示历史：先以现有快照为底，只清理临时 streaming 占位状态，不用空态覆盖
-        const fresh = createEmptyConversationState()
-        fresh.messages = replaySnapshot.messages.map((msg) =>
-          msg.role === 'assistant' && msg.status === 'streaming' ? { ...msg, status: 'done' } : msg,
-        )
-        fresh.settings = replaySnapshot.settings
-        fresh.availableCommands = replaySnapshot.availableCommands
-        fresh.sessionTitle = replaySnapshot.sessionTitle
-        fresh.executionState = replaySnapshot.executionState
-        fresh.executionPhaseStartedAt = replaySnapshot.executionPhaseStartedAt
-        fresh.executionToolName = replaySnapshot.executionToolName
-        fresh.usage = replaySnapshot.usage
-        fresh.managedAssistantId = replaySnapshot.managedAssistantId
-        setConversation(storyId, sessionId, fresh)
-        try {
-          const { result } = await callAcpRpc(storyId, connectionId, 'session/load', loadParams, {
-            sessionId,
-          })
-          if (seq !== openSequence) return
-          const loaded = ensureConversation(storyId, sessionId)
-          loaded.settings = applySessionInitResult(loaded.settings, result)
-          // 历史回放区间内事件不作为实时部分展示：已由 /replay 展示的历史保留且不重复
-          for (const msg of loaded.messages) {
-            if (msg.role === 'assistant' && msg.status === 'streaming') msg.status = 'done'
-          }
-        } catch (loadError) {
-          if (seq === openSequence) setConversation(storyId, sessionId, replaySnapshot)
-          throw loadError
-        }
+      // 同一 ACP 连接上存在在途活动轮次（本窗口正在生成的 A，或其他窗口 / Node 仍在跟踪的轮次）：
+      // 上游对同一连接的并发 session/resume、session/load 会打断在途 POST（提前 EOF / 停在中转）；
+      // 因此打开其他会话只读回放渲染，不触发 resume/load，恢复运行态延后到在途轮次落定之后。
+      const inflightKey = findInflightSessionKeyInStory(storyId)
+      if (inflightKey) {
+        deferResumeUntilIdle(storyId, sessionId, inflightKey)
+        return
       }
+
+      // 接管 ACP 运行态以支持流式追问与模型/模式切换
+      await resumeSessionRuntime(storyId, sessionId, seq, bucket)
     } catch (cause) {
       if (seq !== openSequence) return
       // replay 失败不清空已加载的会话列表与骨架，仅记录错误提示
@@ -2308,6 +2658,140 @@ export function useStoryAgentSession() {
     } finally {
       if (seq === openSequence) historyLoading.value = false
     }
+  }
+
+  /**
+   * 接管某会话的 ACP 运行态（支持流式追问与模型 / 模式切换）：
+   * 1. 先 `session/resume`；仅数值错误码 `-32601`（方法不存在）时回退一次 `session/load`；
+   * 2. 其他错误保留已显示历史并提示，不切换路径、不清空当前内容；
+   * 3. 成功时只把初始化结果合并到目标会话自己的设置，迟到结果不写入其他会话；
+   * 4. load 失败时回滚到已回放的快照并提示，不白屏。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param seq 打开会话的序号（过期结果丢弃，避免串话）
+   * @param bucket 目标会话当前对话桶
+   */
+  async function resumeSessionRuntime(
+    storyId: string,
+    sessionId: string,
+    seq: number,
+    bucket: AcpConversationState,
+  ): Promise<void> {
+    const connectionId = await ensureAcpConnection(storyId)
+    if (seq !== openSequence) return
+    const resumeParams: Record<string, unknown> = { sessionId }
+    if (activeCwd.value) resumeParams.cwd = activeCwd.value
+    try {
+      const { result } = await callAcpRpc(storyId, connectionId, 'session/resume', resumeParams, {
+        sessionId,
+      })
+      if (seq !== openSequence) return
+      bucket.settings = applySessionInitResult(bucket.settings, result)
+    } catch (resumeError) {
+      // 仅数值错误码 -32601（方法不支持）时回退一次 session/load；其他错误保留历史并提示
+      if (seq !== openSequence) return
+      if (!isMethodNotFoundError(resumeError)) {
+        if (seq === openSequence) {
+          actionError.value =
+            resumeError instanceof Error ? resumeError.message : '恢复会话运行态失败。'
+        }
+        return
+      }
+      // 若远端仅支持 session/load，则用 load 接管并覆盖回放结果；load 失败时回滚到已回放的快照
+      const replaySnapshot = getConversation(storyId, sessionId) ?? bucket
+      const loadParams: Record<string, unknown> = { sessionId, mcpServers: [] }
+      if (activeCwd.value) loadParams.cwd = activeCwd.value
+      // 保留已显示历史：先以现有快照为底，只清理临时 streaming 占位状态，不用空态覆盖
+      const fresh = createEmptyConversationState()
+      fresh.messages = replaySnapshot.messages.map((msg) =>
+        msg.role === 'assistant' && msg.status === 'streaming' ? { ...msg, status: 'done' } : msg,
+      )
+      fresh.settings = replaySnapshot.settings
+      fresh.availableCommands = replaySnapshot.availableCommands
+      fresh.sessionTitle = replaySnapshot.sessionTitle
+      fresh.executionState = replaySnapshot.executionState
+      fresh.executionPhaseStartedAt = replaySnapshot.executionPhaseStartedAt
+      fresh.executionToolName = replaySnapshot.executionToolName
+      fresh.usage = replaySnapshot.usage
+      fresh.managedAssistantId = replaySnapshot.managedAssistantId
+      setConversation(storyId, sessionId, fresh)
+      try {
+        const { result } = await callAcpRpc(storyId, connectionId, 'session/load', loadParams, {
+          sessionId,
+        })
+        if (seq !== openSequence) return
+        const loaded = ensureConversation(storyId, sessionId)
+        loaded.settings = applySessionInitResult(loaded.settings, result)
+        // 历史回放区间内事件不作为实时部分展示：已由 /replay 展示的历史保留且不重复
+        for (const msg of loaded.messages) {
+          if (msg.role === 'assistant' && msg.status === 'streaming') msg.status = 'done'
+        }
+      } catch (loadError) {
+        if (seq === openSequence) setConversation(storyId, sessionId, replaySnapshot)
+        if (seq === openSequence) {
+          actionError.value = loadError instanceof Error ? loadError.message : '加载会话失败。'
+        }
+      }
+    }
+  }
+
+  /**
+   * 延后运行态恢复：在途轮次占用同一连接时，打开其他会话只读回放渲染、不触发 resume/load；
+   * 待该在途轮次落定终态、且用户仍停留在目标会话、Node 也未再跟踪目标会话时，再尝试一次
+   * `session/resume`（仅一次，不循环）。期间用户切走或目标会话已由 Node 跟踪则放弃，不打扰阅读。
+   * @param storyId 需求 ID
+   * @param sessionId 目标会话 ID
+   * @param conflictKey 当时在途轮次所属会话键
+   */
+  function deferResumeUntilIdle(storyId: string, sessionId: string, conflictKey: string): void {
+    pendingResumeAfterIdle = { storyId, sessionId, conflictKey, attempts: 0 }
+  }
+
+  /**
+   * 在途轮次落定后尝试兑现延后的运行态恢复（仅一次）：仍停留在目标会话、Node 未再跟踪该会话、
+   * 且目标会话没有在途轮次时，走一次正常的 `session/resume`（-32601 仍回退一次 `session/load`）。
+   * @param storyId 已落定轮次所属需求
+   * @param sessionId 已落定轮次所属会话
+   */
+  function tryDeferredResume(storyId: string, sessionId: string): void {
+    const pending = pendingResumeAfterIdle
+    if (!pending || pending.attempts > 0) return
+    if (pending.storyId !== storyId || pending.conflictKey !== sessionExecKey(storyId, sessionId)) {
+      return
+    }
+    pending.attempts += 1
+    const targetStory = pending.storyId
+    const targetSession = pending.sessionId
+    if (!isActiveSession(targetStory, targetSession)) {
+      pendingResumeAfterIdle = null
+      return
+    }
+    if (sending.value || isSessionGenerating(targetStory, targetSession)) {
+      pendingResumeAfterIdle = null
+      return
+    }
+    if (findInflightSessionKeyInStory(targetStory)) return
+    pendingResumeAfterIdle = null
+    // 捕获当前打开序号：期间用户再次切换会话（序号变化）或对话被重建时不写入，避免串话。
+    const seq = openSequence
+    void (async () => {
+      try {
+        const nodeStatus = await fetchSessionNodeStatus(targetStory, targetSession)
+        if (seq !== openSequence || !isActiveSession(targetStory, targetSession)) return
+        if (nodeStatus?.tracked) {
+          // Node 已持续跟踪该会话：直接复用其状态，不再 resume/load
+          applyNodeSessionStatus(targetStory, targetSession, nodeStatus)
+          return
+        }
+        if (findInflightSessionKeyInStory(targetStory)) return
+        // 延后恢复发生在较晚时刻：以现有对话桶（而非打开时的旧引用）承载初始化结果
+        const current = getConversation(targetStory, targetSession)
+        if (!current) return
+        await resumeSessionRuntime(targetStory, targetSession, seq, current)
+      } catch {
+        // 延后恢复失败保持历史可见，不打断阅读、不重试
+      }
+    })()
   }
 
   /**
@@ -2324,6 +2808,157 @@ export function useStoryAgentSession() {
       }
     } catch {
       // 成本账本属只读增强，失败静默忽略
+    }
+  }
+
+  /**
+   * 生成本地用户消息（乐观回显：通知流提前回显同正文时调用方不重复推送）。
+   * @param text 消息正文
+   * @param now 创建时间
+   * @returns 本地用户消息
+   */
+  function createLocalUserMessage(text: string, now: number): AcpChatMessage {
+    return {
+      id: nextLocalId('local-user'),
+      role: 'user',
+      content: text,
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      interruptions: [],
+      status: 'done',
+      createdAt: now,
+    }
+  }
+
+  /**
+   * 生成本地助手流式占位消息（终态由页面级 SSE 事件或旧代理整轮结果收尾）。
+   * @param id 乐观占位消息 id
+   * @param now 创建时间
+   * @returns 本地助手占位消息
+   */
+  function createLocalAssistantPlaceholder(id: string, now: number): AcpChatMessage {
+    return {
+      id,
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      interruptions: [],
+      status: 'streaming',
+      createdAt: now,
+    }
+  }
+
+  /**
+   * 新一轮开始前的本地乐观状态复位：阶段回到准备中、清理上一轮的本地中断与取消观察标记，
+   * 避免旧标记误拦截新一轮（服务端 turn.accepted / turn.status 会覆盖阶段）。
+   * @param bucket 目标会话对话桶
+   * @param assistantId 本轮乐观助手占位消息 id
+   * @param startedAt 本轮起始时间
+   */
+  function prepareLocalTurnStart(
+    bucket: AcpConversationState,
+    assistantId: string,
+    startedAt: number,
+  ): void {
+    bucket.agentPhase = 'preparing'
+    bucket.lastPhase = { phase: 'preparing', startedAt }
+    bucket.executionState = 'running'
+    bucket.executionPhaseStartedAt = startedAt
+    bucket.managedAssistantId = assistantId
+    delete bucket.executionFinishedAt
+    delete bucket.cancelStatus
+    delete bucket.cancelError
+    delete bucket.locallyCancelledAt
+    delete bucket.remoteStopReason
+    delete bucket.remotePhase
+  }
+
+  /**
+   * 进入托管轮次的本地流式态：登记流式会话键与「准备中」执行状态，并确保页面级 SSE 已建立。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param sessionKey 会话执行键
+   * @param startedAt 本轮起始时间
+   */
+  function enterManagedTurnStreaming(
+    storyId: string,
+    sessionId: string,
+    sessionKey: string,
+    startedAt: number,
+  ): void {
+    streamingSessionKey.value = sessionKey
+    setSessionExecution(storyId, sessionId, {
+      storyId,
+      sessionId,
+      state: 'running',
+      phase: 'preparing',
+      phaseStartedAt: startedAt,
+      lastEventAt: startedAt,
+    })
+    startConsoleEventStream()
+  }
+
+  /**
+   * 提交一次托管发送（POST `/sessions/:id/prompt`）并登记受理结果（两个托管分支共用）：
+   * - 同一会话 + 同一内容存在未确认的发送时复用原 sendId（服务端按 sendId 幂等返回原轮次，不重复执行）；
+   * - 新发送首次即生成并登记 sendId；受理成功后保留为「已受理发送」，供结果待确认后的显式重试复用原轮次；
+   * - 明确冲突（409：同 sendId 不同内容 / 会话已有未落定活动轮次）后清理该未确认发送：下次调用视为新发送重新申请标识；
+   * - 受理成功登记轮次（取消 / 审批目标）；受理前的本地流式状态已由调用方设置。
+   * @param request.storyId 需求 ID
+   * @param request.sessionId 会话 ID
+   * @param request.sessionKey 会话执行键
+   * @param request.text 消息内容
+   * @param request.assistantId 本轮乐观助手占位消息 id
+   * @param request.bucket 目标会话对话桶
+   */
+  async function acceptManagedPrompt(request: {
+    storyId: string
+    sessionId: string
+    sessionKey: string
+    text: string
+    assistantId: string
+    bucket: AcpConversationState
+  }): Promise<void> {
+    const { storyId, sessionId, sessionKey, text, assistantId, bucket } = request
+    const prompt = JSON.stringify([{ type: 'text', text }])
+    const sendKey = managedSendKey(sessionKey, prompt)
+    const existing = pendingManagedSends.get(sendKey)
+    const sendId = existing?.sendId ?? `${Date.now()}-${nextLocalId('local-user')}`
+    if (!existing) {
+      pendingManagedSends.set(sendKey, { sendId, sessionKey, sessionId })
+    }
+    const token = readConsoleToken()
+    const acceptResponse = await fetch(
+      `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/prompt`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(token ? { 'x-devtask-token': token } : {}),
+        },
+        body: JSON.stringify({ sendId, prompt: [{ type: 'text', text }] }),
+      },
+    )
+    if (!acceptResponse.ok) {
+      if (acceptResponse.status === 409) {
+        // 明确冲突（同 sendId 不同内容 / 会话已有未落定活动轮次）：清理未确认发送，下次视为新发送
+        pendingManagedSends.delete(sendKey)
+      }
+      throw new AcpRpcCallError(`托管发送失败（HTTP ${acceptResponse.status}）`)
+    }
+    const acceptance = (await acceptResponse.json()) as { turnId?: string }
+    // 已受理：未确认发送转为已受理记录（保留 sendId，结果待确认后显式重试仍复用原轮次）
+    if (pendingManagedSends.get(sendKey)?.sendId === sendId) {
+      pendingManagedSends.delete(sendKey)
+    }
+    acceptedManagedSends.set(sessionKey, { sendId, prompt, sessionId })
+    bucket.managedAssistantId = assistantId
+    if (acceptance.turnId) {
+      registerManagedTurn(sessionKey, acceptance.turnId, assistantId)
+      rememberManagedTurn(sessionKey, acceptance.turnId)
     }
   }
 
@@ -2399,78 +3034,24 @@ export function useStoryAgentSession() {
         const bucket = ensureConversation(story, session)
         const now = Date.now()
         const messages = bucket.messages
-        const echoExists = messages.some(
-          (msg) => msg.role === 'user' && msg.content.trim() === text,
-        )
-        if (!echoExists) {
-          messages.push({
-            id: nextLocalId('local-user'),
-            role: 'user',
-            content: text,
-            thought: '',
-            toolCalls: [],
-            plan: [],
-            interruptions: [],
-            status: 'done',
-            createdAt: now,
-          })
+        if (!messages.some((msg) => msg.role === 'user' && msg.content.trim() === text)) {
+          messages.push(createLocalUserMessage(text, now))
         }
-        const optimisticAssistantId = nextLocalId('local-assistant')
-        messages.push({
-          id: optimisticAssistantId,
-          role: 'assistant',
-          content: '',
-          thought: '',
-          toolCalls: [],
-          plan: [],
-          interruptions: [],
-          status: 'streaming',
-          createdAt: now,
-        })
+        const assistantId = nextLocalId('local-assistant')
+        messages.push(createLocalAssistantPlaceholder(assistantId, now))
         // 受理前的本地乐观状态：准备中（服务端 turn.accepted / turn.status 会覆盖）
         const startedAt = Date.now()
-        bucket.agentPhase = 'preparing'
-        bucket.lastPhase = { phase: 'preparing', startedAt }
-        bucket.executionState = 'running'
-        bucket.executionPhaseStartedAt = startedAt
-        bucket.managedAssistantId = optimisticAssistantId
-        delete bucket.executionFinishedAt
-        // 新一轮开始：清理上一轮的本地中断与取消观察标记，避免误拦截新一轮
-        delete bucket.cancelStatus
-        delete bucket.cancelError
-        delete bucket.locallyCancelledAt
-        delete bucket.remoteStopReason
-        delete bucket.remotePhase
-        streamingSessionKey.value = sessionKey
-        setSessionExecution(story, session, {
+        prepareLocalTurnStart(bucket, assistantId, startedAt)
+        enterManagedTurnStreaming(story, session, sessionKey, startedAt)
+        await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0))
+        await acceptManagedPrompt({
           storyId: story,
           sessionId: session,
-          state: 'running',
-          phase: 'preparing',
-          phaseStartedAt: startedAt,
-          lastEventAt: startedAt,
+          sessionKey,
+          text,
+          assistantId,
+          bucket,
         })
-        startConsoleEventStream()
-        await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0))
-        const sendId = `${Date.now()}-${nextLocalId('local-user')}`
-        const token = readConsoleToken()
-        const acceptResponse = await fetch(
-          `/api/v1/stories/${encodeURIComponent(story)}/sessions/${encodeURIComponent(session)}/prompt`,
-          {
-            method: 'POST',
-            headers: {
-              'content-type': 'application/json',
-              ...(token ? { 'x-devtask-token': token } : {}),
-            },
-            body: JSON.stringify({ sendId, prompt: [{ type: 'text', text }] }),
-          },
-        )
-        if (!acceptResponse.ok) throw new Error(`托管发送失败（HTTP ${acceptResponse.status}）`)
-        const acceptance = (await acceptResponse.json()) as { turnId?: string }
-        if (acceptance.turnId) {
-          registerManagedTurn(sessionKey, acceptance.turnId, bucket.managedAssistantId ?? '')
-          lastManagedTurnBySession.set(sessionKey, acceptance.turnId)
-        }
         return true
       }
 
@@ -2485,7 +3066,7 @@ export function useStoryAgentSession() {
           result && typeof result === 'object' && 'sessionId' in result
             ? String((result as { sessionId: unknown }).sessionId ?? '')
             : ''
-        if (!createdId) throw new Error('ACP session/new did not return a sessionId.')
+        if (!createdId) throw new AcpRpcCallError('ACP session/new did not return a sessionId.')
         targetSessionId = createdId
         activeSessionId.value = createdId
         ensureConversation(storyId, createdId).settings = applySessionInitResult(
@@ -2550,37 +3131,18 @@ export function useStoryAgentSession() {
       streamingSessionKey.value = sessionExecKey(storyId, legacySessionId)
 
       if (consoleEventsAvailable) {
-        legacyBucket.managedAssistantId = optimisticAssistantId
         const sessionKey = sessionExecKey(storyId, legacySessionId)
-        setSessionExecution(storyId, legacySessionId, {
+        legacyBucket.managedAssistantId = optimisticAssistantId
+        enterManagedTurnStreaming(storyId, legacySessionId, sessionKey, startedAt)
+        await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0))
+        await acceptManagedPrompt({
           storyId,
           sessionId: legacySessionId,
-          state: 'running',
-          phase: 'preparing',
-          phaseStartedAt: startedAt,
-          lastEventAt: startedAt,
+          sessionKey,
+          text,
+          assistantId: optimisticAssistantId,
+          bucket: legacyBucket,
         })
-        startConsoleEventStream()
-        await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0))
-        const sendId = `${Date.now()}-${nextLocalId('local-user')}`
-        const token = readConsoleToken()
-        const acceptResponse = await fetch(
-          `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(legacySessionId)}/prompt`,
-          {
-            method: 'POST',
-            headers: {
-              'content-type': 'application/json',
-              ...(token ? { 'x-devtask-token': token } : {}),
-            },
-            body: JSON.stringify({ sendId, prompt: [{ type: 'text', text }] }),
-          },
-        )
-        if (!acceptResponse.ok) throw new Error(`托管发送失败（HTTP ${acceptResponse.status}）`)
-        const acceptance = (await acceptResponse.json()) as { turnId?: string }
-        if (acceptance.turnId) {
-          registerManagedTurn(sessionKey, acceptance.turnId, optimisticAssistantId)
-          lastManagedTurnBySession.set(sessionKey, acceptance.turnId)
-        }
         // 不等待整轮完成：终态由页面级 SSE 事件收尾乐观占位消息。
         return true
       }
@@ -2648,6 +3210,15 @@ export function useStoryAgentSession() {
               state: 'error',
               finishedAt: Date.now(),
             })
+          } else if (!tracked) {
+            // 尚无 SSE 跟踪事件时也写入本地 error 事实，避免该会话被误判为仍在途而阻断其他会话恢复
+            setSessionExecution(storyId, targetSessionId!, {
+              storyId,
+              sessionId: targetSessionId!,
+              state: 'error',
+              finishedAt: Date.now(),
+              lastEventAt: Date.now(),
+            })
           }
           if (streamingSessionKey.value === key) streamingSessionKey.value = null
         }
@@ -2662,7 +3233,36 @@ export function useStoryAgentSession() {
   }
 
   /**
+   * 把取消观察结果写回本窗口（按轮次与目标会话桶）：不改写本地中断标记，只更新「等待远端确认 / 远端未确认」观察。
+   * 未确认时解除本窗口的已请求拦截，允许用同一 turnId 显式重试（仍幂等）。
+   * @param turnId 目标轮次
+   * @param status 观察状态（requested 已请求 / unconfirmed 远端未确认）
+   * @param message 未确认原因（仅 unconfirmed）
+   * @param target 取消目标会话
+   */
+  function applyCancelOutcomeToLocal(
+    turnId: string,
+    status: 'requested' | 'unconfirmed',
+    message: string | undefined,
+    target: { storyId: string; sessionId: string },
+  ): void {
+    cancelObservationByTurn.value = {
+      ...cancelObservationByTurn.value,
+      [turnId]: status === 'unconfirmed' ? { status, ...(message ? { message } : {}) } : { status },
+    }
+    if (status === 'requested') requestedCancelTurns.add(turnId)
+    else requestedCancelTurns.delete(turnId)
+    const bucket = getConversation(target.storyId, target.sessionId)
+    if (bucket) applyCancelObservation(bucket, status, message)
+  }
+
+  /**
    * 停止生成：立即结束本地动画、显示「已中断 · 等待远端确认」，保留已输出正文与工具记录；
+   * - 托管路径（Node 已受理轮次）按目标 turnId 走 `POST /sessions/:id/cancel`：取消只作用于目标轮次；
+   * - 取消失败 / 远端未确认：显示「本地已中断，远端停止未确认」，保留「重新核对」（只读）与「重试取消」入口；
+   * - 同一轮次确认成功（requested）后重复点击不再发送；未确认（unconfirmed）时再次调用允许用同一 turnId 重试
+   *   （仍幂等：同一时刻只向上游发送一次，服务端按轮次去重）；
+   * - 旧服务（无托管能力）保留原有 `session/cancel` 通知路径。
    * 重复点击不重复发送。托管路径（Node 已受理轮次）按目标 turnId 走 `POST /sessions/:id/cancel`，
    * 取消只作用于目标轮次；失败/远端未确认时显示「本地已中断，远端停止未确认」，保留重新核对入口。
    * 旧服务（无托管能力）保留原有 `session/cancel` 通知路径。
@@ -2675,11 +3275,14 @@ export function useStoryAgentSession() {
     const cancelTarget = { storyId, sessionId }
     const tracked = turnExecutionBySession.value[key]
     const targetTurnId = resolveCancelTurnId()
-    // 仅当前视图所属会话正在生成时才允许停止：避免查看 B 时误停后台生成的 A 或其它会话
-    if (!isSessionGenerating(storyId, sessionId)) return
-    // 旧服务或非托管轮次（无 turnId）：沿用原有 session/cancel 通知路径
-    // 仅当前视图所属会话正在生成时才允许停止：避免查看 B 时误停后台生成的 A 或其它会话
-    if (!isSessionGenerating(storyId, sessionId)) return
+    // 仅当前视图所属会话正在生成时才允许停止：避免查看 B 时误停后台生成的 A 或其它会话；
+    // 例外：该会话已本地中断、但远端停止仍未确认（unconfirmed）时允许重试（仍按同一 turnId 幂等）。
+    const retryingUnconfirmed =
+      getConversation(storyId, sessionId)?.executionState === 'locally_cancelled' &&
+      (getConversation(storyId, sessionId)?.cancelStatus === 'unconfirmed' ||
+        (targetTurnId !== undefined &&
+          cancelObservationByTurn.value[targetTurnId]?.status === 'unconfirmed'))
+    if (!isSessionGenerating(storyId, sessionId) && !retryingUnconfirmed) return
     // 旧服务或非托管轮次（无 turnId）：沿用原有 session/cancel 通知路径
     if (!consoleEventsAvailable || !targetTurnId) {
       const cached = connectionsByStory.get(storyId)
@@ -2704,28 +3307,35 @@ export function useStoryAgentSession() {
       return
     }
 
-    // 同一轮次的取消已请求或正在请求：重复点击不重复发送（多窗口由 Node 幂等保证）
-    if (requestedCancelTurns.has(targetTurnId) || inFlightCancelTurns.has(targetTurnId)) return
-
-    // 1) 立即结束本地动画：保留已输出正文与工具记录，显示「已中断 · 等待远端确认」
+    // 同一轮次的取消已确认请求或在途：重复点击不重复发送（多窗口由 Node 幂等保证）；
+    // 上次结果未确认（unconfirmed）时允许用同一 turnId 显式重试（仍幂等：同一时刻只向上游发送一次）。
+    if (inFlightCancelTurns.has(targetTurnId)) return
+    if (requestedCancelTurns.has(targetTurnId)) return
+    // 其他窗口已委托取消、但结果未确认（观测为 unconfirmed）时允许重试；已确认（requested）由页面 SSE 记录后拦截。
+    // 本地已中断标记保持不变：重试只重发取消，不重启动画、不改写远端事实。
+    const firstAttempt =
+      tracked?.state !== 'locally_cancelled' &&
+      getConversation(storyId, sessionId)?.executionState !== 'locally_cancelled'
     cancelling.value = true
     inFlightCancelTurns.add(targetTurnId)
     const bucket = ensureConversation(storyId, sessionId)
-    applyLocalCancel(bucket)
-    bucket.cancelStatus = 'requested'
-    delete bucket.cancelError
-    if (streamingSessionKey.value === key) streamingSessionKey.value = null
-    setSessionExecution(storyId, sessionId, {
-      ...(tracked ?? {
-        storyId,
-        sessionId,
-        state: 'running' as AcpExecutionState,
-      }),
-      ...((tracked?.turnId ?? targetTurnId) ? { turnId: tracked?.turnId ?? targetTurnId } : {}),
-      state: 'locally_cancelled',
-      finishedAt: Date.now(),
-      lastEventAt: Date.now(),
-    })
+    if (firstAttempt) {
+      applyLocalCancel(bucket)
+      bucket.cancelStatus = 'requested'
+      delete bucket.cancelError
+      if (streamingSessionKey.value === key) streamingSessionKey.value = null
+      setSessionExecution(storyId, sessionId, {
+        ...(tracked ?? {
+          storyId,
+          sessionId,
+          state: 'running' as AcpExecutionState,
+        }),
+        ...((tracked?.turnId ?? targetTurnId) ? { turnId: tracked?.turnId ?? targetTurnId } : {}),
+        state: 'locally_cancelled',
+        finishedAt: Date.now(),
+        lastEventAt: Date.now(),
+      })
+    }
     // 多窗口共享：本窗口的取消结果由接口返回与 SSE turn.cancel_requested 共同更新
     const token = readConsoleToken()
     try {
@@ -2746,20 +3356,12 @@ export function useStoryAgentSession() {
         error?: { code?: string; message?: string }
       }
       if (!response.ok) {
-        // 轮次不匹配 / 已结束：取消未生效（不清除本地中断标记），保留远端未确认提示与重新核对入口
-        if (response.status === 409) {
-          markCancelUnconfirmed(
-            targetTurnId,
-            outcome.error?.message ?? '目标轮次已变化',
-            cancelTarget,
-          )
-        } else {
-          markCancelUnconfirmed(
-            targetTurnId,
-            outcome.error?.message ?? `取消失败（HTTP ${response.status}）`,
-            cancelTarget,
-          )
-        }
+        // 轮次不匹配 / 已结束：取消未生效（不清除本地中断标记），保留远端未确认提示与重新核对 / 重试入口
+        const detail =
+          response.status === 409
+            ? (outcome.error?.message ?? '目标轮次已变化')
+            : (outcome.error?.message ?? `取消失败（HTTP ${response.status}）`)
+        markCancelUnconfirmed(targetTurnId, detail, cancelTarget)
         return
       }
       if (outcome.status === 'unconfirmed') {
@@ -2771,15 +3373,9 @@ export function useStoryAgentSession() {
         return
       }
       // 已请求：不宣称远端已停止，仅标记「等待远端确认」；SSE 迟到终态到达后可更新远端事实
-      requestedCancelTurns.add(targetTurnId)
-      cancelObservationByTurn.value = {
-        ...cancelObservationByTurn.value,
-        [targetTurnId]: { status: 'requested' },
-      }
-      const bucket = getConversation(storyId, sessionId)
-      if (bucket) applyCancelObservation(bucket, 'requested')
+      applyCancelOutcomeToLocal(targetTurnId, 'requested', undefined, cancelTarget)
     } catch (cause) {
-      // 网络失败：本地已中断，远端停止未确认；保留重新核对入口
+      // 网络失败：本地已中断，远端停止未确认；保留重新核对 / 重试入口
       markCancelUnconfirmed(
         targetTurnId,
         cause instanceof Error ? cause.message : '取消请求失败',
@@ -2792,27 +3388,49 @@ export function useStoryAgentSession() {
   }
 
   /**
+   * 重试取消：仅当目标轮次上次取消未确认（unconfirmed）或网络失败时可用，用同一 turnId 再次提交取消
+   * （服务端按轮次幂等，同一时刻只向上游发送一次）；已确认请求（requested）时为空操作。
+   * 本地中断标记与动画保持不变；是否已确认仅以本次接口返回与取消观察状态为准。
+   * @returns 本次重试是否确认取消请求已发往上游（requested）
+   */
+  async function retryCancelTurn(): Promise<boolean> {
+    const storyId = activeStoryId.value
+    const sessionId = activeSessionId.value
+    if (!storyId || !sessionId) return false
+    const turnId = resolveCancelTurnId()
+    if (!turnId) return false
+    if (cancelObservationByTurn.value[turnId]?.status !== 'unconfirmed') return false
+    // 以同一轮次重新提交：与 cancelTurn 共用幂等规则（inFlight / requested / unconfirmed 判定）
+    await cancelTurn()
+    // 重试后以最新取消观察为准
+    const latest = cancelObservationByTurn.value[turnId]
+    return latest !== undefined && latest.status !== 'unconfirmed'
+  }
+
+  /**
    * 标记某轮次的取消为远端未确认：不改写本地中断标记（仍为 locally_cancelled），
-   * 不重启动画；保留重新核对入口供用户再次核对远端事实。
+   * 不重启动画；保留重新核对与重试入口供用户再次核对或重试远端取消。
    * @param turnId 目标轮次
    * @param message 未确认原因
+   * @param target 取消目标会话
    */
   function markCancelUnconfirmed(
     turnId: string,
     message: string,
     target?: { storyId: string; sessionId: string },
   ): void {
+    requestedCancelTurns.delete(turnId)
+    const storyId = target?.storyId ?? activeStoryId.value
+    const sessionId = target?.sessionId ?? activeSessionId.value
+    if (storyId && sessionId) {
+      // 写入取消目标会话自己的桶：即使用户已切到其它会话，返回时仍能看到「远端未确认」
+      applyCancelOutcomeToLocal(turnId, 'unconfirmed', message, { storyId, sessionId })
+      return
+    }
     cancelObservationByTurn.value = {
       ...cancelObservationByTurn.value,
       [turnId]: { status: 'unconfirmed', message },
     }
-    requestedCancelTurns.delete(turnId)
-    const storyId = target?.storyId ?? activeStoryId.value
-    const sessionId = target?.sessionId ?? activeSessionId.value
-    if (!storyId || !sessionId) return
-    // 写入取消目标会话自己的桶：即使用户已切到其它会话，返回时仍能看到「远端未确认」
-    const bucket = getConversation(storyId, sessionId)
-    if (bucket) applyCancelObservation(bucket, 'unconfirmed', message)
   }
 
   /**
@@ -2831,12 +3449,16 @@ export function useStoryAgentSession() {
       const turn = status?.turn as Record<string, unknown> | undefined
       const cancel = status?.cancel as Record<string, unknown> | undefined
       if (turn && typeof turn.state === 'string' && isExecutionStateValue(turn.state)) {
-        // 远端事实：仅记录，不覆盖本地中断标记（locally_cancelled）；已落定终态才更新观察
+        // 远端事实：仅记录，不覆盖本地中断标记（locally_cancelled）
         if (cancel && typeof cancel.status === 'string') {
           const cancelStatus = cancel.status === 'unconfirmed' ? 'unconfirmed' : 'requested'
           cancelObservationByTurn.value = {
             ...cancelObservationByTurn.value,
             ...(turnId ? { [turnId]: { status: cancelStatus } } : {}),
+          }
+          if (turnId) {
+            if (cancelStatus === 'requested') requestedCancelTurns.add(turnId)
+            else requestedCancelTurns.delete(turnId)
           }
         }
       }
@@ -2922,12 +3544,12 @@ export function useStoryAgentSession() {
     )
     const payload = (await response.json().catch(() => ({}))) as ManagedSettingReply
     if (!response.ok) {
-      throw new Error(
+      throw new AcpRpcCallError(
         payload?.error?.message ?? payload?.message ?? `设置失败（HTTP ${response.status}）`,
       )
     }
     if (!payload.ok) {
-      throw new Error(payload?.message ?? payload?.error?.message ?? '设置失败，已回滚。')
+      throw new AcpRpcCallError(payload?.message ?? payload?.error?.message ?? '设置失败，已回滚。')
     }
     return payload
   }
@@ -3083,7 +3705,7 @@ export function useStoryAgentSession() {
     // 已收起 / 已处理：不再重复提交
     if (interruption.resolved) return
     // 同一审批的提交已在途或本窗口已成功提交：重复点击不重复发送
-    const submitKey = `${storyId}${EXEC_KEY_SEPARATOR}${sessionId}${EXEC_KEY_SEPARATOR}${interruption.interruptionId}`
+    const submitKey = consoleScopedKey(storyId, sessionId, interruption.interruptionId)
     if (submittingInterruptions.has(submitKey) || submittedInterruptions.has(submitKey)) return
     const cached = connectionsByStory.get(storyId)
     if (!cached) return
@@ -3126,7 +3748,7 @@ export function useStoryAgentSession() {
               decision?: string
               error?: { message?: string }
             }
-            if (outcome.error?.message) throw new Error(outcome.error.message)
+            if (outcome.error?.message) throw new AcpRpcCallError(outcome.error.message)
             // 决策已被接受（含多窗口重复提交返回 duplicate）：立即收起本窗口审批卡片
             interruption.resolved = true
             interruption.decision = decision
@@ -3146,7 +3768,7 @@ export function useStoryAgentSession() {
           } catch {
             // 忽略非 JSON 错误体
           }
-          throw new Error(detail)
+          throw new AcpRpcCallError(detail)
         }
         // 404 / 405：旧服务未提供该入口，回退既有 ACP 决策链路
       }
@@ -3288,7 +3910,9 @@ export function useStoryAgentSession() {
     refreshSessionCost,
     sendPrompt,
     cancelTurn,
+    retryCancelTurn,
     recheckRemoteStatus,
+    activeCancelObservation,
     sendLightReply,
     setModel,
     setMode,

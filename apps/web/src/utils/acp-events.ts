@@ -963,13 +963,16 @@ export interface LocalCancelBanner {
   kind: 'cancelled-requested' | 'cancelled-unconfirmed'
   tone: 'warn' | 'err'
   text: string
+  /** 是否可重新核对远端状态（只读） */
   recheckable: boolean
+  /** 是否可用同一 turnId 重试取消（仅远端未确认时：服务端按轮次幂等，不会重复发送） */
+  retryable: boolean
 }
 
 /**
  * 依据本地中断后的取消观察状态生成横幅文案：
  * - 已请求/未知：显示「已中断 · 等待远端确认」；
- * - 取消失败或远端未确认：显示「本地已中断，远端停止未确认」并保留重新核对入口。
+ * - 取消失败或远端未确认：显示「本地已中断，远端停止未确认」，并保留重新核对（只读）与重试取消入口。
  * @param state 会话状态
  * @returns 横幅描述
  */
@@ -980,6 +983,7 @@ export function resolveLocalCancelBanner(state: AcpConversationState): LocalCanc
       tone: 'err',
       text: '本地已中断，远端停止未确认',
       recheckable: true,
+      retryable: true,
     }
   }
   return {
@@ -987,6 +991,7 @@ export function resolveLocalCancelBanner(state: AcpConversationState): LocalCanc
     tone: 'warn',
     text: '已中断 · 等待远端确认',
     recheckable: false,
+    retryable: false,
   }
 }
 
