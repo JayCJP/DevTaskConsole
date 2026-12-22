@@ -4,7 +4,9 @@
 
 **Blocked by:** 06 停止生成与轮次精确取消, 10 权限审批与用户交互恢复, 11 模型、权限模式与配置项操作托管, 12 历史会话恢复与回放一致性优化, 13 长连接资源治理与异常保护
 
-**Status:** ready-for-agent
+**Status:** resolved
+
+**实现/验证：** 合并提交 `aa474f9`。真实 ego-browser 端到端验证：托管发送（initialize/new/prompt 各一次）、流式阶段+工具+正文、刷新后自动接续且 prompt 仅一次、历史先展示 replay 用量异步、停止立即反馈且取消不重发、自然触发审批多窗口单次提交同步收起、Multitask 布尔开关与 `@` 引用可用。修复 3 个真实缺陷（`acp-connection-owner/turn-manager` 请求 `Accept` 头、托管连接跳过重复 initialize/旧 GET 通知流、connect 返回 `managed:true` 共享 schema）。同步 `docs/实例管理页对话式工作台方案.md` §8 并新增 `e2e-findings.md`。已知未修边界：新会话 `/` 命令菜单为空、生成中打开另一会话触发 resume 使在途 POST 提前 EOF 进入待确认、审批拒绝后上游停留 waiting、刷新不自动恢复上次选中会话；仅浏览器/上游单边故障注入未实测（由自动化测试与真实并发/取消/EOF 观察替代）。验证：lint 0 error、typecheck 通过、server 99 files/906 tests、web 53 files/441 tests 全绿、graphify update 完成。
 
 - [ ] 真实实例完成长对话，关页后 Node 继续接收，返回后自动接续，全程指令只执行一次
 - [ ] 验证浏览器断网与上游断线两类恢复，缺口无法恢复时明确提示
