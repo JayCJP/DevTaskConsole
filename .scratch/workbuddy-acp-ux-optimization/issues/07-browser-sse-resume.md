@@ -4,7 +4,9 @@
 
 **Blocked by:** 04 ACP 双流归并与消息去重, 05 Session 执行状态管理与实时展示
 
-**Status:** ready-for-agent
+**Status:** resolved
+
+**实现：** 合并提交 `625aa99`。服务端事件流支持带游标续传（`afterSequence`/`generation`，同一边界先发快照再续实时），游标过期或代次不符返回 `resync.required`，订阅控制事件不占会话序号；前端指数退避 1/2/4/8/16/30 秒、单连接单计时器、主动退订令牌、携带游标重连，`resync.required` 时复用 `/replay` 合并已知尾部后一次替换，失败保留内容并提示缺口；显示连接恢复中/缺口横幅，重连不重发 prompt/审批。验证：lint 0 error、typecheck 通过、server 94 files/869 tests、web 51 files/413 tests 全绿。
 
 - [ ] 页面级 SSE 意外断开按指数退避重连，最长间隔 30 秒，稳定后重置
 - [ ] 重连携带本地事件游标，先补缺口再进入实时，快照与增量在同一边界衔接
