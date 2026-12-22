@@ -36,6 +36,8 @@ export const REPLAY_APPEND_LOG = {
   fallback: 'REPLAY_APPEND_FALLBACK',
   /** 在途读取期间版本已变化，本次读取跳过写回 */
   loaderSkippedWrite: 'REPLAY_APPEND_LOADER_SKIPPED_WRITE',
+  /** 轻量回复宽限窗口内未收到助手事件，回退清空该会话回放 */
+  replyConfirmTimeout: 'REPLAY_REPLY_CONFIRM_TIMEOUT',
 } as const
 
 /** 回放日志码类型 */
@@ -760,11 +762,12 @@ function resolveEventId(
 /**
  * 输出一条回放日志：可通过 setReplayLogSink 注入回调；回调异常不影响主流程。
  * 载荷只含元信息（ID、来源、数量、字节、原因），调用方不得传入消息正文。
+ * 导出供业务模块（如轻量回复确认超时）在不依赖日志器的前提下发出回放日志码。
  * @param code 日志码
  * @param payload 元信息载荷
  * @returns 无返回值
  */
-function emitReplayLog(code: ReplayLogCode, payload: ReplayLogPayload): void {
+export function emitReplayLog(code: ReplayLogCode, payload: ReplayLogPayload): void {
   if (!replayLogSink) return
   try {
     replayLogSink(code, payload)

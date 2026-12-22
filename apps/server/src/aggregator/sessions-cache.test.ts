@@ -628,6 +628,8 @@ describe('回放缓存增量追加（append / pending / 上限 / 统计 / 日志
       dedupDropped: 'REPLAY_APPEND_DEDUP_DROPPED',
       fallback: 'REPLAY_APPEND_FALLBACK',
       loaderSkippedWrite: 'REPLAY_APPEND_LOADER_SKIPPED_WRITE',
+      // ticket 04：轻量回复确认超时日志码（设计 §3.8 / §7 P5）
+      replyConfirmTimeout: 'REPLAY_REPLY_CONFIRM_TIMEOUT',
     })
   })
 
