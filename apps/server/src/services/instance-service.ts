@@ -19,6 +19,8 @@ export interface InstanceActionDeps {
   snapshotProvider: (force?: boolean) => Promise<Snapshot>
   /** 实例有效状态变化后的页面失效回调 */
   onServiceChanged?: () => void
+  /** 实例停止/删除后释放常驻 ACP 连接的回调（不触发上游请求） */
+  onServiceReleased?: (storyId: string) => void
 }
 
 /** 实例业务动作领域错误码 */
@@ -119,6 +121,7 @@ export async function stopInstanceAction(
     )
   }
   deps.onServiceChanged?.()
+  deps.onServiceReleased?.(storyId)
   return {
     storyId: stopped.storyId,
     status: stopped.status,
@@ -147,6 +150,7 @@ export async function removeInstanceAction(
   const removed = await deps.supervisor.remove(storyId)
   const mappings = (await deps.mappings.list()).filter((mapping) => mapping.storyId === storyId)
   deps.onServiceChanged?.()
+  deps.onServiceReleased?.(storyId)
   return {
     storyId: removed.storyId,
     removed: true,

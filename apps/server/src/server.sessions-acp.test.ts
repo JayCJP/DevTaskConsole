@@ -119,18 +119,20 @@ function buildTestServer(
     logAcpReplayError?: Parameters<typeof buildServer>[0]['logAcpReplayError']
     replaySource?: Parameters<typeof buildServer>[0]['replaySource']
     replayLogSink?: Parameters<typeof buildServer>[0]['replayLogSink']
+    acpIdleReleaseMs?: number
   } = {},
 ) {
   const supervisor = new StoryServiceSupervisor({ dataDirectory: 'C:\\devtask-test-data' })
+  let stopped = options.stopped ?? false
   supervisor.inspect = async (storyId) => ({
     storyId,
     port,
     cwd: workspace,
-    status: options.stopped ? 'stopped' : 'running',
+    status: stopped ? 'stopped' : 'running',
     updatedAt: '2026-01-01T00:00:00.000Z',
   })
   supervisor.ensureRunning = async (storyId, _cwd, _root, opts) => {
-    if (options.stopped && opts?.allowStopped === false) {
+    if (stopped && opts?.allowStopped === false) {
       throw new StoryServiceStoppedError(storyId)
     }
     return {
@@ -138,6 +140,16 @@ function buildTestServer(
       port,
       cwd: workspace,
       status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    }
+  }
+  supervisor.stop = async (storyId) => {
+    stopped = true
+    return {
+      storyId,
+      port,
+      cwd: workspace,
+      status: 'stopped',
       updatedAt: '2026-01-01T00:00:00.000Z',
     }
   }
@@ -149,6 +161,9 @@ function buildTestServer(
     ...(options.logAcpReplayError ? { logAcpReplayError: options.logAcpReplayError } : {}),
     ...(options.replaySource ? { replaySource: options.replaySource } : {}),
     ...(options.replayLogSink ? { replayLogSink: options.replayLogSink } : {}),
+    ...(options.acpIdleReleaseMs !== undefined
+      ? { acpIdleReleaseMs: options.acpIdleReleaseMs }
+      : {}),
     snapshotProvider: async () => ({
       snapshotAt: '2026-01-01T00:00:00.000Z',
       channels: {},
@@ -407,7 +422,7 @@ describe('CodeBuddy Sessions & ACP proxy routes', () => {
       headers,
     })
     expect(connectRes.statusCode).toBe(200)
-    expect(connectRes.json()).toEqual({ connectionId: 'conn-1', sessionToken: 'tok-1' })
+    expect(connectRes.json()).toEqual({ connectionId: 'conn-1' })
 
     const promptRes = await app.inject({
       method: 'POST',
@@ -450,6 +465,276 @@ describe('CodeBuddy Sessions & ACP proxy routes', () => {
 
     expect(recordedRequests.every((r) => r.url.startsWith('/api/v1/acp'))).toBe(true)
     expect(recordedRequests.slice(1).every((r) => r.connectionId === 'conn-1')).toBe(true)
+  })
+
+  it('owns one initialized ACP connection per Story and reuses it without browser connection IDs', async () => {
+    const rpcMethods: string[] = []
+    upstream = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const url = request.url ?? ''
+        recordedRequests.push({
+          method: request.method ?? '',
+          url,
+          connectionId: String(request.headers['acp-connection-id'] ?? ''),
+          body: Buffer.concat(chunks).toString('utf8'),
+        })
+        if (request.method === 'POST' && url === '/api/v1/acp/connect') {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(
+            JSON.stringify({
+              connectionId: 'node-conn-1',
+              sessionToken: 'should-not-be-forwarded',
+            }),
+          )
+          return
+        }
+        if (request.method === 'POST' && url === '/api/v1/acp') {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { method?: string }
+          rpcMethods.push(parsed.method ?? '')
+          response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          response.end(
+            `data: ${JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: {
+                protocolVersion: 1,
+                serverInfo: { name: 'CodeBuddy', version: '2.191.1' },
+                capabilities: {},
+              },
+            })}\n\n`,
+          )
+          return
+        }
+        if (request.method === 'GET' && url === '/api/v1/acp') {
+          response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          response.end()
+          return
+        }
+        response.writeHead(404).end()
+      })
+    })
+    await listen(upstream)
+    const port = (upstream.address() as AddressInfo).port
+    app = buildTestServer(port)
+    const headers = { 'x-devtask-token': accessToken }
+
+    const [first, second, third] = await Promise.all([
+      app.inject({ method: 'POST', url: '/api/v1/stories/STORY-1/acp/connect', headers }),
+      app.inject({ method: 'POST', url: '/api/v1/stories/STORY-1/acp/connect', headers }),
+      app.inject({ method: 'POST', url: '/api/v1/stories/STORY-1/acp/connect', headers }),
+    ])
+    for (const res of [first, second, third]) {
+      expect(res.statusCode).toBe(200)
+      expect(res.json()).toEqual({ connectionId: 'node-conn-1' })
+    }
+    expect(recordedRequests.filter((r) => r.url === '/api/v1/acp/connect')).toHaveLength(1)
+    expect(rpcMethods).toEqual(['initialize'])
+
+    const promptRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers,
+      payload: {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'session/new',
+        params: { cwd: workspace, mcpServers: [] },
+      },
+    })
+    expect(promptRes.statusCode).toBe(200)
+    const notifyRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers,
+    })
+    expect(notifyRes.statusCode).toBe(200)
+    expect(recordedRequests.slice(1).every((r) => r.connectionId === 'node-conn-1')).toBe(true)
+    expect(rpcMethods).toEqual(['initialize', 'session/new'])
+  })
+
+  it('keeps explicit connection headers for existing callers', async () => {
+    upstream = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const url = request.url ?? ''
+        recordedRequests.push({
+          method: request.method ?? '',
+          url,
+          connectionId: String(request.headers['acp-connection-id'] ?? ''),
+          body: Buffer.concat(chunks).toString('utf8'),
+        })
+        if (request.method === 'POST' && url === '/api/v1/acp/connect') {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ connectionId: 'server-owned' }))
+          return
+        }
+        if (request.method === 'POST' && url === '/api/v1/acp') {
+          response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          response.end(
+            `data: ${JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: { protocolVersion: 1, serverInfo: { name: 'CodeBuddy' } },
+            })}\n\n`,
+          )
+          return
+        }
+        response.writeHead(404).end()
+      })
+    })
+    await listen(upstream)
+    const port = (upstream.address() as AddressInfo).port
+    app = buildTestServer(port)
+    const headers = {
+      'x-devtask-token': accessToken,
+      'acp-connection-id': 'stale-browser-conn',
+    }
+
+    const connect = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp/connect',
+      headers,
+    })
+    expect(connect.json().connectionId).toBe('server-owned')
+    const rpc = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers,
+      payload: { jsonrpc: '2.0', id: 2, method: 'session/new', params: {} },
+    })
+    expect(rpc.statusCode).toBe(200)
+    expect(recordedRequests.at(-1)?.connectionId).toBe('stale-browser-conn')
+  })
+
+  it('reconnects after idle release and does not wake a stopped instance on read-only ACP requests', async () => {
+    const connectCount = (): number =>
+      recordedRequests.filter((r) => r.url === '/api/v1/acp/connect').length
+    upstream = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const url = request.url ?? ''
+        recordedRequests.push({
+          method: request.method ?? '',
+          url,
+          connectionId: String(request.headers['acp-connection-id'] ?? ''),
+          body: Buffer.concat(chunks).toString('utf8'),
+        })
+        if (request.method === 'POST' && url === '/api/v1/acp/connect') {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ connectionId: `conn-${connectCount()}` }))
+          return
+        }
+        if (request.method === 'POST' && url === '/api/v1/acp') {
+          response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          response.end(
+            `data: ${JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: {
+                protocolVersion: '1',
+                serverInfo: { name: 'CodeBuddy', version: '2.191.1' },
+                capabilities: { streaming: true },
+              },
+            })}\n\n`,
+          )
+          return
+        }
+        if (request.method === 'GET' && url === '/api/v1/acp') {
+          response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          response.end()
+          return
+        }
+        response.writeHead(404).end()
+      })
+    })
+    await listen(upstream)
+    const port = (upstream.address() as AddressInfo).port
+    app = buildTestServer(port, { acpIdleReleaseMs: 30 })
+    const headers = { 'x-devtask-token': accessToken }
+
+    const first = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp/connect',
+      headers,
+    })
+    expect(first.json().connectionId).toBe('conn-1')
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    const afterIdle = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp/connect',
+      headers,
+    })
+    expect(afterIdle.json().connectionId).toBe('conn-2')
+    expect(connectCount()).toBe(2)
+  })
+
+  it('releases the managed connection on instance stop and read-only ACP requests do not wake it', async () => {
+    upstream = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const url = request.url ?? ''
+        recordedRequests.push({
+          method: request.method ?? '',
+          url,
+          connectionId: String(request.headers['acp-connection-id'] ?? ''),
+          body: Buffer.concat(chunks).toString('utf8'),
+        })
+        if (request.method === 'POST' && url === '/api/v1/acp/connect') {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ connectionId: 'conn-stop' }))
+          return
+        }
+        if (request.method === 'POST' && url === '/api/v1/acp') {
+          response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          response.end(
+            `data: ${JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: { protocolVersion: 1, serverInfo: { name: 'CodeBuddy' } },
+            })}\n\n`,
+          )
+          return
+        }
+        response.writeHead(404).end()
+      })
+    })
+    await listen(upstream)
+    const port = (upstream.address() as AddressInfo).port
+    app = buildTestServer(port)
+    const headers = { 'x-devtask-token': accessToken }
+
+    const connect = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp/connect',
+      headers,
+    })
+    expect(connect.json().connectionId).toBe('conn-stop')
+    const stop = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/service/stop',
+      headers,
+    })
+    expect(stop.statusCode).toBe(200)
+
+    const before = recordedRequests.length
+    const notify = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers,
+    })
+    expect(notify.statusCode).toBe(503)
+    const del = await app.inject({
+      method: 'DELETE',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers,
+    })
+    expect(del.statusCode).toBe(503)
+    expect(recordedRequests.length).toBe(before)
   })
 
   it('never wakes up a stopped Story service on read-only session endpoints', async () => {
