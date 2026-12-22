@@ -118,6 +118,53 @@ export interface AcpConversationState {
   availableCommands: AcpAvailableCommand[]
 }
 
+/**
+ * 助手消息分片去重记录（按会话状态保存）：
+ * - 有 messageId：按 messageId 统计每个分片内容的已接受次数（多字符内容只接受 1 次，
+ *   单字符内容允许连续最多 3 次，兼容「哈」「哈」「哈」这类合法重复分片），
+ *   并记录分片序列（含 POST 主数据源的有序序列），供双流交错到达时重建正文顺序；
+ * - 无 messageId：仅记录最近一次计入的快照，不做拦截（无法可靠区分重复与合法重复）。
+ */
+interface AgentChunkDedupTracker {
+  /** messageId -> 最近一次计入分片的快照 */
+  byMessageId: Map<string, AgentChunkLastApplied>
+  /** messageId -> 已计入的分片序列（按到达顺序），用于双流交错时重建正文 */
+  byMessageChunks: Map<string, string[]>
+  /** messageId -> (内容 -> 已接受次数)，按 messageId 全量统计，避免交错到达时重复接受 */
+  byMessageContentCount: Map<string, Map<string, number>>
+  /** TTL 过期被重置过的 messageId：重建时保留已有正文并追加，避免把历史内容抹成单分片 */
+  resetMessageIds: Set<string>
+  /** messageId -> 已计入的 POST 主数据源分片序列，POST 流完整有序，覆盖通知流的乱序拼接 */
+  byMessagePostChunks: Map<string, string[]>
+  /** 无 messageId 分片：最近一次计入的快照（按目标消息区分） */
+  noId?: AgentChunkLastApplied & { messageKey: string }
+}
+
+/** 单个 messageId（或无 ID 目标消息）最近一次计入分片的去重快照 */
+interface AgentChunkLastApplied {
+  /** 归一化内容（去首尾空白） */
+  text: string
+  /** 该内容连续到达（含重复）的次数 */
+  runLength: number
+  /** 生效所在目标助手消息的 id，避免不同轮次的相同内容误判 */
+  messageKey: string
+  /** 最近一次计入时间戳（毫秒） */
+  updatedAt: number
+}
+
+/** 助手分片去重记录的有效期（毫秒）：覆盖 POST/GET 双流与重连补推的重复窗口 */
+const AGENT_CHUNK_DEDUP_TTL_MS = 30_000
+
+/** 单字符助手分片（如「哈」「哈」「哈」）连续到达时允许保留的最大次数 */
+const AGENT_CHUNK_SINGLE_CHAR_RUN_LIMIT = 3
+
+/** 按会话状态弱引用保存助手分片去重记录，避免污染 AcpConversationState 的可观察结构 */
+// 用 Symbol 挂在会话状态上：随状态生命周期释放，且不参与 JSON 序列化/响应式观察
+const AGENT_CHUNK_TRACKER = Symbol('acpAgentChunkDedup')
+interface StateWithTracker extends AcpConversationState {
+  [AGENT_CHUNK_TRACKER]?: AgentChunkDedupTracker
+}
+
 /** 界面可消费的当前会话阶段：Agent 阶段 + 对应工具名 + 开始时间戳 */
 export interface AcpPhaseInfo {
   /** AgentPhaseInfo.phase（OpenAPI 枚举值） */
@@ -430,11 +477,23 @@ function nextMessageId(prefix: 'user' | 'assistant'): string {
 
 function ensureAssistantMessage(
   state: AcpConversationState,
-  options: { streaming?: boolean } = {},
+  options: { streaming?: boolean; fresh?: boolean } = {},
 ): AcpChatMessage {
   const last = state.messages[state.messages.length - 1]
-  if (last && last.role === 'assistant' && last.status === 'streaming') {
+  if (!options.fresh && last && last.role === 'assistant' && last.status === 'streaming') {
     return last
+  }
+  // 轻量回复可能已在本地预置空的 streaming 助手占位（local-assistant-），
+  // 首个 agent_message_chunk 应复用它，避免产生多余消息
+  if (!options.fresh) {
+    const placeholder = state.messages.find(
+      (msg) =>
+        msg.role === 'assistant' &&
+        msg.status === 'streaming' &&
+        !msg.kind &&
+        isLocalAssistantPlaceholder(msg.id),
+    )
+    if (placeholder) return placeholder
   }
   const msg: AcpChatMessage = {
     id: nextMessageId('assistant'),
@@ -467,18 +526,302 @@ function unwrapSessionUpdate(rawEvent: Record<string, unknown>): Record<string, 
 }
 
 /**
+ * 判断是否为需要与真实用户分片对齐的本地用户消息（本地乐观气泡）。
+ * 发送提示词产生 `local-user-` 前缀，轻量 reply 产生 `light-user-` 前缀，两者都需要
+ * 在收到真实 `user_message_chunk` 时补齐 messageId，避免同一条消息重复渲染。
+ * @param id 消息 id
+ * @returns 是本地用户消息气泡时为 true
+ */
+function isLocalUserMessageId(id: string): boolean {
+  return id.startsWith('local-user-') || id.startsWith('light-user-')
+}
+
+/**
+ * 判断是否为本地乐观助手占位（`local-assistant-` 前缀）：
+ * 发送提示词时立即插入，等待首个 `agent_message_chunk` 落入，不应被用户回显/历史回放提前归位。
+ * @param id 消息 id
+ * @returns 是本地助手占位时为 true
+ */
+function isLocalAssistantPlaceholder(id: string): boolean {
+  return id.startsWith('local-assistant-')
+}
+
+/**
+ * 按 messageId 查找已存在的用户消息下标（优先最近一条）。
+ * 用于回放/追加增量混合重建、双流回显时定位同一条用户消息，避免重复渲染。
+ * @param state 会话状态
+ * @param msgId 消息 ID
+ * @returns 命中的消息下标；未命中返回 -1
+ */
+function findUserMessageIndexByMessageId(state: AcpConversationState, msgId: string): number {
+  for (let index = state.messages.length - 1; index >= 0; index -= 1) {
+    const msg = state.messages[index]!
+    if (msg.role === 'user' && msg.messageId === msgId) return index
+  }
+  return -1
+}
+
+/**
+ * 判断用户分片是否与已有正文重复（去重不拼接）。
+ * 规则：正文完全一致（忽略首尾空白）；或已有正文末尾已整段包含该分片
+ * （如「你好世界」再次收到「世界」分片，或本地气泡已含完整正文）。
+ * @param existingContent 已有用户消息正文
+ * @param textChunk 新到达的分片文本
+ * @returns 重复时为 true
+ */
+function isDuplicateUserChunk(existingContent: string, textChunk: string): boolean {
+  const existing = existingContent.trim()
+  const chunk = textChunk.trim()
+  if (!chunk) return true
+  if (existing === chunk) return true
+  return existing.endsWith(chunk)
+}
+
+/**
+ * 从后往前查找正文相同的用户消息（真实回显或本地气泡均可）：
+ * 发送提示词后本地气泡之后紧跟乐观助手占位，真实用户回显到达时末尾已不是用户消息，
+ * 需要向前定位以去重对齐；通知流先到真实回显时，同一正文的本地气泡也不应重复出现。
+ * @param state 会话状态
+ * @param textChunk 最近到达的用户消息正文
+ * @returns 命中的用户消息；未命中返回 undefined
+ */
+function findLatestUserMessageByContent(
+  state: AcpConversationState,
+  textChunk: string,
+): AcpChatMessage | undefined {
+  const target = textChunk.trim()
+  for (let index = state.messages.length - 1; index >= 0; index -= 1) {
+    const msg = state.messages[index]!
+    if (msg.role === 'user' && msg.content.trim() === target) return msg
+  }
+  return undefined
+}
+
+/**
+ * 解析用户消息/助手消息的 messageId：优先 `update.messageId`，其次
+ * `_meta['codebuddy.ai/messageId']`，最后兼容裸 `_meta.messageId` 两种键。
+ * @param update SessionUpdate 或外层回放事件
+ * @param meta update._meta（未单独传入时从 update 自身读取）
+ * @returns messageId，缺失时为 undefined
+ */
+function resolveMessageId(
+  update: Record<string, unknown>,
+  meta?: Record<string, unknown>,
+): string | undefined {
+  if (typeof update.messageId === 'string' && update.messageId) return update.messageId
+  const resolvedMeta = meta ?? (isRecord(update._meta) ? update._meta : undefined)
+  const namespaced = resolvedMeta?.['codebuddy.ai/messageId']
+  if (typeof namespaced === 'string' && namespaced) return namespaced
+  const bare = resolvedMeta?.messageId
+  return typeof bare === 'string' && bare ? bare : undefined
+}
+
+/**
+ * 解析 update 可携带 messageId 的 meta 对象（update._meta 优先，外层 _meta 兜底）；
+ * 裸 messageId 与外层 _meta 兜底用于兼容回放事件包裹形态。
+ * @param rawUpdate 原始事件（顶层 SessionUpdate / 回放事件 / JSON-RPC 消息）
+ * @param update SessionUpdate 更新体
+ * @returns meta 对象
+ */
+function resolveUpdateMeta(
+  rawUpdate: Record<string, unknown>,
+  update: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  if (isRecord(update._meta)) return update._meta
+  if (isRecord(rawUpdate._meta)) return rawUpdate._meta
+  return undefined
+}
+
+/**
+ * 归一化助手分片文本用于去重比较：部分流式分片会带首尾空白差异，
+ * 统一去掉首尾空白后再比较，避免同内容分片因空白差异被当成新分片重复拼接。
+ * @param text 分片文本
+ * @returns 归一化后的比较键
+ */
+function normalizeAgentChunkKey(text: string): string {
+  return text.trim()
+}
+
+/**
+ * 读取（必要时创建）指定会话状态的助手分片去重记录，并清理过期条目。
+ * @param state 会话状态
+ * @param now 当前时间戳（毫秒）
+ * @returns 去重记录
+ */
+function getAgentChunkDedupTracker(
+  state: AcpConversationState,
+  now: number,
+): AgentChunkDedupTracker {
+  const holder = state as StateWithTracker
+  let tracker = holder[AGENT_CHUNK_TRACKER]
+  if (!tracker) {
+    tracker = {
+      byMessageId: new Map(),
+      byMessageChunks: new Map(),
+      byMessageContentCount: new Map(),
+      resetMessageIds: new Set(),
+      byMessagePostChunks: new Map(),
+    }
+    holder[AGENT_CHUNK_TRACKER] = tracker
+  }
+  // 清理过期的 messageId 记录（含分片序列与内容计数），避免长会话长期驻留
+  for (const [messageId, last] of tracker.byMessageId) {
+    if (now - last.updatedAt > AGENT_CHUNK_DEDUP_TTL_MS) {
+      tracker.byMessageId.delete(messageId)
+      tracker.byMessageChunks.delete(messageId)
+      tracker.byMessageContentCount.delete(messageId)
+      tracker.resetMessageIds.add(messageId)
+    }
+  }
+  if (tracker.noId && now - tracker.noId.updatedAt > AGENT_CHUNK_DEDUP_TTL_MS) {
+    tracker.noId = undefined
+  }
+  return tracker
+}
+
+/**
+ * 判断并记录一次带 messageId 的助手分片到达，返回本次是否允许计入内容。
+ * 去重规则（按 messageId + 去首尾空白的内容全量计数）：
+ * - 相同的多字符分片（如「你好」「流式」「片段」）第二次到达视为双流/重连重复分片，丢弃不追加；
+ * - 相同的单字符分片（如「哈」「哈」「哈」）按流式分片语义视为合法重复，最多保留 3 次；
+ * - 不同内容各自计数并进入分片序列，保留同一消息的合法多分片拼接；
+ * - POST 主数据源（source='post'）到达过的分片始终进入有序的 POST 序列，
+ *   即使通知流已先到过同一分片，也保证双流交错时可按 POST 顺序重建正文。
+ * @param tracker 去重记录
+ * @param messageId 消息 ID
+ * @param key 归一化后的分片内容
+ * @param now 当前时间戳（毫秒）
+ * @param source 事件来源（POST 响应流 / GET 通知流）
+ * @returns 允许计入返回 true；重复到达返回 false
+ */
+function recordAgentChunkArrival(
+  tracker: AgentChunkDedupTracker,
+  messageId: string,
+  key: string,
+  now: number,
+  source?: 'post' | 'notify',
+): boolean {
+  let counts = tracker.byMessageContentCount.get(messageId)
+  if (!counts) {
+    counts = new Map()
+    tracker.byMessageContentCount.set(messageId, counts)
+  }
+  const seenCount = counts.get(key) ?? 0
+  // 多字符分片：同 messageId 同内容只接受 1 次（双流/重连重复直接丢弃）；
+  // 单字符分片（如「哈」「哈」「哈」）允许 3 次（连续相同字符是流式输出的合法形态）
+  const limit = key.length <= 1 ? AGENT_CHUNK_SINGLE_CHAR_RUN_LIMIT : 1
+  // POST 主数据源分片始终进入有序 POST 序列（通知流可能乱序/先到，不能让它决定最终顺序）
+  if (source === 'post') {
+    const postList = tracker.byMessagePostChunks.get(messageId) ?? []
+    if (!postList.includes(key)) postList.push(key)
+    tracker.byMessagePostChunks.set(messageId, postList)
+  }
+  if (seenCount >= limit) {
+    // 重复分片不进入到达序列，但返回 true 让调用方仍触发一次重建（POST 序列可能已补全顺序）
+    return true
+  }
+  counts.set(key, seenCount + 1)
+  tracker.byMessageId.set(messageId, {
+    text: key,
+    runLength: seenCount + 1,
+    messageKey: tracker.byMessageId.get(messageId)?.messageKey ?? '',
+    updatedAt: now,
+  })
+  const list = tracker.byMessageChunks.get(messageId) ?? []
+  list.push(key)
+  tracker.byMessageChunks.set(messageId, list)
+  return true
+}
+
+/**
+ * 判断并记录无 messageId 的助手分片：无 messageId 时无法可靠区分「流式合法重复分片」与
+ * 「双流重复分片」，沿用原逻辑全部累积，避免误删连续发送的相同文本（如「重复」「重复」）。
+ * @param tracker 去重记录
+ * @param messageKey 目标助手消息 id
+ * @param text 分片文本
+ * @param now 当前时间戳（毫秒）
+ * @returns 恒为 true（不拦截）
+ */
+function acceptAgentChunkWithoutId(
+  tracker: AgentChunkDedupTracker,
+  messageKey: string,
+  text: string,
+  now: number,
+): boolean {
+  const key = normalizeAgentChunkKey(text)
+  const last = tracker.noId
+  const same = Boolean(last) && last!.messageKey === messageKey && last!.text === key
+  tracker.noId = {
+    messageKey,
+    text: key,
+    runLength: same ? last!.runLength + 1 : 1,
+    updatedAt: now,
+  }
+  return true
+}
+
+/**
+ * 追加一条用户消息并返回落点的消息对象。
+ * @param state 会话状态
+ * @param text 用户消息文本
+ * @param msgId 可选 messageId（有则作为消息 id 与 messageId）
+ * @returns 新建的用户消息（已插入 `state.messages` 末尾）
+ */
+function pushUserMessage(
+  state: AcpConversationState,
+  text: string,
+  msgId?: string,
+): AcpChatMessage {
+  const msg: AcpChatMessage = {
+    id: msgId ?? nextMessageId('user'),
+    role: 'user',
+    content: text,
+    thought: '',
+    toolCalls: [],
+    plan: [],
+    interruptions: [],
+    status: 'done',
+    ...(msgId ? { messageId: msgId } : {}),
+    createdAt: Date.now(),
+  }
+  state.messages.push(msg)
+  return msg
+}
+
+/**
+ * 判断回放中同一 messageId 用户消息的下一个分片应如何落位。
+ * - 命中消息为本地气泡（local-user- / light-user-）：以其为拼接目标；
+ * - 命中消息为末尾消息：视为同一消息的分片继续拼接；
+ * - 命中消息之后已有其他消息（已翻页到后续轮次）：视为旧分片回放，去重不拼接，
+ *   避免历史旧分片被误拼到已完成的旧消息上导致乱序/重复。
+ * @param state 会话状态
+ * @param matchedIndex 命中的消息下标
+ * @returns 可拼接的目标下标；不应拼接时为 -1
+ */
+function resolveReplayUserTargetIndex(state: AcpConversationState, matchedIndex: number): number {
+  const matched = state.messages[matchedIndex]
+  if (!matched) return -1
+  if (isLocalUserMessageId(matched.id)) return matchedIndex
+  return matchedIndex === state.messages.length - 1 ? matchedIndex : -1
+}
+
+/**
  * 将单条 `SessionUpdate`（来自实时 SSE 或历史 Replay）合并进对话状态（原地可变更新以保持 Vue 响应式性能）。
+ * @param state 会话状态（原地更新）
+ * @param rawUpdate 原始 update / SSE params.update / replay 事件（兼容三种包裹形态）
+ * @param options.isReplay 是否来自历史回放
+ * @param options.source 事件来源：POST /acp 响应流（有序、主数据源）或 GET /acp 通知流（补丁，可能乱序）
  */
 export function applySessionUpdate(
   state: AcpConversationState,
   rawUpdate: Record<string, unknown>,
-  options: { isReplay?: boolean } = {},
+  options: { isReplay?: boolean; source?: 'post' | 'notify' } = {},
 ): void {
   const update = unwrapSessionUpdate(rawUpdate)
   if (!update) return
 
   const kind = update.sessionUpdate
-  const meta = isRecord(update._meta) ? update._meta : undefined
+  const meta = resolveUpdateMeta(rawUpdate, update)
 
   if (kind === 'user_message_chunk') {
     const content = isRecord(update.content) ? update.content : undefined
@@ -491,49 +834,52 @@ export function applySessionUpdate(
           : ''
     if (!textChunk) return
 
-    const msgId = typeof meta?.messageId === 'string' ? meta.messageId : undefined
+    // 兼容 update.messageId 与两种 _meta 键：update._meta / 外层 _meta 依次兜底
+    const msgId = resolveMessageId(update, meta)
     const last = state.messages[state.messages.length - 1]
-    // 回放时若上一条是助手消息且尚无结束信号，先归位为 done
-    if (last && last.role === 'assistant' && last.status === 'streaming') {
+    // 回放时若上一条是助手消息且尚无结束信号，先归位为 done；
+    // 实时流中末尾的本地乐观占位（local-assistant-）是即将接收回复的落点，不能归位
+    if (
+      last &&
+      last.role === 'assistant' &&
+      last.status === 'streaming' &&
+      !isLocalAssistantPlaceholder(last.id)
+    ) {
       last.status = 'done'
     }
     const currentLast = state.messages[state.messages.length - 1]
-    // 相同 messageId 的回显：实时流式按 chunk 累加；重复整条广播（内容一致）则去重
+    // 1) 本地气泡/末尾用户消息遇到真实分片：内容相同直接去重并补齐 messageId；不同则按新消息处理
     if (msgId) {
-      if (currentLast && currentLast.role === 'user' && currentLast.messageId === msgId) {
-        if (currentLast.content === textChunk) return
-        if (options.isReplay) {
-          currentLast.content += textChunk
+      // 先按 messageId 查找已对齐的用户消息（回放+追加增量重复、双流回显、上一轮已补齐的本地气泡）
+      const matchedIndex = findUserMessageIndexByMessageId(state, msgId)
+      if (matchedIndex >= 0) {
+        const matched = state.messages[matchedIndex]!
+        if (isDuplicateUserChunk(matched.content, textChunk)) return
+        // 仅回放内同一消息的合法多分片按顺序拼接；实时流到分片只去重不拼接
+        if (
+          options.isReplay &&
+          resolveReplayUserTargetIndex(state, matchedIndex) === matchedIndex
+        ) {
+          matched.content += textChunk
         }
         return
       }
-      // 实时多页面广播：最近用户消息正文相同则去重，避免「你好」变「你好你好」
-      if (!options.isReplay && currentLast && currentLast.role === 'user') {
-        if (currentLast.content.trim() === textChunk.trim()) {
-          // 本地优化消息：补齐 messageId 便于后续增量对齐
-          if (currentLast.id.startsWith('local-user-') && !currentLast.messageId) {
-            currentLast.messageId = msgId
-          }
-          return
+      // 已存在同正文的用户消息（含通知流先到的真实回显、本地气泡）：去重不新增；
+      // 本地气泡（local-user- / light-user-）补齐 messageId 便于后续增量对齐
+      const sameTextUser = findLatestUserMessageByContent(state, textChunk)
+      if (sameTextUser) {
+        if (isLocalUserMessageId(sameTextUser.id) && !sameTextUser.messageId) {
+          sameTextUser.messageId = msgId
         }
+        return
       }
-      state.messages.push({
-        id: msgId,
-        role: 'user',
-        content: textChunk,
-        thought: '',
-        toolCalls: [],
-        plan: [],
-        interruptions: [],
-        status: 'done',
-        messageId: msgId,
-        createdAt: Date.now(),
-      })
+      pushUserMessage(state, textChunk, msgId)
       return
     }
     // 无 messageId：回放阶段归并连续 chunk 为同一用户消息；实时回显仅在不重复时追加
     if (currentLast && currentLast.role === 'user' && options.isReplay) {
-      if (currentLast.content !== textChunk && !currentLast.content.endsWith(textChunk)) {
+      const prevContent = typeof currentLast.content === 'string' ? currentLast.content : ''
+      if (prevContent !== textChunk && !prevContent.endsWith(textChunk)) {
         currentLast.content += textChunk
       }
       return
@@ -541,17 +887,7 @@ export function applySessionUpdate(
     if (!options.isReplay && currentLast && currentLast.role === 'user') {
       if (currentLast.content.trim() === textChunk.trim()) return
     }
-    state.messages.push({
-      id: nextMessageId('user'),
-      role: 'user',
-      content: textChunk,
-      thought: '',
-      toolCalls: [],
-      plan: [],
-      interruptions: [],
-      status: 'done',
-      createdAt: Date.now(),
-    })
+    pushUserMessage(state, textChunk)
     return
   }
 
@@ -593,8 +929,81 @@ export function applySessionUpdate(
       })
       return
     }
-    const target = ensureAssistantMessage(state)
-    target.content += content.text
+    // 文本分片：按 messageId + 内容（去首尾空白）去重，保留同一消息的合法多分片拼接
+    const chunkText = content.text
+    if (!chunkText) return
+    const messageId = resolveMessageId(update, meta)
+    const lastAssistant = state.messages[state.messages.length - 1]
+    const reusingLastStreaming =
+      lastAssistant?.role === 'assistant' && lastAssistant.status === 'streaming'
+    const now = Date.now()
+    const tracker = getAgentChunkDedupTracker(state, now)
+    // 1) 同一 messageId 已归属到已有的助手消息：定位到该消息并按去重规则拼接（回放/双流交错时
+    //    多分片可能以不同顺序到达，不能因为不是末尾 streaming 就丢弃）
+    let target: AcpChatMessage | undefined
+    if (messageId) {
+      const owned = state.messages.find(
+        (item) => item.role === 'assistant' && item.messageId === messageId,
+      )
+      if (owned) target = owned
+    }
+    // 2) 新 messageId 指向另一条助手消息：另起一条，避免把新消息拼到上一条流式消息末尾
+    if (!target) {
+      const mustStartNew =
+        reusingLastStreaming &&
+        Boolean(lastAssistant.content) &&
+        Boolean(messageId) &&
+        Boolean(lastAssistant.messageId) &&
+        lastAssistant.messageId !== messageId
+      target = mustStartNew
+        ? ensureAssistantMessage(state, { fresh: true })
+        : ensureAssistantMessage(state)
+    }
+    const effectiveMessageId = messageId ?? target.messageId
+    // 3) 去重判定：有 messageId 按 messageId + 内容计数；无 messageId 按目标消息最近连续相同内容
+    let accepted = false
+    if (effectiveMessageId) {
+      const contentKey = normalizeAgentChunkKey(chunkText)
+      accepted = recordAgentChunkArrival(
+        tracker,
+        effectiveMessageId,
+        contentKey,
+        now,
+        options.source,
+      )
+    } else {
+      accepted = acceptAgentChunkWithoutId(tracker, target.id, chunkText, now)
+    }
+    // 4) 有 messageId 时：按该消息已计入的分片序列重建正文（双流交错到达时自动归并顺序、去重）
+    if (effectiveMessageId && accepted) {
+      const cur = state.messages.find((item) => item.id === target.id)
+      if (cur) {
+        // POST 响应流完整有序，优先以其分片序列重建；无 POST 序列时退回按到达顺序的序列
+        const postChunks = tracker.byMessagePostChunks.get(effectiveMessageId)
+        const chunks =
+          postChunks && postChunks.length > 0
+            ? postChunks
+            : (tracker.byMessageChunks.get(effectiveMessageId) ?? [])
+        const rebuilt = chunks.join('')
+        // TTL 过期重置后的首个分片：保留已有正文并追加，避免把历史内容抹成单分片；
+        // 其余情况以分片序列重建为准（解决 POST/GET 双流交错到达导致的分片乱序与重复）
+        if (tracker.resetMessageIds.has(effectiveMessageId)) {
+          tracker.resetMessageIds.delete(effectiveMessageId)
+          cur.content = cur.content + chunkText
+        } else {
+          cur.content = rebuilt
+        }
+        cur.messageId = effectiveMessageId
+      }
+      return
+    }
+    if (accepted) {
+      // 无 messageId：沿用累积拼接
+      const cur = state.messages.find((item) => item.id === target.id)
+      if (cur) {
+        cur.content = cur.content + chunkText
+      }
+    }
     return
   }
 
@@ -697,19 +1106,22 @@ export function applySessionUpdate(
     }
     const contentText = extractToolTextContent(update.content)
     const rawOutputText = extractRawOutputText(update.rawOutput, update.toolResult)
-    const resultText = formatStructuredValue(update.toolResult ?? update.rawOutput)
+    // 输出文本：结构化 content 与 rawOutput/toolResult 二选一拼接（都格式化会产生 JSON 与纯文本重复）
+    const resultText = rawOutputText
+      ? rawOutputText
+      : formatStructuredValue(update.toolResult ?? update.rawOutput)
     // 输出拼接而非覆盖：同一工具可能分多条 update 逐步吐出 content
     const combinedOutput = [contentText, resultText].filter(Boolean).join('\n')
     if (rawOutputText) tc.rawOutputText = rawOutputText
     if (combinedOutput) {
-      const previous = tc.outputText ?? ''
-      // 去重：同一分片重复到达时不重复拼接
-      tc.outputText =
-        previous === combinedOutput
-          ? previous
-          : previous
-            ? `${previous}\n${combinedOutput}`
-            : combinedOutput
+      const previous = typeof tc.outputText === 'string' ? tc.outputText : ''
+      // 去重：同一 toolCallId 相同内容重复到达（双流/回放重复事件）时不重复拼接
+      const alreadyAppended =
+        previous === combinedOutput ||
+        (previous.length > 0 && previous.endsWith(`\n${combinedOutput}`))
+      if (!alreadyAppended) {
+        tc.outputText = previous ? `${previous}\n${combinedOutput}` : combinedOutput
+      }
     }
     const diffs = extractToolDiffs(update.content)
     if (diffs.length > 0) tc.diffs = diffs

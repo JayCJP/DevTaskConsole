@@ -80,6 +80,19 @@ export function useStoryAgentSession() {
   let promptAbortController: AbortController | null = null
   let openSequence = 0
   let rpcIdCounter = 1
+  /** 轻量回复/提示词本地消息 id 的自增序，保证同一毫秒内多次发送也唯一 */
+  let localIdSeq = 0
+
+  /**
+   * 生成本地乐观消息 id（`local-user-` / `local-assistant-` / `light-user-`），
+   * 时间戳 + 自增序确保同一毫秒内多次发送也不冲突。
+   * @param prefix 前缀
+   * @returns 唯一本地 id
+   */
+  function nextLocalId(prefix: 'local-user' | 'local-assistant' | 'light-user'): string {
+    localIdSeq += 1
+    return `${prefix}-${Date.now()}-${localIdSeq}`
+  }
 
   const activeSessions = computed<CodeBuddySession[]>(() =>
     activeStoryId.value ? (sessionsByStory.value[activeStoryId.value] ?? []) : [],
@@ -213,7 +226,11 @@ export function useStoryAgentSession() {
               const update = p.update
               frame.push(() => {
                 syncSessionResetId(update)
-                applySessionUpdate(conversation.value, update, { isReplay: isReplayUpdate })
+                // POST /acp 响应流为有序主数据源，标记 source 供前端优先采用其分片序列
+                applySessionUpdate(conversation.value, update, {
+                  isReplay: isReplayUpdate,
+                  source: 'post',
+                })
               })
             }
             return
@@ -286,7 +303,8 @@ export function useStoryAgentSession() {
               const sessionId = p.sessionId
               notifyFrame.push(() => {
                 syncSessionResetId(update)
-                applySessionUpdate(conversation.value, update)
+                // GET /acp 通知流为补充/补丁来源，可能乱序或重复到达
+                applySessionUpdate(conversation.value, update, { source: 'notify' })
                 // 收到自动标题更新时同步左侧列表
                 if (
                   update.sessionUpdate === 'session_info_update' &&
@@ -669,12 +687,14 @@ export function useStoryAgentSession() {
         void loadStorySessions(storyId, { includeLive: false })
       }
 
-      // 立即落入本地消息流，保证用户点击发送即见气泡与流式 Thinking
+      // 立即落入本地消息流，保证用户点击发送即见气泡与流式 Thinking；
+      // 若通知流已提前回显同正文的用户消息，或已存在本地流式助手占位，复用而不重复推送
       const now = Date.now()
-      optimisticAssistantId = `local-assistant-${now}`
-      conversation.value.messages.push(
-        {
-          id: `local-user-${now}`,
+      const messages = conversation.value.messages
+      const echoExists = messages.some((msg) => msg.role === 'user' && msg.content.trim() === text)
+      if (!echoExists) {
+        messages.push({
+          id: nextLocalId('local-user'),
           role: 'user',
           content: text,
           thought: '',
@@ -683,9 +703,17 @@ export function useStoryAgentSession() {
           interruptions: [],
           status: 'done',
           createdAt: now,
-        },
-        {
-          id: `local-assistant-${now}`,
+        })
+      }
+      const existingPlaceholder = messages.find(
+        (msg) => msg.role === 'assistant' && msg.status === 'streaming' && !msg.kind,
+      )
+      if (existingPlaceholder) {
+        optimisticAssistantId = existingPlaceholder.id
+      } else {
+        optimisticAssistantId = nextLocalId('local-assistant')
+        messages.push({
+          id: optimisticAssistantId,
           role: 'assistant',
           content: '',
           thought: '',
@@ -694,8 +722,8 @@ export function useStoryAgentSession() {
           interruptions: [],
           status: 'streaming',
           createdAt: now,
-        },
-      )
+        })
+      }
       // 新一轮开始：阶段复位为准备中，等待服务端 agentPhase 推送
       conversation.value.agentPhase = 'preparing'
       conversation.value.lastPhase = { phase: 'preparing' }
@@ -801,17 +829,28 @@ export function useStoryAgentSession() {
           body: JSON.stringify({ text: trimmed }),
         },
       )
-      conversation.value.messages.push({
-        id: `light-user-${Date.now()}`,
-        role: 'user',
-        content: trimmed,
-        thought: '',
-        toolCalls: [],
-        plan: [],
-        interruptions: [],
-        status: 'done',
-        createdAt: Date.now(),
-      })
+      // 仅在当前仍停留在目标会话时补充本地用户气泡；不额外造空助手占位，避免多余消息。
+      // 通知流已先回显同正文的用户消息（任意 id 形态）时直接复用，不重复推本地气泡。
+      if (
+        activeStoryId.value === storyId &&
+        activeSessionId.value === sessionId &&
+        !conversation.value.messages.some(
+          (msg) => msg.role === 'user' && msg.content.trim() === trimmed,
+        )
+      ) {
+        const now = Date.now()
+        conversation.value.messages.push({
+          id: nextLocalId('light-user'),
+          role: 'user',
+          content: trimmed,
+          thought: '',
+          toolCalls: [],
+          plan: [],
+          interruptions: [],
+          status: 'done',
+          createdAt: now,
+        })
+      }
       return true
     } catch (cause) {
       actionError.value = cause instanceof Error ? cause.message : '投递消息失败。'
