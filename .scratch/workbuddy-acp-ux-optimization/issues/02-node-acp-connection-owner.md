@@ -4,7 +4,9 @@
 
 **Blocked by:** 01 真实 ACP 长对话与断线行为验证
 
-**Status:** ready-for-agent
+**Status:** resolved
+
+**实现：** 合并提交 `e1a8d68`。新增 ACP 连接 owner（按 Story 复用、connect+initialize 单飞、协议版本只读记录、空闲与在途流回收），路由层在缺少显式连接头时由 Node 解析连接、保留显式头兼容路径，实例停止/删除时释放连接，只读请求不唤醒已停服务。验证：lint 0 error（2 既有 warning）、typecheck 通过、server 89 files / 849 tests 全绿。前端完全不持有 connectionId 属后续前端工单范围。
 
 - [ ] Node 按需求实例建立并复用一条 ACP 逻辑连接，并发初始化合并为一次
 - [ ] connect、initialize、session/new、session/resume 由 Node 托管，浏览器不再直接持有 connectionId
