@@ -800,6 +800,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     // 断线恢复结构化日志：只记录方向、原因码、重连结果与补齐数量，不含正文/审批内容/凭据
     logReconnect:
       options.logAcpReconnect ?? ((entry) => app.log.warn(entry, 'ACP upstream reconnect')),
+    // 被单独跳过的配置子项：只记录配置标识与原因，不含配置值或正文
+    logConfigSkip: (entry) => app.log.warn(entry, 'ACP config sub-option skipped'),
   })
   app.addHook('onClose', async () => {
     acpTurnManager.close()

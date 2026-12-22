@@ -9,6 +9,7 @@ import {
   InteractionDecisionError,
   TurnCancelMismatchError,
   type ConsoleEvent,
+  type ManagedSettingResult,
 } from '../services/acp-turn-manager.js'
 import type { StoryService } from '../services/story-service-supervisor.js'
 import { appendSessionReplayEvents, type ReplayAppendResult } from '../aggregator/sessions-cache.js'
@@ -847,6 +848,11 @@ function createExchangeCollector(
             return
           }
         }
+        // 设置类通知（模型 / 模式 / 可用命令 / 配置项）不依赖活动轮次：按归属实时同步到页面设置区
+        if (deps.turnManager?.syncSettingUpdate({ ...input, update, storyId })) {
+          tracker.handled += 1
+          return
+        }
       }
     }
     const customHandler = deps.onSessionUpdate
@@ -939,6 +945,7 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
   app.get('/api/v1/console-capabilities', () => ({
     managedPrompts: Boolean(deps.turnManager),
     executionState: Boolean(deps.turnManager),
+    managedSettings: Boolean(deps.turnManager),
     interactionDecisions: Boolean(deps.turnManager),
   }))
 
@@ -1143,6 +1150,43 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
         },
       })
     }
+  })
+
+  /**
+   * 托管设置入口：模型 / 权限模式 / 会话配置项由 Node 代浏览器调用对应 ACP 方法。
+   * 成功返回 `{ ok: true, ... }` 并广播 `turn.settings`；失败返回 `{ ok: false, message }`（HTTP 200，
+   * 由浏览器回滚本地值并提示）；参数非法返回 400，无托管能力返回 404。
+   * 成功后登记「设置归属」（需求 + 会话），让通知流里的设置类更新可实时同步到页面设置区。
+   */
+  app.post('/api/v1/stories/:storyId/sessions/:id/settings', async (request, reply) => {
+    const paramsSchema = storyParamsSchema.extend({ id: codeBuddySessionIdSchema })
+    const params = paramsSchema.safeParse(request.params)
+    if (!params.success) return invalidParameters(reply)
+    const body = request.body as Record<string, unknown> | undefined
+    const action = typeof body?.action === 'string' ? body.action : ''
+    if (!deps.turnManager) {
+      return reply.code(404).send({ error: { message: 'Managed settings are unavailable.' } })
+    }
+    const storyId = params.data.storyId
+    const sessionId = params.data.id
+    deps.turnManager.registerSession(storyId, sessionId)
+    let outcome: ManagedSettingResult
+    if (action === 'set_model') {
+      const modelId = typeof body?.modelId === 'string' ? body.modelId.trim() : ''
+      if (!modelId) return invalidParameters(reply)
+      outcome = await deps.turnManager.setModel(storyId, sessionId, modelId)
+    } else if (action === 'set_mode') {
+      const modeId = typeof body?.modeId === 'string' ? body.modeId.trim() : ''
+      if (!modeId) return invalidParameters(reply)
+      outcome = await deps.turnManager.setMode(storyId, sessionId, modeId)
+    } else if (action === 'set_config_option') {
+      const configId = typeof body?.configId === 'string' ? body.configId.trim() : ''
+      if (!configId || !('value' in (body ?? {}))) return invalidParameters(reply)
+      outcome = await deps.turnManager.setConfigOption(storyId, sessionId, configId, body?.value)
+    } else {
+      return invalidParameters(reply)
+    }
+    return outcome
   })
 
   /**

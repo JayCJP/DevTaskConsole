@@ -24,11 +24,31 @@ import {
   deriveSessionExecutionMark,
   ensureAssistantMessage,
   isExecutionTerminal,
+  parseConfigOptions,
   resolveManagedAssistant,
+  type AcpConfigValue,
   type AcpConversationState,
   type AcpExecutionState,
   type AcpInterruptionItem,
 } from '../utils/acp-events'
+
+/** Node 托管设置接口（POST /sessions/:id/settings）的返回体 */
+interface ManagedSettingReply {
+  ok?: boolean
+  action?: string
+  message?: string
+  error?: { code?: string; message?: string }
+  modelId?: string
+  modeId?: string
+  configOptions?: unknown[]
+  skippedSubItems?: string[]
+}
+
+/** 判断配置项顶层值是否为允许的类型：字符串 / 布尔 / 有限数值 */
+function isConfigValueType(value: unknown): value is AcpConfigValue {
+  if (typeof value === 'string' || typeof value === 'boolean') return true
+  return typeof value === 'number' && Number.isFinite(value)
+}
 
 interface AcpRpcResult {
   result?: unknown
@@ -117,6 +137,13 @@ interface ConsoleEventPayload {
   phaseStartedAt?: number
   /** turn.cancel_requested 等事件附带的未确认原因 */
   message?: string
+  /** turn.settings 事件携带的设置操作结果 */
+  action?: string
+  modelId?: string
+  modeId?: string
+  configId?: string
+  configOptions?: unknown[]
+  seq?: number
   /** interaction.resolved 等事件携带：已处理交互 ID / 审批决策枚举 / 关联工具调用 */
   interactionId?: string
   toolCallId?: string
@@ -628,6 +655,8 @@ export function useStoryAgentSession() {
     openSessionFreshKeys.delete(key)
     managedTurnsBySession.delete(key)
     lastManagedTurnBySession.delete(key)
+    settingSeqBySession.delete(key)
+    receivedSettingSeqBySession.delete(key)
     if (streamingSessionKey.value === key) streamingSessionKey.value = null
   }
 
@@ -656,6 +685,12 @@ export function useStoryAgentSession() {
     }
     for (const key of [...openSessionFreshKeys]) {
       if (key.startsWith(prefix)) openSessionFreshKeys.delete(key)
+    }
+    for (const key of [...settingSeqBySession.keys()]) {
+      if (key.startsWith(prefix)) settingSeqBySession.delete(key)
+    }
+    for (const key of [...receivedSettingSeqBySession.keys()]) {
+      if (key.startsWith(prefix)) receivedSettingSeqBySession.delete(key)
     }
     if (streamingSessionKey.value?.startsWith(prefix)) streamingSessionKey.value = null
     if (inFlightSendKey.value?.startsWith(prefix)) inFlightSendKey.value = null
@@ -865,6 +900,35 @@ export function useStoryAgentSession() {
       bucket.cancelStatus = status
       if (status === 'unconfirmed' && event.message) bucket.cancelError = event.message
       else if (status === 'requested') delete bucket.cancelError
+    }
+  }
+
+  /**
+   * 处理页面级 SSE 的 `turn.settings` 事件（Node 托管设置成功后的实时同步）。
+   * 按事件自带的需求 / 会话归属写入对应会话桶的设置区（不写入其他会话）；
+   * 同一会话若已有较新的设置结果（本地请求序号更高或 SSE 序号过期），迟到事件不覆盖。
+   * @param event 控制台 SSE 事件
+   */
+  function handleSettingEvent(event: ConsoleEventPayload): void {
+    const storyId = event.storyId
+    const sessionId = event.sessionId
+    if (!storyId || !sessionId) return
+    const sessionKey = sessionExecKey(storyId, sessionId)
+    // 设置同步只写入事件自带的会话桶：查看 B 时收到 A 的设置只更新 A，不串入当前视图
+    const bucket = ensureConversation(storyId, sessionId)
+    // SSE 事件自带的增序（缺省 0）用于同一会话的迟到事件判定：较小值不覆盖较新结果
+    const incomingSeq = typeof event.seq === 'number' && Number.isFinite(event.seq) ? event.seq : 0
+    const lastSeq = receivedSettingSeqBySession.get(sessionKey) ?? 0
+    if (incomingSeq > 0 && incomingSeq < lastSeq) return
+    if (incomingSeq > 0) receivedSettingSeqBySession.set(sessionKey, incomingSeq)
+    if (typeof event.modelId === 'string' && event.modelId) {
+      bucket.settings.currentModelId = event.modelId
+    }
+    if (typeof event.modeId === 'string' && event.modeId) {
+      bucket.settings.currentModeId = event.modeId
+    }
+    if (Array.isArray(event.configOptions)) {
+      bucket.settings.configOptions = parseConfigOptions(event.configOptions).options
     }
   }
 
@@ -1250,6 +1314,11 @@ export function useStoryAgentSession() {
                 frame.push(() => handleCancelRequestedEvent(event))
                 return
               }
+              if (event.type === 'turn.settings') {
+                // Node 托管设置结果（模型 / 权限模式 / 配置项）实时同步：按 sessionId 归属写入对应会话桶，不串话
+                frame.push(() => handleSettingEvent(event))
+                return
+              }
               if (event.type === 'interaction.resolved') {
                 // 多窗口共享的审批/提问处理结果：同步收起已处理项，不重发决策
                 sawTurnActivity = true
@@ -1424,6 +1493,10 @@ export function useStoryAgentSession() {
   >([])
   /** 页面级 SSE 已收到过托管轮次终态（用于缺终态断开时判断是否进入结果待确认） */
   let sawTurnActivity = false
+  /** 每会话设置修改的请求序号：迟到结果（过期序号）不得覆盖较新设置或写入其他会话 */
+  const settingSeqBySession = new Map<string, number>()
+  /** 页面级 SSE 设置事件按会话的接收顺序（`seq` 缺省时按到达顺序）：过期设置事件不覆盖较新结果 */
+  const receivedSettingSeqBySession = new Map<string, number>()
   let openSequence = 0
   let rpcIdCounter = 1
   /** 轻量回复/提示词本地消息 id 的自增序，保证同一毫秒内多次发送也唯一 */
@@ -2678,86 +2751,170 @@ export function useStoryAgentSession() {
     }
   }
 
+  /**
+   * 提交一次托管设置修改（模型 / 权限模式 / 配置项）：由 Node 代浏览器调用对应 ACP 方法。
+   * 浏览器不再自行持有连接；失败（HTTP 非 2xx 或 `{ ok: false }`）抛出带提示的错误，由调用方回滚。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param body 设置操作负载（`action` + 对应参数）
+   * @returns Node 返回的托管设置结果
+   */
+  async function submitManagedSetting(
+    storyId: string,
+    sessionId: string,
+    body: Record<string, unknown>,
+  ): Promise<ManagedSettingReply> {
+    const token = readConsoleToken()
+    const response = await fetch(
+      `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/settings`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(token ? { 'x-devtask-token': token } : {}),
+        },
+        body: JSON.stringify(body),
+      },
+    )
+    const payload = (await response.json().catch(() => ({}))) as ManagedSettingReply
+    if (!response.ok) {
+      throw new Error(
+        payload?.error?.message ?? payload?.message ?? `设置失败（HTTP ${response.status}）`,
+      )
+    }
+    if (!payload.ok) {
+      throw new Error(payload?.message ?? payload?.error?.message ?? '设置失败，已回滚。')
+    }
+    return payload
+  }
+
+  /**
+   * 记录一次设置同步/修改在会话内的递增序号：迟到的旧结果（较小序号或 SSE 过期事件）不覆盖较新设置。
+   * @param sessionKey 会话执行键
+   * @returns 本次请求序号（仅请求路径使用）
+   */
+  function nextSettingSeq(sessionKey: string): number {
+    const next = (settingSeqBySession.get(sessionKey) ?? 0) + 1
+    settingSeqBySession.set(sessionKey, next)
+    return next
+  }
+
+  /**
+   * 托管修改模型：POST 会话设置接口（Node 调 `session/set_model`）。
+   * 成功才把本地模型值更新为回执值；失败保持（回滚到）提交前的值并提示；
+   * 同会话已有较新请求时丢弃本请求的迟到结果，不写入其他会话。
+   * @param modelId 目标模型 ID
+   */
   async function setModel(modelId: string): Promise<void> {
     const storyId = activeStoryId.value
     const sessionId = activeSessionId.value
     if (!storyId || !sessionId || !modelId) return
+    const sessionKey = sessionExecKey(storyId, sessionId)
+    const seq = nextSettingSeq(sessionKey)
+    const targetBucket = ensureConversation(storyId, sessionId)
+    const previous = targetBucket.settings.currentModelId
     settingBusy.value = true
     actionError.value = ''
     try {
-      const connectionId = await ensureAcpConnection(storyId)
-      await callAcpRpc(
-        storyId,
-        connectionId,
-        'session/set_model',
-        { sessionId, modelId },
-        { sessionId },
-      )
-      ensureConversation(storyId, sessionId).settings.currentModelId = modelId
+      const reply = await submitManagedSetting(storyId, sessionId, { action: 'set_model', modelId })
+      if (settingSeqBySession.get(sessionKey) !== seq) return
+      const echo = typeof reply.modelId === 'string' && reply.modelId ? reply.modelId : modelId
+      const current = ensureConversation(storyId, sessionId)
+      current.settings.currentModelId = echo
     } catch (cause) {
+      if (settingSeqBySession.get(sessionKey) !== seq) return
+      // 失败回滚到提交前的值（只回滚该会话自己的桶）
+      ensureConversation(storyId, sessionId).settings.currentModelId = previous
       actionError.value = cause instanceof Error ? cause.message : '切换模型失败。'
     } finally {
-      settingBusy.value = false
+      if (settingSeqBySession.get(sessionKey) === seq) settingBusy.value = false
     }
   }
 
+  /**
+   * 托管修改权限模式：POST 会话设置接口（Node 调 `session/set_mode`）。
+   * 成功才采用上游回执的 modeId；失败回滚到提交前的值并提示，迟到结果不写其他会话。
+   * @param modeId 目标权限模式 ID
+   */
   async function setMode(modeId: string): Promise<void> {
     const storyId = activeStoryId.value
     const sessionId = activeSessionId.value
     if (!storyId || !sessionId || !modeId) return
+    const sessionKey = sessionExecKey(storyId, sessionId)
+    const seq = nextSettingSeq(sessionKey)
+    const targetBucket = ensureConversation(storyId, sessionId)
+    const previous = targetBucket.settings.currentModeId
     settingBusy.value = true
     actionError.value = ''
     try {
-      const connectionId = await ensureAcpConnection(storyId)
-      const { result } = await callAcpRpc(
-        storyId,
-        connectionId,
-        'session/set_mode',
-        { sessionId, modeId },
-        { sessionId },
-      )
-      const nextMode =
-        result &&
-        typeof result === 'object' &&
-        typeof (result as { modeId?: unknown }).modeId === 'string'
-          ? (result as { modeId: string }).modeId
-          : modeId
-      ensureConversation(storyId, sessionId).settings.currentModeId = nextMode
+      const reply = await submitManagedSetting(storyId, sessionId, { action: 'set_mode', modeId })
+      if (settingSeqBySession.get(sessionKey) !== seq) return
+      const current = ensureConversation(storyId, sessionId)
+      current.settings.currentModeId =
+        typeof reply.modeId === 'string' && reply.modeId ? reply.modeId : modeId
     } catch (cause) {
+      if (settingSeqBySession.get(sessionKey) !== seq) return
+      ensureConversation(storyId, sessionId).settings.currentModeId = previous
       actionError.value = cause instanceof Error ? cause.message : '切换权限模式失败。'
     } finally {
-      settingBusy.value = false
+      if (settingSeqBySession.get(sessionKey) === seq) settingBusy.value = false
     }
   }
 
-  async function setConfigOption(configId: string, value: string): Promise<void> {
+  /**
+   * 托管修改会话配置项（字符串 / 布尔 / 数值）：POST 会话设置接口（Node 调 `session/set_config_option`）。
+   * 本地先应用新值（保留原类型）以便开关立即响应；失败回滚到提交前的值并提示；
+   * 上游返回的配置项列表只做归一化（非法子项跳过不丢弃整个配置）；迟到结果不写入其他会话。
+   * @param configId 配置项标识
+   * @param value 目标值（字符串 / 布尔 / 数值）
+   */
+  async function setConfigOption(configId: string, value: AcpConfigValue): Promise<void> {
     const storyId = activeStoryId.value
     const sessionId = activeSessionId.value
     if (!storyId || !sessionId || !configId) return
+    if (!isConfigValueType(value)) {
+      actionError.value = '配置值类型不受支持。'
+      return
+    }
+    const sessionKey = sessionExecKey(storyId, sessionId)
+    const seq = nextSettingSeq(sessionKey)
+    const bucket = ensureConversation(storyId, sessionId)
+    const previousOption = bucket.settings.configOptions.find((opt) => opt.id === configId)
+    const previousValue = previousOption?.currentValue
+    // 本地乐观应用（保留字符串 / 布尔 / 数值原类型；布尔开关立即切换）
+    bucket.settings.configOptions = bucket.settings.configOptions.map((opt) =>
+      opt.id === configId ? { ...opt, currentValue: value } : opt,
+    )
     settingBusy.value = true
     actionError.value = ''
     try {
-      const connectionId = await ensureAcpConnection(storyId)
-      // 写入目标会话自己的配置（不写入其他会话桶）
-      const configBucket = ensureConversation(storyId, sessionId)
-      const { result } = await callAcpRpc(
-        storyId,
-        connectionId,
-        'session/set_config_option',
-        { sessionId, configId, value },
-        { sessionId },
-      )
-      if (result && typeof result === 'object' && 'configOptions' in result) {
-        configBucket.settings = applySessionInitResult(configBucket.settings, result)
+      const reply = await submitManagedSetting(storyId, sessionId, {
+        action: 'set_config_option',
+        configId,
+        value,
+      })
+      if (settingSeqBySession.get(sessionKey) !== seq) return
+      const targetBucket = ensureConversation(storyId, sessionId)
+      if (Array.isArray(reply.configOptions)) {
+        targetBucket.settings.configOptions = parseConfigOptions(reply.configOptions).options
       } else {
-        configBucket.settings.configOptions = configBucket.settings.configOptions.map((opt) =>
+        // 无回执列表：按配置标识回填提交后的值（保留类型）
+        targetBucket.settings.configOptions = targetBucket.settings.configOptions.map((opt) =>
           opt.id === configId ? { ...opt, currentValue: value } : opt,
         )
       }
     } catch (cause) {
+      if (settingSeqBySession.get(sessionKey) !== seq) return
+      // 回滚该配置项到提交前的值（保留原类型）
+      const targetBucket = ensureConversation(storyId, sessionId)
+      targetBucket.settings.configOptions = targetBucket.settings.configOptions.map((opt) =>
+        opt.id === configId && previousValue !== undefined
+          ? { ...opt, currentValue: previousValue }
+          : opt,
+      )
       actionError.value = cause instanceof Error ? cause.message : '修改配置失败。'
     } finally {
-      settingBusy.value = false
+      if (settingSeqBySession.get(sessionKey) === seq) settingBusy.value = false
     }
   }
 
