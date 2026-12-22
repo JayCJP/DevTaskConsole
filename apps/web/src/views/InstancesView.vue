@@ -408,6 +408,36 @@ const elapsedLabel = computed<string | null>(() => {
   return formatElapsed(tracked.phaseStartedAt ?? tracked.lastEventAt, current)
 })
 
+/**
+ * 页面级 SSE 连接横幅（浏览器 ↔ 控制台）：恢复中 / 重新同步 / 缺口提示。
+ * 只描述事件订阅连接，不推断上游轮次是否停止；重连由前端自动完成，无需手动刷新。
+ */
+const connectionBanner = computed(() => {
+  const state = agent.consoleConnection.value
+  if (state === 'reconnecting') {
+    return {
+      kind: 'reconnecting',
+      tone: 'warn' as const,
+      text: '正在恢复连接：事件订阅已断开，正在自动重连并补齐遗漏事件…',
+    }
+  }
+  if (state === 'resyncing') {
+    return {
+      kind: 'resyncing',
+      tone: 'warn' as const,
+      text: '正在恢复连接：正在拉取权威历史并合并已知内容…',
+    }
+  }
+  if (state === 'degraded' || agent.consoleConnectionNotice.value) {
+    return {
+      kind: 'gap',
+      tone: 'err' as const,
+      text: `事件缺口：${agent.consoleConnectionNotice.value || '未能补齐遗漏事件，当前显示可能不完整'}`,
+    }
+  }
+  return null
+})
+
 /** 等待交互 / 结果待确认的横幅文案（来自轮次执行状态，不是网络连接状态） */
 const executionBanner = computed(() => {
   const tracked = agent.turnExecution.value
@@ -1299,6 +1329,16 @@ watch(
 
           <div v-if="agent.writerOccupiedByExternal.value" class="ac-banner is-warn" role="status">
             该会话正被其它客户端（如原生服务页）占用写入，此处发送将以「轻量投递」方式送达。
+          </div>
+          <div
+            v-if="connectionBanner"
+            class="ac-banner"
+            :class="connectionBanner.tone === 'err' ? 'is-err' : 'is-warn'"
+            :data-connection-state="connectionBanner.kind"
+            role="status"
+            aria-live="polite"
+          >
+            <span>{{ connectionBanner.text }}</span>
           </div>
           <div
             v-if="executionBanner"

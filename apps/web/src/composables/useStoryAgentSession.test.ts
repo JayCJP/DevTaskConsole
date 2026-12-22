@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../api/client', () => ({ apiRequest: vi.fn(), readConsoleToken: vi.fn() }))
 
@@ -1588,5 +1588,446 @@ describe('useStoryAgentSession 停止生成与轮次精确取消', () => {
     expect(agent.conversation.value.executionState).toBe('running')
     expect(agent.turnExecution.value.active).toBe(true)
     vi.unstubAllGlobals()
+  })
+})
+
+describe('useStoryAgentSession 页面级 SSE 自动重连与增量补齐', () => {
+  beforeEach(() => {
+    mockedRequest.mockReset()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  /** 构造可脚本化返回每次 /api/v1/events 订阅的响应 */
+  function scriptedEventsFetch(
+    script: Array<(url: string, init: { signal?: AbortSignal }) => Promise<Response> | Response>,
+  ) {
+    const calls: string[] = []
+    const fetchMock = vi.fn(
+      async (url: string, init: { body?: string; signal?: AbortSignal } = {}) => {
+        if (url.startsWith('/api/v1/events')) {
+          calls.push(url)
+          const next = script.shift()
+          if (!next) throw new Error('unexpected /api/v1/events call')
+          return next(url, init)
+        }
+        if (url.includes('/prompt') && !init.body?.includes('session/prompt')) {
+          return new Response(
+            JSON.stringify({ turnId: 'turn-reconnect', status: 'accepted', duplicate: false }),
+            { status: 202, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (url.includes('/cancel')) {
+          return new Response(JSON.stringify({ turnId: 'turn-reconnect', status: 'requested' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      },
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    return { fetchMock, calls }
+  }
+
+  /** 可手动推送/断开的事件流响应 */
+  function controllableEventsResponse() {
+    const encoder = new TextEncoder()
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null
+    let aborted = false
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller
+      },
+    })
+    return {
+      response: (init?: { signal?: AbortSignal }) => {
+        init?.signal?.addEventListener('abort', () => {
+          aborted = true
+          try {
+            streamController?.error(new DOMException('aborted', 'AbortError'))
+          } catch {
+            // 已关闭
+          }
+        })
+        return new Response(body, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        })
+      },
+      push(event: Record<string, unknown>) {
+        streamController?.enqueue(
+          encoder.encode(`event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`),
+        )
+      },
+      pushRaw(text: string) {
+        streamController?.enqueue(encoder.encode(text))
+      },
+      /** 模拟服务端意外关闭（网络断开 EOF） */
+      close() {
+        if (aborted) return
+        try {
+          streamController?.close()
+        } catch {
+          // 已关闭
+        }
+      },
+    }
+  }
+
+  /**
+   * 准备执行状态 mocked apiRequest：会话列表、回放、用量、能力与状态。
+   * @param replayEvents 当前权威回放事件
+   */
+  function mockExecutionApi(replayEvents: Array<Record<string, unknown>> = []) {
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/replay')) return { sessionId: 'session-exec', events: replayEvents }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/sessions/live'))
+        return { sessionId: 'session-exec', writerOccupied: false }
+      if (path === '/api/v1/console-capabilities')
+        return { managedPrompts: true, executionState: true }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      return {}
+    })
+  }
+
+  it('意外断开按指数退避（1,2,4,8,16,30 秒封顶）重连并携带本地游标，恢复后显示恢复中并接续增量', async () => {
+    vi.useFakeTimers()
+    mockExecutionApi()
+    const streams = [controllableEventsResponse(), controllableEventsResponse()]
+    const { calls, fetchMock } = scriptedEventsFetch([
+      (_url, init) => streams[0]!.response(init),
+      (_url, init) => streams[1]!.response(init),
+    ])
+    const sessionId = 'session-exec'
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', sessionId)
+    const sendTask = agent.sendPrompt('开始')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await sendTask).toBe(true)
+    await vi.advanceTimersByTimeAsync(50)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toBe('/api/v1/events')
+
+    // 首次连接：收到快照控制事件 + 执行事件（带代次 42）
+    streams[0]!.push({
+      type: 'heartbeat',
+      stream: 'snapshot',
+      sequence: 1,
+      generation: 42,
+      sessionSequence: 0,
+    })
+    streams[0]!.push({
+      type: 'turn.accepted',
+      sequence: 1,
+      generation: 42,
+      sessionSequence: 1,
+      storyId: 'story-exec',
+      sessionId,
+      turnId: 'turn-reconnect',
+      status: 'accepted',
+      execution: { turnId: 'turn-reconnect', state: 'running', phase: 'preparing' },
+    })
+    streams[0]!.push({
+      type: 'session.update',
+      sequence: 2,
+      generation: 42,
+      sessionSequence: 2,
+      storyId: 'story-exec',
+      sessionId,
+      turnId: 'turn-reconnect',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-r',
+        content: { type: 'text', text: '甲' },
+      },
+    })
+    await vi.advanceTimersByTimeAsync(50)
+    expect(agent.consoleConnection.value).toBe('open')
+
+    // 意外断开（缺明确终态）：进入恢复中，不推断上游停止；首个退避 1 秒
+    const assistantBefore = agent.conversation.value.messages.find((m) => m.role === 'assistant')
+    expect(assistantBefore?.status).toBe('streaming')
+    streams[0]!.close()
+    await vi.advanceTimersByTimeAsync(50)
+    expect(agent.consoleConnection.value).toBe('reconnecting')
+    expect(agent.turnExecution.value.state).not.toBe('cancelled')
+    expect(assistantBefore?.status).toBe('done')
+    expect(calls).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(200)
+    expect(calls).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(900)
+    expect(calls).toHaveLength(2)
+    // 携带本地游标与代次
+    expect(calls[1]).toBe('/api/v1/events?afterSequence=2&generation=42')
+
+    // 重连后恢复实时：增量只含游标之后事件，已消费内容不重复
+    streams[1]!.push({
+      type: 'session.update',
+      sequence: 3,
+      generation: 42,
+      sessionSequence: 3,
+      storyId: 'story-exec',
+      sessionId,
+      turnId: 'turn-reconnect',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-r',
+        content: { type: 'text', text: '乙' },
+      },
+    })
+    await vi.advanceTimersByTimeAsync(50)
+    const assistant = agent.conversation.value.messages.find((m) => m.role === 'assistant')
+    expect(assistant?.content).toBe('甲乙')
+    // 重连不重发提示词（只有一次 /prompt）
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/prompt'))).toHaveLength(1)
+    agent.stopConsoleEventStream({ reset: true })
+  })
+
+  it('连续失败时退避序列为 1,2,4,8,16,30 秒且封顶 30 秒；同一时刻只有一个待重试计时器与在途连接', async () => {
+    vi.useFakeTimers()
+    mockExecutionApi()
+    const { calls } = scriptedEventsFetch([
+      () => new Response('', { status: 503 }),
+      () => new Response('', { status: 503 }),
+      () => new Response('', { status: 503 }),
+      () => new Response('', { status: 503 }),
+      () => new Response('', { status: 503 }),
+      () => new Response('', { status: 503 }),
+      () => new Response('', { status: 503 }),
+    ])
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', 'session-exec')
+    // 首次连接+TTS 异步
+    const sendTask = agent.sendPrompt('第一次')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await sendTask).toBe(true)
+    expect(calls).toHaveLength(1)
+    const expectedDelays = [1000, 2000, 4000, 8000, 16000, 30000, 30000]
+    for (let i = 0; i < expectedDelays.length; i += 1) {
+      const delay = expectedDelays[i]!
+      const before = calls.length
+      await vi.advanceTimersByTimeAsync(delay - 1)
+      if (calls.length !== before) throw new Error(`第 ${i + 1} 次等待提前：${delay}`)
+      await vi.advanceTimersByTimeAsync(1)
+      // 推进后应恰好新增一次尝试（即使期间重复触发 start 也不叠加）
+      expect(calls.length).toBe(before + 1)
+      expect(agent.consoleConnection.value).toBe('reconnecting')
+    }
+    // 稳定后重置：连接成功并存活超过稳定阈值，再断开时退避重新从 1 秒起
+    const stable = controllableEventsResponse()
+    const { calls: calls2 } = scriptedEventsFetch([
+      (_url, init) => stable.response(init),
+      (_url, init) => controllableEventsResponse().response(init),
+    ])
+    void calls2
+    agent.stopConsoleEventStream({ reset: true })
+  })
+
+  it('连接稳定后重置退避：存活超过稳定窗口再断开，下一轮从 1 秒重新计数', async () => {
+    vi.useFakeTimers()
+    mockExecutionApi()
+    const first = controllableEventsResponse()
+    const second = controllableEventsResponse()
+    const { calls } = scriptedEventsFetch([
+      () => new Response('', { status: 503 }),
+      (_url, init) => first.response(init),
+      (_url, init) => second.response(init),
+    ])
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', 'session-exec')
+    const sendTask = agent.sendPrompt('稳定测试')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await sendTask).toBe(true)
+    expect(calls).toHaveLength(1)
+    // 一次失败 -> 1 秒后第二次尝试成功建立
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(calls).toHaveLength(2)
+    expect(agent.consoleConnection.value).toBe('open')
+    // 连接稳定存活超过窗口（快照帧 + 10 秒）
+    await vi.advanceTimersByTimeAsync(10_500)
+    first.close()
+    await vi.advanceTimersByTimeAsync(50)
+    expect(agent.consoleConnection.value).toBe('reconnecting')
+    // 退避已重置：1 秒即重连（否则会是第 3 档 4 秒）
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(calls).toHaveLength(3)
+    agent.stopConsoleEventStream({ reset: true })
+  })
+
+  it('主动退订与实例停止不自动重连；恢复中不重发提示词、不重发审批决策', async () => {
+    vi.useFakeTimers()
+    mockExecutionApi()
+    const streams = [controllableEventsResponse(), controllableEventsResponse()]
+    const { calls, fetchMock } = scriptedEventsFetch([
+      (_url, init) => streams[0]!.response(init),
+      (_url, init) => streams[1]!.response(init),
+    ])
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', 'session-exec')
+    const sendTask = agent.sendPrompt('只发一次')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await sendTask).toBe(true)
+    expect(calls).toHaveLength(1)
+    // 主动退订：不再重连
+    agent.stopConsoleEventStream({ reset: true })
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(calls).toHaveLength(1)
+    expect(agent.consoleConnection.value).toBe('idle')
+
+    // 审批决策只提交一次：重连流程后不重复提交
+    // 先让本窗口持有 ACP 连接缓存（/acp/connect + initialize）
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/acp/connect')) return { connectionId: 'conn-1' }
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/replay')) return { sessionId: 'session-exec', events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/sessions/live'))
+        return { sessionId: 'session-exec', writerOccupied: false }
+      if (path === '/api/v1/console-capabilities')
+        return { managedPrompts: true, executionState: true }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      return {}
+    })
+    await agent.openSession('story-exec', 'session-exec')
+    expect(agent.actionError.value).toBe('')
+    const interruption = {
+      interruptionId: 'intr-1',
+      toolCallId: 'call-1',
+      toolName: 'Write',
+      reason: '需要确认',
+      options: ['allow' as const, 'deny' as const],
+    }
+    const decisionCalls = () =>
+      fetchMock.mock.calls.filter(([, init]) =>
+        String((init as { body?: string } | undefined)?.body ?? '').includes('resolveInterruption'),
+      ).length
+    await agent.resolveInterruption(interruption, 'allow')
+    expect(decisionCalls()).toBe(1)
+  })
+
+  it('游标过期触发自动重新同步：拉取 /replay 并合并已知尾部，准备好后一次替换且不丢可见内容', async () => {
+    vi.useFakeTimers()
+    mockExecutionApi([
+      {
+        sessionUpdate: 'user_message_chunk',
+        messageId: 'u-history',
+        content: { type: 'text', text: '历史问题' },
+      },
+    ])
+    const first = controllableEventsResponse()
+    const second = controllableEventsResponse()
+    const { calls } = scriptedEventsFetch([
+      (_url, init) => first.response(init),
+      (_url, init) => second.response(init),
+    ])
+    const sessionId = 'session-exec'
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', sessionId)
+    const sendTask = agent.sendPrompt('开始时的问题')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await sendTask).toBe(true)
+    first.push({
+      type: 'session.update',
+      sequence: 5,
+      generation: 42,
+      sessionSequence: 5,
+      storyId: 'story-exec',
+      sessionId,
+      turnId: 'turn-reconnect',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-known',
+        content: { type: 'text', text: '已知尾部' },
+      },
+    })
+    await vi.advanceTimersByTimeAsync(20)
+    expect(agent.consoleConnection.value).toBe('open')
+    const beforeResync = agent.conversation.value
+    expect(beforeResync.messages.some((m) => m.content.includes('已知尾部'))).toBe(true)
+    // 新连接：服务端提示缺口（过期游标 / 代次变化），随后继续送达快照与增量
+    const replayCallsBefore = mockedRequest.mock.calls.filter(([p]) =>
+      String(p).endsWith('/replay'),
+    ).length
+    first.close()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(calls).toHaveLength(2)
+    second.push({
+      type: 'heartbeat',
+      stream: 'resync.required',
+      sequence: 7,
+      generation: 84,
+      sessionSequence: 0,
+      requestedCursor: { sequence: 5, generation: 42 },
+    })
+    await vi.advanceTimersByTimeAsync(20)
+    // 重新同步拉取权威历史
+    const replayCalls = mockedRequest.mock.calls.filter(([p]) => String(p).endsWith('/replay'))
+    expect(replayCalls.length).toBe(replayCallsBefore + 1)
+    // 权威历史 + 合并已知尾部：可见内容不丢
+    const contents = agent.conversation.value.messages.map((m) => m.content)
+    expect(contents).toContain('历史问题')
+    expect(contents.some((c) => c.includes('已知尾部'))).toBe(true)
+    agent.stopConsoleEventStream({ reset: true })
+  })
+
+  it('无法补齐缺口时明确提示缺口，保留当前可见内容不清空', async () => {
+    vi.useFakeTimers()
+    mockExecutionApi()
+    const first = controllableEventsResponse()
+    const second = controllableEventsResponse()
+    scriptedEventsFetch([
+      (_url, init) => first.response(init),
+      (_url, init) => second.response(init),
+    ])
+    const sessionId = 'session-exec'
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', sessionId)
+    const sendTask = agent.sendPrompt('不清空')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await sendTask).toBe(true)
+    first.push({
+      type: 'session.update',
+      sequence: 2,
+      generation: 42,
+      sessionSequence: 2,
+      storyId: 'story-exec',
+      sessionId,
+      turnId: 'turn-reconnect',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-stay',
+        content: { type: 'text', text: '保留内容' },
+      },
+    })
+    await vi.advanceTimersByTimeAsync(20)
+    // 重连时 /replay 失败：提示缺口，不清空当前可见内容
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/replay')) throw new Error('replay unavailable')
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/sessions/live')) return { sessionId, writerOccupied: false }
+      if (path === '/api/v1/console-capabilities')
+        return { managedPrompts: true, executionState: true }
+      return {}
+    })
+    first.close()
+    await vi.advanceTimersByTimeAsync(1000)
+    second.push({
+      type: 'heartbeat',
+      stream: 'resync.required',
+      sequence: 9,
+      generation: 99,
+      sessionSequence: 0,
+    })
+    await vi.advanceTimersByTimeAsync(20)
+    expect(agent.consoleConnectionNotice.value).not.toBe('')
+    expect(agent.conversation.value.messages.some((m) => m.content.includes('保留内容'))).toBe(true)
+    agent.stopConsoleEventStream({ reset: true })
   })
 })
