@@ -150,6 +150,13 @@ export interface AcpRouteDeps {
   /** Node 侧轮次管理器；提供后开放页面级 SSE 与托管发送入口 */
   turnManager?: AcpTurnManager
   /**
+   * 可选：把已归一化的 GET 通知交给轮次管理器统一归属、去重与广播。
+   * 仅对存在活动托管轮次的会话生效；无归属事件仍走默认回放采集，保持外部会话与轻量回复行为不变。
+   */
+  onTurnSessionUpdate?: (
+    input: AcpCollectedSessionUpdate & { update: Record<string, unknown>; storyId: string },
+  ) => boolean
+  /**
    * 一次 ACP 交互结束后的回调（正常结束 / 上游报错 / 客户端 abort 都会调用，放在 finally 里）。
    * 用于失效会话相关缓存与回放写切换：session/new 全量清；有 sessionId 的写操作在采集成功时保留回放增量，
    * 未采集到事件、流异常或追加 fallback 时回退清空该会话回放。
@@ -645,6 +652,26 @@ function createExchangeCollector(
     }
   }
   const onSessionUpdate = (input: AcpCollectedSessionUpdate): void => {
+    // 通知流归属明确时先交给轮次管理器统一归并；由它负责回放写入与页面 SSE 广播。
+    if (source === 'get' && deps.onTurnSessionUpdate) {
+      const update = asRecord(input.event.update)
+      if (update) {
+        // 只有确认存在活动轮次时才交给管理器统一归并；无法归属的通知仍按原有采集路径处理，
+        // 保持轻量回复确认与外部会话行为不变。
+        if (deps.turnManager?.hasActiveTurn(input.sessionId, storyId)) {
+          let handled = false
+          try {
+            handled = deps.onTurnSessionUpdate({ ...input, update, storyId })
+          } catch {
+            // 统一归并异常时回退默认采集，避免通知更新丢失
+          }
+          if (handled) {
+            tracker.handled += 1
+            return
+          }
+        }
+      }
+    }
     const customHandler = deps.onSessionUpdate
     if (customHandler) {
       customHandler(input)

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { appendSessionReplayEvents } from '../aggregator/sessions-cache.js'
 import type { AcpConnectionOwner } from './acp-connection-owner.js'
 import type { CodeBuddyApi } from './codebuddy-api.js'
 import type { StoryService } from './story-service-supervisor.js'
@@ -6,15 +7,32 @@ import type { StoryService } from './story-service-supervisor.js'
 /** 页面级 SSE 事件类型；后续工单可在此扩展状态、审批与终态事件 */
 export type ConsoleEventType = 'session.update' | 'turn.accepted' | 'turn.finished' | 'heartbeat'
 
-/** 页面级事件负载：带需求、会话、轮次与全局单调事件序号 */
+/**
+ * 页面级事件负载：带需求、会话、轮次与单调事件序号。
+ * `generation` 与 `sessionSequence` 为后续断线恢复/游标校验预留；本工单只保证同会话单调不回退。
+ */
 export interface ConsoleEvent {
   type: ConsoleEventType
   sequence: number
+  generation: number
+  sessionSequence: number
   storyId: string
   sessionId: string
   turnId: string
   update?: Record<string, unknown>
   status?: string
+  /** 上游流方向：POST 主来源或 GET 补充来源 */
+  source?: 'post' | 'get'
+  /** 当前事件是否新写入回放；双流重复为 false */
+  appended?: boolean
+}
+
+/** 外部采集入口的单条更新：复用路由层已归一化的回放事件形状 */
+export interface CollectedTurnUpdate {
+  source: 'post' | 'get'
+  sessionId: string
+  event: Record<string, unknown>
+  update: Record<string, unknown>
 }
 
 /** 消息受理响应 */
@@ -59,8 +77,12 @@ const SNAPSHOT_LIMIT = 200
 export class AcpTurnManager {
   private readonly listeners = new Set<(event: ConsoleEvent) => void>()
   private readonly turns = new Map<string, ManagedTurn>()
+  private readonly activeTurnsBySession = new Map<string, ManagedTurn>()
   private readonly recentEvents: ConsoleEvent[] = []
+  private readonly sessionSequences = new Map<string, number>()
   private sequence = 0
+  /** 进程内控制台代次；服务重启后递增，供后续游标恢复识别旧代次 */
+  private readonly generation = Date.now()
 
   /** @param deps 轮次管理器依赖 */
   constructor(private readonly deps: TurnManagerDeps) {}
@@ -107,6 +129,8 @@ export class AcpTurnManager {
       key: { storyId, sessionId, sendId, content },
     }
     this.turns.set(dedupeKey, turn)
+    // 同一主会话同时只允许一个主动轮次；GET 通知按当前活动轮次归属，绝不写入未登记会话。
+    this.activeTurnsBySession.set(`${storyId}\u0000${sessionId}`, turn)
     this.emit('turn.accepted', storyId, sessionId, turnId, { status: 'accepted' })
 
     // 上游消费在后台进行：浏览器断开与订阅数量均不影响本轮次。
@@ -116,6 +140,7 @@ export class AcpTurnManager {
         status: 'error',
         message,
       })
+      this.activeTurnsBySession.delete(`${storyId}\u0000${sessionId}`)
     })
     return { turnId, status: 'accepted', duplicate: false }
   }
@@ -156,16 +181,87 @@ export class AcpTurnManager {
         for (const line of lines) {
           const frame = this.parseFrame(line)
           if (!frame) continue
-          this.emit('session.update', storyId, sessionId, turnId, { update: frame })
+          this.collect({
+            source: 'post',
+            sessionId,
+            update: frame,
+            event: { type: 'sessionUpdate', sessionId, update: frame },
+          })
         }
       }
       const tail = buffer + decoder.decode()
       const tailFrame = this.parseFrame(tail)
-      if (tailFrame) this.emit('session.update', storyId, sessionId, turnId, { update: tailFrame })
+      if (tailFrame) {
+        this.collect({
+          source: 'post',
+          sessionId,
+          update: tailFrame,
+          event: { type: 'sessionUpdate', sessionId, update: tailFrame },
+        })
+      }
       this.emit('turn.finished', storyId, sessionId, turnId, { status: 'completed' })
     } finally {
+      // 终端事件后仍保留短暂归属窗口：GET 通知可能晚于 POST 结束到达。
+      setTimeout(() => {
+        if (this.activeTurnsBySession.get(`${storyId}\u0000${sessionId}`)?.turnId === turnId) {
+          this.activeTurnsBySession.delete(`${storyId}\u0000${sessionId}`)
+        }
+      }, 30_000).unref?.()
       releaseUse()
     }
+  }
+
+  /**
+   * 判断某会话是否存在可归属的活动轮次。
+   * @param sessionId 会话 ID
+   * @returns 存在返回 true
+   */
+  hasActiveTurn(sessionId: string, storyId?: string): boolean {
+    return [...this.activeTurnsBySession.values()].some(
+      (candidate) =>
+        candidate.key.sessionId === sessionId &&
+        (storyId === undefined || candidate.key.storyId === storyId),
+    )
+  }
+
+  /**
+   * 接收已归一化的 ACP 会话更新（POST 与 GET 共用）。
+   * 无活动轮次或会话未登记时不写入当前会话；写入统一走回放缓存，再由页面 SSE 广播一次。
+   * @param input 采集到的更新
+   * @returns 是否实际写入回放；归属不明或去重丢弃时返回 false
+   */
+  collect(input: CollectedTurnUpdate & { storyId?: string }): boolean {
+    // 只接管本控制台登记且仍在归属窗口内的轮次；无归属通知不得进入当前会话。
+    // 同一需求 + 会话共同确定归属；sessionId 重名但需求不同时不得串话。
+    const active = [...this.activeTurnsBySession.values()].find(
+      (candidate) =>
+        candidate.key.sessionId === input.sessionId &&
+        (input.storyId === undefined || candidate.key.storyId === input.storyId),
+    )
+    if (!active) return false
+    const { storyId, sessionId, turnId } = {
+      storyId: active.key.storyId,
+      sessionId: active.key.sessionId,
+      turnId: active.turnId,
+    }
+    let appendResult: ReturnType<typeof appendSessionReplayEvents>
+    try {
+      appendResult = appendSessionReplayEvents(storyId, sessionId, [input.event], {
+        source: input.source,
+      })
+    } catch {
+      return false
+    }
+    const appended = appendResult.appended > 0
+    // 回放层已判定为重复的事件不再广播：页面 SSE 只呈现一次，避免双推导致跳动。
+    if (appended) {
+      this.emit('session.update', storyId, sessionId, turnId, {
+        update: input.update,
+        source: input.source,
+        appended,
+      })
+    }
+    return appended
   }
 
   /**
@@ -209,9 +305,14 @@ export class AcpTurnManager {
     payload: Record<string, unknown>,
   ): void {
     this.sequence += 1
+    const sessionKey = `${storyId}\u0000${sessionId}`
+    const sessionSequence = (this.sessionSequences.get(sessionKey) ?? 0) + 1
+    this.sessionSequences.set(sessionKey, sessionSequence)
     const event: ConsoleEvent = {
       type,
       sequence: this.sequence,
+      generation: this.generation,
+      sessionSequence,
       storyId,
       sessionId,
       turnId,

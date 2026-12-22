@@ -818,4 +818,78 @@ describe('useStoryAgentSession Node 托管发送与页面级 SSE', () => {
     ])
     vi.unstubAllGlobals()
   })
+
+  it('统一事件流按会话序号去重，重复推送不重复渲染', async () => {
+    const sessionId = 'session-sequence'
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/replay')) return { sessionId, events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path === '/api/v1/console-capabilities') return { managedPrompts: true }
+      return {}
+    })
+    const fetchMock = vi.fn(async (url: string, init: { body?: string } = {}) => {
+      if (url === '/api/v1/events')
+        return consoleEventsResponse([
+          {
+            type: 'turn.accepted',
+            sequence: 1,
+            sessionSequence: 1,
+            generation: 7,
+            storyId: 'story-sequence',
+            sessionId,
+            turnId: 'turn-seq',
+            status: 'accepted',
+          },
+          {
+            type: 'session.update',
+            sequence: 2,
+            sessionSequence: 2,
+            generation: 7,
+            storyId: 'story-sequence',
+            sessionId,
+            turnId: 'turn-seq',
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              messageId: 'a-seq',
+              content: { type: 'text', text: '一次' },
+            },
+          },
+          {
+            type: 'session.update',
+            sequence: 3,
+            sessionSequence: 2,
+            generation: 7,
+            storyId: 'story-sequence',
+            sessionId,
+            turnId: 'turn-seq',
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              messageId: 'a-seq',
+              content: { type: 'text', text: '一次' },
+            },
+          },
+        ])
+      if (url.includes('/prompt') && !init.body?.includes('session/prompt')) {
+        return new Response(
+          JSON.stringify({ turnId: 'turn-seq', status: 'accepted', duplicate: false }),
+          { status: 202, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-sequence', sessionId)
+    await flushAsync()
+    expect(await agent.sendPrompt('序号问题')).toBe(true)
+    await flushAsync()
+
+    expect(agent.conversation.value.messages.map((m) => [m.role, m.content])).toEqual([
+      ['user', '序号问题'],
+      ['assistant', '一次'],
+    ])
+    vi.unstubAllGlobals()
+  })
 })
