@@ -1,8 +1,19 @@
-import { unwrapCodeBuddyData, type CodeBuddyApi } from './codebuddy-api.js'
-import type { StoryService } from './story-service-supervisor.js'
+import { CodeBuddyApiError, unwrapCodeBuddyData, type CodeBuddyApi } from './codebuddy-api.js'
+import { StoryServiceStoppedError, type StoryService } from './story-service-supervisor.js'
 
 /** 空闲连接回收的默认宽限期（毫秒） */
 export const ACP_IDLE_RELEASE_MS = 10 * 60 * 1000
+
+/**
+ * 判断错误是否表明「connectionId 已失效」（需要重新 connect + initialize）。
+ * 上游对未知/过期连接返回 404 或 400/409；这类错误不是网络抖动，复用原连接只会继续失败。
+ * 503 只表示实例暂时不可用，不应丢弃仍可能有效的连接。
+ * @param error 上游错误
+ * @returns 需要重建连接时返回 true
+ */
+export function isAcpConnectionInvalidError(error: unknown): boolean {
+  return error instanceof CodeBuddyApiError && [400, 404, 409].includes(error.status)
+}
 
 /** 协商后记录的服务端信息；原样保存，不驱动业务分支 */
 export interface AcpServerInfo {
@@ -83,6 +94,8 @@ export class AcpConnectionOwner {
   private readonly connections = new Map<string, ManagedAcpConnection>()
   private readonly pending = new Map<string, Promise<ManagedAcpConnection>>()
   private readonly idleReleaseMs: number
+  /** 已标记停止的实例：停止后不再发起 connect/initialize（实例重启/主动断开会清除） */
+  private readonly stoppedSignals = new Map<string, true>()
 
   /**
    * @param deps 连接所有者依赖
@@ -92,11 +105,41 @@ export class AcpConnectionOwner {
   }
 
   /**
+   * 登记某实例已停止：释放当前连接，并登记停止标记（停止后不再尝试 connect/initialize）。
+   * @param storyId 需求 ID
+   */
+  markStopped(storyId: string): void {
+    this.release(storyId)
+    this.stoppedSignals.set(storyId, true)
+  }
+
+  /**
+   * 登记某实例已恢复运行：清除停止标记，允许后续重新建立连接。
+   * @param storyId 需求 ID
+   */
+  markRunning(storyId: string): void {
+    this.stoppedSignals.delete(storyId)
+  }
+
+  /**
+   * 判断某实例是否已被标记为停止。
+   * @param storyId 需求 ID
+   * @returns 已停止返回 true
+   */
+  isStopped(storyId: string): boolean {
+    return this.stoppedSignals.has(storyId)
+  }
+
+  /**
    * 取得某实例已初始化的连接；并发调用共享同一次 connect + initialize。
    * @param storyId 需求 ID
    * @returns 带 connectionId 的连接快照
    */
   async ensure(storyId: string, readOnly = false): Promise<{ connectionId: string }> {
+    // 实例已停止：不发起 connect/initialize（避免唤醒或对已停止实例重试）
+    if (this.stoppedSignals.has(storyId)) {
+      throw new StoryServiceStoppedError(storyId)
+    }
     const existing = this.connections.get(storyId)
     if (existing) {
       this.suspendIdleRelease(existing)
@@ -155,6 +198,53 @@ export class AcpConnectionOwner {
   /** 释放所有连接（服务关闭时调用；不发起上游请求） */
   releaseAll(): void {
     for (const storyId of [...this.connections.keys()]) this.release(storyId)
+  }
+
+  /**
+   * 判断某实例当前是否存在可复用的连接（不发起上游请求，不唤醒实例）。
+   * @param storyId 需求 ID
+   * @returns 已登记且未释放返回 true
+   */
+  has(storyId: string): boolean {
+    return this.connections.has(storyId)
+  }
+
+  /**
+   * 仅在给定 connectionId 仍是当前登记连接时释放它；已被其他路径重建的连接不受影响。
+   * 用于通知流收到 404 等「连接失效」信号后让下一次取用重新 initialize。
+   * @param storyId 需求 ID
+   * @param connectionId 调用方观察到失效的连接 ID
+   * @returns 实际释放了当前连接返回 true
+   */
+  releaseIfCurrent(storyId: string, connectionId: string): boolean {
+    const connection = this.connections.get(storyId)
+    if (!connection || connection.connectionId !== connectionId) return false
+    this.release(storyId)
+    return true
+  }
+
+  /**
+   * 在已持有连接上执行一次上游调用；只有确认 connectionId 失效（400/404/409）时
+   * 才释放当前连接并重新 connect + initialize 重试一次，其它错误原样抛出（由调用方按退避重试）。
+   * 并发调用共享同一次重建（`ensure` 单飞）。
+   * @param storyId 需求 ID
+   * @param operation 使用 connectionId 执行的上游调用
+   * @returns 调用结果
+   */
+  async runWithConnection<T>(
+    storyId: string,
+    operation: (connectionId: string) => Promise<T>,
+  ): Promise<T> {
+    const { connectionId } = await this.ensure(storyId)
+    try {
+      return await operation(connectionId)
+    } catch (error) {
+      if (!isAcpConnectionInvalidError(error)) throw error
+      // 连接已失效：丢弃本次使用的连接并重新握手；并发失败只重建一次
+      this.releaseIfCurrent(storyId, connectionId)
+      const reconnected = await this.ensure(storyId)
+      return operation(reconnected.connectionId)
+    }
   }
 
   /**

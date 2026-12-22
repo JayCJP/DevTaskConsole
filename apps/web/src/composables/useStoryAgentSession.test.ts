@@ -351,6 +351,14 @@ async function flushAsync(rounds = 6): Promise<void> {
   }
 }
 
+describe('useStoryAgentSession 导出控制器', () => {
+  it('页面级 SSE 订阅可由外部启动/退订（供宿主在挂载时建立后台事件通道）', () => {
+    const agent = useStoryAgentSession()
+    expect(typeof agent.startConsoleEventStream).toBe('function')
+    agent.stopConsoleEventStream({ reset: true })
+  })
+})
+
 describe('useStoryAgentSession 消息去重、轻量回复与回放触发边界', () => {
   beforeEach(() => {
     mockedRequest.mockReset()

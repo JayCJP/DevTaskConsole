@@ -22,14 +22,22 @@ const props = withDefaults(
     backButtonThreshold?: number
     /** 列表最大高度（透传到根节点样式） */
     maxHeight?: string
+    /** 用户上翻阅读期间累计的新内容条数（0 不提示；>0 在回到底部按钮上提示「N 条新内容」） */
+    unseenCount?: number
   }>(),
   {
     autoScroll: true,
     showBackButton: true,
     backButtonThreshold: 64,
     maxHeight: '100%',
+    unseenCount: 0,
   },
 )
+
+/** 滚动位置事件：供宿主记录当前会话视图是否在底部（不抢焦点、不自动滚底） */
+const emit = defineEmits<{
+  (event: 'scroll-state', state: { atBottom: boolean }): void
+}>()
 
 /** 实际滚动列表（内层） */
 const listRef = ref<HTMLElement | null>(null)
@@ -48,7 +56,11 @@ function checkNearBottom(): boolean {
 
 /** 容器滚动时同步底部状态 */
 function onScroll(): void {
-  isAtBottom.value = checkNearBottom()
+  const next = checkNearBottom()
+  if (next !== isAtBottom.value) {
+    isAtBottom.value = next
+    emit('scroll-state', { atBottom: next })
+  }
 }
 
 /**
@@ -138,7 +150,8 @@ defineExpose({ scrollToBottom })
       class="job-output-scroll-bottom-btn"
       @click="scrollToBottom(true)"
     >
-      回到底部
+      <template v-if="unseenCount > 0">有 {{ unseenCount }} 条新内容</template>
+      <template v-else>回到底部</template>
     </button>
   </div>
 </template>

@@ -4,7 +4,9 @@
 
 **Blocked by:** 04 ACP 双流归并与消息去重, 05 Session 执行状态管理与实时展示
 
-**Status:** ready-for-agent
+**Status:** resolved
+
+**实现：** 合并提交 `2e6fc8e`。每个需求一条通知通道，意外 EOF/读取失败按 1/2/4/8/16/30 秒退避（稳定 10 秒重置），仅在 400/404/409 确认失效时释放并重新 connect+initialize，通知流断开不影响健康 POST；`runWithConnection` 失效重建重试一次；POST 缺终态保持 GET、标记 `unconfirmed` 与 `gapNotice`，校准直读上游 replay 合并补发、不重发 prompt 不用 resume；两类流独立退避清理；脱敏日志 `ACP_UPSTREAM_RECONNECT`。验证：lint 0 error、typecheck 通过、server 95 files/876 tests、web 51 files/413 tests 全绿。
 
 - [ ] GET 通知流意外 EOF 或读取失败后按退避重建，复用有效连接，不中断健康 POST
 - [ ] 检测连接是否真实存活，connectionId 失效才重新 initialize
