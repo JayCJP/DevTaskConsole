@@ -4,11 +4,11 @@ import { pipeline } from 'node:stream/promises'
 import { acpConnectResponseSchema, acpJsonRpcRequestSchema } from '@devtask/shared'
 import { CodeBuddyApi, CodeBuddyApiError, unwrapCodeBuddyData } from '../services/codebuddy-api.js'
 import { AcpConnectionOwner } from '../services/acp-connection-owner.js'
-import { AcpTurnManager } from '../services/acp-turn-manager.js'
+import { AcpTurnManager, TurnCancelMismatchError } from '../services/acp-turn-manager.js'
 import type { StoryService } from '../services/story-service-supervisor.js'
 import { appendSessionReplayEvents, type ReplayAppendResult } from '../aggregator/sessions-cache.js'
 import { codeBuddyError, StoryWorkspaceUnavailableError } from './errors.js'
-import { acpConnectionIdSchema, storyParamsSchema } from './schemas.js'
+import { acpConnectionIdSchema, codeBuddySessionIdSchema, storyParamsSchema } from './schemas.js'
 import { invalidParameters } from './support.js'
 
 /** ACP 上游流的方向：`post` 为 JSON-RPC 请求响应流（如 session/prompt），`get` 为通知流 */
@@ -844,6 +844,39 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
     } catch (error) {
       return reply.code(409).send({
         error: { message: error instanceof Error ? error.message : 'Prompt rejected.' },
+      })
+    }
+  })
+
+  /**
+   * 托管取消入口：必须指明目标轮次 `turnId`。
+   * 仅在目标轮次仍与该会话当前活动轮次匹配时，由 Node 向持有连接转发无 RPC id 的 `session/cancel` 通知；
+   * 同一轮次重复取消幂等（不再发上游）；不匹配/过期/轮次已结束返回 409，绝不作用于新一轮。
+   * 通知已发送仅表示「取消已请求」，上游未确认时返回 `status:'unconfirmed'`，不谎报远端已停止。
+   */
+  app.post('/api/v1/stories/:storyId/sessions/:id/cancel', async (request, reply) => {
+    const paramsSchema = storyParamsSchema.extend({ id: codeBuddySessionIdSchema })
+    const params = paramsSchema.safeParse(request.params)
+    const body = request.body as { turnId?: unknown } | undefined
+    const turnId = typeof body?.turnId === 'string' ? body.turnId.trim() : ''
+    if (!params.success || !turnId) return invalidParameters(reply)
+    if (!deps.turnManager) {
+      return reply.code(404).send({ error: { message: 'Managed prompts are unavailable.' } })
+    }
+    try {
+      const outcome = await deps.turnManager.cancel(params.data.storyId, params.data.id, turnId)
+      return outcome
+    } catch (error) {
+      if (error instanceof TurnCancelMismatchError) {
+        return reply.code(409).send({
+          error: { code: error.code, message: error.message },
+        })
+      }
+      return reply.code(500).send({
+        error: {
+          code: 'TURN_CANCEL_FAILED',
+          message: error instanceof Error ? error.message : 'Cancel request failed.',
+        },
       })
     }
   })

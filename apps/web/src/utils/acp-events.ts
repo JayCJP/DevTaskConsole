@@ -111,6 +111,11 @@ export type AcpExecutionState =
   | 'refusal'
   | 'error'
   | 'unconfirmed'
+  /** 本地已中断：立即停止本地动画，等待远端确认；远端事实（迟到结果）不得改写该标记 */
+  | 'locally_cancelled'
+
+/** 本地中断后的远端取消观察状态：requested 仅表示通知已请求，unconfirmed 表示远端未确认停止 */
+export type AcpCancelStatus = 'requested' | 'unconfirmed'
 
 export interface AcpConversationState {
   messages: AcpChatMessage[]
@@ -127,6 +132,16 @@ export interface AcpConversationState {
   executionToolName?: string
   /** 已落定的终态或待确认时间（毫秒） */
   executionFinishedAt?: number
+  /** 本地点击停止后的取消观察状态（仅当前会话）：等待远端确认或远端未确认 */
+  cancelStatus?: AcpCancelStatus
+  /** 取消未确认 / 取消失败的原因（仅用于提示，不据此宣称远端已停止） */
+  cancelError?: string
+  /** 本地中断发生时刻（毫秒）；迟到远端结果不得清除该标记 */
+  locallyCancelledAt?: number
+  /** 远端明确 stopReason（迟到结果 / 终态），仅记录远端事实，不覆盖本地中断标记 */
+  remoteStopReason?: string
+  /** 本地已中断后到达的远端阶段事件（迟到事实），不驱动本地界面阶段与动画 */
+  remotePhase?: string
   /** 直接驱动正文流式的托管轮次消息 id（由 useStoryAgentSession 维护，仅供渲染落点判断） */
   managedAssistantId?: string
   /** 最近一次 usage_update 的上下文用量（used/size），用于展示进度与上下文占比 */
@@ -896,13 +911,14 @@ function resolveReplayUserTargetIndex(state: AcpConversationState, matchedIndex:
   return matchedIndex === state.messages.length - 1 ? matchedIndex : -1
 }
 
-/** 已落定的执行终态：终态后迟到事件不再改写 */
+/** 已落定的执行终态：终态后迟到事件不再改写。`locally_cancelled` 属于本地中断标记，同样不被迟到结果改写 */
 const EXECUTION_TERMINAL_STATES = new Set<AcpExecutionState>([
   'completed',
   'cancelled',
   'refusal',
   'error',
   'unconfirmed',
+  'locally_cancelled',
 ])
 
 /**
@@ -912,6 +928,85 @@ const EXECUTION_TERMINAL_STATES = new Set<AcpExecutionState>([
  */
 export function isExecutionTerminal(state: AcpExecutionState | undefined): boolean {
   return state !== undefined && EXECUTION_TERMINAL_STATES.has(state)
+}
+
+/**
+ * 本地中断（点击停止）：立即结束本地动画并保留已输出正文与工具记录，
+ * 不改写为远端已取消（`cancelled` 仅由远端明确 `session_end(cancelled)` 收敛）。
+ * 远端是否停止由取消观察状态（取消请求/未确认/迟到结果）另行展示。
+ * @param state 会话状态（原地更新）
+ */
+export function applyLocalCancel(state: AcpConversationState): void {
+  state.executionState = 'locally_cancelled'
+  state.locallyCancelledAt = Date.now()
+  state.executionFinishedAt = state.executionFinishedAt ?? Date.now()
+  // 立即结束本地动画：流式助手消息收敛为 cancelled，过程中未完成的工具标记为中断；
+  // 已输出正文、思考、工具记录与计划全部保留可见。
+  for (const msg of state.messages) {
+    if (msg.role !== 'assistant' || msg.status !== 'streaming') continue
+    if (msg.kind === 'compact') continue
+    msg.status = 'cancelled'
+    for (const tc of msg.toolCalls) {
+      if (tc.status === 'pending' || tc.status === 'in_progress' || tc.status === 'running') {
+        tc.status = 'failed'
+      }
+    }
+  }
+  state.agentPhase = 'idle'
+  state.lastPhase = { phase: 'idle' }
+  delete state.executionToolName
+  delete state.managedAssistantId
+}
+
+/**
+ * 记录取消观察状态（本地中断后由取消接口返回或 SSE 广播驱动）。
+ * - `requested`：通知已请求，仍等待远端确认；
+ * - `unconfirmed`：取消失败或远端未确认，不得宣称远端已停止。
+ * @param state 会话状态（原地更新）
+ * @param status 取消观察状态
+ * @param errorMessage 未确认原因
+ */
+export function applyCancelObservation(
+  state: AcpConversationState,
+  status: AcpCancelStatus,
+  errorMessage?: string,
+): void {
+  state.cancelStatus = status
+  if (status === 'unconfirmed' && errorMessage) state.cancelError = errorMessage
+  else if (status === 'requested') delete state.cancelError
+  // 本地中断标记保持到远端明确终态；此处理只更新观察状态，不改写本地中断与动画。
+}
+
+/** 本地中断后的横幅描述（与远端事实分离，不谎报远端已停止） */
+export interface LocalCancelBanner {
+  kind: 'cancelled-requested' | 'cancelled-unconfirmed'
+  tone: 'warn' | 'err'
+  text: string
+  recheckable: boolean
+}
+
+/**
+ * 依据本地中断后的取消观察状态生成横幅文案：
+ * - 已请求/未知：显示「已中断 · 等待远端确认」；
+ * - 取消失败或远端未确认：显示「本地已中断，远端停止未确认」并保留重新核对入口。
+ * @param state 会话状态
+ * @returns 横幅描述
+ */
+export function resolveLocalCancelBanner(state: AcpConversationState): LocalCancelBanner {
+  if (state.cancelStatus === 'unconfirmed') {
+    return {
+      kind: 'cancelled-unconfirmed',
+      tone: 'err',
+      text: '本地已中断，远端停止未确认',
+      recheckable: true,
+    }
+  }
+  return {
+    kind: 'cancelled-requested',
+    tone: 'warn',
+    text: '已中断 · 等待远端确认',
+    recheckable: false,
+  }
 }
 
 /**
@@ -978,6 +1073,7 @@ export function deriveSessionExecutionMark(
   if (state === 'waiting_permission') return { kind: 'permission', label: '待审批' }
   if (state === 'waiting_answer') return { kind: 'answer', label: '等待回答' }
   if (state === 'unconfirmed') return { kind: 'unconfirmed', label: '结果待确认' }
+  // 本地已中断：不再显示执行中/待处理标记，保持会话列表安静
   return null
 }
 
@@ -1466,9 +1562,14 @@ export function applySessionUpdate(
   if (kind === 'session_end') {
     const stopReason = update.stopReason
     // 明确终态只归并一次：已落定的终态不被迟到的 session_end 改写。
+    // 本地已中断后，迟到结果（远端事实）不得改写本地中断标记、不得重启动画。
     if (isExecutionTerminal(state.executionState)) {
       state.agentPhase = 'idle'
       state.lastPhase = { phase: 'idle' }
+      // 仅记录远端事实供展示：本地中断标记保持不变；若取消观察状态仍为未确认则维持。
+      if (state.executionState === 'locally_cancelled') {
+        state.remoteStopReason = typeof stopReason === 'string' ? stopReason : undefined
+      }
       return
     }
     if (stopReason === 'cancelled' || stopReason === 'refusal') {
@@ -1556,6 +1657,12 @@ export function applySessionUpdate(
         typeof phaseInfo.startedAt === 'number' && Number.isFinite(phaseInfo.startedAt)
           ? phaseInfo.startedAt
           : Date.now()
+      // 本地已中断 / 已落定终态：迟到的阶段事件只记录远端已知阶段，不改回进行中，不重启动画。
+      const locallyCancelled = state.executionState === 'locally_cancelled'
+      if (locallyCancelled) {
+        state.remotePhase = phase
+        return
+      }
       state.agentPhase = phase
       state.lastPhase = {
         phase,

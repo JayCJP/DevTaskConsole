@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  applyCancelObservation,
   applyExecutionUnconfirmed,
+  applyLocalCancel,
   applySessionUpdate,
   buildConversationFromReplay,
   createEmptyConversationState,
   deriveSessionExecutionMark,
+  isExecutionTerminal,
+  resolveLocalCancelBanner,
   type AcpConversationState,
 } from './acp-events'
 
@@ -837,5 +841,136 @@ describe('托管轮次：模型输出多段不提前收尾，只由明确终态�
     applySessionUpdate(state, { sessionUpdate: 'session_end', stopReason: 'end_turn' })
     expect(state.messages[0]!.status).toBe('done')
     expect(state.executionState).toBe('completed')
+  })
+})
+
+describe('本地中断与迟到远端结果', () => {
+  /** 构造托管轮次状态：已输出正文 + 进行中的工具，流式阶段为 model_streaming */
+  function buildStreamingManagedState(): AcpConversationState {
+    const state = createEmptyConversationState()
+    state.messages.push({
+      id: 'local-assistant-1',
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      interruptions: [],
+      status: 'streaming',
+      createdAt: 1,
+    })
+    state.managedAssistantId = 'local-assistant-1'
+    state.executionState = 'running'
+    state.agentPhase = 'model_streaming'
+    applySessionUpdate(state, {
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'a-1',
+      content: { type: 'text', text: '已输出的第一段' },
+    })
+    applySessionUpdate(state, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-1',
+      toolName: 'Bash',
+      title: '执行命令',
+      kind: 'execute',
+      status: 'in_progress',
+    })
+    return state
+  }
+
+  it('点击停止立即结束本地动画、保留已输出正文与工具记录，标记为本地已中断而非远端已取消', () => {
+    const state = buildStreamingManagedState()
+    applyLocalCancel(state)
+
+    expect(state.executionState).toBe('locally_cancelled')
+    expect(isExecutionTerminal(state.executionState)).toBe(true)
+    expect(typeof state.locallyCancelledAt).toBe('number')
+    // 本地动画立即结束：消息不再是 streaming
+    const msg = state.messages[0]!
+    expect(msg.status).toBe('cancelled')
+    // 保留已输出正文与工具记录（工具标记为中断但记录仍在）
+    expect(msg.content).toBe('已输出的第一段')
+    expect(msg.toolCalls).toHaveLength(1)
+    expect(msg.toolCalls[0]!.toolName).toBe('Bash')
+    expect(msg.toolCalls[0]!.status).toBe('failed')
+    // 不复用远端终态 cancelled：在远端确认前不宣称远端已停止
+    expect(state.executionState).not.toBe('cancelled')
+    // 会话列表不再显示执行中/待处理标记
+    expect(deriveSessionExecutionMark(state.executionState)).toBeNull()
+    // 正在执行的工具阶段标签被清除
+    expect(state.agentPhase).toBe('idle')
+    expect(state.executionToolName).toBeUndefined()
+  })
+
+  it('迟到远端结果可更新远端事实，但不改写本地中断标记、不重启动画', () => {
+    const state = buildStreamingManagedState()
+    applyLocalCancel(state)
+    const cancelledAt = state.locallyCancelledAt
+    const msg = state.messages[0]!
+
+    // 远端迟到上报 session_end(end_turn)：只记录远端事实
+    applySessionUpdate(state, { sessionUpdate: 'session_end', stopReason: 'end_turn' })
+    expect(state.executionState).toBe('locally_cancelled')
+    expect(state.locallyCancelledAt).toBe(cancelledAt)
+    expect(state.remoteStopReason).toBe('end_turn')
+    // 不重新启动生成动画：消息保持 cancelled，正文未变
+    expect(msg.status).toBe('cancelled')
+    expect(msg.content).toBe('已输出的第一段')
+
+    // 迟到的阶段/正文更新也不把本地中断改回 running 或重启流式
+    applySessionUpdate(state, phaseUpdate('model_streaming'))
+    expect(state.executionState).toBe('locally_cancelled')
+    expect(state.agentPhase).toBe('idle')
+    expect(msg.status).toBe('cancelled')
+  })
+
+  it('取消观察状态（请求中/未确认）独立于本地中断标记，不宣称为远端已停止', () => {
+    const state = buildStreamingManagedState()
+    applyLocalCancel(state)
+    applyCancelObservation(state, 'requested')
+    expect(state.cancelStatus).toBe('requested')
+    expect(state.cancelError).toBeUndefined()
+    expect(state.executionState).toBe('locally_cancelled')
+
+    applyCancelObservation(state, 'unconfirmed', 'cancel failed')
+    expect(state.cancelStatus).toBe('unconfirmed')
+    expect(state.cancelError).toBe('cancel failed')
+    // 未确认也不把本地中断改写成远端已取消
+    expect(state.executionState).toBe('locally_cancelled')
+  })
+
+  it('本地已中断后 SSE 断流不进入结果待确认，不改写本地中断标记', () => {
+    const state = buildStreamingManagedState()
+    applyLocalCancel(state)
+    applyExecutionUnconfirmed(state)
+    expect(state.executionState).toBe('locally_cancelled')
+    expect(state.messages[0]!.status).toBe('cancelled')
+  })
+})
+
+describe('本地中断横幅文案', () => {
+  it('已请求取消显示「已中断 · 等待远端确认」；未确认显示「本地已中断，远端停止未确认」并保留重新核对入口', () => {
+    const state = createEmptyConversationState()
+    applyCancelObservation(state, 'requested')
+    expect(resolveLocalCancelBanner(state)).toEqual({
+      kind: 'cancelled-requested',
+      tone: 'warn',
+      text: '已中断 · 等待远端确认',
+      recheckable: false,
+    })
+
+    applyCancelObservation(state, 'unconfirmed', 'cancel exploded')
+    expect(resolveLocalCancelBanner(state)).toEqual({
+      kind: 'cancelled-unconfirmed',
+      tone: 'err',
+      text: '本地已中断，远端停止未确认',
+      recheckable: true,
+    })
+  })
+
+  it('默认（未请求远端取消）不宣称已请求远端确认', () => {
+    const state = createEmptyConversationState()
+    expect(resolveLocalCancelBanner(state).text).toBe('已中断 · 等待远端确认')
+    expect(resolveLocalCancelBanner(state).recheckable).toBe(false)
   })
 })

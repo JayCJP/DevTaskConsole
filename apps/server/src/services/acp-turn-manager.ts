@@ -4,9 +4,17 @@ import type { AcpConnectionOwner } from './acp-connection-owner.js'
 import type { CodeBuddyApi } from './codebuddy-api.js'
 import type { StoryService } from './story-service-supervisor.js'
 
-/** 页面级 SSE 事件类型；状态、终态与心跳共用一条会话事件流 */
+/** 页面级 SSE 事件类型；状态、终态、取消与心跳共用一条会话事件流 */
 export type ConsoleEventType =
-  'session.update' | 'turn.accepted' | 'turn.status' | 'turn.finished' | 'heartbeat'
+  | 'session.update'
+  | 'turn.accepted'
+  | 'turn.status'
+  | 'turn.cancel_requested'
+  | 'turn.finished'
+  | 'heartbeat'
+
+/** 远端取消请求的观察结果：仅用于区分「远端已确认停止」与「本地已中断、远端未确认」 */
+export type TurnCancelStatus = 'requested' | 'unconfirmed'
 
 /** 上游 agentPhase 枚举（与 OpenAPI AgentPhaseInfo.phase 一致） */
 export type TurnAgentPhase =
@@ -173,6 +181,23 @@ const SNAPSHOT_LIMIT = 200
 /** 终态后继续保留轮次归属的窗口：GET 通知可能晚于 POST 结束到达 */
 const SETTLE_RETENTION_MS = 30_000
 
+/** 取消不匹配 / 已结束时的显式拒绝错误，路由层映射为 409 且不得转发上游 */
+export class TurnCancelMismatchError extends Error {
+  readonly code = 'TURN_MISMATCH'
+  constructor(message: string) {
+    super(message)
+    this.name = 'TurnCancelMismatchError'
+  }
+}
+
+/** 取消失败但已写入本地远端未确认事实：调用方仍返回 200，不谎报远端已停止 */
+export interface TurnCancelOutcome {
+  turnId: string
+  status: TurnCancelStatus
+  duplicate: boolean
+  errorMessage?: string
+}
+
 /** 服务关闭后等待宿主最终确定终态的最长时间（毫秒） */
 const HOST_FINISH_TIMEOUT_MS = 2_000
 
@@ -205,6 +230,8 @@ export class AcpTurnManager {
   private readonly recentEventsBySession = new Map<string, ConsoleEvent[]>()
   private readonly sessionSequences = new Map<string, number>()
   private readonly pendingInteractionsBySession = new Map<string, PendingInteraction[]>()
+  /** 轮次取消观察结果：仅在途/已请求轮次记录，终态保留供多窗口回读 */
+  private readonly cancelStates = new Map<string, TurnCancelOutcome>()
   private sequence = 0
   /** 进程内控制台代次；服务重启后递增，供后续游标恢复识别旧代次 */
   private readonly generation = Date.now()
@@ -227,6 +254,7 @@ export class AcpTurnManager {
   /** 清空待处理交互与归属窗口定时器（服务关闭时调用，不发起上游请求） */
   close(): void {
     this.pendingInteractionsBySession.clear()
+    this.cancelStates.clear()
   }
 
   /**
@@ -303,6 +331,85 @@ export class AcpTurnManager {
       })
     })
     return { turnId, status: 'accepted', duplicate: false }
+  }
+
+  /**
+   * 按目标轮次（turnId）向当前持有者发送 `session/cancel` 通知。
+   * - 仅在目标轮次仍是该会话当前活动轮次（且尚未落定终态）时转发；
+   * - 同一轮次的取消幂等，已请求/未确认时重复调用返回 duplicate，不再发上游；
+   * - 通知发送成功只表示「已请求」，不等于远端已停止；发送失败/未确认时返回 unconfirmed 并保留重新核对入口。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param turnId 客户端指定的目标轮次（过期/不匹配时必须拒绝，不得作用于新一轮）
+   * @returns 取消受理结果；轮次不匹配或已结束时抛出 TurnCancelMismatchError
+   */
+  async cancel(storyId: string, sessionId: string, turnId: string): Promise<TurnCancelOutcome> {
+    const key = `${storyId}\u0000${sessionId}`
+    const active = this.activeTurnsBySession.get(key)
+    if (!active || active.turnId !== turnId) {
+      throw new TurnCancelMismatchError(
+        active
+          ? `cancel rejected: turn ${turnId} does not match the active turn ${active.turnId}`
+          : `cancel rejected: turn ${turnId} is no longer active`,
+      )
+    }
+    if (active.settled) {
+      throw new TurnCancelMismatchError(`cancel rejected: turn ${turnId} has already finished`)
+    }
+    const existing = this.cancelStates.get(turnId)
+    // 同一轮次重复取消：即使上次发送失败（unconfirmed）也不再重复发送；多窗口与重复点击都幂等，统一标 duplicate。
+    if (existing) return { ...existing, duplicate: true }
+
+    // 先登记请求中状态并广播：多窗口立刻看到「取消已请求」（仍不等于远端已停止），避免并发重复发送。
+    const pending: TurnCancelOutcome = { turnId, status: 'requested', duplicate: false }
+    this.cancelStates.set(turnId, pending)
+
+    try {
+      const { connectionId } = await this.deps.connectionOwner.ensure(storyId, true)
+      const service = await this.deps.ensureStoryService(storyId, { allowStopped: false })
+      await this.deps.api.request(
+        service.port,
+        '/api/v1/acp',
+        'POST',
+        {
+          jsonrpc: '2.0',
+          method: 'session/cancel',
+          params: { sessionId, turnId },
+        },
+        { headers: { 'acp-connection-id': connectionId } },
+      )
+      this.emit('turn.cancel_requested', storyId, sessionId, turnId, {
+        status: 'requested',
+        execution: { ...active.execution },
+      })
+      return { ...pending }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'cancel request failed'
+      const failed: TurnCancelOutcome = {
+        turnId,
+        status: 'unconfirmed',
+        duplicate: false,
+        errorMessage: message,
+      }
+      // 失败仍保留远端未确认事实：不自动重发，保留远程未确认提示与重新核对入口。
+      this.cancelStates.set(turnId, failed)
+      this.emit('turn.cancel_requested', storyId, sessionId, turnId, {
+        status: 'unconfirmed',
+        message,
+        execution: { ...active.execution },
+      })
+      return failed
+    }
+  }
+
+  /**
+   * 读取某轮次的取消观察状态（不访问上游）。
+   * @param turnId 轮次 ID
+   * @returns 取消观察结果；未请求过取消返回 undefined
+   */
+  getCancelState(turnId: string): TurnCancelOutcome | undefined {
+    const state = this.cancelStates.get(turnId)
+    return state ? { ...state } : undefined
   }
 
   /**
@@ -526,11 +633,13 @@ export class AcpTurnManager {
     const sessionEvents = this.recentEventsBySession.get(key)
     const lastEventSequence = sessionEvents?.[sessionEvents.length - 1]?.sessionSequence
     const active = this.activeTurnsBySession.get(key)
+    const cancel = active ? this.cancelStates.get(active.turnId) : undefined
     return {
       storyId,
       sessionId,
       tracked: Boolean(active),
       ...(active ? { turn: { ...active.execution } } : {}),
+      ...(cancel ? { cancel: { ...cancel } } : {}),
       pendingInteractions: (this.pendingInteractionsBySession.get(key) ?? []).map((item) => ({
         ...item,
         ...(item.options ? { options: [...item.options] } : {}),
@@ -792,6 +901,8 @@ export class AcpTurnManager {
     const key = `${turn.key.storyId}\u0000${turn.key.sessionId}`
     this.pendingInteractionsBySession.delete(key)
     const { storyId, sessionId } = turn.key
+    // 迟到结果可更新远端事实（终态）；取消请求曾未确认时，终态不代表远端确认了取消，
+    // 取消观察记录保留供前端展示「远端未确认 / 迟到结果」并保持本地中断标记不被改写。
     this.emit('turn.finished', storyId, sessionId, turn.turnId, {
       status: terminal.state,
       execution: { ...next },
