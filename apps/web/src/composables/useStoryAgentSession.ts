@@ -76,8 +76,16 @@ export function useStoryAgentSession() {
               turnId?: string
               update?: Record<string, unknown>
               status?: string
+              sequence?: number
+              sessionSequence?: number
             }
             if (!event.storyId || !event.sessionId || !event.type) return
+            // Node 归并后的事件带单调序号；按序号跳过快照与实时边界的重复投递。
+            const eventSequence = event.sessionSequence ?? event.sequence
+            if (typeof eventSequence === 'number') {
+              if (eventSequence <= lastConsoleEventSequence) return
+              lastConsoleEventSequence = eventSequence
+            }
             // 带归属字段即证明对端为控制台事件流；旧代理流无这些字段，不启用托管路径。
             consoleEventsAvailable = true
             if (event.storyId !== activeStoryId.value) return
@@ -147,6 +155,8 @@ export function useStoryAgentSession() {
   let promptAbortController: AbortController | null = null
   let consoleEventsAbortController: AbortController | null = null
   let consoleEventsAvailable: boolean | undefined
+  /** 已消费的控制台事件序号：同一会话的重复推送与快照回放不再重复渲染 */
+  let lastConsoleEventSequence = 0
   /** 已受理轮次：sendId → turnId，供终态事件精确定位乐观占位消息 */
   const managedTurns = new Map<string, { turnId: string; assistantId: string }>()
   let openSequence = 0

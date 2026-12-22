@@ -824,6 +824,15 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     api: codeBuddyApi,
     connectionOwner: acpConnectionOwner,
     turnManager: acpTurnManager,
+    onTurnSessionUpdate: (input) =>
+      // GET 通知流与 POST 提示词流统一进入轮次管理器：按活动轮次归属、共享回放去重与页面 SSE。
+      acpTurnManager.collect({
+        source: input.source,
+        storyId: input.storyId,
+        sessionId: input.sessionId,
+        event: input.event,
+        update: input.update,
+      }),
     // 帧解析 / 采集回调异常的结构化日志（不中断透传）
     logReplayError: logAcpReplayError,
     ...(options.replaySource ? { replaySource: options.replaySource } : {}),
