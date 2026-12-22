@@ -4,17 +4,22 @@ import type { AcpConnectionOwner } from './acp-connection-owner.js'
 import type { CodeBuddyApi } from './codebuddy-api.js'
 import type { StoryService } from './story-service-supervisor.js'
 
-/** 页面级 SSE 事件类型；状态、终态、取消与心跳共用一条会话事件流 */
+/** 页面级 SSE 事件类型；状态、终态、取消、待处理交互与心跳共用一条会话事件流 */
 export type ConsoleEventType =
   | 'session.update'
   | 'turn.accepted'
   | 'turn.status'
   | 'turn.cancel_requested'
+  | 'turn.interaction'
+  | 'interaction.resolved'
   | 'turn.finished'
   | 'heartbeat'
 
 /** 远端取消请求的观察结果：仅用于区分「远端已确认停止」与「本地已中断、远端未确认」 */
 export type TurnCancelStatus = 'requested' | 'unconfirmed'
+
+/** 审批决策枚举：沿用既有 interruption_request → resolveInterruption 决策语义，不新增取值 */
+export type InteractionDecision = 'allow' | 'allowAll' | 'deny' | 'rejectAndExitPlan'
 
 /** 上游 agentPhase 枚举（与 OpenAPI AgentPhaseInfo.phase 一致） */
 export type TurnAgentPhase =
@@ -39,7 +44,7 @@ export type TurnExecutionState =
   | 'error'
   | 'unconfirmed'
 
-/** 待处理交互（审批 / 提问），按会话维护，供状态接口与页面展示 */
+/** 待处理交互（审批 / 提问），按会话维护，供状态接口、恢复与页面展示 */
 export interface PendingInteraction {
   kind: 'permission' | 'user'
   interruptionId: string
@@ -47,7 +52,40 @@ export interface PendingInteraction {
   toolName?: string
   reason?: string
   options?: string[]
+  /** 审批 / 提问原始载荷（如用户提问的 toolInput），仅在存在时携带 */
+  toolInput?: unknown
+  /** 所属轮次：提交决策时校验轮次匹配；无活动轮次（如提问阶段）时缺省 */
+  turnId?: string
   receivedAt: number
+}
+
+/** 已处理交互（审批 / 提问）的记录：用于多窗口同步收起与幂等校验 */
+export interface ResolvedInteraction {
+  kind: 'permission' | 'user'
+  interruptionId: string
+  toolCallId?: string
+  toolName?: string
+  decision?: string
+  /** 所属轮次（提交决策时校验、对账用）；不参与自动重发 */
+  turnId?: string
+  resolvedAt: number
+  /** 处理来源：approval（用户提交决策）/ upstream（上游 permissionResolved）/ turn（轮次终态失效） */
+  source: 'approval' | 'upstream' | 'turn'
+}
+
+/** 交互决策提交结果（接口返回与多窗口共享） */
+export interface InteractionDecisionOutcome {
+  storyId: string
+  sessionId: string
+  turnId?: string
+  interruptionId: string
+  /** 决策枚举（用户提问无枚举时缺省） */
+  decision?: InteractionDecision
+  /** true 表示此前已处理或同批重复提交，未再次发往上游 */
+  duplicate: boolean
+  /** 当前是否仍在上游提交中 */
+  pending?: boolean
+  resolvedAt?: number
 }
 
 /**
@@ -233,9 +271,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+/** 交互决策提交的显式拒绝错误：路由层按 status 映射为对应 HTTP 状态（不唤醒实例、不访问上游） */
+export class InteractionDecisionError extends Error {
+  constructor(
+    readonly code:
+      | 'INTERACTION_NOT_PENDING'
+      | 'INTERACTION_TURN_MISMATCH'
+      | 'INTERACTION_DECISION_INVALID'
+      | 'INTERACTION_UPSTREAM_ERROR',
+    message: string,
+    readonly status: number,
+  ) {
+    super(message)
+    this.name = 'InteractionDecisionError'
+  }
+}
+
 /**
  * 在 Node 侧登记轮次、持续消费上游 POST 流并维护每个轮次独立的执行状态。
- * 浏览器订阅只接收事件，不参与上游生命周期；重连、取消与恢复留给后续工单。
+ * 浏览器订阅只接收事件，不参与上游生命周期；待处理交互由 Node 保存，供离开后恢复、多窗口同步与单次提交。
  */
 export class AcpTurnManager {
   private readonly listeners = new Set<(event: ConsoleEvent) => void>()
@@ -244,6 +298,10 @@ export class AcpTurnManager {
   private readonly recentEventsBySession = new Map<string, ConsoleEvent[]>()
   private readonly sessionSequences = new Map<string, number>()
   private readonly pendingInteractionsBySession = new Map<string, PendingInteraction[]>()
+  /** 已处理交互（审批 / 提问）：按会话最近已处理记录 + 按会话的已处理 ID 集合（供幂等 / 同步收起 / 校验） */
+  private readonly resolvedBySession = new Map<string, ResolvedInteraction[]>()
+  /** 在途交互决策（`storyId\0sessionId\0interruptionId`）：并发同项只提交一次 */
+  private readonly interactionDecisions = new Map<string, InteractionDecisionOutcome>()
   /** 轮次取消观察结果：仅在途/已请求轮次记录，终态保留供多窗口回读 */
   private readonly cancelStates = new Map<string, TurnCancelOutcome>()
   private sequence = 0
@@ -277,9 +335,11 @@ export class AcpTurnManager {
     this.hostFinish = promise
   }
 
-  /** 清空待处理交互与归属窗口定时器（服务关闭时调用，不发起上游请求） */
+  /** 清空待处理交互、已处理记录与归属窗口定时器（服务关闭时调用，不发起上游请求） */
   close(): void {
     this.pendingInteractionsBySession.clear()
+    this.resolvedBySession.clear()
+    this.interactionDecisions.clear()
     this.cancelStates.clear()
   }
 
@@ -736,6 +796,403 @@ export class AcpTurnManager {
   }
 
   /**
+   * 提交一次审批 / 用户提问决策（沿用 `_codebuddy.ai/resolveInterruption` 决策链路与枚举）。
+   * - 校验所属会话、轮次与待处理项：会话归属不符、待处理项不存在 / 已失效、轮次不匹配均拒绝（抛 InteractionDecisionError），不访问上游；
+   * - 多窗口 / 并发重复提交只向上游提交一次：首个请求登记在途即移出待处理列表，后续调用返回同一结果（duplicate=true）；
+   * - 提交成功后同步到所有观察者并立即收起：广播 `interaction.resolved` 与全量 `turn.interaction`（已处理项不再恢复）；
+   * - 上游调用失败：项恢复为待处理、不谎报已处理，允许重试。
+   * @param storyId 所属需求
+   * @param sessionId 所属会话
+   * @param input.interruptionId 待处理项（interruptionId）
+   * @param input.decision 决策枚举（用户提问可缺省）
+   * @param input.answers 既有 answers 扩展（如 feedback）
+   * @param input.turnId 所属轮次校验（与实际所属轮次不符时拒绝；路由层要求必填）
+   * @param input.toolCallId 可选：关联工具调用校验（与待处理项的 toolCallId 不符时不匹配）
+   * @returns 提交结果（多窗口共享同一结果）
+   */
+  async submitInteractionDecision(
+    storyId: string,
+    sessionId: string,
+    input: {
+      interruptionId: string
+      decision?: InteractionDecision
+      answers?: Record<string, unknown>
+      turnId?: string
+      toolCallId?: string
+    },
+  ): Promise<InteractionDecisionOutcome> {
+    const key = `${storyId}\u0000${sessionId}`
+    const inflightKey = `${key}\u0000${input.interruptionId}`
+    // 1) 已有在途或已成功提交的同一待处理项：多窗口 / 并发只提交一次，返回同一结果（不重复访问上游）
+    const inflight = this.interactionDecisions.get(inflightKey)
+    if (inflight) {
+      if (input.turnId && inflight.turnId && input.turnId !== inflight.turnId) {
+        throw new InteractionDecisionError(
+          'INTERACTION_TURN_MISMATCH',
+          `interaction ${input.interruptionId} does not belong to turn ${input.turnId}`,
+          409,
+        )
+      }
+      return { ...inflight, duplicate: true }
+    }
+    // 2) 已处理（无论来自用户决策、上游 permissionResolved 还是轮次终态）：幂等返回原结果，不再访问上游
+    const previous = this.findResolvedInteraction(key, input.interruptionId)
+    if (previous) {
+      if (input.turnId && previous.turnId && input.turnId !== previous.turnId) {
+        throw new InteractionDecisionError(
+          'INTERACTION_TURN_MISMATCH',
+          `interaction ${input.interruptionId} does not belong to turn ${input.turnId}`,
+          409,
+        )
+      }
+      return {
+        storyId,
+        sessionId,
+        ...(previous.turnId ? { turnId: previous.turnId } : {}),
+        interruptionId: input.interruptionId,
+        ...(previous.decision ? { decision: previous.decision as InteractionDecision } : {}),
+        duplicate: true,
+        resolvedAt: previous.resolvedAt,
+      }
+    }
+    // 3) 待处理项校验：所属会话（key）、待处理项、所属轮次与决策枚举
+    const item = (this.pendingInteractionsBySession.get(key) ?? []).find(
+      (candidate) =>
+        candidate.interruptionId === input.interruptionId &&
+        (input.toolCallId === undefined ||
+          !candidate.toolCallId ||
+          candidate.toolCallId === input.toolCallId),
+    )
+    if (!item) {
+      throw new InteractionDecisionError(
+        'INTERACTION_NOT_PENDING',
+        `interaction ${input.interruptionId} is not pending in this session`,
+        409,
+      )
+    }
+    if (input.turnId && input.turnId !== item.turnId) {
+      throw new InteractionDecisionError(
+        'INTERACTION_TURN_MISMATCH',
+        `interaction ${input.interruptionId} does not belong to turn ${input.turnId}`,
+        409,
+      )
+    }
+    if (item.kind === 'permission' && !input.decision) {
+      throw new InteractionDecisionError(
+        'INTERACTION_DECISION_INVALID',
+        `permission ${input.interruptionId} requires a decision`,
+        400,
+      )
+    }
+    const outcome: InteractionDecisionOutcome = {
+      storyId,
+      sessionId,
+      ...(item.turnId ? { turnId: item.turnId } : {}),
+      interruptionId: item.interruptionId,
+      ...(input.decision ? { decision: input.decision } : {}),
+      duplicate: false,
+      pending: true,
+    }
+    this.interactionDecisions.set(inflightKey, outcome)
+    // 多窗口只提交一次：登记在途即视为已处理（从待处理列表移除），并发提交直接返回同一结果
+    this.removePendingItem(key, item.interruptionId)
+    try {
+      const { connectionId } = await this.deps.connectionOwner.ensure(storyId, true)
+      const service = await this.deps.ensureStoryService(storyId, { allowStopped: false })
+      const toolCallId = item.toolCallId ?? item.interruptionId
+      await this.deps.api.request(
+        service.port,
+        '/api/v1/acp',
+        'POST',
+        {
+          jsonrpc: '2.0',
+          id: 0,
+          method: '_codebuddy.ai/resolveInterruption',
+          params: {
+            sessionId,
+            toolCallId,
+            ...(input.decision ? { decision: input.decision } : {}),
+            ...(input.answers ? { answers: input.answers } : {}),
+          },
+        },
+        { headers: { 'acp-connection-id': connectionId } },
+      )
+      const resolved: ResolvedInteraction = {
+        kind: item.kind,
+        interruptionId: item.interruptionId,
+        ...(item.toolCallId ? { toolCallId: item.toolCallId } : {}),
+        ...(item.toolName ? { toolName: item.toolName } : {}),
+        ...(input.decision ? { decision: input.decision } : {}),
+        ...(item.turnId ? { turnId: item.turnId } : {}),
+        resolvedAt: Date.now(),
+        source: 'approval',
+      }
+      this.recordResolved(key, resolved)
+      const done: InteractionDecisionOutcome = {
+        ...outcome,
+        pending: false,
+        resolvedAt: resolved.resolvedAt,
+      }
+      this.interactionDecisions.set(inflightKey, done)
+      // 提交成功：广播已处理事件给所有观察者（同步收起，不重发决策），并广播该会话最新待处理全量（已移除该项）
+      this.emitResolved(storyId, sessionId, resolved)
+      this.emitInteractions(storyId, sessionId, this.pendingInteractionsBySession.get(key) ?? [])
+      return { ...done }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'resolve interaction failed'
+      // 上游调用失败：恢复为待处理（允许重试），记录失败原因但不谎报已处理
+      const current = this.pendingInteractionsBySession.get(key) ?? []
+      if (!current.some((candidate) => candidate.interruptionId === item.interruptionId)) {
+        current.push(item)
+        this.pendingInteractionsBySession.set(key, current)
+      }
+      this.interactionDecisions.delete(inflightKey)
+      this.emitInteractions(storyId, sessionId, current)
+      throw new InteractionDecisionError('INTERACTION_UPSTREAM_ERROR', message, 502)
+    }
+  }
+
+  /**
+   * 查找某会话最近一次已处理交互记录。
+   * @param key 会话键
+   * @param interruptionId 交互 ID
+   * @returns 已处理记录；未找到返回 undefined
+   */
+  private findResolvedInteraction(
+    key: string,
+    interruptionId: string,
+  ): ResolvedInteraction | undefined {
+    const list = this.resolvedBySession.get(key) ?? []
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      if (list[index]!.interruptionId === interruptionId) return list[index]
+    }
+    return undefined
+  }
+
+  /**
+   * 从会话待处理列表移除某项（不广播；调用方决定是否广播 / 收起）。
+   * @param key 会话键
+   * @param interruptionId 交互 ID
+   * @returns 被移除的待处理项；不存在返回 undefined
+   */
+  private removePendingItem(key: string, interruptionId: string): PendingInteraction | undefined {
+    const list = this.pendingInteractionsBySession.get(key)
+    if (!list) return undefined
+    const index = list.findIndex((candidate) => candidate.interruptionId === interruptionId)
+    if (index < 0) return undefined
+    const [removed] = list.splice(index, 1)
+    if (list.length) this.pendingInteractionsBySession.set(key, list)
+    else this.pendingInteractionsBySession.delete(key)
+    return removed
+  }
+
+  /**
+   * 记录一条已处理交互并保留最近记录（供幂等与轮次校验）；不向外部广播。
+   * @param key 会话键
+   * @param resolved 已处理记录
+   */
+  private recordResolved(key: string, resolved: ResolvedInteraction): void {
+    const list = this.resolvedBySession.get(key) ?? []
+    list.push(resolved)
+    if (list.length > SNAPSHOT_LIMIT) list.splice(0, list.length - SNAPSHOT_LIMIT)
+    this.resolvedBySession.set(key, list)
+  }
+
+  /**
+   * 广播单条已处理交互（interaction.resolved）：多窗口收到后立即收起对应审批卡片。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param resolved 已处理记录
+   */
+  private emitResolved(storyId: string, sessionId: string, resolved: ResolvedInteraction): void {
+    const turnId = this.activeTurnsBySession.get(`${storyId}\u0000${sessionId}`)?.turnId ?? ''
+    this.emit('interaction.resolved', storyId, sessionId, turnId, {
+      interactionId: resolved.interruptionId,
+      toolCallId: resolved.toolCallId,
+      decision: resolved.decision,
+      ...(resolved.turnId ? { turnId: resolved.turnId } : {}),
+    })
+  }
+
+  /**
+   * 广播会话当前待处理交互全量列表（turn.interaction）：空数组表示已全部收起 / 失效。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param items 当前待处理项
+   */
+  private emitInteractions(storyId: string, sessionId: string, items: PendingInteraction[]): void {
+    const turnId = this.activeTurnsBySession.get(`${storyId}\u0000${sessionId}`)?.turnId ?? ''
+    this.emit('turn.interaction', storyId, sessionId, turnId, {
+      pendingInteractions: this.clonePending(items),
+    })
+  }
+
+  /**
+   * 广播某轮次所属会话当前的待处理交互全量列表（空数组表示已全部收起 / 失效）。
+   * @param turn 轮次
+   */
+  private emitInteractionsForTurn(turn: ManagedTurn): void {
+    const { storyId, sessionId } = turn.key
+    const items = this.pendingInteractionsBySession.get(`${storyId}\u0000${sessionId}`) ?? []
+    this.emit('turn.interaction', storyId, sessionId, turn.turnId, {
+      pendingInteractions: this.clonePending(items),
+    })
+  }
+
+  /**
+   * 生成待处理交互的只读副本（options 数组不共享引用）。
+   * @param items 待处理项
+   * @returns 副本数组
+   */
+  private clonePending(items: PendingInteraction[]): PendingInteraction[] {
+    return items.map((item) => ({
+      ...item,
+      ...(item.options ? { options: [...item.options] } : {}),
+    }))
+  }
+
+  /**
+   * 处理一条有归属的 session/update 对应的待处理交互新增（审批 `interruption_request` 或携带
+   * `codebuddy.ai/interruptionRequest` 扩展的用户提问）：
+   * - 记录所属轮次（提交决策时校验轮次匹配）与原始载荷（用户提问的 toolInput）；
+   * - 同一待处理项再次到达不重复登记。
+   * @param turn 轮次
+   * @param update 归一化后的 SessionUpdate 体
+   * @returns 是否新增了待处理交互（需要广播）
+   */
+  private syncInteractionsFromUpdate(turn: ManagedTurn, update: Record<string, unknown>): boolean {
+    const { storyId, sessionId } = turn.key
+    const key = `${storyId}\u0000${sessionId}`
+    const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
+    const meta = isRecord(update._meta) ? update._meta : undefined
+    if (kind === 'interruption_request') {
+      const interruptionId = typeof update.interruptionId === 'string' ? update.interruptionId : ''
+      if (!interruptionId) return false
+      const list = this.pendingInteractionsBySession.get(key) ?? []
+      const existing = list.find((item) => item.interruptionId === interruptionId)
+      if (existing) {
+        // 同一待处理项再次到达：补齐轮次与最新载荷，不重复登记
+        if (!existing.turnId) existing.turnId = turn.turnId
+        return false
+      }
+      list.push({
+        kind: 'permission',
+        interruptionId,
+        ...(typeof update.toolCallId === 'string' && update.toolCallId
+          ? { toolCallId: update.toolCallId }
+          : {}),
+        ...(typeof update.toolName === 'string' && update.toolName
+          ? { toolName: update.toolName }
+          : {}),
+        ...(typeof update.reason === 'string' && update.reason ? { reason: update.reason } : {}),
+        ...(Array.isArray(update.options)
+          ? {
+              options: update.options.filter((item): item is string => typeof item === 'string'),
+            }
+          : {}),
+        ...(update.toolInput !== undefined ? { toolInput: update.toolInput } : {}),
+        turnId: turn.turnId,
+        receivedAt: Date.now(),
+      })
+      this.pendingInteractionsBySession.set(key, list)
+      return true
+    }
+    if (
+      meta &&
+      meta['codebuddy.ai/interruptionRequest'] !== undefined &&
+      meta['codebuddy.ai/interruptionRequest'] !== null
+    ) {
+      const broadcast = meta['codebuddy.ai/interruptionRequest']
+      const toolCallId: string | undefined =
+        typeof meta['codebuddy.ai/toolCallId'] === 'string' && meta['codebuddy.ai/toolCallId']
+          ? meta['codebuddy.ai/toolCallId']
+          : undefined
+      const toolName =
+        typeof meta['codebuddy.ai/toolName'] === 'string'
+          ? meta['codebuddy.ai/toolName']
+          : undefined
+      const reason =
+        isRecord(broadcast) && typeof broadcast.reason === 'string' ? broadcast.reason : undefined
+      const options =
+        isRecord(broadcast) && Array.isArray(broadcast.options)
+          ? broadcast.options.filter((item): item is string => typeof item === 'string')
+          : undefined
+      const broadcastId = isRecord(broadcast)
+        ? typeof broadcast.interruptionId === 'string'
+          ? broadcast.interruptionId
+          : typeof broadcast.id === 'string'
+            ? broadcast.id
+            : undefined
+        : undefined
+      const interruptionId = broadcastId ?? toolCallId ?? `${kind}:${turn.turnId}:user`
+      const list = this.pendingInteractionsBySession.get(key) ?? []
+      const existing = list.find((item) => item.interruptionId === interruptionId)
+      if (existing) return false
+      list.push({
+        kind: 'user',
+        interruptionId,
+        ...(toolCallId ? { toolCallId } : {}),
+        ...(toolName ? { toolName } : {}),
+        ...(reason ? { reason } : {}),
+        ...(options && options.length ? { options } : {}),
+        ...(isRecord(broadcast) ? { toolInput: broadcast } : {}),
+        turnId: turn.turnId,
+        receivedAt: Date.now(),
+      })
+      this.pendingInteractionsBySession.set(key, list)
+      return true
+    }
+    return false
+  }
+
+  /**
+   * 上游确认交互已解决（permissionResolved）或轮次终态：移除匹配的待处理项并记录已处理，返回是否有变化。
+   * @param key 会话键
+   * @param match.toolCallId 关联工具调用 ID（空表示匹配全部）
+   * @param match.decision 上游携带的决策
+   * @param match.origin 来源
+   * @returns 有项被收起返回 true
+   */
+  private resolveMatchingPending(
+    key: string,
+    match: { toolCallId: string; decision?: string; origin: 'upstream' | 'turn' },
+  ): boolean {
+    const list = this.pendingInteractionsBySession.get(key)
+    if (!list?.length) return false
+    const removed = list.filter((item) =>
+      match.toolCallId ? item.toolCallId === match.toolCallId : true,
+    )
+    if (!removed.length) return false
+    const remaining = list.filter((item) => !removed.includes(item))
+    if (remaining.length) this.pendingInteractionsBySession.set(key, remaining)
+    else this.pendingInteractionsBySession.delete(key)
+    for (const item of removed) {
+      const resolved: ResolvedInteraction = {
+        kind: item.kind,
+        interruptionId: item.interruptionId,
+        ...(item.toolCallId ? { toolCallId: item.toolCallId } : {}),
+        ...(item.toolName ? { toolName: item.toolName } : {}),
+        ...(match.decision ? { decision: match.decision } : {}),
+        ...(item.turnId ? { turnId: item.turnId } : {}),
+        resolvedAt: Date.now(),
+        source: match.origin,
+      }
+      this.recordResolved(key, resolved)
+      const [storyId, sessionId] = key.split('\u0000')
+      if (storyId && sessionId) {
+        const turnId = this.activeTurnsBySession.get(key)?.turnId ?? ''
+        this.emit('interaction.resolved', storyId, sessionId, turnId, {
+          interactionId: resolved.interruptionId,
+          toolCallId: resolved.toolCallId,
+          decision: resolved.decision,
+          ...(resolved.turnId ? { turnId: resolved.turnId } : {}),
+        })
+      }
+    }
+    return true
+  }
+
+  /**
    * 读取某会话的当前执行状态快照（不唤醒已停止实例，不发起上游请求）。
    * @param storyId 需求 ID
    * @param sessionId 会话 ID
@@ -753,10 +1210,7 @@ export class AcpTurnManager {
       tracked: Boolean(active),
       ...(active ? { turn: { ...active.execution } } : {}),
       ...(cancel ? { cancel: { ...cancel } } : {}),
-      pendingInteractions: (this.pendingInteractionsBySession.get(key) ?? []).map((item) => ({
-        ...item,
-        ...(item.options ? { options: [...item.options] } : {}),
-      })),
+      pendingInteractions: this.clonePending(this.pendingInteractionsBySession.get(key) ?? []),
       ...(lastEventSequence !== undefined ? { lastEventSequence } : {}),
     }
   }
@@ -785,7 +1239,6 @@ export class AcpTurnManager {
     }
     const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
     const { storyId, sessionId } = turn.key
-    const key = `${storyId}\u0000${sessionId}`
 
     if (kind === 'session_end') {
       turn.execution.lastEventAt = now
@@ -810,7 +1263,14 @@ export class AcpTurnManager {
       if (meta['codebuddy.ai/permissionResolved'] === true) {
         const toolCallId =
           typeof meta['codebuddy.ai/toolCallId'] === 'string' ? meta['codebuddy.ai/toolCallId'] : ''
-        this.resolveInteractions(storyId, sessionId, toolCallId)
+        // 上游确认权限已解决：收起匹配的待处理项并广播全量（内部负责 emitInteractions）
+        this.resolveInteractions(storyId, sessionId, toolCallId, {
+          origin: 'upstream',
+          decision:
+            typeof meta['codebuddy.ai/decision'] === 'string'
+              ? meta['codebuddy.ai/decision']
+              : undefined,
+        })
         // 权限解决后即便阶段事件未更新，也不再显示等待审批/等待回答状态。
         if (
           turn.execution.state === 'waiting_permission' ||
@@ -819,6 +1279,10 @@ export class AcpTurnManager {
           this.updateExecution(turn, { state: 'running', lastEventAt: now })
           this.broadcastStatus(turn)
         }
+      }
+      // 广播携带 interruptionRequest 的用户提问（与 interruption_request 审批共用待处理交互存储）
+      if (this.syncInteractionsFromUpdate(turn, update)) {
+        this.emitInteractionsForTurn(turn)
       }
       const phaseInfo = meta['codebuddy.ai/agentPhase']
       if (isRecord(phaseInfo) && isAgentPhase(phaseInfo.phase)) {
@@ -884,36 +1348,8 @@ export class AcpTurnManager {
     }
 
     if (kind === 'interruption_request') {
-      const interruptionId = typeof update.interruptionId === 'string' ? update.interruptionId : ''
-      if (interruptionId) {
-        const list = this.pendingInteractionsBySession.get(key) ?? []
-        if (!list.some((item) => item.interruptionId === interruptionId)) {
-          const toolCallId =
-            typeof update.toolCallId === 'string' && update.toolCallId
-              ? update.toolCallId
-              : undefined
-          const toolName =
-            typeof update.toolName === 'string' && update.toolName ? update.toolName : undefined
-          list.push({
-            kind: 'permission',
-            interruptionId,
-            ...(toolCallId ? { toolCallId } : {}),
-            ...(toolName ? { toolName } : {}),
-            ...(typeof update.reason === 'string' && update.reason
-              ? { reason: update.reason }
-              : {}),
-            ...(Array.isArray(update.options)
-              ? {
-                  options: update.options.filter(
-                    (item): item is string => typeof item === 'string',
-                  ),
-                }
-              : {}),
-            receivedAt: now,
-          })
-          this.pendingInteractionsBySession.set(key, list)
-        }
-      }
+      const interactionChanged = this.syncInteractionsFromUpdate(turn, update)
+      if (interactionChanged) this.emitInteractionsForTurn(turn)
       this.updateExecution(turn, {
         state: 'waiting_permission',
         phase: 'waiting_for_permission',
@@ -934,18 +1370,31 @@ export class AcpTurnManager {
   }
 
   /**
-   * 移除已解决的待处理交互（按 toolCallId 精确匹配；无 toolCallId 时移除全部）。
+   * 上游确认权限已解决时收起匹配的待处理交互并广播（不唤醒实例、不访问上游）。
    * @param storyId 需求 ID
    * @param sessionId 会话 ID
-   * @param toolCallId 关联工具调用 ID，可为空
+   * @param toolCallId 关联工具调用 ID（为空表示全部）
+   * @param options.origin 来源：上游 permissionResolved 或轮次终态失效
+   * @param options.decision 上游携带的决策
+   * @returns 有项被收起返回 true
    */
-  private resolveInteractions(storyId: string, sessionId: string, toolCallId: string): void {
+  private resolveInteractions(
+    storyId: string,
+    sessionId: string,
+    toolCallId: string,
+    options: { origin: 'upstream' | 'turn'; decision?: string },
+  ): boolean {
     const key = `${storyId}\u0000${sessionId}`
-    const list = this.pendingInteractionsBySession.get(key)
-    if (!list?.length) return
-    const remaining = list.filter((item) => (toolCallId ? item.toolCallId !== toolCallId : false))
-    if (remaining.length) this.pendingInteractionsBySession.set(key, remaining)
-    else this.pendingInteractionsBySession.delete(key)
+    const changed = this.resolveMatchingPending(key, {
+      toolCallId,
+      decision: options.decision,
+      origin: options.origin,
+    })
+    if (changed) {
+      const remaining = this.pendingInteractionsBySession.get(key) ?? []
+      this.emitInteractions(storyId, sessionId, remaining)
+    }
+    return changed
   }
 
   /**
@@ -1011,9 +1460,9 @@ export class AcpTurnManager {
       // 结果待确认：保留最后已知阶段、工具与时间，不置成功。
     }
     turn.execution = next
-    const key = `${turn.key.storyId}\u0000${turn.key.sessionId}`
-    this.pendingInteractionsBySession.delete(key)
     const { storyId, sessionId } = turn.key
+    // 轮次终态：剩余的待处理交互全部失效并记录（不再恢复）；向观察者广播已收起
+    this.resolveInteractions(storyId, sessionId, '', { origin: 'turn' })
     // 迟到结果可更新远端事实（终态）；取消请求曾未确认时，终态不代表远端确认了取消，
     // 取消观察记录保留供前端展示「远端未确认 / 迟到结果」并保持本地中断标记不被改写。
     this.emit('turn.finished', storyId, sessionId, turn.turnId, {

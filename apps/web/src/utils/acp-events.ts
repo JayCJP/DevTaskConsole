@@ -528,7 +528,14 @@ function nextMessageId(prefix: 'user' | 'assistant'): string {
   return `acp-${prefix}-${Date.now()}-${msgSeq}`
 }
 
-function ensureAssistantMessage(
+/**
+ * 取得或创建当前会话的助手消息落点（供实时流与待处理交互恢复共用）。
+ * @param state 会话状态
+ * @param options.streaming 是否 streaming 占位
+ * @param options.fresh 是否强制新建
+ * @returns 助手消息
+ */
+export function ensureAssistantMessage(
   state: AcpConversationState,
   options: { streaming?: boolean; fresh?: boolean } = {},
 ): AcpChatMessage {
@@ -1163,7 +1170,7 @@ function consumeManagedChunk(
  * @param state 会话状态
  * @returns 落点消息；未标记托管轮次返回 undefined
  */
-function resolveManagedAssistant(state: AcpConversationState): AcpChatMessage | undefined {
+export function resolveManagedAssistant(state: AcpConversationState): AcpChatMessage | undefined {
   if (!state.managedAssistantId) return undefined
   return state.messages.find((msg) => msg.id === state.managedAssistantId)
 }
