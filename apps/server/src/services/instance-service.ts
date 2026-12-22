@@ -21,6 +21,8 @@ export interface InstanceActionDeps {
   onServiceChanged?: () => void
   /** 实例停止/删除后释放常驻 ACP 连接的回调（不触发上游请求） */
   onServiceReleased?: (storyId: string) => void
+  /** 实例启动后恢复连接资格的回调（此前停止时已清理） */
+  onServiceStarted?: (storyId: string) => void
 }
 
 /** 实例业务动作领域错误码 */
@@ -63,6 +65,8 @@ export async function startInstanceAction(
     resolve(deps.workspacesRoot, requirement.workspacePath),
     deps.workspacesRoot,
   )
+  // 实例重新启动：恢复后允许重新建立 ACP 连接与通知流（此前停止时已清理）
+  deps.onServiceStarted?.(storyId)
   deps.onServiceChanged?.()
   return service
 }

@@ -1232,8 +1232,11 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
         readConnectionId(request),
         true,
       )
+      // 主动断开：先停止该需求下的通知流监听并清理重试计时器（主动断开不重连），再释放连接
+      deps.turnManager?.stopNotificationStream(params.data.storyId)
       if (managed) {
         // 主动断开只释放 Node 侧连接，不向已停止实例发送 DELETE（避免误唤醒）。
+        deps.connectionOwner?.markStopped(params.data.storyId)
         deps.connectionOwner?.release(params.data.storyId)
         return reply.code(204).send()
       }

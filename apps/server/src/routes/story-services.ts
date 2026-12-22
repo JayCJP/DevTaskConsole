@@ -32,6 +32,8 @@ export interface StoryServiceRouteDeps {
   onServiceChanged?: () => void
   /** 服务停止/删除后释放该实例的常驻 ACP 连接（不触发上游请求） */
   onServiceReleased?: (storyId: string) => void
+  /** 服务启动后恢复连接资格（此前停止时已清理） */
+  onServiceStarted?: (storyId: string) => void
 }
 
 /**
@@ -48,6 +50,7 @@ function instanceActionDepsOf(deps: StoryServiceRouteDeps): InstanceActionDeps {
     snapshotProvider: deps.snapshotProvider,
     ...(deps.onServiceChanged ? { onServiceChanged: deps.onServiceChanged } : {}),
     ...(deps.onServiceReleased ? { onServiceReleased: deps.onServiceReleased } : {}),
+    ...(deps.onServiceStarted ? { onServiceStarted: deps.onServiceStarted } : {}),
   }
 }
 
