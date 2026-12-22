@@ -63,6 +63,7 @@ import SessionThoughtChain, {
   type AcpThoughtDotColors,
 } from '../components/chat/SessionThoughtChain.vue'
 import InstanceStoryCard from '../components/InstanceStoryCard.vue'
+import SessionBackgroundRail from '../components/chat/SessionBackgroundRail.vue'
 
 const ctx = useConsoleContext()
 const {
@@ -154,8 +155,13 @@ watch(
   },
 )
 
-/** 输入框草稿 */
-const composerText = ref('')
+/** 输入框草稿：存放在 composable 中按会话隔离（切换会话不丢草稿，历史刷新/用量/重连不清空） */
+const composerText = computed<string>({
+  get: () => agent.activeDraft.value,
+  set: (value: string) => {
+    agent.setDraft(agent.activeSessionId.value, value)
+  },
+})
 /** `el-input` 组件实例（用于读取内部 textarea 的光标位置与聚焦） */
 const composerInputRef = ref<{ textarea?: HTMLTextAreaElement } | null>(null)
 /** 斜杠命令弹层组件实例（键盘事件转发） */
@@ -186,9 +192,23 @@ const confirmingDeleteId = ref<string | null>(null)
 const copiedKey = ref('')
 const bubbleListRef = ref<{ scrollToBottom: (smooth?: boolean) => void } | null>(null)
 
+/**
+ * 记录对话区当前滚动位置（是否在底部），按当前会话归属供 composable 判断后台新内容提示。
+ * 不抢焦点、不改变滚动位置；会话切换时由 watcher 复位为底部。
+ * @param state 滚动状态
+ */
+function onBubbleScrollState(state: { atBottom: boolean }): void {
+  const storyId = agent.activeStoryId.value
+  const sessionId = agent.activeSessionId.value
+  if (!storyId || !sessionId) return
+  agent.setScrollState(storyId, sessionId, state)
+}
+
 onMounted(() => {
   void loadInstances()
   void openFromQuery()
+  // 页面级 SSE 持续接收所有会话的后台进度（会话列表执行标记、切换后可见最新内容）
+  agent.startConsoleEventStream()
 })
 
 /** 正在运行的 Story ID 列表 */
@@ -282,6 +302,26 @@ function sessionMarkKey(storyId: string, sessionId: string): string {
   return `${storyId}${String.fromCharCode(0)}${sessionId}`
 }
 
+/**
+ * 后台会话进度条：展示所有已跟踪会话的执行中、待审批、等待回答与结果待确认标记（点击回到对应会话）。
+ * 无论会话属于哪个 Story、是否当前选中，都能在左侧列表看到后台状态。
+ */
+const backgroundSessionRail = computed(() =>
+  Object.entries(agent.sessionExecutionMarks.value).map(([key, mark]) => {
+    const [storyId = '', sessionId = ''] = key.split(String.fromCharCode(0))
+    const sessions = sessionsOf(storyId)
+    const meta = sessions.find((item) => item.id === sessionId)
+    return {
+      storyId,
+      sessionId,
+      name: meta?.name ?? sessionId.slice(0, 8),
+      kind: mark.kind,
+      label: mark.label,
+      active: isSessionActive(storyId, sessionId),
+    }
+  }),
+)
+
 /** 中栏是否展示对话工作台 */
 const showChat = computed(() => Boolean(currentStory.value) && currentServiceRunning.value)
 
@@ -293,6 +333,20 @@ const chatTitle = computed(() => {
 })
 
 const messages = computed(() => agent.conversation.value.messages)
+
+/** 当前会话视图上翻阅读期间累计的新内容条数（用于气泡列表「有新内容」提示） */
+const unseenCountForCurrent = computed(() => agent.unseenUpdateCount.value)
+
+/**
+ * 当前会话视图是否可发送：另一会话生成中时禁止并发发送（全局只允许一个主动生成轮次）。
+ * @returns 可发送返回 true
+ */
+const sendBlockedHint = computed(() => {
+  if (!showChat.value) return ''
+  if (agent.sessionSendingBlocked.value)
+    return '其他会话正在生成，当前会话暂不可发送（同一时间只允许一个生成轮次）'
+  return ''
+})
 
 /**
  * 自有气泡列表的每一项：在通用气泡项基础上附加原始 ACP 对话消息，
@@ -530,6 +584,7 @@ const canSend = computed(
     showChat.value &&
     composerText.value.trim().length > 0 &&
     !agent.sending.value &&
+    !agent.sessionSendingBlocked.value &&
     !agent.historyLoading.value,
 )
 
@@ -540,6 +595,7 @@ async function scrollToBottom(): Promise<void> {
 
 async function send(): Promise<void> {
   if (!canSend.value) return
+  const originalSessionId = agent.activeSessionId.value
   const text = composerText.value
   const storyId = selectedStoryId.value
   if (!storyId) return
@@ -554,7 +610,11 @@ async function send(): Promise<void> {
     return
   }
   const ok = await agent.sendPrompt(text, cwdOf(storyId))
-  if (!ok && !agent.activeSessionId.value) composerText.value = text
+  if (!ok) {
+    // 发送失败：草稿归还所属会话（未建会话时归还当前草稿态）
+    if (originalSessionId) agent.setDraft(originalSessionId, text)
+    else composerText.value = text
+  }
 }
 
 /** 取得 `el-input` 内部的原生 textarea（Element Plus textarea 模式下通过 textarea 属性暴露） */
@@ -916,7 +976,7 @@ onUnmounted(() => {
   }
 })
 
-/** 流式新增内容后，如果用户在底部附近则由 BubbleList autoScroll 接管；首屏强制滚底 */
+/** 切换会话：首屏强制滚底；后台更新由气泡列表在「原本在底部」时跟随，不抢焦点 */
 watch(
   () => agent.activeSessionId.value,
   () => void scrollToBottom(),
@@ -942,6 +1002,10 @@ watch(
   <div class="split-layout agent-console">
     <!-- 左栏：工作区 / Story 服务 / 会话 -->
     <section class="surface split-list" aria-label="Story 实例与会话">
+      <SessionBackgroundRail
+        :marks="backgroundSessionRail"
+        @select="(storyId, sessionId) => openSession(storyId, sessionId)"
+      />
       <div class="section-heading">
         <div>
           <h2>CodeBuddy 实例</h2>
@@ -1327,6 +1391,9 @@ watch(
             <span v-if="agent.connecting.value" class="ac-muted">正在连接 ACP…</span>
           </div>
 
+          <div v-if="sendBlockedHint" class="ac-banner is-warn" role="status">
+            {{ sendBlockedHint }}
+          </div>
           <div v-if="agent.writerOccupiedByExternal.value" class="ac-banner is-warn" role="status">
             该会话正被其它客户端（如原生服务页）占用写入，此处发送将以「轻量投递」方式送达。
           </div>
@@ -1409,7 +1476,9 @@ watch(
               :auto-scroll="true"
               :show-back-button="true"
               :back-button-threshold="64"
+              :unseen-count="unseenCountForCurrent"
               max-height="100%"
+              @scroll-state="onBubbleScrollState"
             >
               <template #avatar="{ item }">
                 <span
