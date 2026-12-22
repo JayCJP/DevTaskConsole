@@ -424,7 +424,11 @@ export class AcpConnectionOwner {
           clientCapabilities: {},
         },
       },
-      { headers: { 'acp-connection-id': connectionId } },
+      // 真实实例对 POST /api/v1/acp 要求同时接受 application/json 与 text/event-stream（否则 406）
+      {
+        headers: { 'acp-connection-id': connectionId },
+        accept: 'application/json, text/event-stream',
+      },
     )
     const metadata = readInitializeMetadata(unwrapCodeBuddyData(initialize))
     return {

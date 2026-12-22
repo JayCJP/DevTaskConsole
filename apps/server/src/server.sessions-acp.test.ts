@@ -422,7 +422,7 @@ describe('CodeBuddy Sessions & ACP proxy routes', () => {
       headers,
     })
     expect(connectRes.statusCode).toBe(200)
-    expect(connectRes.json()).toEqual({ connectionId: 'conn-1' })
+    expect(connectRes.json()).toEqual({ connectionId: 'conn-1', managed: true })
 
     const promptRes = await app.inject({
       method: 'POST',
@@ -527,7 +527,7 @@ describe('CodeBuddy Sessions & ACP proxy routes', () => {
     ])
     for (const res of [first, second, third]) {
       expect(res.statusCode).toBe(200)
-      expect(res.json()).toEqual({ connectionId: 'node-conn-1' })
+      expect(res.json()).toEqual({ connectionId: 'node-conn-1', managed: true })
     }
     expect(recordedRequests.filter((r) => r.url === '/api/v1/acp/connect')).toHaveLength(1)
     expect(rpcMethods).toEqual(['initialize'])
@@ -607,6 +607,81 @@ describe('CodeBuddy Sessions & ACP proxy routes', () => {
     })
     expect(rpc.statusCode).toBe(200)
     expect(recordedRequests.at(-1)?.connectionId).toBe('stale-browser-conn')
+  })
+
+  it('sends an Accept header with both application/json and text/event-stream on managed ACP requests', async () => {
+    // 真实实例对 POST /api/v1/acp 要求同时接受 application/json 与 text/event-stream，否则回 406
+    const acceptByUrl = new Map<string, string>()
+    upstream = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const url = request.url ?? ''
+        const accept = String(request.headers.accept ?? '')
+        const urlKey = `${request.method} ${url}`
+        if (!acceptByUrl.has(urlKey)) acceptByUrl.set(urlKey, accept)
+        recordedRequests.push({
+          method: request.method ?? '',
+          url,
+          connectionId: String(request.headers['acp-connection-id'] ?? ''),
+          body: Buffer.concat(chunks).toString('utf8'),
+        })
+        if (request.method === 'POST' && url === '/api/v1/acp/connect') {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ connectionId: 'conn-accept' }))
+          return
+        }
+        if (request.method === 'POST' && url === '/api/v1/acp') {
+          // 模拟真实实例：缺任一类型即拒绝
+          if (!accept.includes('application/json') || !accept.includes('text/event-stream')) {
+            response.writeHead(200, { 'content-type': 'application/json' })
+            response.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                error: {
+                  code: -32000,
+                  message:
+                    'Not Acceptable: Client must accept both application/json and text/event-stream',
+                },
+                id: null,
+              }),
+            )
+            return
+          }
+          response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          response.end(
+            `data: ${JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: { protocolVersion: 1, serverInfo: { name: 'CodeBuddy', version: '2.191.1' } },
+            })}\n\n`,
+          )
+          return
+        }
+        if (request.method === 'GET' && url === '/api/v1/acp') {
+          response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          response.end()
+          return
+        }
+        response.writeHead(404).end()
+      })
+    })
+    await listen(upstream)
+    const port = (upstream.address() as AddressInfo).port
+    app = buildTestServer(port)
+    const headers = { 'x-devtask-token': accessToken }
+
+    const connect = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp/connect',
+      headers,
+    })
+    expect(connect.statusCode).toBe(200)
+    expect(connect.json()).toEqual({ connectionId: 'conn-accept', managed: true })
+    // initialize 已成功（未被 406 拒绝）；两者均以「同时接受」的 Accept 发出
+    const initializeAccept = acceptByUrl.get('POST /api/v1/acp') ?? ''
+    expect(initializeAccept).toContain('application/json')
+    expect(initializeAccept).toContain('text/event-stream')
   })
 
   it('reconnects after idle release and does not wake a stopped instance on read-only ACP requests', async () => {

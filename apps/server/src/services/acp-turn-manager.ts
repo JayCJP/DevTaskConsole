@@ -1300,7 +1300,11 @@ export class AcpTurnManager {
           method: 'session/cancel',
           params: { sessionId, turnId },
         },
-        { headers: { 'acp-connection-id': connectionId } },
+        {
+          headers: { 'acp-connection-id': connectionId },
+          // 真实实例对 POST /api/v1/acp 要求同时接受 application/json 与 text/event-stream（否则 406）
+          accept: 'application/json, text/event-stream',
+        },
       )
       this.emit('turn.cancel_requested', storyId, sessionId, turnId, {
         status: 'requested',
@@ -1475,7 +1479,10 @@ export class AcpTurnManager {
             '/api/v1/acp',
             'POST',
             { jsonrpc: '2.0', id: 1, method, params },
-            { headers: { 'acp-connection-id': connectionId } },
+            {
+              headers: { 'acp-connection-id': connectionId },
+              accept: 'application/json, text/event-stream',
+            },
           )
           const rpc = readAcpRpcReply(response)
           if (rpc.error) throw new Error(rpc.error)
@@ -2816,7 +2823,11 @@ export class AcpTurnManager {
             ...(input.answers ? { answers: input.answers } : {}),
           },
         },
-        { headers: { 'acp-connection-id': connectionId } },
+        {
+          headers: { 'acp-connection-id': connectionId },
+          // 真实实例要求 POST /api/v1/acp 同时接受 application/json 与 text/event-stream
+          accept: 'application/json, text/event-stream',
+        },
       )
       const resolved: ResolvedInteraction = {
         kind: item.kind,

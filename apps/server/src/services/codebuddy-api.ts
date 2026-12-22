@@ -73,6 +73,11 @@ export interface CodeBuddyRequestOptions {
   timeoutMs?: number
   /** 附加请求头（如 `acp-connection-id`） */
   headers?: Record<string, string>
+  /**
+   * 覆盖默认的 `Accept`（默认 `application/json`）。
+   * `POST /api/v1/acp` 的真实实例要求同时接受 `application/json` 与 `text/event-stream`，否则回 406。
+   */
+  accept?: string
 }
 
 export interface CodeBuddyStreamOptions {
@@ -117,7 +122,7 @@ export class CodeBuddyApi {
     const response = await fetch(this.url(port, path), {
       method,
       headers: {
-        accept: 'application/json',
+        accept: options.accept ?? 'application/json',
         'X-CodeBuddy-Request': '1',
         ...(body === undefined ? {} : { 'content-type': 'application/json' }),
         ...(options.headers ?? {}),

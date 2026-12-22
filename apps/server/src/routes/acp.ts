@@ -1364,7 +1364,8 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
     try {
       if (deps.connectionOwner) {
         const connection = await deps.connectionOwner.ensure(params.data.storyId)
-        return { connectionId: connection.connectionId }
+        // 托管连接已由 Node 完成 connect + initialize：告诉前端无需再重复 initialize（真实实例会回 400）
+        return { connectionId: connection.connectionId, managed: true }
       }
       const service = await deps.ensureStoryService(params.data.storyId)
       const result = await deps.api.request(service.port, '/api/v1/acp/connect', 'POST')

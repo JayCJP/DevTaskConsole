@@ -550,6 +550,11 @@ export const codeBuddySessionCostSchema = z
 export const acpConnectResponseSchema = z.object({
   connectionId: z.string().min(1),
   sessionToken: z.string().optional(),
+  /**
+   * 连接是否由控制台 Node 服务托管并已完成 initialize（02 起为 true）。
+   * 托管连接已由 Node 完成握手，调用方不得再对同一连接重复 initialize（真实实例会回 400 already initialized）。
+   */
+  managed: z.boolean().optional(),
 })
 
 /** ACP JSON-RPC 2.0 请求体（对应 `POST /api/v1/acp`） */
