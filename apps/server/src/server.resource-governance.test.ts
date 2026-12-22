@@ -916,4 +916,94 @@ describe('长连接资源治理与异常保护', () => {
     await settle(120)
     expect(calls.length).toBe(afterStopCount)
   }, 15000)
+
+  it('会话清理后在途 POST 的迟到事件被忽略：不会写回旧轮次或新建同会话轮次', async () => {
+    const { baseUrl, behavior, calls } = await startEnvironment()
+    const sid = 'sess-cleaned'
+    const promptResponses: ServerResponse[] = []
+    behavior.onPrompt = (response, body) => {
+      const params = (body.params ?? {}) as Record<string, unknown>
+      const target = String(params.sessionId ?? '')
+      promptResponses.push(response)
+      response.write(chunkFrame(`${target}-首段`, target, 'm-first'))
+    }
+    behavior.onNotify = (response) => response.write(': keepalive\n\n')
+    const stream = openEventStream(baseUrl)
+    await waitFor(() => stream.events.some((event) => event.stream === 'snapshot'))
+    const first = await acceptPrompt(baseUrl, sid, 'send-cleaned-1')
+    await waitFor(() =>
+      stream.events.some(
+        (event) => event.type === 'session.update' && event.update?.messageId === 'm-first',
+      ),
+    )
+    // 会话删除：按归属清理该会话（含在途轮次失效）
+    const deleteRes = await app!.inject({
+      method: 'DELETE',
+      url: `/api/v1/stories/STORY-1/sessions/${sid}`,
+      headers: { 'x-devtask-token': accessToken },
+    })
+    expect(deleteRes.statusCode).toBe(200)
+    const statusAfterDelete = await app!.inject({
+      method: 'GET',
+      url: `/api/v1/stories/STORY-1/sessions/${sid}/status`,
+      headers: { 'x-devtask-token': accessToken },
+    })
+    expect(statusAfterDelete.json().tracked).toBe(false)
+    // 旧 POST 流在清理后继续到达的迟到事件：不写入、不广播
+    const beforeLateBroadcast = stream.events.length
+    promptResponses[0]?.write(chunkFrame('清理后迟到', sid, 'm-late'))
+    await settle(120)
+    const lateBroadcasts = stream.events
+      .slice(beforeLateBroadcast)
+      .filter((event) => event.update?.messageId === 'm-late')
+    expect(lateBroadcasts).toHaveLength(0)
+    const replayAfterLate = await app!.inject({
+      method: 'GET',
+      url: `/api/v1/stories/STORY-1/sessions/${sid}/replay`,
+      headers: { 'x-devtask-token': accessToken },
+    })
+    const lateEvent = (replayAfterLate.json().events as Array<Record<string, any>>).find(
+      (event) => event.update?.messageId === 'm-late',
+    )
+    expect(lateEvent).toBeUndefined()
+    // 旧 POST 随后 EOF（缺终态）：不广播旧轮次的终态 / 待确认
+    const beforeEofBroadcast = stream.events.length
+    promptResponses[0]?.end()
+    await settle(120)
+    expect(
+      stream.events
+        .slice(beforeEofBroadcast)
+        .some((event) => event.type === 'turn.finished' && event.turnId === first.turnId),
+    ).toBe(false)
+    // 同一会话重新发起轮次：旧 POST 流继续推送旧事件（乱序迟到）也不得污染新轮次
+    const second = await acceptPrompt(baseUrl, sid, 'send-cleaned-2')
+    expect(second.turnId).not.toBe(first.turnId)
+    await waitFor(() => promptResponses.length >= 2)
+    const afterSecond = stream.events.length
+    // 已结束的旧 POST 若仍被上游写入（模拟代理缓冲残留）：不再被消费（读取循环已退出），也不影响新轮次
+    const statusAfterSecond = await app!.inject({
+      method: 'GET',
+      url: `/api/v1/stories/STORY-1/sessions/${sid}/status`,
+      headers: { 'x-devtask-token': accessToken },
+    })
+    expect(statusAfterSecond.json().turn?.turnId).toBe(second.turnId)
+    expect(statusAfterSecond.json().turn?.state).toBe('running')
+    expect(stream.events.slice(afterSecond).some((event) => event.turnId === first.turnId)).toBe(
+      false,
+    )
+    // 新轮次正常收敛
+    promptResponses[1]?.write(endFrame('end_turn', sid))
+    promptResponses[1]?.end()
+    await waitFor(() =>
+      stream.events.some(
+        (event) => event.type === 'turn.finished' && event.turnId === second.turnId,
+      ),
+    )
+    const finalFinished = stream.events.find(
+      (event) => event.type === 'turn.finished' && event.turnId === second.turnId,
+    )
+    expect(finalFinished?.status).toBe('completed')
+    // 只有两次 prompt（清理后新轮次不会被旧流补发一次）
+    expect(calls.filter((call) => call.rpcMethod === 'session/prompt')).toHaveLength(2)
+  }, 15000)
 })

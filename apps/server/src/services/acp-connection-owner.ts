@@ -15,6 +15,15 @@ export function isAcpConnectionInvalidError(error: unknown): boolean {
   return error instanceof CodeBuddyApiError && [400, 404, 409].includes(error.status)
 }
 
+/**
+ * 判断是否为对象记录（排除 null、数组与其它原始值）。
+ * @param value 待判定值
+ * @returns 是对象记录返回 true
+ */
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
 /** 协商后记录的服务端信息；原样保存，不驱动业务分支 */
 export interface AcpServerInfo {
   name?: string
@@ -75,8 +84,8 @@ export interface AcpConnectionOwnerDeps {
  */
 function readConnectionId(payload: unknown): string | undefined {
   const unwrapped = unwrapCodeBuddyData(payload)
-  if (typeof unwrapped !== 'object' || unwrapped === null) return undefined
-  const value = (unwrapped as Record<string, unknown>).connectionId
+  if (!isPlainRecord(unwrapped)) return undefined
+  const value = unwrapped.connectionId
   return typeof value === 'string' && value ? value : undefined
 }
 
@@ -90,24 +99,15 @@ function readInitializeMetadata(payload: unknown): {
   serverInfo: AcpServerInfo | undefined
   capabilities: Record<string, unknown> | undefined
 } {
-  const record =
-    typeof payload === 'object' && payload !== null
-      ? (payload as Record<string, unknown>)
-      : undefined
+  const record = isPlainRecord(payload) ? payload : undefined
   const version = record?.protocolVersion
   const serverInfo = record?.serverInfo
   const capabilities = record?.capabilities
   return {
     protocolVersion:
       typeof version === 'number' || typeof version === 'string' ? version : undefined,
-    serverInfo:
-      typeof serverInfo === 'object' && serverInfo !== null && !Array.isArray(serverInfo)
-        ? (serverInfo as AcpServerInfo)
-        : undefined,
-    capabilities:
-      typeof capabilities === 'object' && capabilities !== null && !Array.isArray(capabilities)
-        ? (capabilities as Record<string, unknown>)
-        : undefined,
+    serverInfo: isPlainRecord(serverInfo) ? (serverInfo as AcpServerInfo) : undefined,
+    capabilities: isPlainRecord(capabilities) ? capabilities : undefined,
   }
 }
 
@@ -133,6 +133,7 @@ export class AcpConnectionOwner {
 
   /**
    * 读取某实例当前代次（正整数；未建立过时返回 1）。
+   * 供状态接口与状态快照暴露「实例代次」，同时用于本类内部的连接归属校验。
    * @param storyId 需求 ID
    * @returns 实例代次
    */
@@ -320,17 +321,7 @@ export class AcpConnectionOwner {
         const service = await this.deps.ensureStoryService(storyId, { allowStopped: false })
         if (this.stoppedSignals.has(storyId)) return
         if (this.getInstanceGeneration(storyId) !== instanceGeneration) return
-        type DisconnectCapable = {
-          request?: (
-            port: number,
-            path: string,
-            method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
-            body?: unknown,
-            options?: { headers?: Record<string, string>; timeoutMs?: number },
-          ) => Promise<unknown>
-        }
-        const api = this.deps.api as unknown as DisconnectCapable
-        await api.request?.(service.port, '/api/v1/acp', 'DELETE', undefined, {
+        await this.deps.api.request(service.port, '/api/v1/acp', 'DELETE', undefined, {
           headers: { 'acp-connection-id': connectionId },
           timeoutMs: 3000,
         })
@@ -371,9 +362,25 @@ export class AcpConnectionOwner {
   }
 
   /**
-   * 在已持有连接上执行一次上游调用；只有确认 connectionId 失效（400/404/409）时
-   * 才释放当前连接并重新 connect + initialize 重试一次，其它错误原样抛出（由调用方按退避重试）。
-   * 并发调用共享同一次重建（`ensure` 单飞）。
+   * 取得当前代次的有效连接并执行一次上游调用；调用失败原样抛出，**不重试**。
+   * 用于不可自动重放的请求（如 `session/prompt`：上游可能已受理，重放会导致重复执行）：
+   * 调用方据错误类型决定进入结果待确认或显式重试，绝不在这里自动重发。
+   * @param storyId 需求 ID
+   * @param operation 使用 connectionId 执行的上游调用
+   * @returns 调用结果
+   */
+  async withConnection<T>(
+    storyId: string,
+    operation: (connectionId: string) => Promise<T>,
+  ): Promise<T> {
+    const { connectionId } = await this.ensure(storyId)
+    return operation(connectionId)
+  }
+
+  /**
+   * 在已持有连接上执行一次**可安全重放**的上游调用（如只读/设置修改）：
+   * 只有确认 connectionId 失效（400/404/409）时才释放当前连接并重新 connect + initialize 重试一次，
+   * 其它错误原样抛出（由调用方按退避重试）。并发调用共享同一次重建（`ensure` 单飞）。
    * @param storyId 需求 ID
    * @param operation 使用 connectionId 执行的上游调用
    * @returns 调用结果

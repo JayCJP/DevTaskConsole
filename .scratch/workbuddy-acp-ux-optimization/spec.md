@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: completed
 
 # WorkBuddy 主会话长对话：持续监听、断线恢复与交互优化
 
@@ -147,3 +147,21 @@ Status: ready-for-agent
 实施顺序：先验证普通主会话的真实双流行为，再完成 Node 持有轮次与浏览器断开测试；随后实现统一归并、游标恢复、停止与审批，最后接入页面状态、配置并同步维护文档。
 
 参考：[领域术语](../../GLOSSARY.md) · [目录运行权](../../docs/adr/0014-single-runner-per-data-directory.md) · [审批边界](../../docs/adr/0015-acp-http-permission-flow.md) · [本地 OpenAPI](../../docs/codebuddy-openapi.json) · [CodeBuddy HTTP API](https://www.codebuddy.cn/docs/cli/http-api) · [ACP 协议集成](https://www.codebuddy.cn/docs/cli/acp)
+
+## Verification（code-review 修复后）
+
+状态：`completed`。工单 01–14 均已 resolved；code-review（Spec + Standards 两轴）的 17 项问题在分支 `fix/code-review` 修复并合并回集成分支。
+
+- **真实实例实测**：见同目录 `probe-findings.md`（ticket 01：浏览器关页后上游继续执行并落回放）与 `e2e-findings.md`（ticket 14：托管发送/阶段/工具、刷新续看不重发、历史先回放、停止精确取消、多窗口审批单次提交、配置类型）。已知未修边界（上游语义）已记录在 `e2e-findings.md` §8。
+- **自动化验证**（修复后）：`pnpm lint` 0 error；`pnpm typecheck` 通过；`pnpm --filter @devtask/server test` 99 文件 / 910 用例通过（1 skipped）；`pnpm --filter @devtask/web test` 53 文件 / 446 用例通过；`graphify update .` 已刷新。
+- **已勾选场景（Testing Decisions 表）**：
+  - [x] 上游只在 POST 发正文、GET 只发阶段 —— `server.dual-stream.test.ts` / `server.turn-events.test.ts`
+  - [x] 无观察者时等待审批、多窗口只提交一次 —— `server.approval-recovery.test.ts` / `useStoryAgentSession.test.ts`
+  - [x] A → B → A、切菜单、刷新、关闭再打开（A 在途时打开 B 不触发 resume/load 打断）—— `useStoryAgentSession.test.ts`（code-review 修复：A 在途打开 B）
+  - [x] POST/GET 双推、乱序及连续相同词 —— `server.dual-stream.test.ts` / `acp-events.test.ts`
+  - [x] 首次快照、重复重连、游标过期/缺口提示 —— `server.sse-resume.test.ts` / `useStoryAgentSession.test.ts`
+  - [x] 长时间只执行工具无正文 —— `server.exec-state.test.ts` / `useStoryAgentSession.test.ts`
+  - [x] GET 提前 EOF、POST 正常；POST 提前 EOF（缺终态待确认，校准/状态查询可再次收敛）—— `server.upstream-reconnect.test.ts`
+  - [x] 发送确认丢失复用 sendId、重复提交、旧页取消（取消失败后同 turnId 可重试，确认后幂等）—— `server.turn-cancel.test.ts` / `useStoryAgentSession.test.ts`
+  - [x] Node 重启/实例停止/慢订阅者/空闲回收 / 会话清理后迟到流不得写回 —— `server.resource-governance.test.ts`
+  - [x] 历史恢复与配置回归（仅 `-32601` 回退一次，配置类型保留）—— `useStoryAgentSession.history.test.ts` / `settings-delegation.test.ts`

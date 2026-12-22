@@ -952,7 +952,7 @@ describe('本地中断与迟到远端结果', () => {
 })
 
 describe('本地中断横幅文案', () => {
-  it('已请求取消显示「已中断 · 等待远端确认」；未确认显示「本地已中断，远端停止未确认」并保留重新核对入口', () => {
+  it('已请求取消显示「已中断 · 等待远端确认」；未确认显示「本地已中断，远端停止未确认」并保留重新核对与重试入口', () => {
     const state = createEmptyConversationState()
     applyCancelObservation(state, 'requested')
     expect(resolveLocalCancelBanner(state)).toEqual({
@@ -960,6 +960,7 @@ describe('本地中断横幅文案', () => {
       tone: 'warn',
       text: '已中断 · 等待远端确认',
       recheckable: false,
+      retryable: false,
     })
 
     applyCancelObservation(state, 'unconfirmed', 'cancel exploded')
@@ -968,6 +969,7 @@ describe('本地中断横幅文案', () => {
       tone: 'err',
       text: '本地已中断，远端停止未确认',
       recheckable: true,
+      retryable: true,
     })
   })
 
@@ -975,6 +977,7 @@ describe('本地中断横幅文案', () => {
     const state = createEmptyConversationState()
     expect(resolveLocalCancelBanner(state).text).toBe('已中断 · 等待远端确认')
     expect(resolveLocalCancelBanner(state).recheckable).toBe(false)
+    expect(resolveLocalCancelBanner(state).retryable).toBe(false)
   })
 })
 

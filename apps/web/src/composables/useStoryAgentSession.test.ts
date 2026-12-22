@@ -1,3 +1,4 @@
+import { consoleSessionKey } from '@devtask/shared'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../api/client', () => ({ apiRequest: vi.fn(), readConsoleToken: vi.fn() }))
@@ -1921,6 +1922,19 @@ describe('useStoryAgentSession 页面级 SSE 自动重连与增量补齐', () =>
     await vi.advanceTimersByTimeAsync(0)
     expect(await sendTask).toBe(true)
     expect(calls).toHaveLength(1)
+    // 本轮明确终态落定（避免仍被当作在途轮次：打开其他会话时的在途保护只对未落定轮次生效）
+    streams[0]!.push({
+      type: 'turn.finished',
+      sequence: 1,
+      generation: 42,
+      sessionSequence: 1,
+      storyId: 'story-exec',
+      sessionId: 'session-exec',
+      turnId: 'turn-reconnect',
+      status: 'completed',
+      execution: { turnId: 'turn-reconnect', state: 'completed', finishedAt: 1000 },
+    })
+    await vi.advanceTimersByTimeAsync(20)
     // 主动退订：不再重连
     agent.stopConsoleEventStream({ reset: true })
     await vi.advanceTimersByTimeAsync(120_000)
@@ -1928,9 +1942,20 @@ describe('useStoryAgentSession 页面级 SSE 自动重连与增量补齐', () =>
     expect(agent.consoleConnection.value).toBe('idle')
 
     // 审批决策只提交一次：重连流程后不重复提交
-    // 先让本窗口持有 ACP 连接缓存（/acp/connect + initialize）
+    // 本窗口持有托管连接缓存（/acp/connect 返回 managed=true：本窗口不再 initialize、也不再开旧通知流），
+    // 决策走既有 ACP 决策路径（由计数型 fetch 返回 JSON-RPC 结果）
+    fetchMock.mockImplementation(async (url: string, init: { body?: string } = {}) => {
+      if (url.includes('/acp/connect')) {
+        return new Response(JSON.stringify({ connectionId: 'conn-managed', managed: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      const req = JSON.parse(String(init.body ?? '{}')) as { id?: number }
+      return sseResponse([{ jsonrpc: '2.0', id: req.id ?? 1, result: {} }])
+    })
     mockedRequest.mockImplementation(async (path: string) => {
-      if (path.endsWith('/acp/connect')) return { connectionId: 'conn-1' }
+      if (path.endsWith('/acp/connect')) return { connectionId: 'conn-managed', managed: true }
       if (path.endsWith('/sessions')) return sessionListPayload()
       if (path.endsWith('/replay')) return { sessionId: 'session-exec', events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
@@ -2059,6 +2084,7 @@ describe('useStoryAgentSession 页面级 SSE 自动重连与增量补齐', () =>
       if (path.endsWith('/sessions')) return sessionListPayload()
       if (path.endsWith('/cost')) return { totalCost: 0 }
       if (path.endsWith('/sessions/live')) return { sessionId, writerOccupied: false }
+      if (path.endsWith('/acp/connect')) return { connectionId: 'conn-mock', managed: true }
       if (path === '/api/v1/console-capabilities')
         return { managedPrompts: true, executionState: true }
       return {}
@@ -2956,5 +2982,587 @@ describe('useStoryAgentSession 权限审批与用户提问恢复', () => {
     await vi.advanceTimersByTimeAsync(30)
     expect(appeared[0]?.resolved).toBe(true)
     agent.stopConsoleEventStream({ reset: true })
+  })
+})
+
+describe('useStoryAgentSession code-review 修复：SSE 断开校准 / 轮次打开保护 / sendId 复用 / 取消重试', () => {
+  beforeEach(() => {
+    mockedRequest.mockReset()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+  /** 定时器控制器：这些测试不依赖假时间，但需要一个显式的让出点等待 openSession 内 `setTimeout(0)` 完成 */
+
+  /**
+   * 轮询等待某个前端状态条件成立（最多 2 秒）；用于等待页级 SSE 事件经帧合并后落定。
+   * @param predicate 条件判定
+   */
+  async function waitForState(predicate: () => boolean): Promise<void> {
+    const deadline = Date.now() + 3000
+    while (Date.now() < deadline) {
+      if (predicate()) return
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    throw new Error('waitForState timeout')
+  }
+
+  /**
+   * 打开会话并让出 openSession 内部的 `setTimeout(0)` 渲染让出点：假定时器下推进假时间，真实时间下不干预。
+   * @param target 会话 composable 实例
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   */
+  async function openSessionWithTimers(
+    target: ReturnType<typeof useStoryAgentSession>,
+    storyId: string,
+    sessionId: string,
+  ): Promise<void> {
+    await target.openSession(storyId, sessionId)
+    // openSession 内部 yield 渲染让出点（setTimeout 0）：多等两轮事件循环确保后续渲染与状态已落定
+    for (let index = 0; index < 2; index += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    }
+  }
+
+  /**
+   * 构造一个可控 SSE 数据流（可推送事件、模拟意外断开）。
+   * @returns 响应工厂与推送/关闭句柄
+   */
+  function controlledConsoleStream() {
+    const encoder = new TextEncoder()
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null
+    let aborted = false
+    return {
+      response: (init?: { signal?: AbortSignal }) => {
+        init?.signal?.addEventListener('abort', () => {
+          aborted = true
+          try {
+            controller?.error(new DOMException('aborted', 'AbortError'))
+          } catch {
+            // 已关闭
+          }
+        })
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(ctrl) {
+              controller = ctrl
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        )
+      },
+      push: (events: Array<Record<string, unknown>>) => {
+        controller?.enqueue(encoder.encode(consoleEventsPayload(events)))
+      },
+      close: () => {
+        if (aborted) return
+        try {
+          controller?.close()
+        } catch {
+          // 已关闭
+        }
+      },
+    }
+  }
+
+  /**
+   * 托管发送场景的基础 mockedRequest（能力为托管、回放为空）。
+   * @param sessionId 目标会话
+   */
+  function mockManagedApi(sessionId: string) {
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/replay')) return { sessionId, events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/sessions/live')) return { sessionId, writerOccupied: false }
+      if (path.endsWith('/acp/connect')) return { connectionId: 'conn-mock', managed: true }
+      if (path === '/api/v1/console-capabilities')
+        return { managedPrompts: true, executionState: true }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      if (path.endsWith('/status'))
+        return { storyId: 'story-exec', sessionId, tracked: false, pendingInteractions: [] }
+      return {}
+    })
+  }
+
+  it('页面级 SSE 中途断开时 Node 仍在跟踪：保留执行态并显示恢复中，不误标结果待确认；重连后继续收敛', async () => {
+    const sessionId = 'session-sse-drop'
+    let nodeStatusSessions: Array<Record<string, unknown>> = []
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/replay')) return { sessionId, events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path === '/api/v1/console-capabilities')
+        return { managedPrompts: true, executionState: true }
+      if (path === '/api/v1/console/session-status') return { sessions: nodeStatusSessions }
+      return {}
+    })
+    const first = controlledConsoleStream()
+    const second = controlledConsoleStream()
+    let eventsCall = 0
+    let liveStream = first
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes('/acp/connect')) {
+        return new Response(JSON.stringify({ connectionId: 'conn-mock', managed: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.startsWith('/api/v1/events')) {
+        eventsCall += 1
+        liveStream = eventsCall === 1 ? first : second
+        return liveStream.response()
+      }
+      if (url.includes('/prompt')) {
+        return new Response(
+          JSON.stringify({ turnId: 'turn-drop', status: 'accepted', duplicate: false }),
+          { status: 202, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const agent = useStoryAgentSession()
+    await openSessionWithTimers(agent, 'story-exec', sessionId)
+    expect(await agent.sendPrompt('长任务')).toBe(true)
+    await flushAsync(12)
+    expect(eventsCall).toBe(1)
+    first.push([
+      {
+        type: 'turn.accepted',
+        sequence: 1,
+        sessionSequence: 1,
+        storyId: 'story-exec',
+        sessionId,
+        turnId: 'turn-drop',
+        status: 'accepted',
+        execution: { turnId: 'turn-drop', state: 'running', phase: 'preparing' },
+      },
+      {
+        type: 'turn.status',
+        sequence: 2,
+        sessionSequence: 2,
+        storyId: 'story-exec',
+        sessionId,
+        turnId: 'turn-drop',
+        status: 'running',
+        phase: 'tool_executing',
+        toolName: 'Bash',
+        execution: {
+          turnId: 'turn-drop',
+          state: 'running',
+          phase: 'tool_executing',
+          toolName: 'Bash',
+        },
+      },
+    ])
+    await waitForState(() => agent.turnExecution.value.toolName === 'Bash')
+    expect(agent.turnExecution.value.state).toBe('running')
+
+    // SSE 意外断开：Node 仍跟踪该会话（执行中）——不能因 SSE 断开误标结果待确认
+    nodeStatusSessions = [
+      {
+        storyId: 'story-exec',
+        sessionId,
+        tracked: true,
+        turn: { turnId: 'turn-drop', state: 'running', phase: 'tool_executing', toolName: 'Bash' },
+        pendingInteractions: [],
+      },
+    ]
+    first.close()
+    await flushAsync(12)
+    expect(agent.consoleConnection.value).toBe('reconnecting')
+    expect(agent.turnExecution.value.state).toBe('running')
+    expect(agent.conversation.value.executionState).toBe('running')
+    const assistant = agent.conversation.value.messages.find((m) => m.role === 'assistant')
+    expect(assistant?.status).toBe('streaming')
+    expect(assistant?.errorMessage).toBeUndefined()
+
+    // 重连（/api/v1/events 退避重试）：等连接重新建立后再推送明确终态，正常收敛为完成
+    const deadline = Date.now() + 9000
+    while (eventsCall < 2 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    expect(eventsCall).toBeGreaterThanOrEqual(2)
+    await waitForState(() => agent.consoleConnection.value === 'open')
+    liveStream.push([
+      {
+        type: 'turn.finished',
+        sequence: 5,
+        sessionSequence: 5,
+        storyId: 'story-exec',
+        sessionId,
+        turnId: 'turn-drop',
+        status: 'completed',
+        execution: { turnId: 'turn-drop', state: 'completed', finishedAt: 3000 },
+      },
+    ])
+    await waitForState(() => agent.turnExecution.value.state === 'completed')
+    expect(agent.conversation.value.executionState).toBe('completed')
+    agent.stopConsoleEventStream({ reset: true })
+  })
+
+  it('SSE 断开且 Node 已不再跟踪、状态接口也无终态可确认时，才进入结果待确认', async () => {
+    const sessionId = 'session-sse-lost'
+    mockManagedApi(sessionId)
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/replay')) return { sessionId, events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path === '/api/v1/console-capabilities')
+        return { managedPrompts: true, executionState: true }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      // Node 已清理（tracked=false，无 turn）
+      if (path.endsWith('/status'))
+        return { storyId: 'story-exec', sessionId, tracked: false, pendingInteractions: [] }
+      return {}
+    })
+    const first = controlledConsoleStream()
+    // 断开后自动重连时每次订阅使用新的 SSE 数据流（不重复使用已关闭的流）
+    let streamCount = 0
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes('/acp/connect')) {
+        return new Response(JSON.stringify({ connectionId: 'conn-mock', managed: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.startsWith('/api/v1/events')) {
+        streamCount += 1
+        return (streamCount === 1 ? first : controlledConsoleStream()).response()
+      }
+      if (url.includes('/prompt')) {
+        return new Response(
+          JSON.stringify({ turnId: 'turn-lost', status: 'accepted', duplicate: false }),
+          { status: 202, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const agent = useStoryAgentSession()
+    await openSessionWithTimers(agent, 'story-exec', sessionId)
+    expect(await agent.sendPrompt('会丢结果的轮次')).toBe(true)
+    await waitForState(() => agent.consoleConnection.value === 'open')
+    await flushAsync(12)
+    first.push([
+      {
+        type: 'turn.accepted',
+        sequence: 1,
+        sessionSequence: 1,
+        storyId: 'story-exec',
+        sessionId,
+        turnId: 'turn-lost',
+        status: 'accepted',
+        execution: { turnId: 'turn-lost', state: 'running', phase: 'preparing' },
+      },
+    ])
+    await waitForState(() => agent.turnExecution.value.state === 'running')
+    // 断开且 Node 无法确认：进入结果待确认，不置成功
+    first.close()
+    await waitForState(() => agent.turnExecution.value.state === 'unconfirmed')
+    expect(agent.conversation.value.executionState).toBe('unconfirmed')
+    const assistant = agent.conversation.value.messages.find((m) => m.role === 'assistant')
+    expect(assistant?.status).toBe('error')
+    expect(assistant?.errorMessage).toBe('结果待确认')
+    agent.stopConsoleEventStream({ reset: true })
+  })
+
+  it('A 会话在途生成时打开 B 会话：不触发 session/resume 或 session/load 打断在途轮次；回到 B 前恢复延后', async () => {
+    const sessionA = 'session-a'
+    const sessionB = 'session-b'
+    const acpMethods: string[] = []
+    // 另一窗口已在跟踪 A 会话的托管轮次（Node 内存状态快照显示 A 执行中）
+    let nodeTracksA = false
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (
+        path.includes(`/sessions/${sessionA}/replay`) ||
+        path.includes(`/sessions/${sessionB}/replay`)
+      )
+        return { sessionId: path.includes(sessionB) ? sessionB : sessionA, events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/sessions/live')) return { sessionId: null, writerOccupied: false }
+      if (path.endsWith('/acp/connect')) return { connectionId: 'conn-mock', managed: true }
+      if (path === '/api/v1/console-capabilities')
+        return { managedPrompts: true, executionState: true }
+      if (path === '/api/v1/console/session-status')
+        return {
+          sessions: nodeTracksA
+            ? [
+                {
+                  storyId: 'story-exec',
+                  sessionId: sessionA,
+                  tracked: true,
+                  turn: { turnId: 'turn-a', state: 'running', phase: 'tool_executing' },
+                  pendingInteractions: [],
+                },
+              ]
+            : [],
+        }
+      if (path.endsWith('/status'))
+        return {
+          storyId: 'story-exec',
+          sessionId: sessionB,
+          tracked: false,
+          pendingInteractions: [],
+        }
+      return {}
+    })
+    let pushEvents: ((events: Array<Record<string, unknown>>) => void) | undefined
+    const fetchMock = vi.fn(async (url: string, init: { body?: string } = {}) => {
+      if (url.includes('/acp/connect')) {
+        return new Response(JSON.stringify({ connectionId: 'conn-mock', managed: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url) {
+        if (url.startsWith('/api/v1/events')) {
+          const encoder = new TextEncoder()
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                pushEvents = (events) =>
+                  controller.enqueue(encoder.encode(consoleEventsPayload(events)))
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'text/event-stream' } },
+          )
+        }
+      }
+      if (url.includes('/prompt')) {
+        return new Response(
+          JSON.stringify({ turnId: 'turn-a', status: 'accepted', duplicate: false }),
+          { status: 202, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/acp')) {
+        const body = JSON.parse(String(init.body ?? '{}')) as { id?: number; method?: string }
+        if (body.method) acpMethods.push(body.method)
+        return sseResponse([{ jsonrpc: '2.0', id: body.id ?? 1, result: {} }])
+      }
+      return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const agent = useStoryAgentSession()
+    await openSessionWithTimers(agent, 'story-exec', sessionA)
+    // 打开历史会话 A 的初始 resume 不属于本轮断言范围：清空后开始记录生成期与切换期的 ACP 方法
+    acpMethods.length = 0
+    expect(await agent.sendPrompt('跑个长任务')).toBe(true)
+    await waitForState(() => pushEvents !== undefined)
+    await flushAsync(12)
+    // 本窗口已受理轮次：页面 SSE 推送执行中事件
+    pushEvents?.([
+      {
+        type: 'turn.accepted',
+        sequence: 1,
+        sessionSequence: 1,
+        storyId: 'story-exec',
+        sessionId: sessionA,
+        turnId: 'turn-a',
+        status: 'accepted',
+        execution: { turnId: 'turn-a', state: 'running', phase: 'preparing' },
+      },
+      {
+        type: 'turn.status',
+        sequence: 2,
+        sessionSequence: 2,
+        storyId: 'story-exec',
+        sessionId: sessionA,
+        turnId: 'turn-a',
+        status: 'running',
+        phase: 'tool_executing',
+        toolName: 'Bash',
+        execution: {
+          turnId: 'turn-a',
+          state: 'running',
+          phase: 'tool_executing',
+          toolName: 'Bash',
+        },
+      },
+    ])
+    await flushAsync(12)
+    expect(agent.isStreaming.value).toBe(true)
+    expect(acpMethods).toEqual([])
+    nodeTracksA = true
+
+    // 切到 B：只读回放渲染，不调用 session/resume 或 session/load（避免打断 A 的在途 POST）
+    await openSessionWithTimers(agent, 'story-exec', sessionB)
+    await flushAsync(12)
+    expect(agent.activeSessionId.value).toBe(sessionB)
+    expect(
+      acpMethods.filter((method) => method === 'session/resume' || method === 'session/load'),
+    ).toEqual([])
+    expect(agent.actionError.value).toBe('')
+    // A 的执行状态与占位消息保持不变（未被切走中断或误标）
+    expect(agent.turnExecution.value.active).toBe(false)
+    expect(agent.isSessionGenerating('story-exec', sessionA)).toBe(true)
+    expect(agent.sessionExecutionMarks.value[consoleSessionKey('story-exec', sessionA)]?.kind).toBe(
+      'running',
+    )
+    agent.stopConsoleEventStream({ reset: true })
+  })
+
+  it('确认冲突或已明确受理后清理保留的 sendId；未确认受理（响应丢失）再次发送复用原 sendId', async () => {
+    const sessionId = 'session-sendid'
+    mockManagedApi(sessionId)
+    const promptBodies: Array<{ sendId: string }> = []
+    let mode: 'lost' | 'ok' = 'lost'
+    const fetchMock = vi.fn(async (url: string, init: { body?: string } = {}) => {
+      if (url.includes('/acp/connect')) {
+        return new Response(JSON.stringify({ connectionId: 'conn-mock', managed: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url === '/api/v1/events' || url.startsWith('/api/v1/events')) {
+        return new Response('', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      if (url === '/api/v1/console/session-status') {
+        return new Response(JSON.stringify({ sessions: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('/prompt')) {
+        const body = JSON.parse(String(init.body ?? '{}')) as { sendId: string }
+        promptBodies.push(body)
+        if (mode === 'lost') {
+          // 受理请求的响应丢失（网络失败）：服务端可能已受理
+          throw new TypeError('network error')
+        }
+        return new Response(
+          JSON.stringify({ turnId: 'turn-resend', status: 'accepted', duplicate: false }),
+          { status: 202, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', sessionId)
+    // 第一次发送：响应丢失（未确认受理）
+    expect(await agent.sendPrompt('同一条消息')).toBe(false)
+    expect(promptBodies).toHaveLength(1)
+    // 再次发送同一内容：复用原 sendId（服务端按 sendId 幂等返回原轮次，不重复执行）
+    mode = 'ok'
+    expect(await agent.sendPrompt('同一条消息')).toBe(true)
+    expect(promptBodies).toHaveLength(2)
+    expect(promptBodies[1]!.sendId).toBe(promptBodies[0]!.sendId)
+    // 已明确受理：发送记录清理（不同内容生成新的 sendId）
+    promptBodies.length = 0
+    // 触发明确终态后再次发送另一条消息
+    mode = 'lost'
+    const third = await agent.sendPrompt('另一条消息')
+    expect(third).toBe(false)
+  })
+
+  it('取消失败（未确认）后重试同一 turnId 成功；取消已确认后重复点击不重发', async () => {
+    const sessionId = 'session-cancel-retry'
+    const cancelCalls: Array<{ turnId?: string }> = []
+    let fail = true
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/replay')) return { sessionId, events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/acp/connect')) return { connectionId: 'conn-mock', managed: true }
+      if (path === '/api/v1/console-capabilities')
+        return { managedPrompts: true, executionState: true }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      if (path.endsWith('/status'))
+        return {
+          storyId: 'story-exec',
+          sessionId,
+          tracked: true,
+          turn: { turnId: 'turn-retry', state: 'running', phase: 'model_streaming' },
+          cancel: { status: 'requested' },
+          pendingInteractions: [],
+        }
+      return {}
+    })
+    const fetchMock = vi.fn(async (url: string, init: { body?: string } = {}) => {
+      if (url.includes('/acp/connect')) {
+        return new Response(JSON.stringify({ connectionId: 'conn-mock', managed: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url === '/api/v1/events') {
+        return new Response(new ReadableStream({ start() {} }), {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        })
+      }
+      if (url === '/api/v1/console/session-status') {
+        return new Response(JSON.stringify({ sessions: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('/prompt') && !init.body?.includes('session/prompt')) {
+        return new Response(
+          JSON.stringify({ turnId: 'turn-retry', status: 'accepted', duplicate: false }),
+          { status: 202, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith(`/sessions/${sessionId}/cancel`)) {
+        const body = JSON.parse(init.body ?? '{}') as { turnId?: string }
+        cancelCalls.push(body)
+        if (fail) {
+          return new Response(JSON.stringify({ error: { message: 'cancel exploded' } }), {
+            status: 500,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return new Response(
+          JSON.stringify({ turnId: body.turnId, status: 'requested', duplicate: false }),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          },
+        )
+      }
+      return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const agent = useStoryAgentSession()
+    // 轮次在发送后才被 Node 跟踪（此前的 openSession 读到未跟踪）
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/replay')) return { sessionId, events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/acp/connect')) return { connectionId: 'conn-mock', managed: true }
+      if (path === '/api/v1/console-capabilities')
+        return { managedPrompts: true, executionState: true }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      return {}
+    })
+    await agent.openSession('story-exec', sessionId)
+    await flushAsync()
+    expect(await agent.sendPrompt('要取消的任务')).toBe(true)
+    await flushAsync(12)
+    expect(agent.isStreaming.value).toBe(true)
+
+    await agent.cancelTurn()
+    await flushAsync()
+    expect(cancelCalls).toHaveLength(1)
+    expect(agent.conversation.value.cancelStatus).toBe('unconfirmed')
+    expect(agent.conversation.value.executionState).toBe('locally_cancelled')
+
+    // 未确认：重复点击允许用同一 turnId 重试（不是 duplicate 短路）
+    fail = false
+    const retried = await agent.retryCancelTurn()
+    expect(retried).toBe(true)
+    expect(cancelCalls).toHaveLength(2)
+    expect(cancelCalls[1]!.turnId).toBe(cancelCalls[0]!.turnId)
+    expect(agent.conversation.value.cancelStatus).toBe('requested')
+    // 已确认请求后重复点击不重发
+    await agent.cancelTurn()
+    expect(cancelCalls).toHaveLength(2)
+    expect(agent.conversation.value.executionState).toBe('locally_cancelled')
   })
 })

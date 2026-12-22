@@ -20,7 +20,12 @@ import {
   Star,
   StarFilled,
 } from '@element-plus/icons-vue'
-import type { CodeBuddySession, Requirement } from '@devtask/shared'
+import {
+  consoleSessionKey,
+  parseConsoleSessionKey,
+  type CodeBuddySession,
+  type Requirement,
+} from '@devtask/shared'
 import { apiRequest } from '../api/client'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { useStoryAgentSession } from '../composables/useStoryAgentSession'
@@ -294,22 +299,15 @@ function isSessionActive(storyId: string, sessionId: string): boolean {
 }
 
 /**
- * 会话列表执行标记的复合键（需求 + 会话），与 composable 的归属键一致。
- * @param storyId 需求 ID
- * @param sessionId 会话 ID
- * @returns 复合键
- */
-function sessionMarkKey(storyId: string, sessionId: string): string {
-  return `${storyId}${String.fromCharCode(0)}${sessionId}`
-}
-
-/**
  * 后台会话进度条：展示所有已跟踪会话的执行中、待审批、等待回答与结果待确认标记（点击回到对应会话）。
+ * 键与 composable 的会话归属键同口径（共享 `consoleSessionKey` / `parseConsoleSessionKey`）。
  * 无论会话属于哪个 Story、是否当前选中，都能在左侧列表看到后台状态。
  */
 const backgroundSessionRail = computed(() =>
-  Object.entries(agent.sessionExecutionMarks.value).map(([key, mark]) => {
-    const [storyId = '', sessionId = ''] = key.split(String.fromCharCode(0))
+  Object.entries(agent.sessionExecutionMarks.value).flatMap(([key, mark]) => {
+    const parsed = parseConsoleSessionKey(key)
+    if (!parsed) return []
+    const { storyId, sessionId } = parsed
     const sessions = sessionsOf(storyId)
     const meta = sessions.find((item) => item.id === sessionId)
     return {
@@ -539,6 +537,25 @@ const localCancelBanner = computed(() => resolveLocalCancelBanner(agent.conversa
 function recheckRemoteStop(): void {
   void agent.recheckRemoteStatus()
 }
+
+/**
+ * 重试取消：仅在本地已中断、远端停止未确认时可用；用同一 turnId 再次提交取消（服务端按轮次幂等）。
+ */
+function retryRemoteStop(): void {
+  void agent.retryCancelTurn()
+}
+
+/**
+ * 本地中断横幅是否展示「重试取消」入口：当前视图会话的取消观察为未确认（unconfirmed）
+ * 且本地仍为中断态（未收到明确终态）。已确认请求（requested）不展示，重复点击不重发。
+ * 依赖响应式 `activeCancelObservation`：其他窗口重试成功或远端终态到达后按钮自动收起。
+ */
+const canRetryCancel = computed(
+  () =>
+    agent.conversation.value.executionState === 'locally_cancelled' &&
+    agent.conversation.value.cancelStatus === 'unconfirmed' &&
+    agent.activeCancelObservation.value?.status === 'unconfirmed',
+)
 
 /**
  * 上下文用量文案（来自 usage_update 事件的 used/size），展示在流式阶段标签旁。
@@ -1159,20 +1176,20 @@ watch(
                       <span
                         v-if="
                           agent.sessionExecutionMarks.value[
-                            sessionMarkKey(requirement.storyId, session.id)
+                            consoleSessionKey(requirement.storyId, session.id)
                           ]
                         "
                         class="ac-session-exec-mark"
-                        :class="`ac-session-exec-mark--${agent.sessionExecutionMarks.value[sessionMarkKey(requirement.storyId, session.id)]!.kind}`"
+                        :class="`ac-session-exec-mark--${agent.sessionExecutionMarks.value[consoleSessionKey(requirement.storyId, session.id)]!.kind}`"
                         role="status"
                         :title="
                           agent.sessionExecutionMarks.value[
-                            sessionMarkKey(requirement.storyId, session.id)
+                            consoleSessionKey(requirement.storyId, session.id)
                           ]!.label
                         "
                         >{{
                           agent.sessionExecutionMarks.value[
-                            sessionMarkKey(requirement.storyId, session.id)
+                            consoleSessionKey(requirement.storyId, session.id)
                           ]!.label
                         }}</span
                       >
@@ -1475,6 +1492,14 @@ watch(
               class="ac-banner-action"
               @click="recheckRemoteStop()"
               >重新核对</el-button
+            >
+            <el-button
+              v-if="canRetryCancel"
+              link
+              size="small"
+              class="ac-banner-action"
+              @click="retryRemoteStop()"
+              >重试取消</el-button
             >
           </div>
           <div v-if="agent.actionError.value" class="ac-banner is-err" role="alert">
