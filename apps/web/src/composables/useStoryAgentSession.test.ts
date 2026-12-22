@@ -2041,3 +2041,883 @@ describe('useStoryAgentSession 页面级 SSE 自动重连与增量补齐', () =>
     agent.stopConsoleEventStream({ reset: true })
   })
 })
+
+describe('useStoryAgentSession 托管设置（模型 / 权限模式 / 配置项）', () => {
+  beforeEach(() => {
+    mockedRequest.mockReset()
+    vi.unstubAllGlobals()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  /** 准备打开会话所需的基础 mocked apiRequest（回放为空，能力为托管） */
+  function mockSessionApi(options: { replayEvents?: Array<Record<string, unknown>> } = {}) {
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/replay'))
+        return { sessionId: 'session-set', events: options.replayEvents ?? [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/sessions/live'))
+        return { sessionId: 'session-set', writerOccupied: false }
+      if (path === '/api/v1/console-capabilities')
+        return { managedPrompts: true, executionState: true, managedSettings: true }
+      return {}
+    })
+  }
+
+  /**
+   * 构造与会话设置接口有关的 fetch mock：/settings 返回给定的响应工厂，其余请求按默认响应。
+   * @param settingsHandler 设置请求响应工厂（可手动控制完成时机）
+   */
+  function installSettingsFetch(
+    settingsHandler: (url: string, init: { body?: string }) => Promise<Response> | Response,
+  ): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn(async (url: string, init: { body?: string } = {}) => {
+      if (url.includes('/settings')) return settingsHandler(url, init)
+      if (url === '/api/v1/events') return consoleEventsResponse([])
+      if (url.includes('/acp/connect')) {
+        return new Response(JSON.stringify({ connectionId: 'conn-1' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url === '/api/v1/console/session-status') {
+        return new Response(JSON.stringify({ sessions: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  /** 回放末尾带设置（模型/模式/配置项）的会话，供打开会话后读取设置区 */
+  function settingsReplayEvents(): Array<Record<string, unknown>> {
+    return [
+      {
+        type: 'sessionUpdate',
+        sessionId: 'session-set',
+        update: {
+          sessionUpdate: 'mode_update',
+          availableModes: [
+            { id: 'default', name: '默认' },
+            { id: 'plan', name: '计划' },
+          ],
+        },
+      },
+      {
+        type: 'sessionUpdate',
+        sessionId: 'session-set',
+        update: { sessionUpdate: 'current_mode_update', currentModeId: 'default' },
+      },
+      {
+        type: 'sessionUpdate',
+        sessionId: 'session-set',
+        update: {
+          sessionUpdate: 'model_update',
+          availableModels: [
+            { modelId: 'model-old', name: 'Old' },
+            { modelId: 'model-new', name: 'New' },
+          ],
+          currentModelId: 'model-old',
+        },
+      },
+      {
+        type: 'sessionUpdate',
+        sessionId: 'session-set',
+        update: {
+          sessionUpdate: 'config_option_update',
+          configOptions: [
+            { type: 'select', id: 'safe_mode', name: '安全模式', currentValue: false, options: [] },
+            {
+              type: 'select',
+              id: 'max_turns',
+              name: '最大轮数',
+              currentValue: 3,
+              options: [],
+            },
+            {
+              type: 'select',
+              id: 'thought_level',
+              name: '思考强度',
+              currentValue: 'low',
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'high', name: 'High' },
+              ],
+            },
+          ],
+        },
+      },
+    ]
+  }
+
+  it('setModel / setMode / setConfigOption 通过 Node 托管设置接口提交，不自行持有连接', async () => {
+    mockSessionApi({ replayEvents: settingsReplayEvents() })
+    const fetchMock = installSettingsFetch(async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (body.action === 'set_model') {
+        return new Response(
+          JSON.stringify({ ok: true, action: 'set_model', modelId: 'model-new' }),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          },
+        )
+      }
+      if (body.action === 'set_mode') {
+        return new Response(JSON.stringify({ ok: true, action: 'set_mode', modeId: 'plan' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          action: 'set_config_option',
+          configOptions: [
+            { type: 'select', id: 'safe_mode', name: '安全模式', currentValue: true, options: [] },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    })
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-set', 'session-set')
+    await flushAsync()
+
+    await agent.setModel('model-new')
+    await agent.setMode('plan')
+    await agent.setConfigOption('safe_mode', true)
+    await flushAsync()
+
+    // 三次设置都走托管接口 /sessions/:id/settings（而不是浏览器直接 POST /acp）
+    const settingCalls = fetchMock.mock.calls.filter(([url]) => String(url).includes('/settings'))
+    expect(settingCalls).toHaveLength(3)
+    expect(
+      settingCalls.every(([url]) =>
+        String(url).endsWith('/api/v1/stories/story-set/sessions/session-set/settings'),
+      ),
+    ).toBe(true)
+    const settingBodies = settingCalls.map(([, init]) => JSON.parse(String(init?.body ?? '{}')))
+    expect(settingBodies[0]).toEqual({ action: 'set_model', modelId: 'model-new' })
+    expect(settingBodies[1]).toEqual({ action: 'set_mode', modeId: 'plan' })
+    expect(settingBodies[2]).toEqual({
+      action: 'set_config_option',
+      configId: 'safe_mode',
+      value: true,
+    })
+    // 浏览器没有自行调用 ACP 的 set_* 方法
+    const acpPostBodies = fetchMock.mock.calls
+      .filter(([url]) => String(url).endsWith('/acp'))
+      .map(([, init]) => String(init?.body ?? ''))
+    expect(acpPostBodies.some((text) => /session\/set_(model|mode|config_option)/.test(text))).toBe(
+      false,
+    )
+
+    // 本地设置区按回执更新
+    expect(agent.conversation.value.settings.currentModelId).toBe('model-new')
+    expect(agent.conversation.value.settings.currentModeId).toBe('plan')
+    expect(
+      agent.conversation.value.settings.configOptions.find((o) => o.id === 'safe_mode')
+        ?.currentValue,
+    ).toBe(true)
+  })
+
+  it('配置项提交失败回滚到原值（保留布尔/数值类型）并提示错误', async () => {
+    mockSessionApi({ replayEvents: settingsReplayEvents() })
+    installSettingsFetch(async () => {
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          action: 'set_config_option',
+          message: 'Unknown config option: safe_mode',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    })
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-set', 'session-set')
+    await flushAsync()
+    const before = agent.conversation.value.settings.configOptions.find((o) => o.id === 'safe_mode')
+    expect(before?.currentValue).toBe(false)
+
+    await agent.setConfigOption('safe_mode', true)
+    await flushAsync()
+
+    // 失败回滚到原布尔值（不是被改成字符串），并展示错误提示
+    const after = agent.conversation.value.settings.configOptions.find((o) => o.id === 'safe_mode')
+    expect(after?.currentValue).toBe(false)
+    expect(agent.actionError.value).toContain('Unknown config option')
+
+    // 数值项失败也回滚保留数值类型
+    const numberBefore = agent.conversation.value.settings.configOptions.find(
+      (o) => o.id === 'max_turns',
+    )
+    expect(numberBefore?.currentValue).toBe(3)
+    await agent.setConfigOption('max_turns', 9)
+    await flushAsync()
+    const numberAfter = agent.conversation.value.settings.configOptions.find(
+      (o) => o.id === 'max_turns',
+    )
+    expect(numberAfter?.currentValue).toBe(3)
+    expect(typeof numberAfter?.currentValue).toBe('number')
+  })
+
+  it('模型与模式提交失败回滚本地值并提示', async () => {
+    mockSessionApi({ replayEvents: settingsReplayEvents() })
+    installSettingsFetch(async () => {
+      return new Response(JSON.stringify({ ok: false, message: 'upstream rejected' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-set', 'session-set')
+    await flushAsync()
+
+    await agent.setModel('model-new')
+    await agent.setMode('plan')
+    await flushAsync()
+    expect(agent.conversation.value.settings.currentModelId).toBe('model-old')
+    expect(agent.conversation.value.settings.currentModeId).toBe('default')
+    expect(agent.actionError.value).toContain('upstream rejected')
+  })
+
+  it('迟到结果不写入其他会话：切换会话后旧会话的迟到设置结果只回写原会话', async () => {
+    // 两个会话：session-set（提交设置）与 session-other（之后切换查看）
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) {
+        return {
+          sessions: [
+            { id: 'session-set', name: 'A', createdAt: 1, updatedAt: 1 },
+            { id: 'session-other', name: 'B', createdAt: 1, updatedAt: 1 },
+          ],
+          pinned: [],
+        }
+      }
+      if (path.includes('/session-other/replay')) return { sessionId: 'session-other', events: [] }
+      if (path.endsWith('/replay')) {
+        return { sessionId: 'session-set', events: settingsReplayEvents() }
+      }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/sessions/live'))
+        return { sessionId: 'session-set', writerOccupied: false }
+      if (path === '/api/v1/console-capabilities')
+        return { managedPrompts: true, executionState: true, managedSettings: true }
+      return {}
+    })
+
+    // 可控的设置响应：第一次 set_model 挂起，稍后返回
+    let resolveSettings: ((res: Response) => void) | undefined
+    const pendingSettings = new Promise<Response>((resolve) => {
+      resolveSettings = resolve
+    })
+    let callCount = 0
+    installSettingsFetch(async () => {
+      callCount += 1
+      if (callCount === 1) return pendingSettings
+      return new Response(JSON.stringify({ ok: true, action: 'set_mode', modeId: 'plan' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-set', 'session-set')
+    await flushAsync()
+
+    // 在 A 上提交模型修改（未返回）
+    const modelPromise = agent.setModel('model-new')
+    await flushAsync()
+
+    // 切换到 B 查看
+    await agent.openSession('story-set', 'session-other')
+    await flushAsync()
+    expect(agent.activeSessionId.value).toBe('session-other')
+
+    // A 的设置响应迟到
+    resolveSettings?.(
+      new Response(JSON.stringify({ ok: true, action: 'set_model', modelId: 'model-new' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+    await modelPromise
+    await flushAsync()
+
+    // 迟到结果只回写 A 自己的桶，不写入当前展示的 B
+    const aSettings = agent.conversationsBySession.value['story-set\u0000session-set']?.settings
+    const bSettings = agent.conversationsBySession.value['story-set\u0000session-other']?.settings
+    expect(aSettings?.currentModelId).toBe('model-new')
+    expect(bSettings?.currentModelId ?? '').not.toBe('model-new')
+    expect(agent.conversation.value.settings.currentModelId).not.toBe('model-new')
+  })
+
+  it('页面 SSE 的 turn.settings 事件同步到对应会话设置区（不串到其他会话）', async () => {
+    mockSessionApi({ replayEvents: settingsReplayEvents() })
+    installSettingsFetch(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }))
+
+    // 打开的会话：以事件流推送 turn.settings（另一个窗口的修改）
+    const fetchMock = vi.fn(async (url: string, _init: { body?: string } = {}) => {
+      if (url === '/api/v1/events') {
+        return consoleEventsResponse([
+          {
+            type: 'turn.settings',
+            sequence: 1,
+            storyId: 'story-set',
+            sessionId: 'session-set',
+            action: 'set_model',
+            ok: true,
+            modelId: 'model-synced',
+            update: { sessionUpdate: 'model_update', currentModelId: 'model-synced' },
+          },
+          {
+            type: 'turn.settings',
+            sequence: 2,
+            storyId: 'story-set',
+            sessionId: 'session-set',
+            action: 'set_config_option',
+            ok: true,
+            configId: 'safe_mode',
+            configOptions: [
+              {
+                type: 'select',
+                id: 'safe_mode',
+                name: '安全模式',
+                currentValue: true,
+                options: [],
+              },
+            ],
+            update: {
+              sessionUpdate: 'config_option_update',
+              configOptions: [
+                {
+                  type: 'select',
+                  id: 'safe_mode',
+                  name: '安全模式',
+                  currentValue: true,
+                  options: [],
+                },
+              ],
+            },
+          },
+        ])
+      }
+      if (url.includes('/settings'))
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      if (url.includes('/acp/connect')) {
+        return new Response(JSON.stringify({ connectionId: 'conn-1' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url === '/api/v1/console/session-status') {
+        return new Response(JSON.stringify({ sessions: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-set', 'session-set')
+    await flushAsync()
+    agent.startConsoleEventStream()
+    await flushAsync()
+
+    expect(agent.conversation.value.settings.currentModelId).toBe('model-synced')
+    expect(
+      agent.conversation.value.settings.configOptions.find((o) => o.id === 'safe_mode')
+        ?.currentValue,
+    ).toBe(true)
+    agent.stopConsoleEventStream({ reset: true })
+  })
+})
+
+describe('useStoryAgentSession 权限审批与用户提问恢复', () => {
+  beforeEach(() => {
+    mockedRequest.mockReset()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  /** 可手动推送/断开的页面级事件流（本 describe 独立作用域） */
+  function controllableEvents() {
+    const encoder = new TextEncoder()
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null
+    let aborted = false
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller
+      },
+    })
+    return {
+      response: (init?: { signal?: AbortSignal }) => {
+        init?.signal?.addEventListener('abort', () => {
+          aborted = true
+          try {
+            streamController?.error(new DOMException('aborted', 'AbortError'))
+          } catch {
+            // 已关闭
+          }
+        })
+        return new Response(body, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        })
+      },
+      pushRaw(text: string) {
+        streamController?.enqueue(encoder.encode(text))
+      },
+      close() {
+        if (aborted) return
+        try {
+          streamController?.close()
+        } catch {
+          // 已关闭
+        }
+      },
+    }
+  }
+
+  /** 审批恢复场景的 api mock：/status 返回 Node 保存的待处理交互与所属轮次 */
+  function mockApprovalApi(options: {
+    pendingInteractions: Array<Record<string, unknown>>
+    turnState?: string
+    connectionId?: string
+  }) {
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/acp/connect')) return { connectionId: options.connectionId ?? 'conn-1' }
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/replay')) return { sessionId: 'session-exec', events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/sessions/live'))
+        return { sessionId: 'session-exec', writerOccupied: false }
+      if (path === '/api/v1/console-capabilities')
+        return { managedPrompts: true, executionState: true, interactionDecisions: true }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      if (path.endsWith('/status'))
+        return {
+          storyId: 'story-exec',
+          sessionId: 'session-exec',
+          tracked: true,
+          turn: {
+            turnId: 'turn-approval',
+            state: options.turnState ?? 'waiting_permission',
+            phase: 'waiting_for_permission',
+            toolName: 'Write',
+          },
+          pendingInteractions: options.pendingInteractions,
+        }
+      return {}
+    })
+  }
+
+  it('重新进入会话时从 /status 恢复仍有效的待审批项（含用户提问）到审批卡片，空列表不恢复', async () => {
+    mockApprovalApi({
+      pendingInteractions: [
+        {
+          kind: 'permission',
+          interruptionId: 'intr-restored',
+          toolCallId: 'call-1',
+          toolName: 'Write',
+          reason: '需要写入文件',
+          options: ['allow', 'allowAll', 'deny'],
+          turnId: 'turn-approval',
+        },
+        {
+          kind: 'user',
+          interruptionId: 'ask-restored',
+          toolName: 'AskUserQuestion',
+          reason: '请选择分支',
+          turnId: 'turn-approval',
+        },
+      ],
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])),
+    )
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', 'session-exec')
+    await flushAsync(12)
+
+    const messages = agent.conversation.value.messages
+    const restored = messages.flatMap((m) => m.interruptions)
+    expect(restored.map((item) => item.interruptionId)).toEqual(['intr-restored', 'ask-restored'])
+    expect(restored[0]).toMatchObject({
+      interruptionId: 'intr-restored',
+      toolCallId: 'call-1',
+      toolName: 'Write',
+      reason: '需要写入文件',
+      options: ['allow', 'allowAll', 'deny'],
+    })
+    expect(restored[0]?.resolved).toBeFalsy()
+    expect(restored[1]).toMatchObject({
+      interruptionId: 'ask-restored',
+      reason: '请选择分支',
+    })
+    // 恢复不会自动提交任何决策
+    expect(restored.every((item) => !item.resolved && !item.decision)).toBe(true)
+
+    // 空列表：不恢复任何待处理项
+    mockApprovalApi({ pendingInteractions: [] })
+    const emptyAgent = useStoryAgentSession()
+    await emptyAgent.openSession('story-exec', 'session-exec')
+    await flushAsync(12)
+    expect(emptyAgent.conversation.value.messages.flatMap((m) => m.interruptions)).toHaveLength(0)
+  })
+
+  it('提交审批决策走 Node 控制台入口并带所属会话与轮次；重复点击/已处理卡片不重复提交', async () => {
+    mockApprovalApi({
+      pendingInteractions: [
+        {
+          kind: 'permission',
+          interruptionId: 'intr-submit',
+          toolCallId: 'call-9',
+          toolName: 'Bash',
+          reason: '需要执行命令',
+          options: ['allow', 'deny'],
+          turnId: 'turn-approval',
+        },
+      ],
+    })
+    const fetchMock = vi.fn(async (url: string, _init?: { body?: string }) => {
+      if (url.includes('/interactions/intr-submit/resolve')) {
+        return new Response(
+          JSON.stringify({
+            storyId: 'story-exec',
+            sessionId: 'session-exec',
+            turnId: 'turn-approval',
+            interruptionId: 'intr-submit',
+            decision: 'allow',
+            duplicate: false,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', 'session-exec')
+    await flushAsync(12)
+    const item = agent.conversation.value.messages.flatMap((m) => m.interruptions)[0]!
+    expect(item.interruptionId).toBe('intr-submit')
+
+    // 同一决策并发两次（模拟重复点击）：只提交一次
+    await Promise.all([
+      agent.resolveInterruption(item, 'allow'),
+      agent.resolveInterruption(item, 'allow'),
+    ])
+    const decisionCalls = fetchMock.mock.calls.filter(([url]) =>
+      String(url).includes('/interactions/intr-submit/resolve'),
+    )
+    expect(decisionCalls).toHaveLength(1)
+    const sentBody = JSON.parse(String(decisionCalls[0]![1]?.body ?? '{}')) as Record<
+      string,
+      unknown
+    >
+    expect(sentBody).toMatchObject({
+      turnId: 'turn-approval',
+      decision: 'allow',
+      toolCallId: 'call-9',
+    })
+    // 提交成功后卡片立即收起为「已处理」
+    expect(item.resolved).toBe(true)
+    expect(item.decision).toBe('allow')
+    // 已处理卡片再次提交：不重复发送
+    await agent.resolveInterruption(item, 'deny')
+    expect(
+      fetchMock.mock.calls.filter(([url]) =>
+        String(url).includes('/interactions/intr-submit/resolve'),
+      ),
+    ).toHaveLength(1)
+  })
+
+  it('提交返回 409（轮次/会话/待处理项不匹配）时卡片收起为已处理，不保留可重复提交的入口', async () => {
+    mockApprovalApi({
+      pendingInteractions: [
+        {
+          kind: 'permission',
+          interruptionId: 'intr-stale',
+          toolCallId: 'call-stale',
+          toolName: 'Write',
+          reason: '需要写入文件',
+          options: ['allow', 'deny'],
+          turnId: 'turn-approval',
+        },
+      ],
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('/interactions/intr-stale/resolve')) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 'INTERACTION_TURN_MISMATCH',
+                message: 'interaction intr-stale does not belong to turn turn-approval',
+              },
+            }),
+            { status: 409, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', 'session-exec')
+    await flushAsync(12)
+    const item = agent.conversation.value.messages.flatMap((m) => m.interruptions)[0]!
+    await agent.resolveInterruption(item, 'allow')
+    expect(item.resolved).toBe(true)
+    expect(item.decision).toBeUndefined()
+    expect(agent.actionError.value).toContain('turn-approval')
+  })
+
+  it('其他窗口已处理的审批通过 interaction.resolved 同步到所有观察者并立即收起（归属不符不串话）', async () => {
+    vi.useFakeTimers()
+    mockApprovalApi({
+      pendingInteractions: [
+        {
+          kind: 'permission',
+          interruptionId: 'intr-sync',
+          toolCallId: 'call-sync',
+          toolName: 'Write',
+          reason: '需要写入文件',
+          options: ['allow', 'deny'],
+          turnId: 'turn-approval',
+        },
+      ],
+    })
+    const stream = controllableEvents()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: { signal?: AbortSignal }) => {
+        if (url === '/api/v1/events') return stream.response(init)
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', 'session-exec')
+    await vi.advanceTimersByTimeAsync(30)
+    const item = agent.conversation.value.messages.flatMap((m) => m.interruptions)[0]!
+    expect(item.interruptionId).toBe('intr-sync')
+    expect(item.resolved).toBeFalsy()
+
+    // 其他窗口的决策先到达本窗口的 SSE
+    stream.pushRaw(
+      `event: interaction.resolved\ndata: ${JSON.stringify({
+        type: 'interaction.resolved',
+        sequence: 10,
+        generation: 42,
+        sessionSequence: 3,
+        storyId: 'story-exec',
+        sessionId: 'session-exec',
+        turnId: 'turn-approval',
+        interactionId: 'intr-sync',
+        decision: 'deny',
+      })}\n\n`,
+    )
+    await vi.advanceTimersByTimeAsync(30)
+    expect(item.resolved).toBe(true)
+    expect(item.decision).toBe('deny')
+
+    // 归属不符的事件不作用于当前会话（不串话）
+    mockApprovalApi({
+      pendingInteractions: [
+        {
+          kind: 'permission',
+          interruptionId: 'intr-other',
+          toolName: 'Bash',
+          reason: '其他会话',
+          options: ['allow', 'deny'],
+          turnId: 'turn-approval',
+        },
+      ],
+    })
+    const other = useStoryAgentSession()
+    await other.openSession('story-exec', 'session-exec')
+    await vi.advanceTimersByTimeAsync(30)
+    const otherItem = other.conversation.value.messages.flatMap((m) => m.interruptions)[0]!
+    expect(otherItem.interruptionId).toBe('intr-other')
+    stream.pushRaw(
+      `event: interaction.resolved\ndata: ${JSON.stringify({
+        type: 'interaction.resolved',
+        sequence: 11,
+        generation: 42,
+        sessionSequence: 4,
+        storyId: 'story-exec',
+        sessionId: 'other-session',
+        turnId: 'turn-x',
+        interactionId: 'intr-other',
+        decision: 'allow',
+      })}\n\n`,
+    )
+    await vi.advanceTimersByTimeAsync(30)
+    expect(otherItem.resolved).toBeFalsy()
+    agent.stopConsoleEventStream({ reset: true })
+    other.stopConsoleEventStream({ reset: true })
+  })
+
+  it('重连（意外断开自动重连 / 恢复）不重发审批决策；已提交项在重连后仍保持已处理', async () => {
+    vi.useFakeTimers()
+    mockApprovalApi({
+      pendingInteractions: [
+        {
+          kind: 'permission',
+          interruptionId: 'intr-reconnect',
+          toolCallId: 'call-r',
+          toolName: 'Write',
+          reason: '需要写入文件',
+          options: ['allow', 'deny'],
+          turnId: 'turn-approval',
+        },
+      ],
+    })
+    const streams = [controllableEvents(), controllableEvents()]
+    let eventsCall = 0
+    const fetchMock = vi.fn(async (url: string, init?: { signal?: AbortSignal; body?: string }) => {
+      if (url.startsWith('/api/v1/events')) {
+        const next = streams[Math.min(eventsCall, streams.length - 1)]!
+        eventsCall += 1
+        return next.response(init)
+      }
+      if (url.includes('/interactions/intr-reconnect/resolve')) {
+        return new Response(
+          JSON.stringify({
+            storyId: 'story-exec',
+            sessionId: 'session-exec',
+            turnId: 'turn-approval',
+            interruptionId: 'intr-reconnect',
+            decision: 'allow',
+            duplicate: false,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', 'session-exec')
+    await vi.advanceTimersByTimeAsync(30)
+    const item = agent.conversation.value.messages.flatMap((m) => m.interruptions)[0]!
+    // 先建立页面级订阅（用于接收 interaction.resolved 同步），再提交一次审批决策
+    streams[0]!.pushRaw(
+      `event: turn.status\ndata: ${JSON.stringify({
+        type: 'turn.status',
+        sequence: 1,
+        generation: 42,
+        sessionSequence: 1,
+        storyId: 'story-exec',
+        sessionId: 'session-exec',
+        turnId: 'turn-approval',
+        status: 'waiting_permission',
+        execution: {
+          turnId: 'turn-approval',
+          state: 'waiting_permission',
+          phase: 'waiting_for_permission',
+        },
+      })}\n\n`,
+    )
+    await vi.advanceTimersByTimeAsync(20)
+    await agent.resolveInterruption(item, 'allow')
+    const decisionCalls = () =>
+      fetchMock.mock.calls.filter(([url]) =>
+        String(url).includes('/interactions/intr-reconnect/resolve'),
+      ).length
+    expect(decisionCalls()).toBe(1)
+    // 上游连接断开：自动退避重连（带游标），重连后不再重发审批决策
+    streams[0]!.close()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(eventsCall).toBe(2)
+    await vi.advanceTimersByTimeAsync(500)
+    expect(decisionCalls()).toBe(1)
+    expect(item.resolved).toBe(true)
+    // 重新进入会话：Node 已移除已处理的待审批项（/status.pendingInteractions 为空），
+    // 该会话桶内已收起的卡片保持已处理，不重新恢复为待处理、不重发决策
+    mockApprovalApi({ pendingInteractions: [], turnState: 'running' })
+    await agent.openSession('story-exec', 'session-exec')
+    await vi.advanceTimersByTimeAsync(30)
+    const after = agent.conversation.value.messages.flatMap((m) => m.interruptions)
+    expect(after).toHaveLength(1)
+    expect(after[0]).toMatchObject({ interruptionId: 'intr-reconnect', resolved: true })
+    // 重连 / 重新进入全程没有重发审批决策
+    expect(decisionCalls()).toBe(1)
+    agent.stopConsoleEventStream({ reset: true })
+  })
+
+  it('页面级 SSE 的 turn.interaction 增量：新待审批项即时出现，空列表同步收起且不恢复', async () => {
+    vi.useFakeTimers()
+    mockApprovalApi({ pendingInteractions: [], turnState: 'running' })
+    const stream = controllableEvents()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: { signal?: AbortSignal }) => {
+        if (url === '/api/v1/events') return stream.response(init)
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', 'session-exec')
+    await vi.advanceTimersByTimeAsync(30)
+    expect(agent.conversation.value.messages.flatMap((m) => m.interruptions)).toHaveLength(0)
+
+    // 离开 / 空闲期间上游出现待审批：Node 通过 turn.interaction 推送增量
+    stream.pushRaw(
+      `event: turn.interaction\ndata: ${JSON.stringify({
+        type: 'turn.interaction',
+        sequence: 20,
+        generation: 42,
+        sessionSequence: 5,
+        storyId: 'story-exec',
+        sessionId: 'session-exec',
+        turnId: 'turn-live',
+        pendingInteractions: [
+          {
+            kind: 'permission',
+            interruptionId: 'intr-live',
+            toolCallId: 'call-live',
+            toolName: 'Write',
+            reason: '需要写入文件',
+            options: ['allow', 'deny'],
+            turnId: 'turn-live',
+          },
+        ],
+      })}\n\n`,
+    )
+    await vi.advanceTimersByTimeAsync(30)
+    const appeared = agent.conversation.value.messages.flatMap((m) => m.interruptions)
+    expect(appeared.map((it) => it.interruptionId)).toEqual(['intr-live'])
+    expect(appeared[0]).toMatchObject({ toolCallId: 'call-live', toolName: 'Write' })
+
+    // 全量空列表（其他窗口处理或失效）：同步收起为已处理，不删除卡片
+    stream.pushRaw(
+      `event: turn.interaction\ndata: ${JSON.stringify({
+        type: 'turn.interaction',
+        sequence: 21,
+        generation: 42,
+        sessionSequence: 6,
+        storyId: 'story-exec',
+        sessionId: 'session-exec',
+        turnId: 'turn-live',
+        pendingInteractions: [],
+      })}\n\n`,
+    )
+    await vi.advanceTimersByTimeAsync(30)
+    expect(appeared[0]?.resolved).toBe(true)
+    agent.stopConsoleEventStream({ reset: true })
+  })
+})
