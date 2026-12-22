@@ -4,7 +4,11 @@ import { pipeline } from 'node:stream/promises'
 import { acpConnectResponseSchema, acpJsonRpcRequestSchema } from '@devtask/shared'
 import { CodeBuddyApi, CodeBuddyApiError, unwrapCodeBuddyData } from '../services/codebuddy-api.js'
 import { AcpConnectionOwner } from '../services/acp-connection-owner.js'
-import { AcpTurnManager, TurnCancelMismatchError } from '../services/acp-turn-manager.js'
+import {
+  AcpTurnManager,
+  TurnCancelMismatchError,
+  type ConsoleEvent,
+} from '../services/acp-turn-manager.js'
 import type { StoryService } from '../services/story-service-supervisor.js'
 import { appendSessionReplayEvents, type ReplayAppendResult } from '../aggregator/sessions-cache.js'
 import { codeBuddyError, StoryWorkspaceUnavailableError } from './errors.js'
@@ -214,6 +218,165 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 function isReplyAborted(reply: FastifyReply): boolean {
   const raw = reply.raw
   return raw.destroyed || raw.closed
+}
+
+/**
+ * 把控制台事件编码为 SSE 帧：`event` 取事件类型，`id` 对订阅控制事件加 `type:stream` 标记，
+ * `data` 为事件 JSON（浏览器自动重连可凭该帧恢复，普通 EventSource 解析不受影响）。
+ * @param event 控制台事件（含可选 stream 控制标记）
+ * @returns 完整 SSE 帧文本
+ */
+function formatConsoleSseFrame(event: { type: string; stream?: string }): string {
+  const id = event.stream ? `${event.type}:${event.stream}` : event.type
+  return `event: ${event.type}\nid: ${id}\ndata: ${JSON.stringify(event)}\n\n`
+}
+
+/**
+ * 计算页面 SSE 连接的边界包与实时游标（同一同步调用内完成，中间无 await）。
+ * - 无游标：边界包 = 快照控制事件（携带边界游标与代次）+ 缓冲内既有内容，实时从边界游标续上；
+ * - 游标仍在缓冲内且代次一致：边界包为空，实时从游标之后补发（不发快照）；
+ * - 游标过期/代次不符/领先：边界包 = 缺口提示（resync.required）+ 快照控制事件 + 缓冲内既有内容。
+ * @param turnManager 轮次管理器
+ * @param after 浏览器携带的续传游标（空为首次订阅）
+ * @returns 边界包事件（需立即写出）与实时订阅游标
+ */
+function planConsoleSubscription(
+  turnManager: AcpTurnManager,
+  after: { sequence: number; generation?: number } | undefined,
+): { boundaryEvents: ConsoleEvent[]; liveAfter: { sequence: number; generation: number } } {
+  const boundaryEvents: ConsoleEvent[] = []
+  const trace = turnManager.readTrace()
+  const control = (
+    stream: 'snapshot' | 'resync.required',
+    generation: number,
+    requested?: { sequence: number; generation?: number },
+  ): ConsoleEvent => ({
+    type: 'heartbeat',
+    stream,
+    sequence: trace.boundary,
+    generation,
+    sessionSequence: 0,
+    storyId: '',
+    sessionId: '',
+    turnId: '',
+    cursor: { sequence: trace.boundary, generation },
+    ...(requested ? { requestedCursor: requested } : {}),
+  })
+  if (after) {
+    const generationMatches =
+      after.generation === undefined || after.generation === trace.generation
+    const sequenceValid = after.sequence >= 0 && after.sequence <= trace.boundary
+    const oldest = trace.events[0]?.sequence ?? trace.boundary + 1
+    if (generationMatches && sequenceValid && after.sequence >= oldest - 1) {
+      // 游标有效：无需快照，实时订阅从游标之后增量补齐
+      return {
+        boundaryEvents,
+        liveAfter: { sequence: after.sequence, generation: trace.generation },
+      }
+    }
+    boundaryEvents.push(
+      control('resync.required', trace.generation, {
+        sequence: after.sequence,
+        ...(after.generation !== undefined ? { generation: after.generation } : {}),
+      }),
+    )
+  }
+  boundaryEvents.push(control('snapshot', trace.generation))
+  for (const event of trace.events) boundaryEvents.push(event)
+  return {
+    boundaryEvents,
+    liveAfter: { sequence: trace.boundary, generation: trace.generation },
+  }
+}
+
+/** 页面 SSE 一次连接的订阅会话：边界包写出后再衔接实时增量 */
+interface ConsoleSseSubscription {
+  /** 取消订阅（连接关闭 / 写失败时调用） */
+  unsubscribe: () => void
+}
+
+/**
+ * 在页面 SSE 连接上建立一次「同边界」订阅。
+ * 服务端首包（snapshot + 既有内容）与实时增量分开：边界包同步直接写出，下一事件循环（首包刷出后）
+ * 再以边界游标登记实时监听并补发等待期间的新事件，避免首包把「快照控制事件 + 既有内容」合并导致
+ * 边界判定误跳过既有内容，也避免等待期间漏事件。
+ * @param turnManager 轮次管理器
+ * @param after 浏览器携带的续传游标（空为首次订阅）
+ * @param write 向当前连接写一帧事件
+ * @returns 取消句柄
+ */
+function startConsoleSubscription(
+  turnManager: AcpTurnManager,
+  after: { sequence: number; generation?: number } | undefined,
+  write: (event: unknown) => void,
+): ConsoleSseSubscription {
+  let active = true
+  let live = false
+  let liveUnsubscribe: (() => void) | undefined
+  const pending: unknown[] = []
+  const send = (event: unknown): void => {
+    if (active) write(event)
+  }
+  const plan = planConsoleSubscription(turnManager, after)
+  for (const event of plan.boundaryEvents) send(event)
+  setImmediate(() => {
+    if (!active) return
+    live = true
+    liveUnsubscribe = turnManager.subscribe(
+      (event) => {
+        if (live) send(event)
+        else pending.push(event)
+      },
+      { after: plan.liveAfter },
+    )
+    for (const event of pending.splice(0)) send(event)
+  })
+  return {
+    unsubscribe: () => {
+      active = false
+      liveUnsubscribe?.()
+      liveUnsubscribe = undefined
+    },
+  }
+}
+
+/**
+ * 解析页面级 SSE 的续传游标：查询参数 `afterSequence` / `generation` 优先，
+ * 其次兼容 `Last-Event-ID: <sequence>|<generation>` 头（浏览器自动重连等价）。
+ * 参数非法时忽略（按无游标首次订阅处理，服务端先发快照）。
+ * @param request Fastify 请求
+ * @returns 游标对象；无有效游标返回 undefined
+ */
+function parseEventsCursor(
+  request: FastifyRequest,
+): { sequence: number; generation?: number } | undefined {
+  const query = (request.query ?? {}) as Record<string, unknown>
+  const pick = (value: unknown): string | undefined =>
+    typeof value === 'string'
+      ? value
+      : Array.isArray(value) && typeof value[0] === 'string'
+        ? value[0]
+        : undefined
+  let rawSequence = pick(query.afterSequence)
+  let rawGeneration = pick(query.generation)
+  if (rawSequence === undefined) {
+    const header = request.headers['last-event-id']
+    const text = Array.isArray(header) ? header[0] : header
+    if (typeof text === 'string' && /^\d+(\|\d+)?$/.test(text.trim())) {
+      const [seqPart, genPart] = text.trim().split('|')
+      rawSequence = seqPart
+      rawGeneration = rawGeneration ?? genPart
+    }
+  }
+  if (rawSequence === undefined || !/^\d+$/.test(rawSequence.trim())) return undefined
+  const sequence = Number(rawSequence.trim())
+  if (!Number.isSafeInteger(sequence)) return undefined
+  if (rawGeneration !== undefined && !/^\d+$/.test(rawGeneration.trim())) {
+    return { sequence }
+  }
+  const generation = rawGeneration !== undefined ? Number(rawGeneration.trim()) : undefined
+  if (generation !== undefined && !Number.isSafeInteger(generation)) return { sequence }
+  return { sequence, ...(generation !== undefined ? { generation } : {}) }
 }
 
 function readConnectionId(request: FastifyRequest): string | undefined {
@@ -793,11 +956,15 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
   /**
    * 页面级 SSE：一条连接承载多需求多会话的轮次事件。
    * 浏览器断开只移除本连接的监听，不中止 Node 侧上游消费。
+   * 续传游标：查询参数 `?afterSequence=<n>&generation=<g>`（等价 HTTP 头 `Last-Event-ID: <n>[|<g>]`）。
+   * 服务端在同一同步边界内决定快照 / 增量 / 缺口，避免「读历史与开始监听之间」漏事件。
    */
-  app.get('/api/v1/events', (_request, reply) => {
+  app.get('/api/v1/events', (request, reply) => {
     if (!deps.turnManager) {
       return reply.code(404).send({ error: { message: 'Console events are unavailable.' } })
     }
+    const turnManager = deps.turnManager
+    const after = parseEventsCursor(request)
     reply.hijack()
     reply.raw.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
@@ -806,18 +973,29 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
     })
     reply.raw.flushHeaders()
     sseResponses.add(reply.raw)
-    const unsubscribe = deps.turnManager.subscribe((event) => {
-      if (reply.raw.destroyed || reply.raw.writableEnded) return
-      try {
-        reply.raw.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
-      } catch {
-        unsubscribe()
-      }
-    })
-    reply.raw.once('close', () => {
-      unsubscribe()
+    // 写失败 / 连接关闭共用的停止句柄：同步阶段若写失败只做标记，订阅建立后立即释放
+    let streamClosed = false
+    const stop = (): void => {
+      if (streamClosed) return
+      streamClosed = true
       sseResponses.delete(reply.raw)
-    })
+    }
+    const writeEvent = (event: unknown): void => {
+      if (streamClosed || reply.raw.destroyed || reply.raw.writableEnded) return
+      try {
+        reply.raw.write(formatConsoleSseFrame(event as { type: string; stream?: string }))
+      } catch {
+        stop()
+      }
+    }
+    const subscription = startConsoleSubscription(turnManager, after, writeEvent)
+    if (streamClosed) subscription.unsubscribe()
+    const onClose = (): void => {
+      streamClosed = true
+      subscription.unsubscribe()
+      sseResponses.delete(reply.raw)
+    }
+    reply.raw.once('close', onClose)
     return reply
   })
 

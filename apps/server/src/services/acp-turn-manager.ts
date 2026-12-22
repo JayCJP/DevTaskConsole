@@ -80,6 +80,8 @@ export interface TurnExecutionSnapshot {
 /** 页面级事件负载：带需求、会话、轮次与单调事件序号。 */
 export interface ConsoleEvent {
   type: ConsoleEventType
+  /** 流内事件种类：普通轮次事件缺省；`snapshot` / `resync.required` 为订阅控制事件，不占会话序号 */
+  stream?: 'snapshot' | 'resync.required'
   sequence: number
   generation: number
   sessionSequence: number
@@ -101,6 +103,18 @@ export interface ConsoleEvent {
   /** 上游明确上报的终态原因 */
   stopReason?: string
   message?: string
+  /** 快照控制事件携带：本连接订阅边界处的事件游标与代次 */
+  cursor?: { sequence: number; generation: number }
+  /** 重新同步控制事件携带：请求的旧游标（已过期或代次不符） */
+  requestedCursor?: { sequence: number; generation?: number }
+}
+
+/** 订阅选项：携带本地游标时只补发游标之后的事件，跳过与快照重复的旧事件 */
+export interface SubscribeOptions {
+  /** 浏览器已应用到的最后事件游标（全局 sequence + generation） */
+  after?: { sequence: number; generation?: number }
+  /** 是否发送快照控制事件（默认 true） */
+  snapshot?: boolean
 }
 
 /** 外部采集入口的单条更新：复用路由层已归一化的回放事件形状 */
@@ -236,8 +250,20 @@ export class AcpTurnManager {
   /** 进程内控制台代次；服务重启后递增，供后续游标恢复识别旧代次 */
   private readonly generation = Date.now()
 
-  /** @param deps 轮次管理器依赖 */
-  constructor(private readonly deps: TurnManagerDeps) {}
+  /** 最近事件缓冲上限（按会话与全局各保留一份，供断线续传与过期判定） */
+  private readonly recentEvents: ConsoleEvent[] = []
+  private readonly traceLimit: number
+
+  /**
+   * @param deps 轮次管理器依赖
+   * @param options.traceLimit 全局增量缓冲上限（默认与单会话快照上限一致）
+   */
+  constructor(
+    private readonly deps: TurnManagerDeps,
+    options: { traceLimit?: number } = {},
+  ) {
+    this.traceLimit = Math.max(1, options.traceLimit ?? SNAPSHOT_LIMIT)
+  }
 
   /** 服务关闭时等待宿主最终确定终态的异步句柄（后续工单可接入，关闭流程不阻塞） */
   private hostFinish: Promise<void> | undefined
@@ -258,18 +284,105 @@ export class AcpTurnManager {
   }
 
   /**
-   * 订阅页面级事件。
+   * 读取最近事件缓冲（供页面 SSE 在同一序列边界发送快照与增量；不暴露内部数组，返回副本）。
+   * @param minSequenceExclusive 仅返回序号大于该值的事件；缺省返回全部缓冲
+   * @returns 当前边界序号、代次与事件副本
+   */
+  readTrace(minSequenceExclusive?: number): {
+    boundary: number
+    generation: number
+    events: ConsoleEvent[]
+  } {
+    return {
+      boundary: this.sequence,
+      generation: this.generation,
+      events: this.recentEvents.filter(
+        (event) => minSequenceExclusive === undefined || event.sequence > minSequenceExclusive,
+      ),
+    }
+  }
+
+  /**
+   * 订阅页面级事件（在同一同步边界内确定「快照 / 增量 / 缺口」，不漏不重）。
+   * - 无游标：先发 `snapshot` 控制事件（携带边界游标），再发缓冲内事件（晚订阅者的既有内容）；
+   * - 携带当前代次且仍在缓冲内的游标：跳过已应用事件，只补发游标之后的增量，不发快照；
+   * - 代次不符、游标领先或早于缓冲起点：先发 `resync.required` 控制事件（说明缺口），再按无游标发快照与缓冲。
+   * 发送与登记监听处于同一同步块，中间无 await，因此边界之后的新事件只会以增量送达一次。
    * @param listener 事件监听器
+   * @param options 续传游标与是否发送快照
    * @returns 取消订阅函数
    */
-  subscribe(listener: (event: ConsoleEvent) => void): () => void {
-    // 先同步快照再登记监听：两次写入在同一事件循环 tick，浏览器不会漏掉边界后的增量。
-    // 快照只保留每个会话最近的事件，避免多会话串话。
-    for (const events of this.recentEventsBySession.values()) {
-      for (const event of events) listener(event)
+  subscribe(listener: (event: ConsoleEvent) => void, options: SubscribeOptions = {}): () => void {
+    const safeListener = (event: ConsoleEvent): void => {
+      try {
+        listener(event)
+      } catch {
+        // 单个慢订阅者/异常订阅者不影响其他观察者与上游消费
+      }
     }
-    this.listeners.add(listener)
-    return () => this.listeners.delete(listener)
+    const boundary = this.sequence
+    const after = options.after
+    const sendSnapshot = options.snapshot ?? true
+    if (after) {
+      const generationMatches =
+        after.generation === undefined || after.generation === this.generation
+      // 游标不能领先于当前边界（伪造或来自其它实例）：按过期处理，强制快照重新同步
+      const sequenceValid = after.sequence >= 0 && after.sequence <= boundary
+      const oldest = this.recentEvents[0]?.sequence ?? boundary + 1
+      if (generationMatches && sequenceValid && after.sequence >= oldest - 1) {
+        for (const event of this.recentEvents) {
+          if (event.sequence > after.sequence) safeListener(event)
+        }
+        this.listeners.add(safeListener)
+        return () => this.listeners.delete(safeListener)
+      }
+      // 游标过旧或代次变化：明确通知缺口，随后以同一边界快照自动重新同步
+      if (sendSnapshot) {
+        safeListener(
+          this.controlEvent('resync.required', boundary, {
+            requestedCursor: {
+              sequence: after.sequence,
+              ...(after.generation !== undefined ? { generation: after.generation } : {}),
+            },
+          }),
+        )
+      }
+    }
+    if (sendSnapshot) {
+      safeListener(this.controlEvent('snapshot', boundary))
+    }
+    // 与发送快照处于同一同步块：边界之后的新事件尚未发出，交给下方监听按增量送达一次
+    for (const event of this.recentEvents) {
+      if (event.sequence > boundary) safeListener(event)
+    }
+    this.listeners.add(safeListener)
+    return () => this.listeners.delete(safeListener)
+  }
+
+  /**
+   * 构造订阅控制事件（快照 / 需要重新同步），不占会话序号、不进入增量缓冲。
+   * @param stream 控制事件种类
+   * @param boundarySequence 该连接的订阅边界序号
+   * @param extra 附加字段
+   * @returns 控制事件
+   */
+  private controlEvent(
+    stream: 'snapshot' | 'resync.required',
+    boundarySequence: number,
+    extra: Record<string, unknown> = {},
+  ): ConsoleEvent {
+    return {
+      type: 'heartbeat',
+      stream,
+      sequence: boundarySequence,
+      generation: this.generation,
+      sessionSequence: 0,
+      storyId: '',
+      sessionId: '',
+      turnId: '',
+      cursor: { sequence: boundarySequence, generation: this.generation },
+      ...extra,
+    }
   }
 
   /**
@@ -957,6 +1070,10 @@ export class AcpTurnManager {
     recent.push(event)
     if (recent.length > SNAPSHOT_LIMIT) recent.shift()
     this.recentEventsBySession.set(sessionKey, recent)
+    this.recentEvents.push(event)
+    if (this.recentEvents.length > this.traceLimit) {
+      this.recentEvents.splice(0, this.recentEvents.length - this.traceLimit)
+    }
     for (const listener of this.listeners) {
       try {
         listener(event)

@@ -67,6 +67,21 @@ export interface TurnExecutionView {
   tone: 'neutral' | 'brand' | 'warning' | 'success' | null
 }
 
+/**
+ * 页面级 SSE 连接状态（浏览器 ↔ 控制台这条边，不推断上游是否停止）：
+ * - `idle`：尚未建立或已主动退订；
+ * - `open`：实时连接正常；
+ * - `reconnecting`：意外断开，按指数退避等待重连或正在重连（「正在恢复连接」）；
+ * - `resyncing`：游标过期或代次变化，正在拉取权威历史合并已知尾部；
+ * - `degraded`：无法补齐事件缺口，保留当前可见内容并明确提示。
+ */
+export type ConsoleConnectionState = 'idle' | 'open' | 'reconnecting' | 'resyncing' | 'degraded'
+
+/** 页面级 SSE 退避间隔（毫秒）：1, 2, 4, 8, 16, 30 封顶 30 秒，稳定后重置 */
+const CONSOLE_SSE_BACKOFF_MS = [1000, 2000, 4000, 8000, 16000, 30000] as const
+/** 连接稳定判定：连上后持续存活超过该时长才重置退避序号 */
+const CONSOLE_SSE_STABLE_MS = 10_000
+
 /** 服务端 `/api/v1/console/session-status` 的已跟踪会话条目 */
 interface ConsoleSessionsStatusPayload {
   storyId: string
@@ -132,6 +147,11 @@ export function useStoryAgentSession() {
 
   const conversation = ref<AcpConversationState>(createEmptyConversationState())
   const sessionCost = ref<CodeBuddySessionCost | null>(null)
+
+  /** 页面级 SSE 连接状态（「正在恢复连接」/ 缺口提示等展示依据） */
+  const consoleConnection = ref<ConsoleConnectionState>('idle')
+  /** 无法补齐事件缺口时的提示文本（空串表示无缺口）；保留当前可见内容不清空 */
+  const consoleConnectionNotice = ref('')
 
   /** 会话执行键分隔符：与后端归属键一致，避免需求/会话 ID 中冒号造成歧义 */
   const EXEC_KEY_SEPARATOR = '\u0000'
@@ -430,83 +450,319 @@ export function useStoryAgentSession() {
     conversationState.executionFinishedAt = now
   }
 
+  /** 页面级 SSE 在途连接控制器：同一目标最多一个在途连接 */
+  let consoleSseAbortController: AbortController | null = null
+  /** 页面级 SSE 待重试计时器：同一目标最多一个待重试计时器 */
+  let consoleSseRetryTimer: ReturnType<typeof setTimeout> | null = null
+  /** 连续重连序号（退避数组下标），连接稳定后重置 */
+  let consoleSseRetryAttempt = 0
+  /** 当前连接是否已收到首帧（区分「连上」与「连不上」） */
+  let consoleSseReceivedFrame = false
+  /**
+   * 本地页面级事件游标：服务端为整个控制台分配全局单调 sequence 与进程代次 generation，
+   * 重连时携带，服务端据此在同一个序列边界只补发游标之后的事件。
+   */
+  let consoleSseCursor: { sequence: number; generation?: number } | null = null
+  /** 本窗口已收到但可能尚未落入权威历史（/replay）的已知尾部：重新同步时合并，避免丢可见内容 */
+  let consolePendingTail: Array<{
+    storyId: string
+    sessionId: string
+    update: Record<string, unknown>
+  }> = []
+  /** 重新同步串行号：期间过期结果不覆盖较新结果 */
+  let consoleResyncSeq = 0
+  /** 主动退订令牌：每次主动退订/新开连接递增，过期连接的收尾不再安排重连 */
+  let consoleSseToken = 0
+
+  /**
+   * 清除待重试计时器（主动退订 / 实例停止 / 组件销毁时不再重连）。
+   */
+  function clearConsoleSseRetryTimer(): void {
+    if (consoleSseRetryTimer !== null) {
+      clearTimeout(consoleSseRetryTimer)
+      consoleSseRetryTimer = null
+    }
+  }
+
+  /**
+   * 主动退订页面级 SSE：中止在途连接、清除待重试计时器，此后不再自动重连。
+   * 主动退订与实例停止都不会触发重连，也不会把网络异常推断为上游停止。
+   * @param options.reset 是否把连接状态复位为 idle 并清空缺口提示（实例停止/销毁时 true）
+   */
+  function stopConsoleEventStream(options: { reset?: boolean } = {}): void {
+    consoleSseToken += 1
+    clearConsoleSseRetryTimer()
+    consoleSseAbortController?.abort()
+    consoleSseAbortController = null
+    if (options.reset) {
+      consoleConnection.value = 'idle'
+      consoleConnectionNotice.value = ''
+      consoleSseRetryAttempt = 0
+      consoleSseCursor = null
+      consolePendingTail = []
+    }
+  }
+
+  /**
+   * 记录一条当前会话的事件为「已知尾部」，供游标过期重新同步时与权威历史合并；
+   * 只保留最近若干条，避免无界增长。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param update 归一化后的 session/update 负载
+   */
+  function recordConsolePendingTail(
+    storyId: string,
+    sessionId: string,
+    update: Record<string, unknown>,
+  ): void {
+    consolePendingTail.push({ storyId, sessionId, update })
+    if (consolePendingTail.length > 200)
+      consolePendingTail.splice(0, consolePendingTail.length - 200)
+  }
+
+  /**
+   * 游标过期或代次变化时自动重新同步当前会话：
+   * 拉取权威历史（复用 `/replay`），合并尚未落入历史的已知尾部后一次性替换当前可见内容（不闪烁）；
+   * 拉取失败时保留当前可见内容不清空，进入缺口提示（degraded）。
+   * @returns 是否成功重新同步
+   */
+  async function resyncActiveSessionFromReplay(): Promise<boolean> {
+    const storyId = activeStoryId.value
+    const sessionId = activeSessionId.value
+    if (!storyId || !sessionId) return true
+    const seq = ++consoleResyncSeq
+    consoleConnection.value = 'resyncing'
+    try {
+      const replayRaw = await apiRequest<unknown>(
+        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/replay`,
+      )
+      const replay = codeBuddySessionReplaySchema.parse(replayRaw)
+      if (seq !== consoleResyncSeq) return true
+      if (activeStoryId.value !== storyId || activeSessionId.value !== sessionId) return true
+      const previous = conversation.value
+      const rebuilt = buildConversationFromReplay(replay.events, previous.settings)
+      // 已知尾部合并：重新应用到重建结果上（幂等去重），不丢已见内容
+      const tail = consolePendingTail.filter(
+        (item) => item.storyId === storyId && item.sessionId === sessionId,
+      )
+      for (const item of tail) {
+        applySessionUpdate(rebuilt, item.update, { source: 'post', isReplay: true })
+      }
+      // 执行状态、取消观察等本地事实历史无法表达：原样保留
+      if (previous.executionState) rebuilt.executionState = previous.executionState
+      if (previous.executionPhaseStartedAt !== undefined) {
+        rebuilt.executionPhaseStartedAt = previous.executionPhaseStartedAt
+      }
+      if (previous.executionToolName) rebuilt.executionToolName = previous.executionToolName
+      if (previous.executionFinishedAt !== undefined) {
+        rebuilt.executionFinishedAt = previous.executionFinishedAt
+      }
+      if (previous.managedAssistantId) rebuilt.managedAssistantId = previous.managedAssistantId
+      if (previous.cancelStatus) rebuilt.cancelStatus = previous.cancelStatus
+      if (previous.cancelError) rebuilt.cancelError = previous.cancelError
+      if (previous.locallyCancelledAt !== undefined) {
+        rebuilt.locallyCancelledAt = previous.locallyCancelledAt
+      }
+      if (previous.remoteStopReason) rebuilt.remoteStopReason = previous.remoteStopReason
+      // 准备好后一次性替换当前可见内容
+      conversation.value = rebuilt
+      consoleConnectionNotice.value = ''
+      consoleConnection.value = 'open'
+      return true
+    } catch {
+      if (seq !== consoleResyncSeq) return false
+      // 无法补齐：保留当前可见内容，明确提示缺口
+      consoleConnection.value = 'degraded'
+      consoleConnectionNotice.value = '连接恢复后未能补齐遗漏事件，当前显示可能不完整'
+      return false
+    }
+  }
+
+  /**
+   * 构造页面级 SSE 订阅地址：携带本地游标（服务端据此只补发游标之后的增量）。
+   * @returns 带续传游标的地址；无游标时为裸地址（首次订阅）
+   */
+  function buildConsoleEventsUrl(): string {
+    if (!consoleSseCursor) return '/api/v1/events'
+    const params = new URLSearchParams({ afterSequence: String(consoleSseCursor.sequence) })
+    if (consoleSseCursor.generation !== undefined) {
+      params.set('generation', String(consoleSseCursor.generation))
+    }
+    return `/api/v1/events?${params.toString()}`
+  }
+
+  /**
+   * 按指数退避安排下一次重连（1, 2, 4, 8, 16, 30 秒，封顶 30 秒）；同一目标只保留一个待重试计时器。
+   * 等待与重连期间页面显示「正在恢复连接」，不推断上游已停止。
+   */
+  function scheduleConsoleReconnect(): void {
+    // 幂等：同一目标最多一个待重试计时器（重复调度不叠加）
+    if (consoleSseRetryTimer !== null) return
+    const delay =
+      CONSOLE_SSE_BACKOFF_MS[Math.min(consoleSseRetryAttempt, CONSOLE_SSE_BACKOFF_MS.length - 1)]!
+    consoleSseRetryAttempt += 1
+    consoleConnection.value = 'reconnecting'
+    consoleSseRetryTimer = setTimeout(() => {
+      consoleSseRetryTimer = null
+      openConsoleEventStream()
+    }, delay)
+  }
+
   /**
    * 订阅页面级 SSE：一条连接承载多需求多会话事件，按归属字段过滤后交给现有渲染函数。
-   * 执行状态事件对全部已跟踪会话生效（供会话列表标记）；正文更新只作用于当前会话。
+   * 意外断开 / 读取失败按指数退避自动重连（携带本地游标）并恢复实时；
+   * 主动退订、实例停止不重连；重连不重发提示词、不重发审批决策。
    */
   function startConsoleEventStream(): void {
-    if (consoleEventsAbortController && !consoleEventsAbortController.signal.aborted) {
+    if (
+      (consoleSseAbortController && !consoleSseAbortController.signal.aborted) ||
+      consoleSseRetryTimer !== null
+    ) {
       return
     }
-    consoleEventsAbortController?.abort()
+    // 之前曾意外断开（有待重试状态）：新的订阅立即尝试一次，并显示「正在恢复连接」
+    if (consoleSseRetryAttempt > 0) consoleConnection.value = 'reconnecting'
+    openConsoleEventStream()
+  }
+
+  /**
+   * 打开一次页面级 SSE 连接并消费至流结束或失败（首次订阅与退避重连共用）。
+   * 结束后若为意外断开（未主动 abort）按指数退避安排下一次重连。
+   */
+  function openConsoleEventStream(): void {
+    clearConsoleSseRetryTimer()
+    const tokenId = ++consoleSseToken
     const controller = new AbortController()
-    consoleEventsAbortController = controller
+    consoleSseAbortController = controller
     const token = readConsoleToken()
     const frame = createFrameCoalescer()
+    const url = buildConsoleEventsUrl()
+    consoleSseReceivedFrame = false
     void (async () => {
       try {
-        const response = await fetch('/api/v1/events', {
+        const response = await fetch(url, {
           headers: {
             accept: 'text/event-stream',
             ...(token ? { 'x-devtask-token': token } : {}),
           },
           signal: controller.signal,
         })
-        if (!response.ok || !response.body) return
+        if (!response.ok || !response.body) {
+          throw new Error(`Console events unavailable (HTTP ${response.status}).`)
+        }
+        consoleConnection.value = 'open'
         void refreshConsoleSessionStatus()
-        await consumeAcpSseStream(
-          response,
-          (msg) => {
-            const event = msg as unknown as ConsoleEventPayload
-            if (!event.storyId || !event.sessionId || !event.type) return
-            // Node 归并后的事件带单调序号；按序号跳过快照与实时边界的重复投递。
-            const eventSequence = event.sessionSequence ?? event.sequence
-            if (typeof eventSequence === 'number') {
-              if (eventSequence <= lastConsoleEventSequence) return
-              lastConsoleEventSequence = eventSequence
-            }
-            // 带归属字段即证明对端为控制台事件流；旧代理流无这些字段，不启用托管路径。
-            consoleEventsAvailable = true
-            const isExecutionEvent =
-              event.type === 'turn.accepted' ||
-              event.type === 'turn.status' ||
-              event.type === 'turn.finished' ||
-              event.type === 'turn.cancel_requested'
-            if (event.type === 'turn.cancel_requested') {
-              // 多窗口共享的取消观察：requested 表示已请求，unconfirmed 表示远端未确认（不得宣称已停止）
-              sawTurnActivity = true
-              frame.push(() => handleCancelRequestedEvent(event))
-              return
-            }
-            if (isExecutionEvent) {
-              sawTurnActivity = true
-              frame.push(() => handleExecutionEvent(event))
-            }
-            if (event.storyId !== activeStoryId.value) return
-            if (event.sessionId !== activeSessionId.value) return
-            if (event.type === 'session.update' && event.update) {
-              const update = event.update
-              frame.push(() => {
-                syncSessionResetId(update)
-                applySessionUpdate(conversation.value, update, { source: 'post' })
-              })
-            }
-            if (event.type === 'turn.finished' && event.turnId) {
-              // 兼容：未携带 execution 字段的终态事件仍按 status 收敛占位消息
-              frame.push(() => {
-                if (isExecutionStateValue(event.status)) return
-                const managed = managedTurns.get(event.turnId!)
-                if (!managed) return
-                const target = conversation.value.messages.find(
-                  (msg) => msg.id === managed.assistantId && msg.status === 'streaming',
-                )
-                if (target) target.status = event.status === 'error' ? 'error' : 'done'
-                managedTurns.delete(event.turnId!)
-              })
-            }
-          },
-          controller.signal,
-        )
+        // 稳定判定：持续存活超过阈值后重置退避序号（由独立计时器触发，不依赖消息到达）
+        const stabilityTimer = setTimeout(() => {
+          if (consoleSseAbortController === controller && !controller.signal.aborted) {
+            consoleSseRetryAttempt = 0
+          }
+        }, CONSOLE_SSE_STABLE_MS)
+        try {
+          await consumeAcpSseStream(
+            response,
+            (msg) => {
+              if (!consoleSseReceivedFrame) consoleSseReceivedFrame = true
+              const event = msg as unknown as ConsoleEventPayload
+              const streamControl = (event as { stream?: string }).stream
+              // 订阅控制事件：快照边界游标 / 需要重新同步（缺口提示）；不占会话序号
+              if (streamControl === 'snapshot' || streamControl === 'resync.required') {
+                const cursor = (event as { cursor?: { sequence?: number; generation?: number } })
+                  .cursor
+                if (typeof cursor?.sequence === 'number') {
+                  consoleSseCursor = {
+                    sequence: cursor.sequence,
+                    ...(typeof cursor.generation === 'number'
+                      ? { generation: cursor.generation }
+                      : {}),
+                  }
+                }
+                if (streamControl === 'resync.required') {
+                  // 游标过期 / 代次变化：不清空当前内容；服务端随后的快照与增量将继续送达，
+                  // 同时拉取权威历史并合并已知尾部自动重新同步
+                  consoleConnectionNotice.value = ''
+                  void resyncActiveSessionFromReplay()
+                }
+                return
+              }
+              if (!event.storyId || !event.sessionId || !event.type) return
+              // Node 归并后的事件带全局单调序号与代次：按全局游标去重并推进本地游标
+              const eventSequence = event.sequence
+              const eventGeneration = (event as { generation?: number }).generation
+              if (typeof eventSequence === 'number') {
+                // 同代次：按全局游标去重（跨会话统一递增）；代次变化：接受新代次并重置游标
+                const sameGeneration =
+                  consoleSseCursor?.generation === undefined ||
+                  eventGeneration === undefined ||
+                  consoleSseCursor.generation === eventGeneration
+                if (
+                  sameGeneration &&
+                  consoleSseCursor &&
+                  eventSequence <= consoleSseCursor.sequence
+                ) {
+                  return
+                }
+                consoleSseCursor =
+                  sameGeneration && consoleSseCursor
+                    ? { ...consoleSseCursor, sequence: eventSequence }
+                    : {
+                        sequence: eventSequence,
+                        ...(typeof eventGeneration === 'number'
+                          ? { generation: eventGeneration }
+                          : {}),
+                      }
+                if (eventGeneration === undefined) {
+                  // 旧服务无代次：维持原有按会话序号去重
+                  if (eventSequence <= lastConsoleEventSequence) return
+                  lastConsoleEventSequence = eventSequence
+                }
+              }
+              // 带归属字段即证明对端为控制台事件流；旧代理流无这些字段，不启用托管路径。
+              consoleEventsAvailable = true
+              const isExecutionEvent =
+                event.type === 'turn.accepted' ||
+                event.type === 'turn.status' ||
+                event.type === 'turn.finished' ||
+                event.type === 'turn.cancel_requested'
+              if (event.type === 'turn.cancel_requested') {
+                // 多窗口共享的取消观察：requested 表示已请求，unconfirmed 表示远端未确认（不得宣称已停止）
+                sawTurnActivity = true
+                frame.push(() => handleCancelRequestedEvent(event))
+                return
+              }
+              if (isExecutionEvent) {
+                sawTurnActivity = true
+                frame.push(() => handleExecutionEvent(event))
+              }
+              if (event.storyId !== activeStoryId.value) return
+              if (event.sessionId !== activeSessionId.value) return
+              if (event.type === 'session.update' && event.update) {
+                const update = event.update
+                recordConsolePendingTail(event.storyId, event.sessionId, update)
+                frame.push(() => {
+                  syncSessionResetId(update)
+                  applySessionUpdate(conversation.value, update, { source: 'post' })
+                })
+              }
+              if (event.type === 'turn.finished' && event.turnId) {
+                // 兼容：未携带 execution 字段的终态事件仍按 status 收敛占位消息
+                frame.push(() => {
+                  if (isExecutionStateValue(event.status)) return
+                  const managed = managedTurns.get(event.turnId!)
+                  if (!managed) return
+                  const target = conversation.value.messages.find(
+                    (msg) => msg.id === managed.assistantId && msg.status === 'streaming',
+                  )
+                  if (target) target.status = event.status === 'error' ? 'error' : 'done'
+                  managedTurns.delete(event.turnId!)
+                })
+              }
+            },
+            controller.signal,
+          )
+        } finally {
+          clearTimeout(stabilityTimer)
+        }
         // 先把队列中的终态/阶段事件落定，再判断是否有未收敛轮次
         frame.flushNow()
         // 流正常结束（无异常抛出）但仍有未收敛轮次：同样进入结果待确认
@@ -514,11 +770,20 @@ export function useStoryAgentSession() {
           applyStreamDisconnected()
         }
       } catch {
-        // 页面级订阅断开不中止上游轮次：已执行/等待中的轮次进入结果待确认，后续发送会尝试重建。
+        // 页面级订阅断开不中止上游轮次：进入「正在恢复连接」，不推断为上游停止；
+        // 仅当连接之前正常打开过（非从未连上）时把未收敛轮次标为结果待确认，不误标成功。
         frame.flushNow()
-        if (!controller.signal.aborted) applyStreamDisconnected()
+        if (!controller.signal.aborted) {
+          consoleConnection.value = 'reconnecting'
+          if (consoleSseReceivedFrame) applyStreamDisconnected()
+        }
       } finally {
         frame.flushNow()
+        if (consoleSseAbortController === controller) consoleSseAbortController = null
+        // 主动退订（abort / 令牌失效）或实例停止不重连；意外断开 / 读取失败 / 连不上进入退避重连
+        if (!controller.signal.aborted && tokenId === consoleSseToken) {
+          scheduleConsoleReconnect()
+        }
       }
     })()
   }
@@ -557,7 +822,6 @@ export function useStoryAgentSession() {
   let notifyAbortController: AbortController | null = null
   let notifyStoryId: string | null = null
   let promptAbortController: AbortController | null = null
-  let consoleEventsAbortController: AbortController | null = null
   let consoleEventsAvailable: boolean | undefined
   /** 已消费的控制台事件序号：同一会话的重复推送与快照回放不再重复渲染 */
   let lastConsoleEventSequence = 0
@@ -1036,6 +1300,8 @@ export function useStoryAgentSession() {
     if (activeStoryId.value === storyId) {
       resetActiveConversation()
     }
+    // 实例停止 / 清空：主动退订页面级 SSE 并复位（不触发自动重连，不推断上游状态）
+    stopConsoleEventStream({ reset: true })
   }
 
   function resetActiveConversation(): void {
@@ -1313,7 +1579,7 @@ export function useStoryAgentSession() {
           lastEventAt: startedAt,
         })
         startConsoleEventStream()
-        await new Promise<void>((resolve) => setTimeout(resolve, 0))
+        await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0))
         const sendId = `${Date.now()}-${nextLocalId('local-user')}`
         const token = readConsoleToken()
         const acceptResponse = await fetch(
@@ -1419,7 +1685,7 @@ export function useStoryAgentSession() {
           lastEventAt: startedAt,
         })
         startConsoleEventStream()
-        await new Promise<void>((resolve) => setTimeout(resolve, 0))
+        await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0))
         const sendId = `${Date.now()}-${nextLocalId('local-user')}`
         const token = readConsoleToken()
         const acceptResponse = await fetch(
@@ -1882,8 +2148,7 @@ export function useStoryAgentSession() {
     promptAbortController = null
     notifyAbortController?.abort()
     notifyAbortController = null
-    consoleEventsAbortController?.abort()
-    consoleEventsAbortController = null
+    stopConsoleEventStream({ reset: true })
     for (const storyId of [...connectionsByStory.keys()]) {
       void disconnectAcp(storyId, { keepalive: true })
     }
@@ -1908,6 +2173,9 @@ export function useStoryAgentSession() {
     sending,
     cancelling,
     isStreaming,
+    consoleConnection,
+    consoleConnectionNotice,
+    stopConsoleEventStream,
     writerOccupiedByExternal,
     availableCommands,
     sessionExecutionMarks,
