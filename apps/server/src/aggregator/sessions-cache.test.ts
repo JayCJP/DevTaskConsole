@@ -14,6 +14,7 @@ import {
   SESSIONS_CACHE_TTL_MS,
   appendSessionReplayEvents,
   getReplayCacheStats,
+  getReplayLogSink,
   invalidateLiveSession,
   invalidateSessionCost,
   invalidateSessionReplay,
@@ -27,6 +28,7 @@ import {
   resetReplayCacheStats,
   setReplayLogSink,
   updateCachedPins,
+  type ReplayLogSink,
 } from './sessions-cache.js'
 
 /** 构造一条最小会话列表响应，仅用于缓存测试 */
@@ -859,6 +861,44 @@ describe('回放缓存增量追加（append / pending / 上限 / 统计 / 日志
     expect(textsOf(fresh.events)).toEqual(['fresh'])
   })
 
+  it('待合并事件含归一化失败项时归并失败（invalid_pending_event）：回退清空不写回，不静默跳过丢失事件', async () => {
+    const logs: Array<{ code: string; payload: Record<string, unknown> }> = []
+    setReplayLogSink((code, payload) => logs.push({ code, payload: { ...payload } }))
+    appendSessionReplayEvents('story-1', 'sess-1', [replayEvent('pending-ok')], { source: 'acp' })
+    // 同一待合并事件对象：待快照取出后损坏（例如外部复用/改写对象），合并阶段归一化得到 missing_session_update
+    const corrupting = replayEvent('pending-corrupt')
+    appendSessionReplayEvents('story-1', 'sess-1', [corrupting], { source: 'acp' })
+    // 另一会话的正常待合并事件，确认回退只影响当前会话
+    appendSessionReplayEvents('story-1', 'sess-2', [replayEvent('other-ok')], { source: 'acp' })
+    expect(getReplayCacheStats().pendingEvents).toBe(3)
+
+    const loader = vi.fn(async () => {
+      // 加载期间损坏待合并事件对象（append 校验之后的视图被破坏）
+      ;(corrupting.update as Record<string, unknown>).sessionUpdate = undefined
+      return makeReplay([replayEvent('history')])
+    })
+    const result = await loadSessionReplay('story-1', 'sess-1', loader)
+    // 返回 loader 原样结果（不把缺失事件的合并结果写回缓存）
+    expect(textsOf((result as { events: Record<string, unknown>[] }).events)).toEqual(['history'])
+    const fallbackLog = logs.find((entry) => entry.code === REPLAY_APPEND_LOG.fallback)
+    expect(fallbackLog?.payload).toMatchObject({
+      storyId: 'story-1',
+      sessionId: 'sess-1',
+      fallback: 'invalid_pending_event',
+    })
+    // 回退：当前会话缓存与待合并队列清空、统计计数，另一会话不受影响
+    const stats = getReplayCacheStats()
+    expect(stats.entries).toBe(0)
+    expect(stats.pendingSessions).toBe(1)
+    expect(stats.pendingEvents).toBe(1)
+    expect(stats.fallback).toBe(1)
+    // 下次读取当前会话重新全量拉取，返回上游结果
+    const retryLoader = vi.fn(async () => makeReplay([replayEvent('fresh')]))
+    const retried = await loadSessionReplay('story-1', 'sess-1', retryLoader)
+    expect(retryLoader).toHaveBeenCalledTimes(1)
+    expect(textsOf(retried.events)).toEqual(['fresh'])
+  })
+
   it('追加前检查回放 TTL：超过 3 小时按未命中写待合并，不刷新过期条目', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-12-22T00:00:00.000Z'))
@@ -1270,5 +1310,20 @@ describe('回放缓存增量追加（append / pending / 上限 / 统计 / 日志
     expect(afterClear.bytes).toBe(0)
     expect(afterClear.pendingSessions).toBe(0)
     expect(afterClear.pendingEvents).toBe(0)
+  })
+
+  it('getReplayLogSink 返回当前 sink；setReplayLogSink 可安装/替换/清空（供多实例关闭守卫使用）', () => {
+    const sinkA: ReplayLogSink = () => {}
+    const sinkB: ReplayLogSink = () => {}
+    expect(getReplayLogSink()).toBeUndefined()
+    setReplayLogSink(sinkA)
+    expect(getReplayLogSink()).toBe(sinkA)
+    setReplayLogSink(sinkB)
+    expect(getReplayLogSink()).toBe(sinkB)
+    // 当前 sink 已不是 A：A 的关闭守卫不应清空，B 仍生效
+    if (getReplayLogSink() === sinkA) setReplayLogSink(undefined)
+    expect(getReplayLogSink()).toBe(sinkB)
+    setReplayLogSink(undefined)
+    expect(getReplayLogSink()).toBeUndefined()
   })
 })

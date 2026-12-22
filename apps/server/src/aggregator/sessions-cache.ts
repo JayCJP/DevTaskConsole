@@ -172,8 +172,8 @@ interface NormalizedReplayEvent {
 const replayBySession = new Map<string, ReplayCacheEntry>()
 /** `storyId|sessionId` → 缓存未命中期间的待合并增量事件 */
 const pendingReplayEvents = new Map<string, PendingReplayEntry>()
-/** LRU 访问顺序：删除后再 set 即移到队尾（最近访问） */
-const replayAccessOrder = new Map<string, true>()
+/** LRU 访问顺序：删除后再 set 即移到队尾（最近访问），队首为最久未访问 */
+const replayLruOrder = new Map<string, true>()
 
 /** Story ID → 会话列表缓存 */
 const cacheByStory = new Map<string, SessionListCache>()
@@ -255,7 +255,7 @@ function registerReplayGen(key: string): void {
  * @returns 无返回值
  */
 function bumpReplayGen(storyId: string, sessionId: string): void {
-  const key = `${storyId}|${sessionId}`
+  const key = replayKeyOf(storyId, sessionId)
   replayGenBySession.set(key, (replayGenBySession.get(key) ?? 0) + 1)
 }
 
@@ -287,16 +287,6 @@ function replayKeyPrefix(storyId: string): string {
 }
 
 /**
- * 删除某回放键在 LRU 顺序表与引用计数缓存中的记录（不清版本号）。
- * @param key 回放缓存键 `storyId|sessionId`
- * @returns 无返回值
- */
-function deleteReplayEntry(key: string): void {
-  replayBySession.delete(key)
-  replayAccessOrder.delete(key)
-}
-
-/**
  * 删除某回放键的全部数据：缓存条目、LRU 记录、待合并队列与去重集合（不清版本号）。
  * 用于失效入口与 LRU 淘汰；版本推进由调用方负责。
  * @param key 回放缓存键 `storyId|sessionId`
@@ -305,6 +295,52 @@ function deleteReplayEntry(key: string): void {
 function dropReplaySession(key: string): void {
   deleteReplayEntry(key)
   pendingReplayEvents.delete(key)
+}
+
+/**
+ * 由需求 ID 与会话 ID 拼出回放缓存键。
+ * @param storyId 需求（Story）ID
+ * @param sessionId 会话 ID
+ * @returns 回放缓存键 `storyId|sessionId`
+ */
+function replayKeyOf(storyId: string, sessionId: string): string {
+  return `${storyId}|${sessionId}`
+}
+
+/**
+ * 由回放缓存键拆出会话 ID（键格式 `storyId|sessionId`）。
+ * @param key 回放缓存键
+ * @returns 会话 ID；键中无分隔符时返回 undefined
+ */
+function sessionIdOfReplayKey(key: string): string | undefined {
+  const separator = key.indexOf('|')
+  return separator >= 0 ? key.slice(separator + 1) : undefined
+}
+
+/**
+ * 删除某回放键在 LRU 顺序表与回放缓存中的记录（不清版本号与待合并队列）。
+ * @param key 回放缓存键 `storyId|sessionId`
+ * @returns 无返回值
+ */
+function deleteReplayEntry(key: string): void {
+  replayBySession.delete(key)
+  replayLruOrder.delete(key)
+}
+
+/**
+ * 按需求清掉该 Story 下全部会话的回放缓存条目、LRU 记录与待合并队列（不清用量缓存与版本号，版本推进由调用方负责）。
+ * 待合并队列中可能还有尚未写入回放缓存的会话，也要一并清掉。
+ * @param storyId 需求（Story）ID
+ * @returns 无返回值
+ */
+function dropStoryReplayEntries(storyId: string): void {
+  const prefix = replayKeyPrefix(storyId)
+  for (const key of [...replayBySession.keys()]) {
+    if (key.startsWith(prefix)) dropReplaySession(key)
+  }
+  for (const key of [...pendingReplayEvents.keys()]) {
+    if (key.startsWith(prefix)) pendingReplayEvents.delete(key)
+  }
 }
 
 /**
@@ -581,8 +617,8 @@ function eventsByteSize(events: readonly Record<string, unknown>[]): number {
  * @returns 无返回值
  */
 function touchReplayAccess(key: string): void {
-  replayAccessOrder.delete(key)
-  replayAccessOrder.set(key, true)
+  replayLruOrder.delete(key)
+  replayLruOrder.set(key, true)
 }
 
 /**
@@ -593,19 +629,18 @@ function touchReplayAccess(key: string): void {
  */
 function evictOverflowReplayEntries(storyId: string): void {
   while (replayBySession.size > REPLAY_MAX_SESSIONS) {
-    const oldest = replayAccessOrder.keys().next()
+    const oldest = replayLruOrder.keys().next()
     if (oldest.done) break
     const key = oldest.value
     if (!replayBySession.has(key)) {
-      replayAccessOrder.delete(key)
+      replayLruOrder.delete(key)
       continue
     }
     dropReplaySession(key)
     replayStats.evicted += 1
-    const separator = key.indexOf('|')
     emitReplayLog(REPLAY_APPEND_LOG.fallback, {
       storyId,
-      sessionId: separator >= 0 ? key.slice(separator + 1) : undefined,
+      sessionId: sessionIdOfReplayKey(key),
       fallback: 'lru_evicted',
     })
   }
@@ -696,27 +731,28 @@ function prunePendingReplayEntries(now: number): void {
 /**
  * 按事件身份合并待合并事件到回放事件数组末尾：已存在于快照中的事件跳过，其余按序追加。
  * 没有稳定身份的事件无法与全量快照比对，直接追加（不与快照冲突）。
+ * 归一化失败或无法解析事件身份的待合并事件不能静默跳过（否则写回的缓存会永久丢失该事件），
+ * 报告合并失败并返回原因 `invalid_pending_event`，由调用方走回退清空路径。
  * @param events 回放事件数组（原地追加）
- * @param emittedSeen 本次已写入的完整集合（用于跳过之后出现的待合并重复项）
- * @param pending 待合并事件数组
+ * @param seenKeys 会话级去重集合（合并过程中按事件身份登记）
+ * @param pendingEvents 待合并事件数组
  * @param now 当前时间戳
- * @returns 实际并入的事件数与字节数
+ * @returns 实际并入的事件数与字节数；合并失败时带 `error` 原因
  */
 function mergePendingIntoEvents(
   events: Record<string, unknown>[],
   seenKeys: Map<string, number>,
   pendingEvents: Record<string, unknown>[],
   now: number,
-): { merged: number; bytes: number } {
+): { merged: number; bytes: number; error?: string } {
   let merged = 0
   let bytes = 0
   // 快照已有身份（含窗口内出现的无稳定 ID 事件序号）作为出现序号的基准
   const knownIds = new Set<string>(seenKeys.keys())
   for (const pending of pendingEvents) {
     const normalized = normalizeReplayEvent(pending)
-    if (normalized.error) continue
-    const eventId = resolveEventId(normalized, knownIds)
-    if (eventId === undefined) continue
+    const eventId = normalized.error ? undefined : resolveEventId(normalized, knownIds)
+    if (eventId === undefined) return { merged: 0, bytes: 0, error: 'invalid_pending_event' }
     pruneSeenKeys(seenKeys, now)
     markSeen(seenKeys, eventId, now)
     events.push(normalized.event)
@@ -774,6 +810,15 @@ export function emitReplayLog(code: ReplayLogCode, payload: ReplayLogPayload): v
   } catch {
     // 日志回调异常不影响缓存主流程
   }
+}
+
+/**
+ * 读取当前注入的回放日志回调。
+ * 供装配层在关闭时做“仅当当前 sink 仍是本实例安装的那个才清空”的守卫，避免多实例关闭时误清其它实例的 sink。
+ * @returns 当前日志回调；未注入时为 undefined
+ */
+export function getReplayLogSink(): ReplayLogSink | undefined {
+  return replayLogSink
 }
 
 /**
@@ -838,7 +883,7 @@ export function invalidateSessionsCache(storyId?: string): void {
     liveByStory.clear()
     replayBySession.clear()
     pendingReplayEvents.clear()
-    replayAccessOrder.clear()
+    replayLruOrder.clear()
     costBySession.clear()
     genByStory.clear()
     replayGenBySession.clear()
@@ -848,17 +893,11 @@ export function invalidateSessionsCache(storyId?: string): void {
   }
   cacheByStory.delete(storyId)
   liveByStory.delete(storyId)
-  const prefix = replayKeyPrefix(storyId)
-  for (const key of [...replayBySession.keys()]) {
-    if (key.startsWith(prefix)) dropReplaySession(key)
-  }
-  // 待合并队列中可能有尚未写入回放缓存的会话，也要一并清掉
-  for (const key of [...pendingReplayEvents.keys()]) {
-    if (key.startsWith(prefix)) pendingReplayEvents.delete(key)
-  }
+  dropStoryReplayEntries(storyId)
   // 推进该需求全部会话的回放版本；注意不能直接清空版本记录：清空等于版本回到 0，
   // 可能恰好等于失效前在途读取记下的版本号，导致旧值仍被写回。
   bumpStoryReplayGen(storyId)
+  const prefix = replayKeyPrefix(storyId)
   for (const key of costBySession.keys()) if (key.startsWith(prefix)) costBySession.delete(key)
   bumpGen(storyId)
 }
@@ -872,7 +911,7 @@ export function invalidateSessionsCache(storyId?: string): void {
  * @returns 无返回值
  */
 export function invalidateSessionReplay(storyId: string, sessionId: string): void {
-  const key = `${storyId}|${sessionId}`
+  const key = replayKeyOf(storyId, sessionId)
   dropReplaySession(key)
   // 即使该会话从未被读取过（版本未登记），也先登记再递增，确保后续读取能看到版本变化
   registerReplayGen(key)
@@ -886,7 +925,7 @@ export function invalidateSessionReplay(storyId: string, sessionId: string): voi
  * @returns 无返回值
  */
 export function invalidateSessionCost(storyId: string, sessionId: string): void {
-  costBySession.delete(`${storyId}|${sessionId}`)
+  costBySession.delete(replayKeyOf(storyId, sessionId))
 }
 
 /**
@@ -905,15 +944,10 @@ export function invalidateLiveSession(storyId: string): void {
  * @returns 无返回值
  */
 export function invalidateStorySessionDetails(storyId: string): void {
-  const prefix = replayKeyPrefix(storyId)
-  for (const key of [...replayBySession.keys()]) {
-    if (key.startsWith(prefix)) dropReplaySession(key)
-  }
-  for (const key of [...pendingReplayEvents.keys()]) {
-    if (key.startsWith(prefix)) pendingReplayEvents.delete(key)
-  }
+  dropStoryReplayEntries(storyId)
   // 统一推进该需求下全部会话的回放版本（含在途、尚未拉取过的会话），拦截失效前启动的回放写回
   bumpStoryReplayGen(storyId)
+  const prefix = replayKeyPrefix(storyId)
   for (const key of costBySession.keys()) if (key.startsWith(prefix)) costBySession.delete(key)
 }
 
@@ -1003,9 +1037,10 @@ export async function loadLiveSession<T>(storyId: string, loader: () => Promise<
  * 读取历史回放缓存（3 小时 TTL）：
  * 1. 缓存命中且未过期：直接返回，刷新 LRU（每次命中视为访问）；
  * 2. 未命中/过期：记录读取前回放版本 → 取该会话待合并事件快照 → 调用 loader 拉上游全量 →
- *    按事件身份把待合并事件并入快照 → 再次比对回放版本：
- *    - 一致：写回缓存（含去重集合/字节/LRU）并清待合并队列；
- *    - 不一致（加载期间发生追加/失效）：不写回、不清队列，本次合并结果仍返回给调用方。
+ *    按事件身份把待合并事件并入快照（待合并事件归一化失败/无法解析身份也算归并失败）→ 再次比对回放版本：
+ *    - 一致：写回缓存（含去重集合/字节/LRU）并直接清除该会话的待合并队列；
+ *    - 不一致（加载期间发生追加/失效）：不写回、不清队列，本次合并结果仍返回给调用方；
+ *    - 归并失败或合并后超上限：清空该会话回放与待合并队列、推进版本并记录回退日志，返回 loader 原结果。
  * 注意：并发回放请求不做单飞合并；每个 loader 各自校验版本，最多一个写回。
  * @param storyId Story ID
  * @param sessionId 会话 ID
@@ -1017,7 +1052,7 @@ export async function loadSessionReplay<T>(
   sessionId: string,
   loader: () => Promise<T>,
 ): Promise<T> {
-  const replayKey = `${storyId}|${sessionId}`
+  const replayKey = replayKeyOf(storyId, sessionId)
   // 懒登记回放版本：首次读取即登记 0，之后的单会话失效（bump）与按需求清空（Story 偏移）都能拦住本次在途读取
   registerReplayGen(replayKey)
   const now = Date.now()
@@ -1062,7 +1097,8 @@ export async function loadSessionReplay<T>(
     return merged.value as T
   }
 
-  // 版本一致：写回缓存（刷新 at/去重集合/字节/LRU），清待合并队列（只清本次快照覆盖的 pending）
+  // 版本一致：写回缓存（刷新 at/去重集合/字节/LRU），并清除该会话的待合并队列。
+  // 回放版本相等已保证加载期间没有任何因本次写入而丢失的追加：期间若有新追加/失效会推进版本，走上面的跳过写回分支。
   const mergedEventCount = merged.events.length
   const nextEntry: ReplayCacheEntry = {
     at: Date.now(),
@@ -1087,8 +1123,8 @@ export async function loadSessionReplay<T>(
   }
   replayBySession.set(replayKey, nextEntry)
   touchReplayAccess(replayKey)
-  // 本次写回后清除待合并队列：仅当队列仍是本次快照对应的队列（期间无新增）时整体清除
-  if (pending.length > 0) clearPendingIfUnchanged(replayKey, pending)
+  // 写回成功后直接清除该 key 的待合并队列：版本一致说明队列仍是本次快照对应的队列，没有未合并的新增事件
+  pendingReplayEvents.delete(replayKey)
   if (merged.mergedCount > 0) {
     emitReplayLog(REPLAY_APPEND_LOG.ok, {
       storyId,
@@ -1104,11 +1140,12 @@ export async function loadSessionReplay<T>(
 
 /**
  * 把待合并事件并入全量回放快照（不修改入参对象）：
- * 返回新的响应对象、事件数组、去重集合与估算字节；快照形态不符合回放结构时归并失败。
+ * 返回新的响应对象、事件数组、去重集合与估算字节；快照形态不符合回放结构、
+ * 或存在归一化失败 / 无法解析身份的待合并事件时归并失败（不静默跳过，避免写回的缓存永久丢失事件）。
  * @param fresh loader 返回的全量回放响应
  * @param pending 待合并事件数组
  * @param now 当前时间戳
- * @returns 归并结果（unmergeable 时带原因）
+ * @returns 归并结果（unmergeable 时带原因：`invalid_replay_shape` / `invalid_pending_event`）
  */
 function mergeIntoReplayValue(
   fresh: unknown,
@@ -1145,6 +1182,18 @@ function mergeIntoReplayValue(
   for (const event of events) bytes += byteSize(event)
   seedSeenKeysFromEvents(events, seenKeys, now)
   const merged = mergePendingIntoEvents(events, seenKeys, pending, now)
+  if (merged.error) {
+    return {
+      kind: 'unmergeable',
+      value: fallbackValue,
+      events: [],
+      seenKeys: new Map(),
+      bytes: 0,
+      mergedCount: 0,
+      mergedBytes: 0,
+      reason: merged.error,
+    }
+  }
   pruneSeenKeys(seenKeys, now)
   return {
     kind: 'ok',
@@ -1192,19 +1241,6 @@ function seedKnownIdsFromEvents(events: readonly unknown[]): Set<string> {
 }
 
 /**
- * 在写回成功后清空待合并队列：仅当队列与本次快照一致（期间没有新追加）时清除；
- * 若加载期间有新事件追加，保留新队列，避免丢失未合并事件。
- * @param key 回放缓存键 `storyId|sessionId`
- * @param snapshot 本次读取时取到的待合并快照
- * @returns 无返回值
- */
-function clearPendingIfUnchanged(key: string, snapshot: Record<string, unknown>[]): void {
-  const current = pendingReplayEvents.get(key)
-  if (!current) return
-  if (current.events.length === snapshot.length) pendingReplayEvents.delete(key)
-}
-
-/**
  * 追加增量事件到某会话回放缓存（命中追加 / 未命中写待合并 / 超限回退清空）。
  * 行为：
  * 1. 清理该键的过期缓存/待合并/去重项；缓存条目超过 TTL 按未命中处理，不刷新过期条目；
@@ -1226,7 +1262,7 @@ export function appendSessionReplayEvents(
   opts?: { source?: ReplayAppendSource },
 ): ReplayAppendResult {
   const source = opts?.source ?? 'unknown'
-  const key = `${storyId}|${sessionId}`
+  const key = replayKeyOf(storyId, sessionId)
   const now = Date.now()
   registerReplayGen(key)
 
@@ -1426,11 +1462,6 @@ export async function loadSessionCost<T>(
   sessionId: string,
   loader: () => Promise<T>,
 ): Promise<T> {
-  return readThrough(
-    costBySession,
-    `${storyId}|${sessionId}`,
-    loader,
-    SESSION_COST_CACHE_TTL_MS,
-    `${storyId}|${sessionId}`,
-  )
+  const key = replayKeyOf(storyId, sessionId)
+  return readThrough(costBySession, key, loader, SESSION_COST_CACHE_TTL_MS, key)
 }

@@ -11,6 +11,7 @@ import {
   REPLAY_MAX_EVENTS,
   appendSessionReplayEvents,
   getReplayCacheStats,
+  getReplayLogSink,
   invalidateSessionsCache,
   loadLiveSession,
   loadSessionCost,
@@ -117,6 +118,7 @@ function buildTestServer(
     logStream?: NodeJS.WritableStream
     logAcpReplayError?: Parameters<typeof buildServer>[0]['logAcpReplayError']
     replaySource?: Parameters<typeof buildServer>[0]['replaySource']
+    replayLogSink?: Parameters<typeof buildServer>[0]['replayLogSink']
   } = {},
 ) {
   const supervisor = new StoryServiceSupervisor({ dataDirectory: 'C:\\devtask-test-data' })
@@ -146,6 +148,7 @@ function buildTestServer(
     storyServiceSupervisor: supervisor,
     ...(options.logAcpReplayError ? { logAcpReplayError: options.logAcpReplayError } : {}),
     ...(options.replaySource ? { replaySource: options.replaySource } : {}),
+    ...(options.replayLogSink ? { replayLogSink: options.replayLogSink } : {}),
     snapshotProvider: async () => ({
       snapshotAt: '2026-01-01T00:00:00.000Z',
       channels: {},
@@ -1046,6 +1049,52 @@ describe('回放可观测性装配：回放日志与 ACP 错误接入应用日�
     ])
     // 全局 sink 已恢复为无（不会输出任何日志行）
     expect(log.lines().length).toBe(before)
+  })
+
+  it('多实例关闭守卫：先关 A 不清除后建实例 B 已安装的 sink；关闭 B 后才清空', async () => {
+    invalidateSessionsCache()
+    const sinkA = () => {}
+    const sinkB = () => {}
+    upstream = createServer((request, response) => {
+      request.resume()
+      request.on('end', () => response.writeHead(404).end())
+    })
+    await listen(upstream)
+    const port = (upstream.address() as AddressInfo).port
+    // 先安装 sinkA；再建实例 B（后装的 sinkB 覆盖全局 sink）
+    setReplayLogSink(sinkA)
+    const appA = buildTestServer(port, { replayLogSink: sinkA })
+    const appB = buildTestServer(port, { replayLogSink: sinkB })
+    await appA.ready()
+    await appB.ready()
+    expect(getReplayLogSink()).toBe(sinkB)
+
+    // 关闭 A：当前全局 sink 是 B，A 的 onClose 不得清空
+    await appA.close()
+    expect(getReplayLogSink()).toBe(sinkB)
+
+    // 关闭 B：当前全局 sink 正是 B 自己，清空恢复
+    app = appB
+    await appB.close()
+    app = undefined
+    expect(getReplayLogSink()).toBeUndefined()
+  })
+
+  it('多实例关闭守卫：当前 sink 是实例自身安装的 App sink 时，关闭后清空', async () => {
+    invalidateSessionsCache()
+    upstream = createServer((request, response) => {
+      request.resume()
+      request.on('end', () => response.writeHead(404).end())
+    })
+    await listen(upstream)
+    app = buildTestServer((upstream.address() as AddressInfo).port)
+    await app.ready()
+    // 未注入 replayLogSink：实例安装的是指向自身日志器的 App sink
+    const installed = getReplayLogSink()
+    expect(installed).toBeTypeOf('function')
+    await app.close()
+    app = undefined
+    expect(getReplayLogSink()).toBeUndefined()
   })
 })
 

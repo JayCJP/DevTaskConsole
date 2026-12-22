@@ -692,7 +692,7 @@ describe('ACP 默认 append 路径的只读观察回调（onReplayUpdateApplied�
     })
   })
 
-  it('装配层自定义 onSessionUpdate 时不走默认追加路径，也不触发观察回调', async () => {
+  it('装配层自定义 onSessionUpdate 时不走默认追加路径，但成功处理后同样触发观察回调（outcome=appended）', async () => {
     const instance = Fastify({ logger: false, forceCloseConnections: true })
     const onReplayUpdateApplied = vi.fn()
     const custom = vi.fn()
@@ -725,6 +725,73 @@ describe('ACP 默认 append 路径的只读观察回调（onReplayUpdateApplied�
     await postAcp(instance, 'session/prompt', { sessionId: 'sess-1' })
 
     expect(custom).toHaveBeenCalledTimes(1)
+    // 自定义 handler 不写入默认回放缓存（缓存未命中仍为空），但观察回调必须触发，供轻量回复确认
+    expect(getReplayCacheStats().pendingSessions).toBe(0)
+    expect(onReplayUpdateApplied).toHaveBeenCalledTimes(1)
+    expect(onReplayUpdateApplied).toHaveBeenCalledWith(
+      expect.objectContaining({
+        storyId: STORY_ID,
+        sessionId: 'sess-1',
+        source: 'post',
+        method: 'session/prompt',
+        outcome: 'appended',
+        appendedCount: 1,
+        droppedCount: 0,
+        update: expect.objectContaining({
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'msg-custom',
+        }),
+      }),
+    )
+  })
+
+  it('自定义 onSessionUpdate 的观察回调抛错不影响透传与自定义 handler；handler 自身抛错则不计入观察', async () => {
+    const instance = Fastify({ logger: false, forceCloseConnections: true })
+    const onReplayUpdateApplied = vi.fn(() => {
+      throw new Error('observer exploded')
+    })
+    const customOk = vi.fn()
+    let shouldThrow = false
+    const custom = vi.fn((input: Parameters<NonNullable<AcpRouteDeps['onSessionUpdate']>>[0]) => {
+      if (shouldThrow) throw new Error('custom handler exploded')
+      customOk(input)
+    })
+    const body = sseText([
+      sessionUpdateMessage('sess-1', chunkUpdate('msg-1', '第一条')),
+      sessionUpdateMessage('sess-1', chunkUpdate('msg-2', '第二条')),
+    ])
+    const api = {
+      openStream: async (): Promise<Response> =>
+        new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    } as unknown as CodeBuddyApi
+    registerAcpRoutes(instance, {
+      ensureStoryService: async (storyId) =>
+        ({
+          storyId,
+          port: 1,
+          cwd: 'C:\\workspaces\\story-one\\repo',
+          status: 'running',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        }) as never,
+      api,
+      onSessionUpdate: custom,
+      onReplayUpdateApplied,
+      onAcpExchange: (input) => exchanges.push(input),
+    })
+    await instance.ready()
+    app = instance
+
+    await postAcp(instance, 'session/prompt', { sessionId: 'sess-1' })
+    expect(customOk).toHaveBeenCalledTimes(2)
+    expect(onReplayUpdateApplied).toHaveBeenCalledTimes(2)
+
+    // 第二条事件时自定义 handler 抛错：该条不触发观察回调（异常由流代理吞掉并记录）
+    customOk.mockClear()
+    onReplayUpdateApplied.mockClear()
+    shouldThrow = true
+    const res = await postAcp(instance, 'session/prompt', { sessionId: 'sess-1' })
+    expect(res.statusCode).toBe(200)
+    expect(res.body).toBe(body)
     expect(onReplayUpdateApplied).not.toHaveBeenCalled()
   })
 })

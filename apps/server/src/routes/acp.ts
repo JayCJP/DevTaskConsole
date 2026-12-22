@@ -121,6 +121,19 @@ export interface AcpReplayErrorLog {
   error?: unknown
 }
 
+/** 请求范围内解析事件来源标签的输入（供装配层按流方向、方法与会话生成稳定的日志 `source`） */
+export interface AcpReplaySourceInput {
+  /** 流方向：POST 请求响应流或 GET 通知流 */
+  source: AcpStreamSource
+  /** 请求方法；通知流为固定标签 `notification` */
+  method: string
+  /** 事件所属会话 */
+  sessionId: string
+}
+
+/** 请求范围内的事件来源标签解析器：返回日志用的来源标签；异常按采集回调异常记录并回退默认标签 */
+export type AcpReplaySourceResolver = (input: AcpReplaySourceInput) => string
+
 /** ACP 路由依赖 */
 export interface AcpRouteDeps {
   /** 确保某 Story 的 CodeBuddy 服务在运行并返回 */
@@ -144,12 +157,15 @@ export interface AcpRouteDeps {
    */
   onSessionUpdate?: (input: AcpCollectedSessionUpdate) => void
   /** 可选：请求范围内稳定的事件来源标签（日志用）；缺省使用 `acp` / `acp-get` */
-  replaySource?: (input: { source: AcpStreamSource; method: string; sessionId: string }) => string
+  replaySource?: AcpReplaySourceResolver
   /**
-   * 可选只读观察回调：路由层默认把过滤后的更新追加进回放缓存后调用（含去重丢弃与回退结果），
-   * 供装配层感知采集到的会话更新（如轻量回复的助手确认）。回调异常被吞掉，不影响追加结果与透传；
-   * 装配层自定义 `onSessionUpdate` 时不走默认追加路径，也不会调用本回调。
-   * @param input 归一化事件、所属需求与会话、append 结果
+   * 可选只读观察回调：路由层处理完一条通过过滤的会话更新后调用，供装配层感知采集到的会话更新
+   * （如轻量回复的助手确认）。
+   * - 默认 append 路径：在追加后调用，`outcome` 携带追加 / 待合并 / 去重丢弃 / 回退结果；
+   * - 装配层自定义 `onSessionUpdate`：不走默认追加路径，自定义 handler 成功处理后同样调用，
+   *   `outcome` 记为 `'appended'`（`appendedCount` 1、`droppedCount` 0）；
+   * - 回调异常被吞掉，不影响追加结果与透传。
+   * @param input 归一化事件、所属需求与会话、处理结果
    * @returns 无返回值
    */
   onReplayUpdateApplied?: (input: AcpReplayUpdateAppliedInput) => void
@@ -565,7 +581,9 @@ interface ExchangeCollectionTracker {
 /**
  * 创建单次 ACP 流式交互的采集上下文。
  * 若装配层未注入 `onSessionUpdate`，默认把过滤后的更新按 `appendSessionReplayEvents` 写入该 Story/会话的回放缓存，
- * 并汇总 appended/dropped/fallback 供 finally 中的 `onAcpExchange` 判定是否保留增量。
+ * 并汇总 appended/dropped/fallback 供 finally 中的 `onAcpExchange` 判定是否保留增量；
+ * 若注入了 `onSessionUpdate`，则交给自定义 handler 处理并按其成功处理计数（不写入缓存）。
+ * 两种路径在一条过滤后的更新成功处理后都会触发只读观察回调 `onReplayUpdateApplied`。
  * @param deps 路由依赖
  * @param storyId 需求 ID
  * @param source 流方向
@@ -600,12 +618,34 @@ function createExchangeCollector(
       // 日志回调异常不影响透传与采集
     }
   }
+  /** 只读观察回调：默认 append 与自定义 handler 共用；任何异常都不得影响追加结果与透传 */
+  const observeApplied = (
+    input: AcpCollectedSessionUpdate,
+    outcome: Pick<
+      AcpReplayUpdateAppliedInput,
+      'outcome' | 'appendedCount' | 'droppedCount' | 'fallback'
+    >,
+  ): void => {
+    try {
+      const update = asRecord(input.event.update)
+      deps.onReplayUpdateApplied?.({
+        ...input,
+        ...(update ? { update } : { update: {} }),
+        storyId,
+        ...outcome,
+      })
+    } catch {
+      // 观察回调异常不影响透传与采集
+    }
+  }
   const onSessionUpdate = (input: AcpCollectedSessionUpdate): void => {
     const customHandler = deps.onSessionUpdate
     if (customHandler) {
       customHandler(input)
       tracker.handled += 1
       tracker.appendedCount += 1
+      // 自定义 handler 未走默认追加：按“已处理”上报观察结果，保证轻量回复宽限期内能收到助手确认
+      observeApplied(input, { outcome: 'appended', appendedCount: 1, droppedCount: 0 })
       return
     }
     const label =
@@ -628,26 +668,17 @@ function createExchangeCollector(
     if (appendResult.status === 'fallback') {
       tracker.fallback = appendResult.fallback ?? tracker.fallback ?? 'fallback'
     }
-    // 只读观察回调：任何异常都不得影响追加结果与透传
-    try {
-      const update = asRecord(input.event.update)
-      deps.onReplayUpdateApplied?.({
-        ...input,
-        ...(update ? { update } : { update: {} }),
-        storyId,
-        outcome:
-          appendResult.status === 'fallback'
-            ? 'fallback'
-            : appendResult.appended > 0
-              ? appendResult.status
-              : 'deduplicated',
-        appendedCount: appendResult.appended,
-        droppedCount: appendResult.dropped,
-        ...(appendResult.fallback ? { fallback: appendResult.fallback } : {}),
-      })
-    } catch {
-      // 观察回调异常不影响透传与采集
-    }
+    observeApplied(input, {
+      outcome:
+        appendResult.status === 'fallback'
+          ? 'fallback'
+          : appendResult.appended > 0
+            ? appendResult.status
+            : 'deduplicated',
+      appendedCount: appendResult.appended,
+      droppedCount: appendResult.dropped,
+      ...(appendResult.fallback ? { fallback: appendResult.fallback } : {}),
+    })
   }
   return { tracker, onSessionUpdate, onError: recordError }
 }
