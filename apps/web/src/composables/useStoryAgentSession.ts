@@ -10,21 +10,105 @@ import {
   type CodeBuddySessionCost,
 } from '@devtask/shared'
 import { apiRequest, readConsoleToken } from '../api/client'
-import { createFrameCoalescer } from '../utils/acp-stream'
+import { createFrameCoalescer, resolveTurnPhaseLabel } from '../utils/acp-stream'
 import {
+  applyExecutionUnconfirmed,
   applySessionInitResult,
   applySessionUpdate,
   buildConversationFromReplay,
   consumeAcpSseStream,
   createEmptyAcpSettings,
   createEmptyConversationState,
+  deriveSessionExecutionMark,
+  isExecutionTerminal,
   type AcpConversationState,
+  type AcpExecutionState,
   type AcpInterruptionItem,
 } from '../utils/acp-events'
 
 interface AcpRpcResult {
   result?: unknown
   error?: { code?: number; message?: string }
+}
+
+/** 单个 tracked 会话的执行状态（来自控制台 SSE 的 turn.status / turn.finished 或状态接口） */
+export interface TrackedSessionExecution {
+  storyId: string
+  sessionId: string
+  turnId?: string
+  /** 执行状态机：running / waiting_permission / waiting_answer / completed / cancelled / refusal / error / unconfirmed */
+  state: AcpExecutionState
+  /** 最后已知 agentPhase；未知时留空，不猜测 */
+  phase?: string
+  /** 当前执行工具（仅工具执行/等待审批等阶段有值） */
+  toolName?: string
+  /** 当前阶段开始时间（毫秒） */
+  phaseStartedAt?: number
+  /** 最后已知事件时间（毫秒） */
+  lastEventAt?: number
+  /** 终态或结果待确认时间（毫秒） */
+  finishedAt?: number
+}
+
+/** 当前跟踪的轮次执行展示数据（当前会话视图消费） */
+export interface TurnExecutionView {
+  active: boolean
+  state?: AcpExecutionState
+  phase?: string
+  toolName?: string
+  phaseStartedAt?: number
+  lastEventAt?: number
+  finishedAt?: number
+  /** 阶段中文标签（未知阶段为 null） */
+  phaseLabel: string | null
+  /** 展示色调，未知阶段为空 */
+  tone: 'neutral' | 'brand' | 'warning' | 'success' | null
+}
+
+/** 服务端 `/api/v1/console/session-status` 的已跟踪会话条目 */
+interface ConsoleSessionsStatusPayload {
+  storyId: string
+  sessionId: string
+  turn?: { state?: string; phase?: string; toolName?: string }
+  pendingInteractions?: Array<{ kind?: string }>
+}
+
+/** 控制台 SSE 事件负载（按归属字段过滤） */
+interface ConsoleEventPayload {
+  type?: string
+  storyId?: string
+  sessionId?: string
+  turnId?: string
+  update?: Record<string, unknown>
+  status?: string
+  phase?: string
+  toolName?: string
+  phaseStartedAt?: number
+  sequence?: number
+  sessionSequence?: number
+  execution?: {
+    turnId?: string
+    state?: string
+    phase?: string
+    toolName?: string
+    phaseStartedAt?: number
+    lastEventAt?: number
+    finishedAt?: number
+  }
+}
+
+/** 判断字符串是否为合法执行状态枚举 */
+function isExecutionStateValue(value: unknown): value is AcpExecutionState {
+  return (
+    value === 'running' ||
+    value === 'waiting_permission' ||
+    value === 'waiting_answer' ||
+    value === 'completed' ||
+    value === 'cancelled' ||
+    value === 'refusal' ||
+    value === 'error' ||
+    value === 'unconfirmed'
+  )
 }
 
 /**
@@ -44,8 +128,220 @@ export function useStoryAgentSession() {
   const conversation = ref<AcpConversationState>(createEmptyConversationState())
   const sessionCost = ref<CodeBuddySessionCost | null>(null)
 
+  /** 会话执行键分隔符：与后端归属键一致，避免需求/会话 ID 中冒号造成歧义 */
+  const EXEC_KEY_SEPARATOR = '\u0000'
+
+  /**
+   * 轮次执行键：需求与会话共同确定归属，避免跨会话同名串话。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @returns 组合键
+   */
+  function sessionExecKey(storyId: string, sessionId: string): string {
+    return `${storyId}${EXEC_KEY_SEPARATOR}${sessionId}`
+  }
+
+  /**
+   * 读取某会话的已跟踪执行状态。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @returns 执行状态；未跟踪返回 undefined
+   */
+  function getTrackedExecution(
+    storyId: string,
+    sessionId: string,
+  ): TrackedSessionExecution | undefined {
+    return turnExecutionBySession.value[sessionExecKey(storyId, sessionId)]
+  }
+
+  /**
+   * 写入某会话的最后已知执行状态（不可变替换以触发 Vue 响应式更新）。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param next 新状态
+   */
+  function setSessionExecution(
+    storyId: string,
+    sessionId: string,
+    next: TrackedSessionExecution,
+  ): void {
+    turnExecutionBySession.value = {
+      ...turnExecutionBySession.value,
+      [sessionExecKey(storyId, sessionId)]: next,
+    }
+  }
+
+  /**
+   * 处理页面级 SSE 中的执行状态事件（turn.accepted / turn.status / turn.finished）。
+   * 只有明确终态才收敛轮次；缺终态的断流由 applyStreamDisconnected 进入结果待确认。
+   * @param event 控制台 SSE 事件
+   */
+  function handleExecutionEvent(event: ConsoleEventPayload): void {
+    const storyId = event.storyId
+    const sessionId = event.sessionId
+    if (!storyId || !sessionId) return
+    const key = sessionExecKey(storyId, sessionId)
+    const previous = turnExecutionBySession.value[key]
+    const execution = event.execution
+    const nextTurnId = execution?.turnId ?? event.turnId ?? previous?.turnId
+    const state = isExecutionStateValue(event.status)
+      ? event.status
+      : isExecutionStateValue(execution?.state)
+        ? execution!.state!
+        : undefined
+    if (!state) {
+      // 未知值不猜测：只记录最后事件时间
+      if (previous)
+        setSessionExecution(storyId, sessionId, { ...previous, lastEventAt: Date.now() })
+      return
+    }
+    const isTerminal = isExecutionTerminal(state)
+    // 同一轮次已落定的终态只归并一次：迟到的状态事件不重启动画、不改写终态
+    if (previous && previous.turnId === nextTurnId && isExecutionTerminal(previous.state)) {
+      return
+    }
+    const phase = execution?.phase ?? event.phase ?? previous?.phase
+    const toolName = execution?.toolName ?? (execution ? undefined : event.toolName) ?? undefined
+    const phaseStartedAt =
+      execution?.phaseStartedAt ?? event.phaseStartedAt ?? previous?.phaseStartedAt
+    const next: TrackedSessionExecution = {
+      storyId,
+      sessionId,
+      ...(nextTurnId ? { turnId: nextTurnId } : {}),
+      state,
+      ...(phase ? { phase } : {}),
+      ...(toolName ? { toolName } : {}),
+      ...(phaseStartedAt !== undefined ? { phaseStartedAt } : {}),
+      lastEventAt: execution?.lastEventAt ?? previous?.lastEventAt ?? Date.now(),
+      ...(execution?.finishedAt !== undefined
+        ? { finishedAt: execution.finishedAt }
+        : isTerminal
+          ? { finishedAt: Date.now() }
+          : previous?.finishedAt !== undefined && previous.turnId === nextTurnId
+            ? { finishedAt: previous.finishedAt }
+            : {}),
+    }
+    setSessionExecution(storyId, sessionId, next)
+
+    // 当前会话：把执行事实同步进对话状态与乐观占位消息（只由终态收敛消息状态）
+    if (storyId === activeStoryId.value && sessionId === activeSessionId.value) {
+      const state_ = conversation.value
+      state_.executionState = state
+      if (phase) state_.agentPhase = phase
+      if (phaseStartedAt !== undefined) state_.executionPhaseStartedAt = phaseStartedAt
+      if (toolName) state_.executionToolName = toolName
+      else if (
+        state === 'running' &&
+        phase !== 'tool_executing' &&
+        phase !== 'waiting_for_permission'
+      ) {
+        delete state_.executionToolName
+      }
+      if (isTerminal) {
+        state_.executionFinishedAt = next.finishedAt
+        const managed = nextTurnId ? managedTurns.get(nextTurnId) : undefined
+        const targetStatus =
+          state === 'completed'
+            ? 'done'
+            : state === 'cancelled'
+              ? 'cancelled'
+              : state === 'error' || state === 'refusal' || state === 'unconfirmed'
+                ? 'error'
+                : null
+        if (targetStatus) {
+          const messages = state_.messages
+          const target =
+            (managed && messages.find((m) => m.id === managed.assistantId)) ??
+            [...messages].reverse().find((m) => m.role === 'assistant' && m.status === 'streaming')
+          if (target && target.role === 'assistant' && target.status === 'streaming') {
+            target.status = targetStatus
+            if (state === 'unconfirmed') target.errorMessage = '结果待确认'
+            for (const tc of target.toolCalls) {
+              if (
+                tc.status === 'pending' ||
+                tc.status === 'in_progress' ||
+                tc.status === 'running'
+              ) {
+                tc.status = targetStatus === 'done' ? 'completed' : 'failed'
+              }
+            }
+            if (state === 'completed') delete state_.executionToolName
+          }
+          // 同轮可能有多条 streaming 残留（如工具占位），统一收敛到终态消息状态
+          for (const msg of messages) {
+            if (msg.role !== 'assistant' || msg.status !== 'streaming' || msg.kind === 'compact')
+              continue
+            if (state === 'completed') msg.status = 'done'
+            else if (state === 'cancelled') msg.status = 'cancelled'
+            else {
+              msg.status = 'error'
+              if (state === 'unconfirmed') msg.errorMessage = '结果待确认'
+            }
+          }
+        }
+        if (nextTurnId) managedTurns.delete(nextTurnId)
+      }
+    }
+  }
+
+  /**
+   * 页面级 SSE 建立时拉取一次已跟踪会话状态快照（只读内存状态，不访问上游）。
+   */
+  async function refreshConsoleSessionStatus(): Promise<void> {
+    try {
+      const payload = (await apiRequest<{ sessions?: ConsoleSessionsStatusPayload }>(
+        '/api/v1/console/session-status',
+      )) as { sessions?: ConsoleSessionsStatusPayload }
+      const sessions = Array.isArray(payload?.sessions) ? payload.sessions : []
+      if (sessions.length) serverSessionStatus.value = sessions
+    } catch {
+      // 旧服务或读取失败：静默降级，不触发执行状态猜测
+    }
+  }
+
+  /**
+   * 页面级 SSE 意外断开（缺终态）：当前正在执行或等待交互的轮次进入「结果待确认」，
+   * 保留最后已知阶段与时间；不置成功、不自动重发。明确终态已落定的轮次不受影响。
+   */
+  function applyStreamDisconnected(): void {
+    const storyId = activeStoryId.value
+    const sessionId = activeSessionId.value
+    if (!storyId || !sessionId) return
+    const tracked = getTrackedExecution(storyId, sessionId)
+    const conversationState = conversation.value
+    // 已落定的终态（含刚收到的 completed/cancelled）不受订阅断开影响
+    if (tracked && isExecutionTerminal(tracked.state)) return
+    if (isExecutionTerminal(conversationState.executionState)) return
+    const conversationStreaming = conversationState.messages.some(
+      (msg) => msg.role === 'assistant' && msg.status === 'streaming',
+    )
+    const trackedPending =
+      tracked !== undefined &&
+      (tracked.state === 'running' ||
+        tracked.state === 'waiting_permission' ||
+        tracked.state === 'waiting_answer')
+    if (!trackedPending && !conversationStreaming) return
+    const now = Date.now()
+    setSessionExecution(storyId, sessionId, {
+      ...(tracked ?? {
+        storyId,
+        sessionId,
+        state: 'running' as AcpExecutionState,
+        phase: conversationState.agentPhase,
+        toolName: conversationState.executionToolName,
+        phaseStartedAt: conversationState.executionPhaseStartedAt,
+      }),
+      state: 'unconfirmed',
+      finishedAt: now,
+      lastEventAt: tracked?.lastEventAt ?? now,
+    })
+    applyExecutionUnconfirmed(conversationState)
+    conversationState.executionFinishedAt = now
+  }
+
   /**
    * 订阅页面级 SSE：一条连接承载多需求多会话事件，按归属字段过滤后交给现有渲染函数。
+   * 执行状态事件对全部已跟踪会话生效（供会话列表标记）；正文更新只作用于当前会话。
    */
   function startConsoleEventStream(): void {
     if (consoleEventsAbortController && !consoleEventsAbortController.signal.aborted) {
@@ -66,19 +362,11 @@ export function useStoryAgentSession() {
           signal: controller.signal,
         })
         if (!response.ok || !response.body) return
+        void refreshConsoleSessionStatus()
         await consumeAcpSseStream(
           response,
           (msg) => {
-            const event = msg as unknown as {
-              type?: string
-              storyId?: string
-              sessionId?: string
-              turnId?: string
-              update?: Record<string, unknown>
-              status?: string
-              sequence?: number
-              sessionSequence?: number
-            }
+            const event = msg as unknown as ConsoleEventPayload
             if (!event.storyId || !event.sessionId || !event.type) return
             // Node 归并后的事件带单调序号；按序号跳过快照与实时边界的重复投递。
             const eventSequence = event.sessionSequence ?? event.sequence
@@ -88,6 +376,14 @@ export function useStoryAgentSession() {
             }
             // 带归属字段即证明对端为控制台事件流；旧代理流无这些字段，不启用托管路径。
             consoleEventsAvailable = true
+            const isExecutionEvent =
+              event.type === 'turn.accepted' ||
+              event.type === 'turn.status' ||
+              event.type === 'turn.finished'
+            if (isExecutionEvent) {
+              sawTurnActivity = true
+              frame.push(() => handleExecutionEvent(event))
+            }
             if (event.storyId !== activeStoryId.value) return
             if (event.sessionId !== activeSessionId.value) return
             if (event.type === 'session.update' && event.update) {
@@ -98,7 +394,9 @@ export function useStoryAgentSession() {
               })
             }
             if (event.type === 'turn.finished' && event.turnId) {
+              // 兼容：未携带 execution 字段的终态事件仍按 status 收敛占位消息
               frame.push(() => {
+                if (isExecutionStateValue(event.status)) return
                 const managed = managedTurns.get(event.turnId!)
                 if (!managed) return
                 const target = conversation.value.messages.find(
@@ -111,8 +409,16 @@ export function useStoryAgentSession() {
           },
           controller.signal,
         )
+        // 先把队列中的终态/阶段事件落定，再判断是否有未收敛轮次
+        frame.flushNow()
+        // 流正常结束（无异常抛出）但仍有未收敛轮次：同样进入结果待确认
+        if (!controller.signal.aborted && sawTurnActivity) {
+          applyStreamDisconnected()
+        }
       } catch {
-        // 页面级订阅断开不中止上游轮次；后续发送会尝试重建。
+        // 页面级订阅断开不中止上游轮次：已执行/等待中的轮次进入结果待确认，后续发送会尝试重建。
+        frame.flushNow()
+        if (!controller.signal.aborted) applyStreamDisconnected()
       } finally {
         frame.flushNow()
       }
@@ -157,8 +463,21 @@ export function useStoryAgentSession() {
   let consoleEventsAvailable: boolean | undefined
   /** 已消费的控制台事件序号：同一会话的重复推送与快照回放不再重复渲染 */
   let lastConsoleEventSequence = 0
-  /** 已受理轮次：sendId → turnId，供终态事件精确定位乐观占位消息 */
+  /** 已受理轮次：turnId → 乐观占位消息 id（托管轮次下作为唯一助手落点） */
   const managedTurns = new Map<string, { turnId: string; assistantId: string }>()
+  /** 轮次 `storyId:sessionId` → 最后一次已知执行状态（跨会话保留，供会话列表标记） */
+  const turnExecutionBySession = ref<Record<string, TrackedSessionExecution>>({})
+  /** 服务端已跟踪的会话执行标记（来自 /api/v1/console/session-status，内存状态不唤醒实例） */
+  const serverSessionStatus = ref<
+    Array<{
+      storyId: string
+      sessionId: string
+      turn?: { state?: string; phase?: string; toolName?: string }
+      pendingInteractions?: Array<{ kind?: string }>
+    }>
+  >([])
+  /** 页面级 SSE 已收到过托管轮次终态（用于缺终态断开时判断是否进入结果待确认） */
+  let sawTurnActivity = false
   let openSequence = 0
   let rpcIdCounter = 1
   /** 轻量回复/提示词本地消息 id 的自增序，保证同一毫秒内多次发送也唯一 */
@@ -194,6 +513,73 @@ export function useStoryAgentSession() {
 
   /** 当前会话可用的斜杠命令清单（由 ACP `available_commands_update` 下发，含 Skill） */
   const availableCommands = computed(() => conversation.value.availableCommands)
+
+  /**
+   * 会话列表执行标记：优先使用 SSE 已跟踪的轮次状态；未收到时退回服务端已跟踪会话快照。
+   * 活会话 / 写入占用只作辅助信息，不派生执行中或已完成标记。
+   */
+  const sessionExecutionMarks = computed<
+    Record<string, { kind: 'running' | 'permission' | 'answer' | 'unconfirmed'; label: string }>
+  >(() => {
+    const marks: Record<
+      string,
+      { kind: 'running' | 'permission' | 'answer' | 'unconfirmed'; label: string }
+    > = {}
+    for (const status of serverSessionStatus.value) {
+      const stateFromInteractions = status.pendingInteractions?.some(
+        (item) => item.kind === 'permission',
+      )
+        ? 'waiting_permission'
+        : status.pendingInteractions?.some((item) => item.kind === 'user')
+          ? 'waiting_answer'
+          : undefined
+      const derived = deriveSessionExecutionMark(
+        isExecutionStateValue(status.turn?.state) ? status.turn.state : stateFromInteractions,
+      )
+      if (derived) marks[sessionExecKey(status.storyId, status.sessionId)] = derived
+    }
+    for (const [key, tracked] of Object.entries(turnExecutionBySession.value)) {
+      const derived = deriveSessionExecutionMark(tracked.state)
+      if (derived) marks[key] = derived
+      else delete marks[key]
+    }
+    return marks
+  })
+
+  /**
+   * 当前会话当前的轮次执行展示数据（阶段、工具、起始时间与中文标签）。
+   * 未跟踪时返回 active=false，不展示猜测阶段。
+   */
+  const turnExecution = computed<TurnExecutionView>(() => {
+    const storyId = activeStoryId.value
+    const sessionId = activeSessionId.value
+    const tracked =
+      storyId && sessionId
+        ? turnExecutionBySession.value[sessionExecKey(storyId, sessionId)]
+        : undefined
+    if (!tracked) {
+      return {
+        active: false,
+        phaseLabel: null,
+        tone: null,
+      }
+    }
+    const label = resolveTurnPhaseLabel(tracked.phase, tracked.toolName)
+    return {
+      active:
+        tracked.state === 'running' ||
+        tracked.state === 'waiting_permission' ||
+        tracked.state === 'waiting_answer',
+      state: tracked.state,
+      ...(tracked.phase ? { phase: tracked.phase } : {}),
+      ...(tracked.toolName ? { toolName: tracked.toolName } : {}),
+      ...(tracked.phaseStartedAt !== undefined ? { phaseStartedAt: tracked.phaseStartedAt } : {}),
+      ...(tracked.lastEventAt !== undefined ? { lastEventAt: tracked.lastEventAt } : {}),
+      ...(tracked.finishedAt !== undefined ? { finishedAt: tracked.finishedAt } : {}),
+      phaseLabel: label?.label ?? null,
+      tone: label?.tone ?? null,
+    }
+  })
 
   /**
    * 在尚未创建会话的草稿态（如首次进入实例对话）提前建立 ACP 连接，
@@ -553,6 +939,7 @@ export function useStoryAgentSession() {
     sending.value = false
     cancelling.value = false
     actionError.value = ''
+    sawTurnActivity = false
   }
 
   /**
@@ -795,8 +1182,22 @@ export function useStoryAgentSession() {
           status: 'streaming',
           createdAt: now,
         })
+        // 受理前的本地乐观状态：准备中（服务端 turn.accepted / turn.status 会覆盖）
+        const startedAt = Date.now()
         conversation.value.agentPhase = 'preparing'
-        conversation.value.lastPhase = { phase: 'preparing' }
+        conversation.value.lastPhase = { phase: 'preparing', startedAt }
+        conversation.value.executionState = 'running'
+        conversation.value.executionPhaseStartedAt = startedAt
+        conversation.value.managedAssistantId = optimisticAssistantId
+        delete conversation.value.executionFinishedAt
+        setSessionExecution(story, session, {
+          storyId: story,
+          sessionId: session,
+          state: 'running',
+          phase: 'preparing',
+          phaseStartedAt: startedAt,
+          lastEventAt: startedAt,
+        })
         startConsoleEventStream()
         await new Promise<void>((resolve) => setTimeout(resolve, 0))
         const sendId = `${Date.now()}-${nextLocalId('local-user')}`
@@ -879,11 +1280,24 @@ export function useStoryAgentSession() {
         })
       }
       // 新一轮开始：阶段复位为准备中，等待服务端 agentPhase 推送
+      const startedAt = Date.now()
       conversation.value.agentPhase = 'preparing'
-      conversation.value.lastPhase = { phase: 'preparing' }
+      conversation.value.lastPhase = { phase: 'preparing', startedAt }
+      conversation.value.executionState = 'running'
+      conversation.value.executionPhaseStartedAt = startedAt
+      delete conversation.value.executionFinishedAt
       optimisticCreated = true
 
       if (consoleEventsAvailable) {
+        conversation.value.managedAssistantId = optimisticAssistantId
+        setSessionExecution(storyId, targetSessionId, {
+          storyId,
+          sessionId: targetSessionId,
+          state: 'running',
+          phase: 'preparing',
+          phaseStartedAt: startedAt,
+          lastEventAt: startedAt,
+        })
         startConsoleEventStream()
         await new Promise<void>((resolve) => setTimeout(resolve, 0))
         const sendId = `${Date.now()}-${nextLocalId('local-user')}`
@@ -953,8 +1367,23 @@ export function useStoryAgentSession() {
       }
       const message = cause instanceof Error ? cause.message : '发送消息失败。'
       actionError.value = message
-      if (optimisticCreated) {
+      if (optimisticCreated || conversation.value.managedAssistantId) {
+        // 受理失败/发送异常：轮次没有进入执行，乐观占位消息标为异常，不伪造结果待确认
         finalizeStreamingAssistant('error', message)
+        if (conversation.value.managedAssistantId) {
+          conversation.value.executionState = 'error'
+          conversation.value.executionFinishedAt = Date.now()
+          delete conversation.value.managedAssistantId
+          const key = sessionExecKey(storyId, targetSessionId ?? '')
+          const tracked = turnExecutionBySession.value[key]
+          if (tracked && !isExecutionTerminal(tracked.state)) {
+            setSessionExecution(storyId, targetSessionId!, {
+              ...tracked,
+              state: 'error',
+              finishedAt: Date.now(),
+            })
+          }
+        }
       }
       return false
     } finally {
@@ -1223,6 +1652,9 @@ export function useStoryAgentSession() {
     isStreaming,
     writerOccupiedByExternal,
     availableCommands,
+    sessionExecutionMarks,
+    turnExecution,
+    applyStreamDisconnected,
     warmupCommandCatalog,
     actionError,
     settingBusy,

@@ -5,7 +5,7 @@
  * 右栏：基于 ACP（Agent Client Protocol）的实时流式对话，支持新建/恢复会话、打断、
  * 切换模型/权限模式/Thinking、工具调用时间线、计划与权限审批。
  */
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import type { UploadFile } from 'element-plus'
 import {
@@ -32,6 +32,7 @@ import {
   type AcpThinkingStatus,
 } from '../utils/acp-events'
 import {
+  formatElapsed,
   formatUsagePercent,
   isActiveAgentPhase,
   resolveAgentPhaseLabel,
@@ -270,6 +271,16 @@ function isSessionActive(storyId: string, sessionId: string): boolean {
   return agent.activeStoryId.value === storyId && agent.activeSessionId.value === sessionId
 }
 
+/**
+ * 会话列表执行标记的复合键（需求 + 会话），与 composable 的归属键一致。
+ * @param storyId 需求 ID
+ * @param sessionId 会话 ID
+ * @returns 复合键
+ */
+function sessionMarkKey(storyId: string, sessionId: string): string {
+  return `${storyId}${String.fromCharCode(0)}${sessionId}`
+}
+
 /** 中栏是否展示对话工作台 */
 const showChat = computed(() => Boolean(currentStory.value) && currentServiceRunning.value)
 
@@ -369,11 +380,61 @@ const costSummary = computed(() => summarizeSessionCost(agent.sessionCost.value)
  * @returns 阶段标签或 null
  */
 const livePhaseLabel = computed<AcpAgentPhaseLabel | null>(() => {
+  // 优先使用 Node 跟踪的轮次执行事实（阶段 + 当前工具），避免只有对话状态时误展示过时阶段
+  const tracked = agent.turnExecution.value
+  if (tracked.active && tracked.phase && tracked.phase !== 'idle') {
+    const trackedLabel = resolveAgentPhaseLabel(tracked.phase, tracked.toolName)
+    if (trackedLabel) return trackedLabel
+  }
   if (!agent.isStreaming.value) return null
   const lastPhase = agent.conversation.value.lastPhase
   const phase = lastPhase?.phase ?? agent.conversation.value.agentPhase
   if (!phase || phase === 'idle') return null
   return resolveAgentPhaseLabel(phase, lastPhase?.toolName)
+})
+
+/**
+ * 当前轮次「已用时间」：阶段开始时间（优先上游 startedAt）到当前时间，每秒刷新。
+ * 长时间无新正文时持续展示计时，避免被误判为卡死或成功。
+ */
+const nowTick = ref(Date.now())
+let elapsedTimer: ReturnType<typeof setInterval> | null = null
+const elapsedLabel = computed<string | null>(() => {
+  const tracked = agent.turnExecution.value
+  if (!tracked.active) return null
+  // 读取 nowTick，使已用时间随计时器每秒响应式刷新
+  const current = nowTick.value
+  return formatElapsed(tracked.phaseStartedAt ?? tracked.lastEventAt, current)
+})
+
+/** 等待交互 / 结果待确认的横幅文案（来自轮次执行状态，不是网络连接状态） */
+const executionBanner = computed(() => {
+  const tracked = agent.turnExecution.value
+  if (tracked.state === 'waiting_permission') {
+    return { kind: 'waiting', tone: 'warn', text: '等待权限确认：请在对话中处理待审批的工具调用' }
+  }
+  if (tracked.state === 'waiting_answer') {
+    return { kind: 'waiting', tone: 'warn', text: '等待你的回答：Agent 正在等待问题答复' }
+  }
+  if (tracked.state === 'unconfirmed') {
+    const phase = tracked.phaseLabel
+    const elapsed = formatElapsed(
+      tracked.phaseStartedAt ?? tracked.lastEventAt,
+      tracked.finishedAt ?? nowTick.value,
+    )
+    return {
+      kind: 'unconfirmed',
+      tone: 'err',
+      text: `结果待确认：连接中断时未收到明确终态，最后已知阶段 ${phase ?? '未知'}${elapsed ? `（已持续 ${elapsed}）` : ''}，不会自动重发`,
+    }
+  }
+  if (tracked.state === 'refusal') {
+    return { kind: 'refusal', tone: 'err', text: '模型拒绝执行该请求' }
+  }
+  if (tracked.state === 'error') {
+    return { kind: 'error', tone: 'err', text: '执行失败：未收到成功结果' }
+  }
+  return null
 })
 
 /**
@@ -392,7 +453,11 @@ const usageLabel = computed(() => {
  * @returns 占位标签
  */
 const placeholderLabel = computed(() => {
-  if (livePhaseLabel.value) return `${livePhaseLabel.value.label}…`
+  if (livePhaseLabel.value) {
+    return elapsedLabel.value
+      ? `${livePhaseLabel.value.label} · ${elapsedLabel.value}`
+      : `${livePhaseLabel.value.label}…`
+  }
   return 'CodeBuddy 正在思考…'
 })
 
@@ -749,7 +814,7 @@ function compactTypeLabel(compactType: string | undefined): string {
 function messageStatusLabel(msg: AcpChatMessage): string {
   if (msg.status === 'streaming') return '生成中'
   if (msg.status === 'cancelled') return '已中断'
-  if (msg.status === 'error') return '异常'
+  if (msg.status === 'error') return msg.errorMessage === '结果待确认' ? '结果待确认' : '异常'
   return ''
 }
 
@@ -770,6 +835,30 @@ const decisionLabels: Record<string, string> = {
 watch(selectedStoryId, () => {
   renamingSessionId.value = null
   confirmingDeleteId.value = null
+})
+
+/** 轮次执行中每秒刷新已用时间；空闲时停止计时器，避免无意义重渲染 */
+watch(
+  () => agent.turnExecution.value.active,
+  (active) => {
+    if (active && !elapsedTimer) {
+      nowTick.value = Date.now()
+      elapsedTimer = setInterval(() => {
+        nowTick.value = Date.now()
+      }, 1000)
+    } else if (!active && elapsedTimer) {
+      clearInterval(elapsedTimer)
+      elapsedTimer = null
+    }
+  },
+  { immediate: true },
+)
+
+onUnmounted(() => {
+  if (elapsedTimer) {
+    clearInterval(elapsedTimer)
+    elapsedTimer = null
+  }
 })
 
 /** 流式新增内容后，如果用户在底部附近则由 BubbleList autoScroll 接管；首屏强制滚底 */
@@ -928,6 +1017,26 @@ watch(
                         }"
                       />
                       <span class="ac-session-name">{{ session.name }}</span>
+                      <span
+                        v-if="
+                          agent.sessionExecutionMarks.value[
+                            sessionMarkKey(requirement.storyId, session.id)
+                          ]
+                        "
+                        class="ac-session-exec-mark"
+                        :class="`ac-session-exec-mark--${agent.sessionExecutionMarks.value[sessionMarkKey(requirement.storyId, session.id)]!.kind}`"
+                        role="status"
+                        :title="
+                          agent.sessionExecutionMarks.value[
+                            sessionMarkKey(requirement.storyId, session.id)
+                          ]!.label
+                        "
+                        >{{
+                          agent.sessionExecutionMarks.value[
+                            sessionMarkKey(requirement.storyId, session.id)
+                          ]!.label
+                        }}</span
+                      >
                       <small class="ac-session-meta tabular">
                         <span
                           v-if="isCronOwner(session.id, session.name)"
@@ -1166,6 +1275,16 @@ watch(
           <div v-if="agent.writerOccupiedByExternal.value" class="ac-banner is-warn" role="status">
             该会话正被其它客户端（如原生服务页）占用写入，此处发送将以「轻量投递」方式送达。
           </div>
+          <div
+            v-if="executionBanner"
+            class="ac-banner"
+            :class="executionBanner.tone === 'err' ? 'is-err' : 'is-warn'"
+            :data-execution-state="executionBanner.kind"
+            role="status"
+            aria-live="polite"
+          >
+            {{ executionBanner.text }}
+          </div>
           <div v-if="agent.actionError.value" class="ac-banner is-err" role="alert">
             <span>{{ agent.actionError.value }}</span>
             <el-button link size="small" @click="agent.actionError.value = ''">关闭</el-button>
@@ -1264,6 +1383,12 @@ watch(
                   >
                     <span class="ac-phase-tag-dot" aria-hidden="true" />
                     <span>{{ livePhaseLabel.label }}</span>
+                    <span
+                      v-if="elapsedLabel"
+                      class="ac-phase-tag-elapsed tabular"
+                      :title="`当前阶段已持续 ${elapsedLabel}`"
+                      >{{ elapsedLabel }}</span
+                    >
                   </span>
                   <span
                     v-if="usageLabel && item.message.id === lastAssistantMessageId"
@@ -1818,6 +1943,37 @@ watch(
   border-radius: 999px;
   background: var(--text-faint);
   flex: 0 0 auto;
+}
+/* 已用时间：挂在阶段标签尾部，长工具执行无正文时持续计时 */
+.ac-phase-tag-elapsed {
+  color: var(--text-faint);
+  font-feature-settings: 'tnum';
+}
+/* 会话列表执行标记：执行中 / 待审批 / 等待回答 / 结果待确认（与 live 圆点分离） */
+.ac-session-exec-mark {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in oklch, var(--brand) 40%, transparent);
+  background: transparent;
+  color: var(--brand);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.ac-session-exec-mark--permission,
+.ac-session-exec-mark--answer {
+  border-color: color-mix(in oklch, var(--warning) 42%, transparent);
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+.ac-session-exec-mark--unconfirmed {
+  border-color: color-mix(in oklch, var(--danger) 42%, transparent);
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 /* 上下文用量标签：与阶段标签同排，弱化样式避免抢戏 */
 .ac-usage-tag {
