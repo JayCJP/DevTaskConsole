@@ -38,10 +38,25 @@ function isStringValue(value: unknown): value is string {
   return typeof value === 'string'
 }
 
-/** 顶层值：字符串 / 有限数值 / 布尔值；其它类型（null、对象、数组、NaN）不保留 */
-function isConfigValue(value: unknown): value is AcpConfigValue {
+/**
+ * 顶层配置值判定：字符串 / 有限数值 / 布尔值；其它类型（null、对象、数组、NaN）不保留。
+ * Node 设置提交校验、配置项归一化与浏览器提交校验共用此唯一实现。
+ * @param value 待判定值
+ * @returns 可作为配置项顶层值时返回 true
+ */
+export function isConfigValue(value: unknown): value is AcpConfigValue {
   if (typeof value === 'string' || typeof value === 'boolean') return true
   return typeof value === 'number' && Number.isFinite(value)
+}
+
+/**
+ * 判断任意值是否为普通对象（键值映射，排除 null 与数组）。
+ * 路由层、连接所有者、轮次管理器与浏览器事件解析共用此唯一实现。
+ * @param value 待判定值
+ * @returns 是对象记录返回 true
+ */
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 /**
@@ -62,10 +77,10 @@ export function normalizeConfigOption(
   skipped?: { configId: string; reason: string }
 } {
   const skippedSubOptions: Array<{ configId: string; reason: string }> = []
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+  if (!isRecord(raw)) {
     return { skippedSubOptions, skipped: { configId, reason: 'not_object' } }
   }
-  const item = raw as Record<string, unknown>
+  const item = raw
   const id = isStringValue(item.id) && item.id ? item.id : ''
   const recordId = id || configId
   if (!recordId) {
@@ -88,11 +103,11 @@ export function normalizeConfigOption(
     skippedSubOptions.push({ configId: recordId, reason: 'options_not_array' })
   } else if (Array.isArray(item.options)) {
     for (const rawOption of item.options) {
-      if (typeof rawOption !== 'object' || rawOption === null || Array.isArray(rawOption)) {
+      if (!isRecord(rawOption)) {
         skippedSubOptions.push({ configId: recordId, reason: 'sub_option_not_object' })
         continue
       }
-      const opt = rawOption as Record<string, unknown>
+      const opt = rawOption
       if (!isStringValue(opt.value)) {
         skippedSubOptions.push({ configId: recordId, reason: 'sub_option_non_string_value' })
         continue

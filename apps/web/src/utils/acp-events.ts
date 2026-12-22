@@ -5,6 +5,7 @@
  */
 import {
   isBooleanConfigValue,
+  isRecord,
   parseConfigOptions,
   type AcpConfigOption,
   type AcpConfigValue,
@@ -362,10 +363,6 @@ function parseAvailableCommands(rawList: unknown): AcpAvailableCommand[] {
     })
   }
   return result
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 /**
