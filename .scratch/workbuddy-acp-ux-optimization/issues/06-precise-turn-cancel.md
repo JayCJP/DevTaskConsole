@@ -4,7 +4,9 @@
 
 **Blocked by:** 05 Session 执行状态管理与实时展示
 
-**Status:** ready-for-agent
+**Status:** resolved
+
+**实现：** 合并提交 `ddd91d5`。Node 新增 `cancel(storyId, sessionId, turnId)` 精确转发无 RPC id 的 session/cancel（turnId 匹配且未落定才发，重复/多窗口幂等，失败返回 `unconfirmed` 不谎报）；新增 `POST /sessions/:id/cancel`（缺/非法 turnId 400、不匹配/已结束 409 TURN_MISMATCH）；前端立即本地中断、保留正文工具、「已中断·等待远端确认」/未确认提示与重新核对入口，迟到终态只记远端事实不改本地中断标记。验证：lint 0 error、typecheck 通过、server 93 files/864 tests、web 51 files/407 tests 全绿。
 
 - [ ] 点击停止立即结束本地动画、显示已中断并保留正文与工具记录
 - [ ] Node 按目标轮次发送取消通知，轮次不匹配时拒绝，不作用于新一轮
