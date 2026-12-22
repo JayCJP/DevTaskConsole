@@ -30,8 +30,20 @@ const costBySession = new Map<string, { at: number; value: unknown }>()
  * 避免写前启动的并发列表请求把旧值写回缓存（写后读回滚）。
  */
 const genByStory = new Map<string, number>()
+/**
+ * 每个会话回放的独立版本号：`storyId|sessionId` → gen。
+ * 与 Story 级 gen 隔离，只由回放清空/追加推进，避免在途回放 loader 把失效前的旧值写回缓存。
+ * 版本号在回放读取/清空时按需登记（首次读取即登记 0），保证后续单个会话失效或按需求清空都能命中并推进。
+ */
+const replayGenBySession = new Map<string, number>()
 
-/** 全局清空版本：invalidateSessionsCache() 不传 storyId 时递增，用于拦截在途写回 */
+/**
+ * 每个 Story 的回放代次：按需求清空回放时递增，
+ * genOfReplay 会把它的值叠加到该需求每个会话的版本号上，一次推进全部会话（含正在途、尚未登记过的会话）。
+ */
+const replayStoryGen = new Map<string, number>()
+
+/** 全局清空版本：invalidateSessionsCache() 不传 storyId 时递增，用于拦截全部在途写回 */
 let globalGen = 0
 
 /**
@@ -41,6 +53,46 @@ let globalGen = 0
  */
 function genOf(storyId: string): string {
   return `${globalGen}:${genByStory.get(storyId) ?? 0}`
+}
+
+/**
+ * 读取某会话回放当前的写版本号（全局代次 + Story 回放代次 + 会话回放版本）。
+ * @param key 回放缓存键 `storyId|sessionId`
+ * @returns 版本号
+ */
+function genOfReplay(key: string): string {
+  const separator = key.indexOf('|')
+  const storyId = separator < 0 ? key : key.slice(0, separator)
+  return `${globalGen}:${replayStoryGen.get(storyId) ?? 0}:${replayGenBySession.get(key) ?? 0}`
+}
+
+/**
+ * 登记某会话的回放版本（不存在时记为 0），确保后续单会话失效能命中对应版本记录。
+ * @param key 回放缓存键 `storyId|sessionId`
+ * @returns 无返回值
+ */
+function registerReplayGen(key: string): void {
+  if (!replayGenBySession.has(key)) replayGenBySession.set(key, 0)
+}
+
+/**
+ * 递增某会话回放的写版本号（清空或追加回放后调用，让在途回放 loader 不回写旧值）。
+ * @param storyId Story ID
+ * @param sessionId 会话 ID
+ * @returns 无返回值
+ */
+function bumpReplayGen(storyId: string, sessionId: string): void {
+  const key = `${storyId}|${sessionId}`
+  replayGenBySession.set(key, (replayGenBySession.get(key) ?? 0) + 1)
+}
+
+/**
+ * 递增某 Story 的回放代次（按需求清空回放时调用），让该需求全部会话版本一起前进。
+ * @param storyId Story ID
+ * @returns 无返回值
+ */
+function bumpStoryReplayGen(storyId: string): void {
+  replayStoryGen.set(storyId, (replayStoryGen.get(storyId) ?? 0) + 1)
 }
 
 /**
@@ -64,6 +116,8 @@ export function invalidateSessionsCache(storyId?: string): void {
     replayBySession.clear()
     costBySession.clear()
     genByStory.clear()
+    replayGenBySession.clear()
+    replayStoryGen.clear()
     globalGen += 1
     return
   }
@@ -71,18 +125,26 @@ export function invalidateSessionsCache(storyId?: string): void {
   liveByStory.delete(storyId)
   const prefix = `${storyId}|`
   for (const key of replayBySession.keys()) if (key.startsWith(prefix)) replayBySession.delete(key)
+  // 推进该需求全部会话的回放版本；注意不能直接清空版本记录：清空等于版本回到 0，
+  // 可能恰好等于失效前在途读取记下的版本号，导致旧值仍被写回。
+  bumpStoryReplayGen(storyId)
   for (const key of costBySession.keys()) if (key.startsWith(prefix)) costBySession.delete(key)
   bumpGen(storyId)
 }
 
 /**
  * 只清某会话的历史回放缓存（reply / ACP 对话后调用；缓存不存在时 no-op）。
+ * 同步推进该会话的回放版本，确保失效前启动的在途回放读取不会把旧值写回缓存。
  * @param storyId Story ID
  * @param sessionId 会话 ID
  * @returns 无返回值
  */
 export function invalidateSessionReplay(storyId: string, sessionId: string): void {
-  replayBySession.delete(`${storyId}|${sessionId}`)
+  const key = `${storyId}|${sessionId}`
+  replayBySession.delete(key)
+  // 即使该会话从未被读取过（版本未登记），也先登记再递增，确保后续读取能看到版本变化
+  registerReplayGen(key)
+  bumpReplayGen(storyId, sessionId)
 }
 
 /**
@@ -112,6 +174,8 @@ export function invalidateLiveSession(storyId: string): void {
 export function invalidateStorySessionDetails(storyId: string): void {
   const prefix = `${storyId}|`
   for (const key of replayBySession.keys()) if (key.startsWith(prefix)) replayBySession.delete(key)
+  // 统一推进该需求下全部会话的回放版本（含在途、尚未拉取过的会话），拦截失效前启动的回放写回
+  bumpStoryReplayGen(storyId)
   for (const key of costBySession.keys()) if (key.startsWith(prefix)) costBySession.delete(key)
 }
 
@@ -172,7 +236,8 @@ export function updateCachedPins(storyId: string, pinned: string[]): void {
  * @param key 缓存键
  * @param loader 未命中时拉取上游的函数
  * @param ttlMs 有效期（毫秒）
- * @param genKey 版本号键（通常为 storyId）
+ * @param genKey 版本号键（通常为 storyId；回放缓存传 `storyId|sessionId` 合成键）
+ * @param genResolver 版本号解析器；缺省按 Story 级版本 genOf(genKey)，回放缓存传入 genOfReplay
  * @returns 缓存值
  */
 async function readThrough<T>(
@@ -181,13 +246,14 @@ async function readThrough<T>(
   loader: () => Promise<T>,
   ttlMs: number,
   genKey: string,
+  genResolver: (genKey: string) => string = genOf,
 ): Promise<T> {
   const cached = map.get(key)
   if (cached && Date.now() - cached.at < ttlMs) return cached.value as T
-  const before = genOf(genKey)
+  const before = genResolver(genKey)
   const fresh = await loader()
   // 版本号在 loader 期间变化（写操作/失效）：不写回旧值，避免覆盖新状态
-  if (genOf(genKey) === before) map.set(key, { at: Date.now(), value: fresh })
+  if (genResolver(genKey) === before) map.set(key, { at: Date.now(), value: fresh })
   return fresh
 }
 
@@ -235,12 +301,16 @@ export async function loadSessionReplay<T>(
   sessionId: string,
   loader: () => Promise<T>,
 ): Promise<T> {
+  const replayKey = `${storyId}|${sessionId}`
+  // 懒登记回放版本：首次读取即登记 0，之后的单会话失效（bump）与按需求清空（Story 偏移）都能拦住本次在途读取
+  registerReplayGen(replayKey)
   return readThrough(
     replayBySession,
-    `${storyId}|${sessionId}`,
+    replayKey,
     loader,
     SESSION_REPLAY_CACHE_TTL_MS,
-    `${storyId}|${sessionId}`,
+    replayKey,
+    genOfReplay,
   )
 }
 
