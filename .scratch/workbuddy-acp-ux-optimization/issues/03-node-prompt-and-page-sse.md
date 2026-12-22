@@ -4,7 +4,9 @@
 
 **Blocked by:** 02 Node 常驻 ACP 连接与会话生命周期管理
 
-**Status:** ready-for-agent
+**Status:** resolved
+
+**实现：** 合并提交 `56b149a`。新增轮次管理器（发送登记、sendId 去重、无浏览器 signal 的上游 POST 消费、带 storyId/sessionId/turnId/sequence 的事件广播与快照），路由新增能力探测、页面级 GET /api/v1/events、会话 POST /prompt（202 立即受理），前端在能力探测后启用托管发送并复用现有渲染、对外签名不变。验证：lint 0 error、typecheck 通过、server 851 / web 386 全绿。双流去重、阶段细分、取消、断线游标、审批恢复、配置托管留待后续工单。
 
 - [ ] 新增消息发送入口，受理即返回轮次标识与受理状态，不等待整轮完成
 - [ ] Node 持续消费上游 POST 流，浏览器断开不中止上游请求、不发送取消
