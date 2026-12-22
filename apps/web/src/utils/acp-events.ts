@@ -3,6 +3,21 @@
  * 统一处理实时 SSE（NDJSON JSON-RPC）与历史回放（`GET /sessions/:id/replay`），
  * 将离散的 SessionUpdate 增量归并成可渲染的对话消息流。
  */
+import {
+  isBooleanConfigValue,
+  parseConfigOptions,
+  type AcpConfigOption,
+  type AcpConfigValue,
+  type AcpConfigOptionsParseResult,
+} from '@devtask/shared'
+
+export {
+  isBooleanConfigValue,
+  parseConfigOptions,
+  type AcpConfigOption,
+  type AcpConfigOptionsParseResult,
+  type AcpConfigValue,
+}
 
 export interface AcpModelOption {
   modelId: string
@@ -12,16 +27,6 @@ export interface AcpModelOption {
 export interface AcpModeOption {
   id: string
   name: string
-}
-
-export interface AcpConfigOption {
-  type: 'select'
-  id: string
-  name: string
-  description?: string | null
-  category?: string | null
-  currentValue: string
-  options: Array<{ value: string; name: string; description?: string | null }>
 }
 
 /** ACP 下发的可用斜杠命令（含 Skill），来自 `available_commands_update` */
@@ -485,41 +490,10 @@ export function applySessionInitResult(
   }
 
   if (Array.isArray(result.configOptions)) {
-    next.configOptions = parseConfigOptions(result.configOptions)
+    next.configOptions = parseConfigOptions(result.configOptions).options
   }
 
   return next
-}
-
-function parseConfigOptions(rawList: unknown[]): AcpConfigOption[] {
-  return rawList.flatMap((item): AcpConfigOption[] => {
-    if (!isRecord(item) || typeof item.id !== 'string' || typeof item.currentValue !== 'string') {
-      return []
-    }
-    const rawOptions = Array.isArray(item.options) ? item.options : []
-    const options = rawOptions.flatMap((opt) =>
-      isRecord(opt) && typeof opt.value === 'string'
-        ? [
-            {
-              value: opt.value,
-              name: typeof opt.name === 'string' ? opt.name : opt.value,
-              ...(typeof opt.description === 'string' ? { description: opt.description } : {}),
-            },
-          ]
-        : [],
-    )
-    return [
-      {
-        type: 'select',
-        id: item.id,
-        name: typeof item.name === 'string' ? item.name : item.id,
-        ...(typeof item.description === 'string' ? { description: item.description } : {}),
-        ...(typeof item.category === 'string' ? { category: item.category } : {}),
-        currentValue: item.currentValue,
-        options,
-      },
-    ]
-  })
 }
 
 let msgSeq = 0
@@ -1762,7 +1736,7 @@ export function applySessionUpdate(
 
   if (kind === 'config_option_update') {
     if (Array.isArray(update.configOptions)) {
-      state.settings.configOptions = parseConfigOptions(update.configOptions)
+      state.settings.configOptions = parseConfigOptions(update.configOptions).options
     }
     return
   }

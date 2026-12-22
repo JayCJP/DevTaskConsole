@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto'
+import { parseConfigOptions, type AcpConfigValue } from '@devtask/shared'
 import { appendSessionReplayEvents } from '../aggregator/sessions-cache.js'
 import { isAcpConnectionInvalidError, type AcpConnectionOwner } from './acp-connection-owner.js'
 import { CodeBuddyApiError, type CodeBuddyApi } from './codebuddy-api.js'
 import { StoryServiceStoppedError, type StoryService } from './story-service-supervisor.js'
 
-/** 页面级 SSE 事件类型；状态、终态、取消、恢复与心跳共用一条会话事件流 */
+/** 页面级 SSE 事件类型；状态、终态、取消、恢复、设置同步与心跳共用一条会话事件流 */
 export type ConsoleEventType =
   | 'session.update'
   | 'turn.accepted'
@@ -12,7 +13,33 @@ export type ConsoleEventType =
   | 'turn.cancel_requested'
   | 'turn.finished'
   | 'turn.recovery'
+  | 'turn.settings'
   | 'heartbeat'
+
+/** 托管会话设置操作类型：模型、权限模式与会话配置项 */
+export type ManagedSettingAction = 'set_model' | 'set_mode' | 'set_config_option'
+
+/**
+ * 单次设置修改的结果：Node 已代浏览器调用对应 ACP 方法。
+ * - `ok` 为 false 时浏览器应回滚本地值并展示 `message`；
+ * - `settings` 仅携带真实返回的内容（模式回执 / 配置项列表），便于调用方立即应用与广播。
+ */
+export interface ManagedSettingResult {
+  ok: boolean
+  action: ManagedSettingAction
+  storyId: string
+  sessionId: string
+  configId?: string
+  message?: string
+  /** 上游回执的当前模型 ID（仅 set_model 且成功时出现） */
+  modelId?: string
+  /** 上游回执的当前权限模式（仅 set_mode 且成功时出现） */
+  modeId?: string
+  /** 上游回执的原始配置项列表（仅 set_config_option 且成功时出现） */
+  configOptions?: unknown[]
+  /** 本次解析时被单独跳过的非法子项配置标识（仅记录，不丢弃整个配置） */
+  skippedSubItems?: string[]
+}
 
 /** 远端取消请求的观察结果：仅用于区分「远端已确认停止」与「本地已中断、远端未确认」 */
 export type TurnCancelStatus = 'requested' | 'unconfirmed'
@@ -176,6 +203,13 @@ export interface TurnManagerDeps {
   connectionOwner: AcpConnectionOwner
   /** 可选：断线恢复日志记录器（不含正文/审批内容/凭据） */
   logReconnect?: (entry: UpstreamReconnectLog) => void
+  /** 可选：被跳过的配置子项记录器（只含配置标识与原因，不含对话正文） */
+  logConfigSkip?: (entry: {
+    storyId: string
+    sessionId: string
+    configId: string
+    reason: string
+  }) => void
 }
 
 /**
@@ -302,6 +336,15 @@ const AGENT_PHASES = new Set<TurnAgentPhase>([
   'idle',
 ])
 
+/** 设置类会话更新：不依赖活动轮次，也不进入对话正文，按归属实时同步到页面设置区 */
+const SETTING_UPDATE_KINDS = new Set([
+  'model_update',
+  'mode_update',
+  'current_mode_update',
+  'config_option_update',
+  'available_commands_update',
+])
+
 /** 页面级 SSE 首次快照保留的事件数（供晚订阅者了解已受理轮次与最新更新） */
 const SNAPSHOT_LIMIT = 200
 
@@ -324,6 +367,36 @@ export interface TurnCancelOutcome {
 
 /** 服务关闭后等待宿主最终确定终态的最长时间（毫秒） */
 const HOST_FINISH_TIMEOUT_MS = 2_000
+
+/**
+ * 判断配置项顶层值是否可提交：字符串 / 布尔 / 有限数值；其余类型（null、对象、数组、NaN）拒绝。
+ * @param value 待提交值
+ * @returns 可提交返回 true
+ */
+function isConfigOptionInputValue(value: unknown): value is AcpConfigValue {
+  if (typeof value === 'string' || typeof value === 'boolean') return true
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+/**
+ * 解析上游 ACP JSON-RPC 响应：兼容 data 包装、JSON-RPC 包络与裸 result；提取 error 文本与 result。
+ * @param raw 上游响应（`CodeBuddyApi.request` 的返回）
+ * @returns 解析出的 JSON-RPC 错误消息与 result
+ */
+function readAcpRpcReply(raw: unknown): { result?: unknown; error?: string } {
+  const root = isRecord(raw) && isRecord(raw.data) ? raw.data : raw
+  if (!isRecord(root)) return { result: raw }
+  const hasRpcShape = root.jsonrpc === '2.0' || 'result' in root || 'error' in root
+  if (!hasRpcShape) return { result: root }
+  if (isRecord(root.error)) {
+    const message =
+      typeof root.error.message === 'string' && root.error.message
+        ? root.error.message
+        : 'ACP request failed'
+    return { error: message }
+  }
+  return { result: root.result }
+}
 
 /**
  * 判断字符串是否为已知 agentPhase。
@@ -684,6 +757,192 @@ export class AcpTurnManager {
         execution: { ...active.execution },
       })
       return failed
+    }
+  }
+
+  /**
+   * 托管修改会话模型：Node 复用连接所有者调用 `session/set_model`，不要求存在活动轮次。
+   * 失败返回 ok=false 与原因，由浏览器回滚本地值并提示；迟到结果不写入其他会话。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param modelId 目标模型 ID
+   * @returns 结果；成功时携带当前模型 ID（上游回执优先）
+   */
+  async setModel(
+    storyId: string,
+    sessionId: string,
+    modelId: string,
+  ): Promise<ManagedSettingResult> {
+    const scope = { action: 'set_model' as const, storyId, sessionId }
+    if (!storyId || !sessionId || !modelId) {
+      return { ...scope, ok: false, message: '缺少会话或模型标识。' }
+    }
+    return this.runSettingMutation(
+      scope,
+      'session/set_model',
+      { sessionId, modelId },
+      (result) => ({
+        modelId:
+          isRecord(result) && typeof result.modelId === 'string' && result.modelId
+            ? result.modelId
+            : modelId,
+      }),
+    )
+  }
+
+  /**
+   * 托管修改权限模式：Node 复用连接所有者调用 `session/set_mode`。
+   * 仅在上游返回 modeId 时采用；失败返回 ok=false 并保留错误原因供回滚提示。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param modeId 目标模式 ID
+   * @returns 结果（成功时携带上游回执的 modeId）
+   */
+  async setMode(storyId: string, sessionId: string, modeId: string): Promise<ManagedSettingResult> {
+    const scope = { action: 'set_mode' as const, storyId, sessionId }
+    if (!storyId || !sessionId || !modeId) {
+      return { ...scope, ok: false, message: '缺少会话或权限模式标识。' }
+    }
+    return this.runSettingMutation(scope, 'session/set_mode', { sessionId, modeId }, (result) => ({
+      ...(isRecord(result) && typeof result.modeId === 'string' && result.modeId
+        ? { modeId: result.modeId }
+        : {}),
+    }))
+  }
+
+  /**
+   * 托管修改会话配置项：Node 复用连接所有者调用 `session/set_config_option`。
+   * 顶层值保留原始类型（字符串 / 布尔 / 有限数值），其它类型直接拒绝并按失败回滚。
+   * 上游回执的配置项只做归一化（非法子项按配置标识记录并跳过），不丢弃整个配置；
+   * 返回归一化后的 `configOptions` 交给浏览器按原类型更新本地显示。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param configId 配置项标识
+   * @param value 目标值（字符串 / 布尔 / 数值）
+   * @returns 结果（成功时携带配置项列表与被跳过的非法子项配置标识）
+   */
+  async setConfigOption(
+    storyId: string,
+    sessionId: string,
+    configId: string,
+    value: unknown,
+  ): Promise<ManagedSettingResult> {
+    const scope = { action: 'set_config_option' as const, storyId, sessionId, configId }
+    if (!storyId || !sessionId || !configId) {
+      return { ...scope, ok: false, message: '缺少会话或配置项标识。' }
+    }
+    if (!isConfigOptionInputValue(value)) {
+      return { ...scope, ok: false, message: '配置值类型不受支持。' }
+    }
+    return this.runSettingMutation(
+      scope,
+      'session/set_config_option',
+      { sessionId, configId, value },
+      (result) => this.readConfigOptionsReply(scope, result),
+    )
+  }
+
+  /**
+   * 读取 `session/set_config_option` 回执中的配置项列表并归一化：
+   * 子选项只接受字符串 value，非法子项单独跳过并按配置标识记录；顶层值为字符串 / 布尔 / 数值的配置项保留，
+   * 不丢弃整个配置。日志只记录配置标识与原因，不记录配置值或正文。
+   * @param scope 归属（需求 / 会话 / 配置标识）
+   * @param result JSON-RPC result
+   * @returns 归一化后的配置项列表与被跳过的非法子项配置标识（无回执时为空）
+   */
+  private readConfigOptionsReply(
+    scope: { storyId: string; sessionId: string; configId?: string },
+    result: unknown,
+  ): Partial<ManagedSettingResult> {
+    if (!isRecord(result) || !Array.isArray(result.configOptions)) return {}
+    const parsed = parseConfigOptions(result.configOptions)
+    const skippedIds = [
+      ...parsed.skippedSubOptions.map((item) => item.configId),
+      ...parsed.skippedConfigs.map((item) => item.configId ?? scope.configId ?? ''),
+    ].filter(Boolean)
+    const unique = [...new Set(skippedIds)]
+    for (const configId of unique) {
+      try {
+        this.deps.logConfigSkip?.({
+          storyId: scope.storyId,
+          sessionId: scope.sessionId,
+          configId,
+          reason: 'invalid_sub_option',
+        })
+      } catch {
+        // 日志回调异常不影响设置结果
+      }
+    }
+    return {
+      configOptions: parsed.options as unknown as unknown[],
+      ...(unique.length ? { skippedSubItems: unique } : {}),
+    }
+  }
+
+  /**
+   * 设置类修改的统一执行器：
+   * - Node 侧复用连接所有者（`runWithConnection`：连接失效时重建一次）；
+   * - 上游响应若携带 JSON-RPC `error` 立即按失败回滚，不广播错误事件；
+   * - 成功结果仅广播到请求自身的需求/会话，迟到回调不得写入其它会话（按 sessionId 归属）；
+   * - 修改期间 `beginUse` 挂起空闲回收，结束后释放。
+   * @param scope 结果归属字段（动作、需求、会话、配置标识）
+   * @param method ACP JSON-RPC 方法名
+   * @param params 方法参数
+   * @param readResult 从上游 result 提取返回值（如 modeId / configOptions）
+   * @returns 结果
+   */
+  private async runSettingMutation(
+    scope: { action: ManagedSettingAction; storyId: string; sessionId: string; configId?: string },
+    method: string,
+    params: Record<string, unknown>,
+    readResult: (result: unknown) => Partial<ManagedSettingResult>,
+  ): Promise<ManagedSettingResult> {
+    const { storyId, sessionId } = scope
+    const releaseUse = this.deps.connectionOwner.beginUse(storyId)
+    try {
+      const result = await this.deps.connectionOwner.runWithConnection(
+        storyId,
+        async (connectionId) => {
+          const service = await this.deps.ensureStoryService(storyId, { allowStopped: false })
+          const response = await this.deps.api.request(
+            service.port,
+            '/api/v1/acp',
+            'POST',
+            { jsonrpc: '2.0', id: 1, method, params },
+            { headers: { 'acp-connection-id': connectionId } },
+          )
+          const rpc = readAcpRpcReply(response)
+          if (rpc.error) throw new Error(rpc.error)
+          return rpc.result
+        },
+      )
+      const extra = readResult(result)
+      const outcome: ManagedSettingResult = { ...scope, ok: true, ...extra }
+      // 成功结果只广播到请求自身的需求与会话：迟到回调不会写入其他会话。
+      // 同时携带顶层字段（action / modelId / modeId / configId）与对应 sessionUpdate 负载，供前端实时同步。
+      const broadcastPayload: Record<string, unknown> = { ...outcome }
+      if (typeof outcome.modelId === 'string') {
+        broadcastPayload.update = { sessionUpdate: 'model_update', currentModelId: outcome.modelId }
+      } else if (typeof outcome.modeId === 'string') {
+        broadcastPayload.update = {
+          sessionUpdate: 'current_mode_update',
+          currentModeId: outcome.modeId,
+        }
+      } else if (Array.isArray(outcome.configOptions)) {
+        broadcastPayload.update = {
+          sessionUpdate: 'config_option_update',
+          configOptions: outcome.configOptions,
+        }
+      }
+      // 去掉广播负载中的内部 ok 字段之外的冗余字段不影响前端读取；保留 ok 便于多窗口一致判定
+      this.emit('turn.settings', storyId, sessionId, '', broadcastPayload)
+      return outcome
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '会话设置修改失败。'
+      // 失败不广播设置事件（避免其他窗口把失败当成生效）；由调用方回滚本地值并提示。
+      return { ...scope, ok: false, message }
+    } finally {
+      releaseUse()
     }
   }
 
@@ -1330,14 +1589,37 @@ export class AcpTurnManager {
     const sessionId =
       typeof params?.sessionId === 'string' && params.sessionId ? params.sessionId : ''
     if (!update || !sessionId) return
-    // 归属由需求 + 会话确定；未登记会话不进入当前对话（跨会话通知不得串话）
+    // 归属由需求 + 会话确定；未登记会话不进入当前对话（跨会话通知不得串话）。
+    // 设置类通知不要求活动轮次：需求下登记过该会话即同步到页面设置区，未知会话不写入。
     const slot = this.findSlotForUpdate(sessionId, channel.storyId)
-    if (!slot) return
+    if (!slot) {
+      this.receiveSettingNotifyUpdate(channel.storyId, sessionId, update)
+      return
+    }
     this.receiveNotifyUpdate(
       sessionId,
       { update, event: { type: 'sessionUpdate', sessionId, update } },
       channel.storyId,
     )
+  }
+
+  /**
+   * 无活动轮次的会话收到的设置类通知（模型 / 模式 / 可用命令 / 配置项）：
+   * 仅当该需求下确实登记过此会话槽（活动轮次或最近收到的会话更新归属）时广播为 `session.update`（source=get），
+   * 跨需求或未知会话不写入。
+   * @param storyId 通知所属需求
+   * @param sessionId 通知所属会话
+   * @param update `params.update` 更新体
+   */
+  private receiveSettingNotifyUpdate(
+    storyId: string,
+    sessionId: string,
+    update: Record<string, unknown>,
+  ): void {
+    const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
+    if (!SETTING_UPDATE_KINDS.has(kind)) return
+    if (!this.sessionSlots.has(`${storyId}\u0000${sessionId}`)) return
+    this.broadcastSettingUpdate('get', storyId, sessionId, update)
   }
 
   // ---------------------------------------------------------------------------
@@ -1621,17 +1903,53 @@ export class AcpTurnManager {
   }
 
   /**
+   * 登记一个会话归属槽（供托管设置/发送前登记；不发起上游请求，也不主动建立通知流）。
+   * 设置类更新（可用命令 / 模型 / 模式 / 配置项）不依赖活动轮次，但只有在需求下登记过该会话才广播，
+   * 避免跨会话或未知会话的设置被写入当前对话。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   */
+  registerSession(storyId: string, sessionId: string): void {
+    if (!storyId || !sessionId) return
+    this.slotFor(storyId, sessionId)
+  }
+
+  /**
    * 接收已归一化的 ACP 会话更新（POST 与 GET 共用）。
    * 无活动轮次或会话未登记时不写入当前会话；写入统一走回放缓存，再由页面 SSE 广播一次。
    * 执行状态（阶段、工具、待处理交互、终态）由更新事件驱动，重复事件不重复推进终态。
+   * 设置类更新（模型 / 模式 / 可用命令 / 配置项）不依赖活动轮次，归属明确即实时广播到页面设置区。
    * @param input 采集到的更新
    * @returns 是否实际写入回放；归属不明或去重丢弃时返回 false
    */
   collect(input: CollectedTurnUpdate & { storyId?: string }): boolean {
     const slot = this.findSlotForUpdate(input.sessionId, input.storyId)
     const turn = slot?.active
-    if (!turn) return false
+    if (!turn) {
+      // 设置类更新不依赖活动轮次：需求下登记过该会话即实时同步到页面设置区，未知会话不写入
+      if (input.storyId && this.sessionSlots.has(`${input.storyId}\u0000${input.sessionId}`)) {
+        return this.broadcastSettingUpdate(
+          input.source,
+          input.storyId,
+          input.sessionId,
+          input.update,
+        )
+      }
+      return false
+    }
     return this.applyCollectedUpdate(turn, input.source, input.event, input.update)
+  }
+
+  /**
+   * 活动轮次之外也确保设置类更新同步：轮次进行中收到的设置更新即便回放去重丢弃，
+   * 页面设置区仍需按归属实时同步。
+   * @param input 采集到的更新
+   * @returns 已广播设置同步返回 true
+   */
+  syncSettingUpdate(input: CollectedTurnUpdate & { storyId?: string }): boolean {
+    if (!input.storyId) return false
+    if (!this.sessionSlots.has(`${input.storyId}\u0000${input.sessionId}`)) return false
+    return this.broadcastSettingUpdate(input.source, input.storyId, input.sessionId, input.update)
   }
 
   /** 按会话 ID（与可选需求 ID）查找归属槽 */
@@ -1991,6 +2309,34 @@ export class AcpTurnManager {
 
     // 其它更新：只刷新最后事件时间；阶段与状态由阶段事件决定，不凭空猜测。
     turn.execution.lastEventAt = now
+  }
+
+  /**
+   * 会话设置类更新的实时广播入口（由路由层在确认设置类更新归属后调用）：
+   * `model_update` / `mode_update` / `current_mode_update` / `config_option_update` /
+   * `available_commands_update` 不依赖活动轮次，也不进入对话正文；按归属（需求 + 会话）广播为
+   * `session.update` 事件，供页面设置区实时同步。未登记的会话不写入。
+   * @param source 来源方向
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param update 归一化后的 SessionUpdate
+   * @returns 已广播返回 true；不属于设置类更新或归属缺省返回 false
+   */
+  broadcastSettingUpdate(
+    source: 'post' | 'get',
+    storyId: string | undefined,
+    sessionId: string,
+    update: Record<string, unknown>,
+  ): boolean {
+    if (!storyId || !sessionId) return false
+    const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
+    if (!SETTING_UPDATE_KINDS.has(kind)) return false
+    this.emit('session.update', storyId, sessionId, '', {
+      update,
+      source,
+      appended: true,
+    })
+    return true
   }
 
   /**

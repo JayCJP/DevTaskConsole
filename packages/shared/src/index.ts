@@ -2319,3 +2319,4 @@ export type AgentModelCapability = z.infer<typeof agentModelCapabilitySchema>
 export type AgentCatalogResponse = z.infer<typeof agentCatalogResponseSchema>
 
 export * from './tapd-status.js'
+export * from './acp-config-options.js'

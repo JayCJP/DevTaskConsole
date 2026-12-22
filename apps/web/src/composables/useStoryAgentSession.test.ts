@@ -2039,3 +2039,402 @@ describe('useStoryAgentSession 页面级 SSE 自动重连与增量补齐', () =>
     agent.stopConsoleEventStream({ reset: true })
   })
 })
+
+describe('useStoryAgentSession 托管设置（模型 / 权限模式 / 配置项）', () => {
+  beforeEach(() => {
+    mockedRequest.mockReset()
+    vi.unstubAllGlobals()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  /** 准备打开会话所需的基础 mocked apiRequest（回放为空，能力为托管） */
+  function mockSessionApi(options: { replayEvents?: Array<Record<string, unknown>> } = {}) {
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/replay'))
+        return { sessionId: 'session-set', events: options.replayEvents ?? [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/sessions/live'))
+        return { sessionId: 'session-set', writerOccupied: false }
+      if (path === '/api/v1/console-capabilities')
+        return { managedPrompts: true, executionState: true, managedSettings: true }
+      return {}
+    })
+  }
+
+  /**
+   * 构造与会话设置接口有关的 fetch mock：/settings 返回给定的响应工厂，其余请求按默认响应。
+   * @param settingsHandler 设置请求响应工厂（可手动控制完成时机）
+   */
+  function installSettingsFetch(
+    settingsHandler: (url: string, init: { body?: string }) => Promise<Response> | Response,
+  ): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn(async (url: string, init: { body?: string } = {}) => {
+      if (url.includes('/settings')) return settingsHandler(url, init)
+      if (url === '/api/v1/events') return consoleEventsResponse([])
+      if (url.includes('/acp/connect')) {
+        return new Response(JSON.stringify({ connectionId: 'conn-1' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url === '/api/v1/console/session-status') {
+        return new Response(JSON.stringify({ sessions: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  /** 回放末尾带设置（模型/模式/配置项）的会话，供打开会话后读取设置区 */
+  function settingsReplayEvents(): Array<Record<string, unknown>> {
+    return [
+      {
+        type: 'sessionUpdate',
+        sessionId: 'session-set',
+        update: {
+          sessionUpdate: 'mode_update',
+          availableModes: [
+            { id: 'default', name: '默认' },
+            { id: 'plan', name: '计划' },
+          ],
+        },
+      },
+      {
+        type: 'sessionUpdate',
+        sessionId: 'session-set',
+        update: { sessionUpdate: 'current_mode_update', currentModeId: 'default' },
+      },
+      {
+        type: 'sessionUpdate',
+        sessionId: 'session-set',
+        update: {
+          sessionUpdate: 'model_update',
+          availableModels: [
+            { modelId: 'model-old', name: 'Old' },
+            { modelId: 'model-new', name: 'New' },
+          ],
+          currentModelId: 'model-old',
+        },
+      },
+      {
+        type: 'sessionUpdate',
+        sessionId: 'session-set',
+        update: {
+          sessionUpdate: 'config_option_update',
+          configOptions: [
+            { type: 'select', id: 'safe_mode', name: '安全模式', currentValue: false, options: [] },
+            {
+              type: 'select',
+              id: 'max_turns',
+              name: '最大轮数',
+              currentValue: 3,
+              options: [],
+            },
+            {
+              type: 'select',
+              id: 'thought_level',
+              name: '思考强度',
+              currentValue: 'low',
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'high', name: 'High' },
+              ],
+            },
+          ],
+        },
+      },
+    ]
+  }
+
+  it('setModel / setMode / setConfigOption 通过 Node 托管设置接口提交，不自行持有连接', async () => {
+    mockSessionApi({ replayEvents: settingsReplayEvents() })
+    const fetchMock = installSettingsFetch(async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (body.action === 'set_model') {
+        return new Response(
+          JSON.stringify({ ok: true, action: 'set_model', modelId: 'model-new' }),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          },
+        )
+      }
+      if (body.action === 'set_mode') {
+        return new Response(JSON.stringify({ ok: true, action: 'set_mode', modeId: 'plan' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          action: 'set_config_option',
+          configOptions: [
+            { type: 'select', id: 'safe_mode', name: '安全模式', currentValue: true, options: [] },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    })
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-set', 'session-set')
+    await flushAsync()
+
+    await agent.setModel('model-new')
+    await agent.setMode('plan')
+    await agent.setConfigOption('safe_mode', true)
+    await flushAsync()
+
+    // 三次设置都走托管接口 /sessions/:id/settings（而不是浏览器直接 POST /acp）
+    const settingCalls = fetchMock.mock.calls.filter(([url]) => String(url).includes('/settings'))
+    expect(settingCalls).toHaveLength(3)
+    expect(
+      settingCalls.every(([url]) =>
+        String(url).endsWith('/api/v1/stories/story-set/sessions/session-set/settings'),
+      ),
+    ).toBe(true)
+    const settingBodies = settingCalls.map(([, init]) => JSON.parse(String(init?.body ?? '{}')))
+    expect(settingBodies[0]).toEqual({ action: 'set_model', modelId: 'model-new' })
+    expect(settingBodies[1]).toEqual({ action: 'set_mode', modeId: 'plan' })
+    expect(settingBodies[2]).toEqual({
+      action: 'set_config_option',
+      configId: 'safe_mode',
+      value: true,
+    })
+    // 浏览器没有自行调用 ACP 的 set_* 方法
+    const acpPostBodies = fetchMock.mock.calls
+      .filter(([url]) => String(url).endsWith('/acp'))
+      .map(([, init]) => String(init?.body ?? ''))
+    expect(acpPostBodies.some((text) => /session\/set_(model|mode|config_option)/.test(text))).toBe(
+      false,
+    )
+
+    // 本地设置区按回执更新
+    expect(agent.conversation.value.settings.currentModelId).toBe('model-new')
+    expect(agent.conversation.value.settings.currentModeId).toBe('plan')
+    expect(
+      agent.conversation.value.settings.configOptions.find((o) => o.id === 'safe_mode')
+        ?.currentValue,
+    ).toBe(true)
+  })
+
+  it('配置项提交失败回滚到原值（保留布尔/数值类型）并提示错误', async () => {
+    mockSessionApi({ replayEvents: settingsReplayEvents() })
+    installSettingsFetch(async () => {
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          action: 'set_config_option',
+          message: 'Unknown config option: safe_mode',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    })
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-set', 'session-set')
+    await flushAsync()
+    const before = agent.conversation.value.settings.configOptions.find((o) => o.id === 'safe_mode')
+    expect(before?.currentValue).toBe(false)
+
+    await agent.setConfigOption('safe_mode', true)
+    await flushAsync()
+
+    // 失败回滚到原布尔值（不是被改成字符串），并展示错误提示
+    const after = agent.conversation.value.settings.configOptions.find((o) => o.id === 'safe_mode')
+    expect(after?.currentValue).toBe(false)
+    expect(agent.actionError.value).toContain('Unknown config option')
+
+    // 数值项失败也回滚保留数值类型
+    const numberBefore = agent.conversation.value.settings.configOptions.find(
+      (o) => o.id === 'max_turns',
+    )
+    expect(numberBefore?.currentValue).toBe(3)
+    await agent.setConfigOption('max_turns', 9)
+    await flushAsync()
+    const numberAfter = agent.conversation.value.settings.configOptions.find(
+      (o) => o.id === 'max_turns',
+    )
+    expect(numberAfter?.currentValue).toBe(3)
+    expect(typeof numberAfter?.currentValue).toBe('number')
+  })
+
+  it('模型与模式提交失败回滚本地值并提示', async () => {
+    mockSessionApi({ replayEvents: settingsReplayEvents() })
+    installSettingsFetch(async () => {
+      return new Response(JSON.stringify({ ok: false, message: 'upstream rejected' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-set', 'session-set')
+    await flushAsync()
+
+    await agent.setModel('model-new')
+    await agent.setMode('plan')
+    await flushAsync()
+    expect(agent.conversation.value.settings.currentModelId).toBe('model-old')
+    expect(agent.conversation.value.settings.currentModeId).toBe('default')
+    expect(agent.actionError.value).toContain('upstream rejected')
+  })
+
+  it('迟到结果不写入其他会话：切换会话后旧会话的迟到设置结果只回写原会话', async () => {
+    // 两个会话：session-set（提交设置）与 session-other（之后切换查看）
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) {
+        return {
+          sessions: [
+            { id: 'session-set', name: 'A', createdAt: 1, updatedAt: 1 },
+            { id: 'session-other', name: 'B', createdAt: 1, updatedAt: 1 },
+          ],
+          pinned: [],
+        }
+      }
+      if (path.includes('/session-other/replay')) return { sessionId: 'session-other', events: [] }
+      if (path.endsWith('/replay')) {
+        return { sessionId: 'session-set', events: settingsReplayEvents() }
+      }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/sessions/live'))
+        return { sessionId: 'session-set', writerOccupied: false }
+      if (path === '/api/v1/console-capabilities')
+        return { managedPrompts: true, executionState: true, managedSettings: true }
+      return {}
+    })
+
+    // 可控的设置响应：第一次 set_model 挂起，稍后返回
+    let resolveSettings: ((res: Response) => void) | undefined
+    const pendingSettings = new Promise<Response>((resolve) => {
+      resolveSettings = resolve
+    })
+    let callCount = 0
+    installSettingsFetch(async () => {
+      callCount += 1
+      if (callCount === 1) return pendingSettings
+      return new Response(JSON.stringify({ ok: true, action: 'set_mode', modeId: 'plan' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-set', 'session-set')
+    await flushAsync()
+
+    // 在 A 上提交模型修改（未返回）
+    const modelPromise = agent.setModel('model-new')
+    await flushAsync()
+
+    // 切换到 B 查看
+    await agent.openSession('story-set', 'session-other')
+    await flushAsync()
+    expect(agent.activeSessionId.value).toBe('session-other')
+
+    // A 的设置响应迟到
+    resolveSettings?.(
+      new Response(JSON.stringify({ ok: true, action: 'set_model', modelId: 'model-new' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+    await modelPromise
+    await flushAsync()
+
+    // 迟到结果只回写 A 自己的桶，不写入当前展示的 B
+    const aSettings = agent.conversationsBySession.value['story-set\u0000session-set']?.settings
+    const bSettings = agent.conversationsBySession.value['story-set\u0000session-other']?.settings
+    expect(aSettings?.currentModelId).toBe('model-new')
+    expect(bSettings?.currentModelId ?? '').not.toBe('model-new')
+    expect(agent.conversation.value.settings.currentModelId).not.toBe('model-new')
+  })
+
+  it('页面 SSE 的 turn.settings 事件同步到对应会话设置区（不串到其他会话）', async () => {
+    mockSessionApi({ replayEvents: settingsReplayEvents() })
+    installSettingsFetch(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }))
+
+    // 打开的会话：以事件流推送 turn.settings（另一个窗口的修改）
+    const fetchMock = vi.fn(async (url: string, _init: { body?: string } = {}) => {
+      if (url === '/api/v1/events') {
+        return consoleEventsResponse([
+          {
+            type: 'turn.settings',
+            sequence: 1,
+            storyId: 'story-set',
+            sessionId: 'session-set',
+            action: 'set_model',
+            ok: true,
+            modelId: 'model-synced',
+            update: { sessionUpdate: 'model_update', currentModelId: 'model-synced' },
+          },
+          {
+            type: 'turn.settings',
+            sequence: 2,
+            storyId: 'story-set',
+            sessionId: 'session-set',
+            action: 'set_config_option',
+            ok: true,
+            configId: 'safe_mode',
+            configOptions: [
+              {
+                type: 'select',
+                id: 'safe_mode',
+                name: '安全模式',
+                currentValue: true,
+                options: [],
+              },
+            ],
+            update: {
+              sessionUpdate: 'config_option_update',
+              configOptions: [
+                {
+                  type: 'select',
+                  id: 'safe_mode',
+                  name: '安全模式',
+                  currentValue: true,
+                  options: [],
+                },
+              ],
+            },
+          },
+        ])
+      }
+      if (url.includes('/settings'))
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      if (url.includes('/acp/connect')) {
+        return new Response(JSON.stringify({ connectionId: 'conn-1' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url === '/api/v1/console/session-status') {
+        return new Response(JSON.stringify({ sessions: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-set', 'session-set')
+    await flushAsync()
+    agent.startConsoleEventStream()
+    await flushAsync()
+
+    expect(agent.conversation.value.settings.currentModelId).toBe('model-synced')
+    expect(
+      agent.conversation.value.settings.configOptions.find((o) => o.id === 'safe_mode')
+        ?.currentValue,
+    ).toBe(true)
+    agent.stopConsoleEventStream({ reset: true })
+  })
+})
