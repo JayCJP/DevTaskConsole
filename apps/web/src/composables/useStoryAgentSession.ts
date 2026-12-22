@@ -22,8 +22,10 @@ import {
   createEmptyAcpSettings,
   createEmptyConversationState,
   deriveSessionExecutionMark,
+  ensureAssistantMessage,
   isExecutionTerminal,
   parseConfigOptions,
+  resolveManagedAssistant,
   type AcpConfigValue,
   type AcpConversationState,
   type AcpExecutionState,
@@ -107,7 +109,19 @@ interface ConsoleSessionsStatusPayload {
   storyId: string
   sessionId: string
   turn?: { state?: string; phase?: string; toolName?: string }
-  pendingInteractions?: Array<{ kind?: string }>
+  pendingInteractions?: ConsolePendingInteraction[]
+}
+
+/** 服务端保存的待处理交互（审批 / 用户提问）条目 */
+interface ConsolePendingInteraction {
+  kind?: string
+  interruptionId?: string
+  toolCallId?: string
+  toolName?: string
+  reason?: string
+  options?: string[]
+  toolInput?: unknown
+  receivedAt?: number
 }
 
 /** 控制台 SSE 事件负载（按归属字段过滤） */
@@ -130,8 +144,15 @@ interface ConsoleEventPayload {
   configId?: string
   configOptions?: unknown[]
   seq?: number
+  /** interaction.resolved 等事件携带：已处理交互 ID / 审批决策枚举 / 关联工具调用 */
+  interactionId?: string
+  toolCallId?: string
+  decision?: string
+  /** turn.interaction 事件携带：Node 保存的该会话待处理交互全量（空数组表示已全部收起） */
+  pendingInteractions?: ConsolePendingInteraction[]
   sequence?: number
   sessionSequence?: number
+  generation?: number
   execution?: {
     turnId?: string
     state?: string
@@ -156,6 +177,44 @@ function isExecutionStateValue(value: unknown): value is AcpExecutionState {
     value === 'unconfirmed' ||
     value === 'locally_cancelled'
   )
+}
+
+/** 审批决策枚举：与既有 resolveInterruption 决策语义一致，不新增取值 */
+const INTERRUPTION_DECISIONS = ['allow', 'allowAll', 'deny', 'rejectAndExitPlan'] as const
+/** 审批决策取值 */
+type InterruptionDecision = (typeof INTERRUPTION_DECISIONS)[number]
+
+/**
+ * 判断字符串是否为既有审批决策枚举。
+ * @param value 待判定值
+ * @returns 是合法决策枚举返回 true
+ */
+function isInterruptionDecision(value: unknown): value is InterruptionDecision {
+  return typeof value === 'string' && (INTERRUPTION_DECISIONS as readonly string[]).includes(value)
+}
+
+/**
+ * 按 interruptionId（或 toolCallId）在会话可见消息中查找待处理审批项。
+ * 审批卡片沿用消息内 `interruptions` 列表；恢复与同步收起都作用在同一列表。
+ * @param state 会话状态
+ * @param interruptionId 审批项 ID
+ * @param toolCallId 关联工具调用 ID（可空）
+ * @returns 命中的审批项；未找到返回 undefined
+ */
+function findVisibleInterruption(
+  state: AcpConversationState,
+  interruptionId: string,
+  toolCallId?: string,
+): AcpInterruptionItem | undefined {
+  for (let index = state.messages.length - 1; index >= 0; index -= 1) {
+    const msg = state.messages[index]!
+    for (let itemIndex = msg.interruptions.length - 1; itemIndex >= 0; itemIndex -= 1) {
+      const item = msg.interruptions[itemIndex]!
+      if (item.interruptionId === interruptionId) return item
+      if (toolCallId && item.toolCallId === toolCallId) return item
+    }
+  }
+  return undefined
 }
 
 /**
@@ -212,6 +271,234 @@ export function useStoryAgentSession() {
   const consoleConnection = ref<ConsoleConnectionState>('idle')
   /** 无法补齐事件缺口时的提示文本（空串表示无缺口）；保留当前可见内容不清空 */
   const consoleConnectionNotice = ref('')
+  /** 收到的事件中该会话（`storyId\0sessionId`）最近一次为当前活动轮次的 turnId */
+  const turnIdBySession = new Map<string, string>()
+  /** 审批决策提交在途标记（`storyId\0sessionId\0interruptionId`）：重复点击 / 并发不重复发送 */
+  const submittingInterruptions = new Set<string>()
+  /** 本窗口已成功提交的审批决策（`storyId\0sessionId\0interruptionId`，仅内存）：重复点击 / 迟到旧引用不重复提交 */
+  const submittedInterruptions = new Set<string>()
+
+  /**
+   * 处理待处理交互（审批 / 用户提问）列表（按归属会话写入其对话桶）。
+   * - 以服务端（Node）保存的待处理项为准同步到对应会话：仍有效的项恢复展示（落位审批卡片），
+   *   已不在列表中的项同步收起（标记已处理）；只写目标会话自己的桶，不串话到当前视图；
+   * - 空列表或失效项不恢复；已处理项不因迟到快照被重新打开。
+   * @param storyId 所属需求
+   * @param sessionId 所属会话
+   * @param items 待处理交互列表（服务端快照 / 增量）
+   * @returns 是否对该会话产生了可见变化
+   */
+  function handlePendingInteractions(
+    storyId: string,
+    sessionId: string,
+    items?: ConsolePendingInteraction[],
+  ): boolean {
+    const bucket = getConversation(storyId, sessionId)
+    if (!bucket) return false
+    const list = Array.isArray(items) ? items : []
+    let changed = false
+    const seenIds = new Set<string>()
+    const seenToolIds = new Set<string>()
+    for (const raw of list) {
+      const kind =
+        raw.kind === 'user' ? 'user' : raw.kind === 'permission' ? 'permission' : undefined
+      const interruptionId = typeof raw.interruptionId === 'string' ? raw.interruptionId : ''
+      if (!kind || !interruptionId) continue
+      seenIds.add(interruptionId)
+      if (typeof raw.toolCallId === 'string' && raw.toolCallId) seenToolIds.add(raw.toolCallId)
+      const existing = findVisibleInterruption(
+        bucket,
+        interruptionId,
+        typeof raw.toolCallId === 'string' ? raw.toolCallId : undefined,
+      )
+      if (existing) {
+        // 已恢复 / 已展示：仅补齐服务端最新描述；已收起（已处理）的项不被迟到快照重新打开
+        if (existing.resolved) continue
+        if (typeof raw.reason === 'string' && raw.reason && existing.reason !== raw.reason) {
+          existing.reason = raw.reason
+          changed = true
+        }
+        if (Array.isArray(raw.options)) {
+          const options = raw.options.filter(isInterruptionDecision)
+          if (options.length && options.join('|') !== existing.options.join('|')) {
+            existing.options = options
+            changed = true
+          }
+        }
+        continue
+      }
+      const options = Array.isArray(raw.options) ? raw.options.filter(isInterruptionDecision) : []
+      const target =
+        resolveManagedAssistant(bucket) ??
+        [...bucket.messages].reverse().find((msg) => msg.role === 'assistant') ??
+        ensureAssistantMessage(bucket)
+      target.interruptions.push({
+        interruptionId,
+        ...(typeof raw.toolCallId === 'string' && raw.toolCallId
+          ? { toolCallId: raw.toolCallId }
+          : {}),
+        ...(typeof raw.toolName === 'string' && raw.toolName ? { toolName: raw.toolName } : {}),
+        reason:
+          typeof raw.reason === 'string' && raw.reason ? raw.reason : '需要确认后才能继续执行',
+        options: options.length > 0 ? options : (['allow', 'deny'] as InterruptionDecision[]),
+        ...(raw.toolInput !== undefined ? { toolInput: raw.toolInput } : {}),
+      })
+      changed = true
+    }
+    // 服务端已无记录的待处理项：同步收起为已处理（不移除卡片，保持既有「已处理」展示语义）
+    for (const msg of bucket.messages) {
+      for (const intr of msg.interruptions) {
+        if (intr.resolved) continue
+        const stillPending =
+          seenIds.has(intr.interruptionId) ||
+          (Boolean(intr.toolCallId) && seenToolIds.has(intr.toolCallId!))
+        if (!stillPending) {
+          intr.resolved = true
+          changed = true
+        }
+      }
+    }
+    if (changed && isActiveSession(storyId, sessionId)) setConversation(storyId, sessionId, bucket)
+    return changed
+  }
+
+  /**
+   * 处理页面级 SSE 的 `turn.interaction` 事件：Node 保存的待处理交互增量（新增 / 变化 / 空列表）。
+   * 与恢复共用同一实现，确保离开期间出现、变化或失效的审批 / 提问同步到对应会话。
+   * @param event 控制台 SSE 事件
+   */
+  function handleTurnInteractionEvent(event: ConsoleEventPayload): void {
+    const storyId = event.storyId
+    const sessionId = event.sessionId
+    if (!storyId || !sessionId) return
+    handlePendingInteractions(storyId, sessionId, event.pendingInteractions)
+  }
+
+  /**
+   * 处理页面级 SSE 的 `interaction.resolved` 事件：其他窗口（或本窗口）提交的审批决策同步到所有观察者并立即收起。
+   * 仅作用于归属完全匹配的会话桶；未展示的项不会凭空创建。
+   * @param event 控制台 SSE 事件
+   */
+  function handleInteractionResolvedEvent(event: ConsoleEventPayload): void {
+    const storyId = event.storyId
+    const sessionId = event.sessionId
+    const interactionId = typeof event.interactionId === 'string' ? event.interactionId : ''
+    if (!storyId || !sessionId || !interactionId) return
+    const bucket = getConversation(storyId, sessionId)
+    if (!bucket) return
+    const toolCallId = typeof event.toolCallId === 'string' ? event.toolCallId : undefined
+    const decision = isInterruptionDecision(event.decision) ? event.decision : undefined
+    const target = findVisibleInterruption(bucket, interactionId, toolCallId)
+    if (!target) return
+    target.resolved = true
+    if (decision) target.decision = decision
+    // 等待审批 / 等待回答状态在决策已处理且轮次未落定时回到执行中（与既有 permissionResolved 语义一致）
+    if (
+      !isExecutionTerminal(bucket.executionState) &&
+      (bucket.executionState === 'waiting_permission' || bucket.executionState === 'waiting_answer')
+    ) {
+      const hasPending = bucket.messages.some((msg) =>
+        msg.interruptions.some((item) => !item.resolved),
+      )
+      if (!hasPending) {
+        bucket.executionState = 'running'
+        delete bucket.executionToolName
+      }
+    }
+    setConversation(storyId, sessionId, bucket)
+  }
+
+  /**
+   * 读取某会话当前仍有效的待处理交互（审批 / 用户提问）与其所属轮次，用于重新进入或切换窗口后恢复。
+   * 只读 Node 内存状态（`/status`），不访问上游、不重发任何决策。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param seq 该次打开的序号（过期结果丢弃，避免串话）
+   */
+  async function restorePendingInteractions(
+    storyId: string,
+    sessionId: string,
+    seq: number,
+  ): Promise<void> {
+    try {
+      const raw = (await apiRequest<Record<string, unknown>>(
+        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/status`,
+      )) as Record<string, unknown>
+      // 会话已切换 / 已重新打开：丢弃过期恢复结果，避免串话写入当前对话
+      if (seq !== openSequence) return
+      const turn = raw?.turn as
+        | {
+            turnId?: unknown
+            state?: unknown
+            phase?: unknown
+            toolName?: unknown
+            phaseStartedAt?: unknown
+            lastEventAt?: unknown
+            finishedAt?: unknown
+          }
+        | undefined
+      if (typeof turn?.turnId === 'string' && turn.turnId) {
+        const tracked = getTrackedExecution(storyId, sessionId)
+        if (!tracked) {
+          const state = typeof turn.state === 'string' ? turn.state : undefined
+          if (isExecutionStateValue(state)) {
+            setSessionExecution(storyId, sessionId, {
+              storyId,
+              sessionId,
+              turnId: turn.turnId,
+              state,
+              ...(typeof turn.phase === 'string' && turn.phase ? { phase: turn.phase } : {}),
+              ...(typeof turn.toolName === 'string' && turn.toolName
+                ? { toolName: turn.toolName }
+                : {}),
+              ...(typeof turn.phaseStartedAt === 'number'
+                ? { phaseStartedAt: turn.phaseStartedAt }
+                : {}),
+              ...(typeof turn.lastEventAt === 'number' ? { lastEventAt: turn.lastEventAt } : {}),
+              ...(typeof turn.finishedAt === 'number' ? { finishedAt: turn.finishedAt } : {}),
+            })
+          }
+        }
+      }
+      const items = Array.isArray(raw?.pendingInteractions)
+        ? (raw.pendingInteractions as ConsolePendingInteraction[])
+        : []
+      const managedStatus = Array.isArray(raw?.pendingInteractions)
+      if (managedStatus) {
+        if (consoleEventsAvailable === undefined) consoleEventsAvailable = true
+        ensureConsoleEventsForRestore()
+      }
+      handlePendingInteractions(storyId, sessionId, items)
+    } catch {
+      // 旧服务不支持或读取失败：静默降级，不影响已渲染内容（不猜测待处理项）
+    }
+  }
+
+  /**
+   * 重新进入会话时确保页面级事件订阅已建立，以便恢复待处理交互并同步多窗口处理结果。
+   * 仅在托管能力可用且尚未订阅时触发一次；主动退订 / 实例停止后不自动重连。
+   */
+  function ensureConsoleEventsForRestore(): void {
+    if (consoleEventsAvailable !== true) return
+    if (consoleSseAbortController && !consoleSseAbortController.signal.aborted) return
+    if (consoleSseRetryTimer !== null) return
+    if (activeStoryId.value) startConsoleEventStream()
+  }
+
+  /**
+   * 推断某会话待处理交互所属轮次：优先本窗口最近受理的托管轮次，其次 SSE 跟踪的当前轮次。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @returns 轮次 ID；无活动轮次返回 undefined（退回既有 ACP 路径）
+   */
+  function resolveInterruptionTurnId(storyId: string, sessionId: string): string | undefined {
+    const key = sessionExecKey(storyId, sessionId)
+    const lastManaged = lastManagedTurnBySession.get(key)
+    if (lastManaged) return lastManaged
+    const tracked = turnExecutionBySession.value[key]
+    if (tracked?.turnId) return tracked.turnId
+    return turnIdBySession.get(key)
+  }
 
   /** 会话执行键分隔符：与后端归属键一致，避免需求/会话 ID 中冒号造成歧义 */
   const EXEC_KEY_SEPARATOR = '\u0000'
@@ -684,6 +971,15 @@ export function useStoryAgentSession() {
       )) as { sessions?: ConsoleSessionsStatusPayload }
       const sessions = Array.isArray(payload?.sessions) ? payload.sessions : []
       if (sessions.length) serverSessionStatus.value = sessions
+      // 已跟踪会话的待处理交互：重连 / 重新进入后恢复仍有效的审批或提问（空列表不恢复）
+      for (const session of sessions) {
+        const pending = Array.isArray(session.pendingInteractions)
+          ? session.pendingInteractions
+          : []
+        if (pending.length > 0) {
+          handlePendingInteractions(session.storyId, session.sessionId, pending)
+        }
+      }
     } catch {
       // 旧服务或读取失败：静默降级，不触发执行状态猜测
     }
@@ -1023,9 +1319,27 @@ export function useStoryAgentSession() {
                 frame.push(() => handleSettingEvent(event))
                 return
               }
+              if (event.type === 'interaction.resolved') {
+                // 多窗口共享的审批/提问处理结果：同步收起已处理项，不重发决策
+                sawTurnActivity = true
+                frame.push(() => handleInteractionResolvedEvent(event))
+                return
+              }
+              if (event.type === 'turn.interaction') {
+                // Node 保存的待处理交互增量（新增 / 变化 / 空列表）：与恢复共用同一列表同步
+                sawTurnActivity = true
+                frame.push(() => handleTurnInteractionEvent(event))
+                return
+              }
               if (isExecutionEvent) {
                 sawTurnActivity = true
                 frame.push(() => handleExecutionEvent(event))
+              }
+              // 记录该会话所属轮次（恢复后提交审批决策时校验轮次所属）
+              {
+                const { storyId, sessionId } = event
+                const turnId = event.turnId || event.execution?.turnId
+                if (turnId) turnIdBySession.set(sessionExecKey(storyId, sessionId), turnId)
               }
               // 归属由事件自带的 storyId/sessionId 决定，而不是当前选中的会话：
               // 后台会话的更新仍写入它自己的桶，只在切回时展示，不串入当前视图。
@@ -1688,6 +2002,8 @@ export function useStoryAgentSession() {
     unseenUpdateCount.value = 0
     scrollAtBottom.value = true
     sawTurnActivity = false
+    // 切换 / 重置会话：清理本窗口滞留在途的审批提交标记，避免影响后续会话
+    submittingInterruptions.clear()
   }
 
   /**
@@ -1803,6 +2119,8 @@ export function useStoryAgentSession() {
       }
       openSessionFreshKeys.add(sessionExecKey(storyId, sessionId))
       historyLoading.value = false
+      // 恢复 Node 保存的待处理审批 / 提问（只读 /status，不访问上游、不重发任何决策；空或失效项不恢复）
+      void restorePendingInteractions(storyId, sessionId, seq)
 
       // 接管 ACP 运行态以支持流式追问与模型/模式切换
       const connectionId = await ensureAcpConnection(storyId)
@@ -2600,6 +2918,16 @@ export function useStoryAgentSession() {
     }
   }
 
+  /**
+   * 提交审批 / 用户提问决策：沿用既有 `interruption_request` → `_codebuddy.ai/resolveInterruption` 决策链路与枚举。
+   * - 同一决策提交在途或已成功时幂等：重复点击不重复发送；
+   * - 提交前校验待处理项仍有效（已处理/已失效项不再提交）；
+   * - 提交失败保留未处理，允许重试；成功即收起本窗口审批并广播「已处理」供其他窗口同步收起，
+   *   重连与窗口切换期间不自动重发任何决策。
+   * @param interruption 审批卡片项
+   * @param decision 既有决策枚举
+   * @param feedback 可选补充说明（answers.feedback）
+   */
   async function resolveInterruption(
     interruption: AcpInterruptionItem,
     decision: 'allow' | 'allowAll' | 'deny' | 'rejectAndExitPlan',
@@ -2608,26 +2936,88 @@ export function useStoryAgentSession() {
     const storyId = activeStoryId.value
     const sessionId = activeSessionId.value
     if (!storyId || !sessionId) return
+    // 已收起 / 已处理：不再重复提交
+    if (interruption.resolved) return
+    // 同一审批的提交已在途或本窗口已成功提交：重复点击不重复发送
+    const submitKey = `${storyId}${EXEC_KEY_SEPARATOR}${sessionId}${EXEC_KEY_SEPARATOR}${interruption.interruptionId}`
+    if (submittingInterruptions.has(submitKey) || submittedInterruptions.has(submitKey)) return
     const cached = connectionsByStory.get(storyId)
     if (!cached) return
     actionError.value = ''
+    submittingInterruptions.add(submitKey)
     try {
-      await callAcpRpc(
-        storyId,
-        cached.connectionId,
-        '_codebuddy.ai/resolveInterruption',
-        {
-          sessionId,
-          toolCallId: interruption.toolCallId ?? interruption.interruptionId,
-          decision,
-          ...(feedback?.trim() ? { answers: { feedback: feedback.trim() } } : {}),
-        },
-        { sessionId },
-      )
+      // 沿用既有决策链路与枚举；所属会话取当前活动会话
+      const payload = {
+        sessionId,
+        toolCallId: interruption.toolCallId ?? interruption.interruptionId,
+        decision,
+        ...(feedback?.trim() ? { answers: { feedback: feedback.trim() } } : {}),
+      }
+      // 控制台托管能力可用（或尚未探测）且有所属轮次时走 Node 决策入口：校验所属会话 / 轮次 / 待处理项，
+      // 多窗口只提交一次并同步收起；旧服务未提供该入口（404 / 405 或返回非 JSON 响应）时退回既有 ACP 决策链路。
+      const turnId = resolveInterruptionTurnId(storyId, sessionId)
+      if (consoleEventsAvailable !== false && turnId) {
+        const token = readConsoleToken()
+        const response = await fetch(
+          `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/interactions/${encodeURIComponent(interruption.interruptionId)}/resolve`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              ...(token ? { 'x-devtask-token': token } : {}),
+            },
+            body: JSON.stringify({
+              turnId,
+              decision,
+              ...(interruption.toolCallId ? { toolCallId: interruption.toolCallId } : {}),
+              ...(feedback?.trim() ? { answers: { feedback: feedback.trim() } } : {}),
+            }),
+          },
+        )
+        if (response.ok) {
+          const contentType = response.headers.get('content-type') ?? ''
+          if (contentType.includes('application/json')) {
+            const outcome = (await response.json()) as {
+              duplicate?: boolean
+              decision?: string
+              error?: { message?: string }
+            }
+            if (outcome.error?.message) throw new Error(outcome.error.message)
+            // 决策已被接受（含多窗口重复提交返回 duplicate）：立即收起本窗口审批卡片
+            interruption.resolved = true
+            interruption.decision = decision
+            submittedInterruptions.add(submitKey)
+            return
+          }
+          // 返回非 JSON（非本入口响应）：退回既有 ACP 决策链路
+        } else if (response.status !== 404 && response.status !== 405) {
+          if (response.status === 409) {
+            // 会话 / 轮次 / 待处理项不匹配或已失效：不再展示为可提交，不重发决策
+            interruption.resolved = true
+          }
+          let detail = `提交审批决策失败（HTTP ${response.status}）`
+          try {
+            const errBody = (await response.json()) as { error?: { message?: string } }
+            if (errBody?.error?.message) detail = errBody.error.message
+          } catch {
+            // 忽略非 JSON 错误体
+          }
+          throw new Error(detail)
+        }
+        // 404 / 405：旧服务未提供该入口，回退既有 ACP 决策链路
+      }
+      await callAcpRpc(storyId, cached.connectionId, '_codebuddy.ai/resolveInterruption', payload, {
+        sessionId,
+      })
+      // 提交成功即收起：本窗口审批卡片同步到「已处理」，其他窗口由 Node 广播同步收起
       interruption.resolved = true
       interruption.decision = decision
+      submittedInterruptions.add(submitKey)
+      ensureConsoleEventsForRestore()
     } catch (cause) {
       actionError.value = cause instanceof Error ? cause.message : '提交审批决策失败。'
+    } finally {
+      submittingInterruptions.delete(submitKey)
     }
   }
 
