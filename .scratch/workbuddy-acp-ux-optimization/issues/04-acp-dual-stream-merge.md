@@ -4,7 +4,9 @@
 
 **Blocked by:** 03 Node 托管消息发送与页面级 SSE 实时输出
 
-**Status:** ready-for-agent
+**Status:** resolved
+
+**实现：** 合并提交 `7f65c76`。Node 层统一归并 POST/GET 更新并按需求+会话归属，复用回放缓存去重；重复事件不广播、合法重复分片保留；GET 独有更新与工具终态收敛；事件增加 generation/sessionSequence，前端按会话序号去重。验证：lint 0 error、typecheck 通过、server 91 files / 854 tests、web 51 files / 387 tests 全绿。说明：无托管轮次的 GET 通知沿用现有回放采集（轻量回复确认依赖该行为），严格归属隔离仅在托管轮次内生效。
 
 - [ ] POST 为该轮次有序主来源，GET 补充独有正文、阶段、标题、配置与审批
 - [ ] 优先按上游稳定事件身份去重，工具与审批按各自标识合并状态
