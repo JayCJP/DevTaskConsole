@@ -1,9 +1,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
-import { Readable } from 'node:stream'
+import { Readable, Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { acpConnectResponseSchema, acpJsonRpcRequestSchema } from '@devtask/shared'
 import { CodeBuddyApi, CodeBuddyApiError, unwrapCodeBuddyData } from '../services/codebuddy-api.js'
 import { AcpConnectionOwner } from '../services/acp-connection-owner.js'
+import { AcpTurnManager } from '../services/acp-turn-manager.js'
 import type { StoryService } from '../services/story-service-supervisor.js'
 import { appendSessionReplayEvents, type ReplayAppendResult } from '../aggregator/sessions-cache.js'
 import { codeBuddyError, StoryWorkspaceUnavailableError } from './errors.js'
@@ -146,6 +147,8 @@ export interface AcpRouteDeps {
   api: CodeBuddyApi
   /** Node 侧 ACP 连接所有者；提供后浏览器不再直接持有 connectionId */
   connectionOwner?: AcpConnectionOwner
+  /** Node 侧轮次管理器；提供后开放页面级 SSE 与托管发送入口 */
+  turnManager?: AcpTurnManager
   /**
    * 一次 ACP 交互结束后的回调（正常结束 / 上游报错 / 客户端 abort 都会调用，放在 finally 里）。
    * 用于失效会话相关缓存与回放写切换：session/new 全量清；有 sessionId 的写操作在采集成功时保留回放增量，
@@ -715,6 +718,82 @@ function buildExchangeInput(
  * POST 响应流与 GET 通知流都采集 `session/update` 并写入会话回放缓存（双流共享去重集合）。
  */
 export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): void {
+  /** 活跃的页面级 SSE 响应；服务关闭时主动结束，避免 hijack 连接挂起 close */
+  const sseResponses = new Set<Writable>()
+  app.addHook('onClose', async () => {
+    for (const raw of sseResponses) {
+      try {
+        raw.end()
+      } catch {
+        // 已关闭的连接忽略
+      }
+    }
+    sseResponses.clear()
+  })
+
+  /** 能力探测：前端据此选择托管发送与页面级 SSE，旧代理行为保持不变 */
+  app.get('/api/v1/console-capabilities', () => ({
+    managedPrompts: Boolean(deps.turnManager),
+  }))
+
+  /**
+   * 页面级 SSE：一条连接承载多需求多会话的轮次事件。
+   * 浏览器断开只移除本连接的监听，不中止 Node 侧上游消费。
+   */
+  app.get('/api/v1/events', (_request, reply) => {
+    if (!deps.turnManager) {
+      return reply.code(404).send({ error: { message: 'Console events are unavailable.' } })
+    }
+    reply.hijack()
+    reply.raw.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+    })
+    reply.raw.flushHeaders()
+    sseResponses.add(reply.raw)
+    const unsubscribe = deps.turnManager.subscribe((event) => {
+      if (reply.raw.destroyed || reply.raw.writableEnded) return
+      try {
+        reply.raw.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+      } catch {
+        unsubscribe()
+      }
+    })
+    reply.raw.once('close', () => {
+      unsubscribe()
+      sseResponses.delete(reply.raw)
+    })
+    return reply
+  })
+
+  /**
+   * 托管发送入口：登记轮次后立刻返回 202，不等待整轮执行完成。
+   */
+  app.post('/api/v1/stories/:storyId/sessions/:id/prompt', async (request, reply) => {
+    const params = storyParamsSchema.safeParse(request.params)
+    const body = request.body as { sendId?: unknown; prompt?: unknown } | undefined
+    const sendId = typeof body?.sendId === 'string' ? body.sendId : ''
+    const prompt = Array.isArray(body?.prompt) ? body.prompt : undefined
+    if (!params.success || !sendId || !prompt) return invalidParameters(reply)
+    if (!deps.turnManager) {
+      return reply.code(404).send({ error: { message: 'Managed prompts are unavailable.' } })
+    }
+    try {
+      const acceptance = await deps.turnManager.accept(
+        params.data.storyId,
+        (request.params as { id: string }).id,
+        sendId,
+        prompt,
+      )
+      return reply.code(202).send(acceptance)
+    } catch (error) {
+      return reply.code(409).send({
+        error: { message: error instanceof Error ? error.message : 'Prompt rejected.' },
+      })
+    }
+  })
+
   /**
    * 解析请求使用的 ACP 连接 ID：有显式头（其他既有调用方）时沿用，否则由 Node 所有者提供。
    * @param storyId 需求 ID

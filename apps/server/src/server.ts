@@ -83,6 +83,7 @@ import {
 import { createAppHcLifecycle, createCliRunner } from './services/app-hc-story-service.js'
 import { CodeBuddyApi } from './services/codebuddy-api.js'
 import { AcpConnectionOwner } from './services/acp-connection-owner.js'
+import { AcpTurnManager } from './services/acp-turn-manager.js'
 import { ScheduledTaskClient } from './services/scheduled-tasks.js'
 import { CronExecutionReader } from './services/cron-executions.js'
 import { CronService } from './services/cron/cron-service.js'
@@ -790,6 +791,11 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         ? { idleReleaseMs: options.acpIdleReleaseMs }
         : {}),
     })
+  const acpTurnManager = new AcpTurnManager({
+    ensureStoryService,
+    api: codeBuddyApi,
+    connectionOwner: acpConnectionOwner,
+  })
   app.addHook('onClose', async () => {
     acpConnectionOwner.releaseAll()
   })
@@ -817,6 +823,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     ensureStoryService,
     api: codeBuddyApi,
     connectionOwner: acpConnectionOwner,
+    turnManager: acpTurnManager,
     // 帧解析 / 采集回调异常的结构化日志（不中断透传）
     logReplayError: logAcpReplayError,
     ...(options.replaySource ? { replaySource: options.replaySource } : {}),

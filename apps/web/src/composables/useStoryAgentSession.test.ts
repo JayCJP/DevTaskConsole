@@ -730,3 +730,92 @@ describe('useStoryAgentSession 消息去重、轻量回复与回放触发边界'
     vi.unstubAllGlobals()
   })
 })
+
+/** 控制台事件流 SSE 响应（带 storyId/sessionId/turnId/sequence 归属字段） */
+function consoleEventsResponse(events: Array<Record<string, unknown>>): Response {
+  const body = events
+    .map((event) => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`)
+    .join('')
+  return new Response(body, {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
+  })
+}
+
+describe('useStoryAgentSession Node 托管发送与页面级 SSE', () => {
+  beforeEach(() => {
+    mockedRequest.mockReset()
+  })
+
+  it('sendPrompt 通过 /prompt 受理并用页面级 SSE 分片渲染，对外签名不变', async () => {
+    const sessionId = 'session-managed'
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/replay')) return { sessionId, events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path === '/api/v1/console-capabilities') return { managedPrompts: true }
+      return {}
+    })
+    const fetchMock = vi.fn(async (url: string, init: { body?: string } = {}) => {
+      if (url === '/api/v1/events')
+        return consoleEventsResponse([
+          {
+            type: 'turn.accepted',
+            sequence: 1,
+            storyId: 'story-managed',
+            sessionId,
+            turnId: 'turn-1',
+            status: 'accepted',
+          },
+          {
+            type: 'session.update',
+            sequence: 2,
+            storyId: 'story-managed',
+            sessionId,
+            turnId: 'turn-1',
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              messageId: 'a-managed',
+              content: { type: 'text', text: '实时输出' },
+            },
+          },
+          {
+            type: 'turn.finished',
+            sequence: 3,
+            storyId: 'story-managed',
+            sessionId,
+            turnId: 'turn-1',
+            status: 'completed',
+          },
+        ])
+      if (url.includes('/prompt') && !init.body?.includes('session/prompt')) {
+        return new Response(
+          JSON.stringify({ turnId: 'turn-1', status: 'accepted', duplicate: false }),
+          { status: 202, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-managed', sessionId)
+    await flushAsync()
+    const ok = await agent.sendPrompt('实时问题')
+    await flushAsync()
+
+    expect(ok).toBe(true)
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) =>
+          String(url).endsWith(`/sessions/${sessionId}/prompt`) &&
+          String(init?.body ?? '').includes('sendId'),
+      ),
+    ).toBe(true)
+    expect(agent.conversation.value.messages.map((m) => [m.role, m.content])).toEqual([
+      ['user', '实时问题'],
+      ['assistant', '实时输出'],
+    ])
+    vi.unstubAllGlobals()
+  })
+})
