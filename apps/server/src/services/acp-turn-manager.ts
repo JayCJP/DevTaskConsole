@@ -4,13 +4,72 @@ import type { AcpConnectionOwner } from './acp-connection-owner.js'
 import type { CodeBuddyApi } from './codebuddy-api.js'
 import type { StoryService } from './story-service-supervisor.js'
 
-/** 页面级 SSE 事件类型；后续工单可在此扩展状态、审批与终态事件 */
-export type ConsoleEventType = 'session.update' | 'turn.accepted' | 'turn.finished' | 'heartbeat'
+/** 页面级 SSE 事件类型；状态、终态与心跳共用一条会话事件流 */
+export type ConsoleEventType =
+  'session.update' | 'turn.accepted' | 'turn.status' | 'turn.finished' | 'heartbeat'
+
+/** 上游 agentPhase 枚举（与 OpenAPI AgentPhaseInfo.phase 一致） */
+export type TurnAgentPhase =
+  | 'preparing'
+  | 'model_requesting'
+  | 'model_streaming'
+  | 'model_done'
+  | 'tool_executing'
+  | 'waiting_for_permission'
+  | 'waiting_for_user'
+  | 'retrying'
+  | 'idle'
+
+/** 轮次执行状态：执行中、等待交互、已收敛终态或缺少终态的结果待确认 */
+export type TurnExecutionState =
+  | 'running'
+  | 'waiting_permission'
+  | 'waiting_answer'
+  | 'completed'
+  | 'cancelled'
+  | 'refusal'
+  | 'error'
+  | 'unconfirmed'
+
+/** 待处理交互（审批 / 提问），按会话维护，供状态接口与页面展示 */
+export interface PendingInteraction {
+  kind: 'permission' | 'user'
+  interruptionId: string
+  toolCallId?: string
+  toolName?: string
+  reason?: string
+  options?: string[]
+  receivedAt: number
+}
 
 /**
- * 页面级事件负载：带需求、会话、轮次与单调事件序号。
- * `generation` 与 `sessionSequence` 为后续断线恢复/游标校验预留；本工单只保证同会话单调不回退。
+ * 外部可观察的轮次执行状态快照。
+ * `finishedAt` 仅在明确终态或结果待确认后出现；`lastEventAt` 保留最后已知事件时间。
  */
+export interface TurnExecutionSnapshot {
+  turnId: string
+  state: TurnExecutionState
+  /** 最后一次已知的 agentPhase；未知时不猜测 */
+  phase?: TurnAgentPhase
+  /** 当前执行工具（仅 tool_executing 等阶段有值） */
+  toolName?: string
+  toolCallId?: string
+  /** 当前阶段开始时间（来自上游 startedAt 或本地首次见到该阶段的时间） */
+  phaseStartedAt?: number
+  /** 最近一次收到与该轮次有关事件的时间 */
+  lastEventAt?: number
+  /** 终态或待确认时间 */
+  finishedAt?: number
+  /** 明确上报的终态原因（end_turn / cancelled / refusal / error / eof / read_failed） */
+  stopReason?: string
+  /** 错误说明（明确执行错误） */
+  errorMessage?: string
+  /** 运行时辅助标记（不参与终态判定） */
+  live?: boolean
+  writerOccupied?: boolean
+}
+
+/** 页面级事件负载：带需求、会话、轮次与单调事件序号。 */
 export interface ConsoleEvent {
   type: ConsoleEventType
   sequence: number
@@ -25,6 +84,15 @@ export interface ConsoleEvent {
   source?: 'post' | 'get'
   /** 当前事件是否新写入回放；双流重复为 false */
   appended?: boolean
+  /** turn.status / turn.finished 携带的最新执行状态快照 */
+  execution?: TurnExecutionSnapshot
+  /** 当前阶段 / 工具名（便于页面直接读取） */
+  phase?: string
+  toolName?: string
+  phaseStartedAt?: number
+  /** 上游明确上报的终态原因 */
+  stopReason?: string
+  message?: string
 }
 
 /** 外部采集入口的单条更新：复用路由层已归一化的回放事件形状 */
@@ -61,31 +129,105 @@ interface TurnKey {
   content: string
 }
 
-/** 一次已受理的轮次 */
+/** 一次已受理的轮次及其执行状态 */
 interface ManagedTurn {
   turnId: string
   key: TurnKey
+  execution: TurnExecutionSnapshot
+  /** 明确终态已落定后，迟到事件不再改写执行事实，也不重复广播终态 */
+  settled: boolean
+  /** 最近一条 session.update 事件携带的 update，供 POST 结束后的归属窗口读取 */
+  lastUpdate?: Record<string, unknown>
 }
 
-/**
- * 在 Node 侧登记轮次并持续消费上游 POST 流；浏览器订阅只接收事件，不参与上游生命周期。
- * 本工单只做有序广播与受理去重，双流去重、游标恢复、取消等留给后续工单。
- */
+/** 会话维度聚合：当前/最近轮次、待处理交互与最后已消费的状态事件序号 */
+export interface SessionExecutionStatus {
+  storyId: string
+  sessionId: string
+  tracked: boolean
+  turn?: TurnExecutionSnapshot
+  pendingInteractions: PendingInteraction[]
+  /** 最近一次已广播的状态事件序号，供 SSE 游标恢复衔接（后续工单使用） */
+  lastEventSequence?: number
+}
+
+/** 上游 session_end 的 stopReason 枚举 */
+const STOP_REASONS = new Set(['end_turn', 'cancelled', 'refusal'])
+
+/** 九个上游阶段枚举 */
+const AGENT_PHASES = new Set<TurnAgentPhase>([
+  'preparing',
+  'model_requesting',
+  'model_streaming',
+  'model_done',
+  'tool_executing',
+  'waiting_for_permission',
+  'waiting_for_user',
+  'retrying',
+  'idle',
+])
+
 /** 页面级 SSE 首次快照保留的事件数（供晚订阅者了解已受理轮次与最新更新） */
 const SNAPSHOT_LIMIT = 200
 
+/** 终态后继续保留轮次归属的窗口：GET 通知可能晚于 POST 结束到达 */
+const SETTLE_RETENTION_MS = 30_000
+
+/** 服务关闭后等待宿主最终确定终态的最长时间（毫秒） */
+const HOST_FINISH_TIMEOUT_MS = 2_000
+
+/**
+ * 判断字符串是否为已知 agentPhase。
+ * @param value 待判定值
+ * @returns 是已知阶段返回 true
+ */
+function isAgentPhase(value: unknown): value is TurnAgentPhase {
+  return typeof value === 'string' && AGENT_PHASES.has(value as TurnAgentPhase)
+}
+
+/**
+ * 判断内容是否为对象记录。
+ * @param value 待判定值
+ * @returns 是对象返回 true
+ */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * 在 Node 侧登记轮次、持续消费上游 POST 流并维护每个轮次独立的执行状态。
+ * 浏览器订阅只接收事件，不参与上游生命周期；重连、取消与恢复留给后续工单。
+ */
 export class AcpTurnManager {
   private readonly listeners = new Set<(event: ConsoleEvent) => void>()
   private readonly turns = new Map<string, ManagedTurn>()
   private readonly activeTurnsBySession = new Map<string, ManagedTurn>()
-  private readonly recentEvents: ConsoleEvent[] = []
+  private readonly recentEventsBySession = new Map<string, ConsoleEvent[]>()
   private readonly sessionSequences = new Map<string, number>()
+  private readonly pendingInteractionsBySession = new Map<string, PendingInteraction[]>()
   private sequence = 0
   /** 进程内控制台代次；服务重启后递增，供后续游标恢复识别旧代次 */
   private readonly generation = Date.now()
 
   /** @param deps 轮次管理器依赖 */
   constructor(private readonly deps: TurnManagerDeps) {}
+
+  /** 服务关闭时等待宿主最终确定终态的异步句柄（后续工单可接入，关闭流程不阻塞） */
+  private hostFinish: Promise<void> | undefined
+
+  /**
+   * 登记宿主的「最终确定」异步句柄：在途 POST 流结束后会先等待该句柄，
+   * 在流中没有明确终态时才进入结果待确认。用于服务关闭/连接回收后仍能收到最终结果的场景。
+   * @param promise 宿主完成确认的 Promise（resolve 后不再等待）
+   */
+  bindHostFinish(promise: Promise<void>): void {
+    this.hostFinish = promise
+  }
+
+  /** 清空待处理交互与归属窗口定时器（服务关闭时调用，不发起上游请求） */
+  close(): void {
+    this.pendingInteractionsBySession.clear()
+  }
 
   /**
    * 订阅页面级事件。
@@ -94,13 +236,16 @@ export class AcpTurnManager {
    */
   subscribe(listener: (event: ConsoleEvent) => void): () => void {
     // 先同步快照再登记监听：两次写入在同一事件循环 tick，浏览器不会漏掉边界后的增量。
-    for (const event of this.recentEvents) listener(event)
+    // 快照只保留每个会话最近的事件，避免多会话串话。
+    for (const events of this.recentEventsBySession.values()) {
+      for (const event of events) listener(event)
+    }
     this.listeners.add(listener)
     return () => this.listeners.delete(listener)
   }
 
   /**
-   * 受理一次发送，立即返回轮次标识。
+   * 受理一次发送，立即返回轮次标识并登记为「准备中」。
    * @param storyId 需求 ID
    * @param sessionId 会话 ID
    * @param sendId 客户端发送标识
@@ -124,40 +269,59 @@ export class AcpTurnManager {
     }
 
     const turnId = randomUUID()
+    const now = Date.now()
     const turn: ManagedTurn = {
       turnId,
       key: { storyId, sessionId, sendId, content },
+      execution: {
+        turnId,
+        state: 'running',
+        phase: 'preparing',
+        phaseStartedAt: now,
+        lastEventAt: now,
+      },
+      settled: false,
     }
     this.turns.set(dedupeKey, turn)
     // 同一主会话同时只允许一个主动轮次；GET 通知按当前活动轮次归属，绝不写入未登记会话。
     this.activeTurnsBySession.set(`${storyId}\u0000${sessionId}`, turn)
-    this.emit('turn.accepted', storyId, sessionId, turnId, { status: 'accepted' })
+    this.emit('turn.accepted', storyId, sessionId, turnId, {
+      status: 'accepted',
+      execution: { ...turn.execution },
+      phase: turn.execution.phase,
+      phaseStartedAt: turn.execution.phaseStartedAt,
+    })
+    this.broadcastStatus(turn)
 
     // 上游消费在后台进行：浏览器断开与订阅数量均不影响本轮次。
     void this.consume(turn, prompt).catch((error: unknown) => {
       const message = error instanceof Error ? error.message : 'unknown upstream error'
-      this.emit('turn.finished', storyId, sessionId, turnId, {
-        status: 'error',
-        message,
+      this.finishTurn(turn, {
+        state: 'error',
+        stopReason: 'read_failed',
+        errorMessage: message,
       })
-      this.activeTurnsBySession.delete(`${storyId}\u0000${sessionId}`)
     })
     return { turnId, status: 'accepted', duplicate: false }
   }
 
   /**
-   * 消费上游 POST 响应流，逐条转换并广播 ACP session/update。
+   * 消费上游 POST 响应流，逐条转换并广播 ACP session/update，同时驱动轮次执行状态。
+   * 只有明确终态（session_end 或匹配的 stopReason 结果）才收敛轮次；
+   * 缺终态的 EOF / 读取失败进入「结果待确认」。
    * @param turn 已登记轮次
    * @param prompt 消息内容
    */
   private async consume(turn: ManagedTurn, prompt: unknown[]): Promise<void> {
     const { storyId, sessionId } = turn.key
-    const { turnId } = turn
     const controller = new AbortController()
     const releaseUse = this.deps.connectionOwner.beginUse(storyId)
+    let readFailed = false
+    let terminalFailure: string | undefined
     try {
       const connection = await this.deps.connectionOwner.ensure(storyId)
       const service = await this.deps.ensureStoryService(storyId)
+      this.updateExecution(turn, { live: true })
       const upstream = await this.deps.api.openStream(
         service.port,
         '/api/v1/acp',
@@ -171,7 +335,11 @@ export class AcpTurnManager {
           },
         },
       )
-      if (!upstream.body) return
+      if (!upstream.body) {
+        // 无响应体：已收到响应但缺少流与终态，不能视为成功。
+        readFailed = true
+        return
+      }
       const decoder = new TextDecoder('utf-8')
       let buffer = ''
       for await (const chunk of upstream.body) {
@@ -179,35 +347,114 @@ export class AcpTurnManager {
         const lines = buffer.split(/\r?\n/)
         buffer = lines.pop() ?? ''
         for (const line of lines) {
-          const frame = this.parseFrame(line)
-          if (!frame) continue
-          this.collect({
-            source: 'post',
-            sessionId,
-            update: frame,
-            event: { type: 'sessionUpdate', sessionId, update: frame },
-          })
+          this.handlePostLine(turn, line)
         }
       }
       const tail = buffer + decoder.decode()
-      const tailFrame = this.parseFrame(tail)
-      if (tailFrame) {
-        this.collect({
-          source: 'post',
-          sessionId,
-          update: tailFrame,
-          event: { type: 'sessionUpdate', sessionId, update: tailFrame },
-        })
-      }
-      this.emit('turn.finished', storyId, sessionId, turnId, { status: 'completed' })
+      this.handlePostLine(turn, tail)
+    } catch (error) {
+      // 读取失败 / 上游连接异常：保留最后已知阶段，交由下方进入结果待确认。
+      readFailed = true
+      terminalFailure = error instanceof Error ? error.message : 'upstream stream failed'
     } finally {
+      // 宿主若登记了最终确认句柄，先等其落定（限时），避免过早把可确认结果标成待确认。
+      if (this.hostFinish && !turn.settled) {
+        await Promise.race([
+          this.hostFinish.catch(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, HOST_FINISH_TIMEOUT_MS)),
+        ])
+      }
       // 终端事件后仍保留短暂归属窗口：GET 通知可能晚于 POST 结束到达。
       setTimeout(() => {
-        if (this.activeTurnsBySession.get(`${storyId}\u0000${sessionId}`)?.turnId === turnId) {
+        if (this.activeTurnsBySession.get(`${storyId}\u0000${sessionId}`) === turn) {
           this.activeTurnsBySession.delete(`${storyId}\u0000${sessionId}`)
         }
-      }, 30_000).unref?.()
+      }, SETTLE_RETENTION_MS).unref?.()
+      if (!turn.settled) {
+        if (readFailed || terminalFailure) {
+          this.finishTurn(turn, {
+            state: 'unconfirmed',
+            stopReason: 'read_failed',
+            ...(terminalFailure ? { errorMessage: terminalFailure } : {}),
+          })
+        } else {
+          // EOF 缺少明确终态：不置成功、不自动重发，进入结果待确认。
+          this.finishTurn(turn, { state: 'unconfirmed', stopReason: 'eof' })
+        }
+      }
       releaseUse()
+    }
+  }
+
+  /**
+   * 处理 POST 响应流中的一行：解析 session/update 或匹配的 JSON-RPC 结果。
+   * @param turn 当前轮次
+   * @param rawLine 原始行
+   */
+  private handlePostLine(turn: ManagedTurn, rawLine: string): void {
+    const line = rawLine.trim()
+    if (!line.startsWith('data:')) return
+    let message: Record<string, unknown>
+    try {
+      const parsed = JSON.parse(line.slice(5).trim()) as unknown
+      if (!isRecord(parsed)) return
+      message = parsed
+    } catch {
+      return
+    }
+    const { sessionId } = turn.key
+    if (message.method === 'session/update') {
+      const update = this.parseUpdate(message)
+      if (!update) return
+      this.collect({
+        source: 'post',
+        sessionId,
+        update,
+        event: { type: 'sessionUpdate', sessionId, update },
+      })
+      return
+    }
+    if (message.id === 1) {
+      if (isRecord(message.error)) {
+        const messageText =
+          typeof message.error.message === 'string'
+            ? message.error.message
+            : 'session/prompt failed'
+        this.finishTurn(turn, { state: 'error', stopReason: 'error', errorMessage: messageText })
+        return
+      }
+      if (isRecord(message.result)) {
+        const result = message.result
+        const stopReason = typeof result.stopReason === 'string' ? result.stopReason : undefined
+        if (stopReason && STOP_REASONS.has(stopReason)) {
+          this.applyStopReason(turn, stopReason, result)
+        }
+      }
+    }
+  }
+
+  /**
+   * 按明确 stopReason 收敛轮次；禁止重复收敛。
+   * @param turn 轮次
+   * @param stopReason end_turn / cancelled / refusal
+   * @param result 结果对象（可能携带 errorMessage）
+   */
+  private applyStopReason(
+    turn: ManagedTurn,
+    stopReason: string,
+    result: Record<string, unknown>,
+  ): void {
+    if (turn.settled) return
+    if (stopReason === 'cancelled') {
+      this.finishTurn(turn, { state: 'cancelled', stopReason: 'cancelled' })
+    } else if (stopReason === 'refusal') {
+      const errorMessage =
+        typeof result.errorMessage === 'string' && result.errorMessage
+          ? result.errorMessage
+          : '模型拒绝执行该请求'
+      this.finishTurn(turn, { state: 'refusal', stopReason: 'refusal', errorMessage })
+    } else {
+      this.finishTurn(turn, { state: 'completed', stopReason: 'end_turn' })
     }
   }
 
@@ -227,6 +474,7 @@ export class AcpTurnManager {
   /**
    * 接收已归一化的 ACP 会话更新（POST 与 GET 共用）。
    * 无活动轮次或会话未登记时不写入当前会话；写入统一走回放缓存，再由页面 SSE 广播一次。
+   * 执行状态（阶段、工具、待处理交互、终态）由更新事件驱动，重复事件不重复推进终态。
    * @param input 采集到的更新
    * @returns 是否实际写入回放；归属不明或去重丢弃时返回 false
    */
@@ -244,6 +492,8 @@ export class AcpTurnManager {
       sessionId: active.key.sessionId,
       turnId: active.turnId,
     }
+    // 执行状态推进在回放去重之前按事件语义处理：重复事件的终态只归并一次，状态推进本身幂等。
+    this.applyUpdateToExecution(active, input.update)
     let appendResult: ReturnType<typeof appendSessionReplayEvents>
     try {
       appendResult = appendSessionReplayEvents(storyId, sessionId, [input.event], {
@@ -255,6 +505,7 @@ export class AcpTurnManager {
     const appended = appendResult.appended > 0
     // 回放层已判定为重复的事件不再广播：页面 SSE 只呈现一次，避免双推导致跳动。
     if (appended) {
+      active.lastUpdate = input.update
       this.emit('session.update', storyId, sessionId, turnId, {
         update: input.update,
         source: input.source,
@@ -265,28 +516,301 @@ export class AcpTurnManager {
   }
 
   /**
-   * 解析一条 SSE data 帧，提取 session/update 的 update 体。
-   * @param rawLine 原始行
+   * 读取某会话的当前执行状态快照（不唤醒已停止实例，不发起上游请求）。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @returns 会话执行状态；未跟踪返回 tracked=false 且不含猜测值
+   */
+  getSessionStatus(storyId: string, sessionId: string): SessionExecutionStatus {
+    const key = `${storyId}\u0000${sessionId}`
+    const sessionEvents = this.recentEventsBySession.get(key)
+    const lastEventSequence = sessionEvents?.[sessionEvents.length - 1]?.sessionSequence
+    const active = this.activeTurnsBySession.get(key)
+    return {
+      storyId,
+      sessionId,
+      tracked: Boolean(active),
+      ...(active ? { turn: { ...active.execution } } : {}),
+      pendingInteractions: (this.pendingInteractionsBySession.get(key) ?? []).map((item) => ({
+        ...item,
+        ...(item.options ? { options: [...item.options] } : {}),
+      })),
+      ...(lastEventSequence !== undefined ? { lastEventSequence } : {}),
+    }
+  }
+
+  /**
+   * 返回所有仍被跟踪的会话状态，供会话列表标记（执行中 / 待审批 / 等待回答）。
+   * @returns 已跟踪会话的状态数组
+   */
+  listTrackedSessions(): SessionExecutionStatus[] {
+    return [...this.activeTurnsBySession.values()].map((turn) =>
+      this.getSessionStatus(turn.key.storyId, turn.key.sessionId),
+    )
+  }
+
+  /**
+   * 将一条 session/update 应用到轮次的执行状态，并在变化时广播 turn.status / turn.finished。
+   * @param turn 轮次
+   * @param update 归一化后的 SessionUpdate 体
+   */
+  private applyUpdateToExecution(turn: ManagedTurn, update: Record<string, unknown>): void {
+    const now = Date.now()
+    // 已落定轮次：记住最后事件时间，但迟到事件不改写终态、不重广播动画状态。
+    if (turn.settled) {
+      turn.execution.lastEventAt = now
+      return
+    }
+    const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
+    const { storyId, sessionId } = turn.key
+    const key = `${storyId}\u0000${sessionId}`
+
+    if (kind === 'session_end') {
+      turn.execution.lastEventAt = now
+      const stopReason = typeof update.stopReason === 'string' ? update.stopReason : undefined
+      if (stopReason && STOP_REASONS.has(stopReason)) {
+        this.applyStopReason(turn, stopReason, update)
+      } else if (typeof update.errorMessage === 'string' && update.errorMessage) {
+        this.finishTurn(turn, {
+          state: 'error',
+          stopReason: 'error',
+          errorMessage: update.errorMessage,
+        })
+      } else {
+        // stopReason 缺失或未知：不猜测成功，保持结果待确认。
+        this.finishTurn(turn, { state: 'unconfirmed', stopReason: 'missing_stop_reason' })
+      }
+      return
+    }
+
+    if (kind === 'session_info_update' && isRecord(update._meta)) {
+      const meta = update._meta
+      if (meta['codebuddy.ai/permissionResolved'] === true) {
+        const toolCallId =
+          typeof meta['codebuddy.ai/toolCallId'] === 'string' ? meta['codebuddy.ai/toolCallId'] : ''
+        this.resolveInteractions(storyId, sessionId, toolCallId)
+        // 权限解决后即便阶段事件未更新，也不再显示等待审批/等待回答状态。
+        if (
+          turn.execution.state === 'waiting_permission' ||
+          turn.execution.state === 'waiting_answer'
+        ) {
+          this.updateExecution(turn, { state: 'running', lastEventAt: now })
+          this.broadcastStatus(turn)
+        }
+      }
+      const phaseInfo = meta['codebuddy.ai/agentPhase']
+      if (isRecord(phaseInfo) && isAgentPhase(phaseInfo.phase)) {
+        const phase = phaseInfo.phase
+        // 工具名/工具调用只属于 tool_executing 与等待权限确认；其它阶段不沿用旧工具，避免误报。
+        const keepsTool = phase === 'tool_executing' || phase === 'waiting_for_permission'
+        const toolName = keepsTool
+          ? typeof phaseInfo.toolName === 'string' && phaseInfo.toolName
+            ? phaseInfo.toolName
+            : phase === 'tool_executing'
+              ? turn.execution.toolName
+              : undefined
+          : undefined
+        const toolCallId = keepsTool
+          ? typeof phaseInfo.toolCallId === 'string' && phaseInfo.toolCallId
+            ? phaseInfo.toolCallId
+            : phase === 'tool_executing'
+              ? turn.execution.toolCallId
+              : undefined
+          : undefined
+        const startedAt =
+          typeof phaseInfo.startedAt === 'number' && Number.isFinite(phaseInfo.startedAt)
+            ? phaseInfo.startedAt
+            : now
+        const patch: Partial<TurnExecutionSnapshot> = {
+          phase,
+          lastEventAt: now,
+          phaseStartedAt: startedAt,
+          toolName,
+          toolCallId,
+        }
+        if (phase === 'waiting_for_permission') patch.state = 'waiting_permission'
+        else if (phase === 'waiting_for_user') patch.state = 'waiting_answer'
+        else patch.state = 'running'
+        this.updateExecution(turn, patch)
+        this.broadcastStatus(turn)
+        return
+      }
+    }
+
+    if (kind === 'tool_call') {
+      const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : undefined
+      const toolName =
+        typeof update.toolName === 'string' && update.toolName
+          ? update.toolName
+          : typeof update.title === 'string' && update.title
+            ? update.title
+            : undefined
+      const startedAt =
+        typeof update.startedAt === 'number' && Number.isFinite(update.startedAt)
+          ? update.startedAt
+          : now
+      this.updateExecution(turn, {
+        phase: 'tool_executing',
+        state: 'running',
+        ...(toolName ? { toolName } : {}),
+        ...(toolCallId ? { toolCallId } : {}),
+        phaseStartedAt: startedAt,
+        lastEventAt: now,
+      })
+      this.broadcastStatus(turn)
+      return
+    }
+
+    if (kind === 'interruption_request') {
+      const interruptionId = typeof update.interruptionId === 'string' ? update.interruptionId : ''
+      if (interruptionId) {
+        const list = this.pendingInteractionsBySession.get(key) ?? []
+        if (!list.some((item) => item.interruptionId === interruptionId)) {
+          const toolCallId =
+            typeof update.toolCallId === 'string' && update.toolCallId
+              ? update.toolCallId
+              : undefined
+          const toolName =
+            typeof update.toolName === 'string' && update.toolName ? update.toolName : undefined
+          list.push({
+            kind: 'permission',
+            interruptionId,
+            ...(toolCallId ? { toolCallId } : {}),
+            ...(toolName ? { toolName } : {}),
+            ...(typeof update.reason === 'string' && update.reason
+              ? { reason: update.reason }
+              : {}),
+            ...(Array.isArray(update.options)
+              ? {
+                  options: update.options.filter(
+                    (item): item is string => typeof item === 'string',
+                  ),
+                }
+              : {}),
+            receivedAt: now,
+          })
+          this.pendingInteractionsBySession.set(key, list)
+        }
+      }
+      this.updateExecution(turn, {
+        state: 'waiting_permission',
+        phase: 'waiting_for_permission',
+        lastEventAt: now,
+        ...(typeof update.toolName === 'string' && update.toolName
+          ? { toolName: update.toolName }
+          : {}),
+        ...(typeof update.toolCallId === 'string' && update.toolCallId
+          ? { toolCallId: update.toolCallId }
+          : {}),
+      })
+      this.broadcastStatus(turn)
+      return
+    }
+
+    // 其它更新：只刷新最后事件时间；阶段与状态由阶段事件决定，不凭空猜测。
+    turn.execution.lastEventAt = now
+  }
+
+  /**
+   * 移除已解决的待处理交互（按 toolCallId 精确匹配；无 toolCallId 时移除全部）。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param toolCallId 关联工具调用 ID，可为空
+   */
+  private resolveInteractions(storyId: string, sessionId: string, toolCallId: string): void {
+    const key = `${storyId}\u0000${sessionId}`
+    const list = this.pendingInteractionsBySession.get(key)
+    if (!list?.length) return
+    const remaining = list.filter((item) => (toolCallId ? item.toolCallId !== toolCallId : false))
+    if (remaining.length) this.pendingInteractionsBySession.set(key, remaining)
+    else this.pendingInteractionsBySession.delete(key)
+  }
+
+  /**
+   * 更新轮次执行快照字段。
+   * @param turn 轮次
+   * @param patch 需覆盖的字段（undefined 值表示清除该字段）
+   */
+  private updateExecution(turn: ManagedTurn, patch: Partial<TurnExecutionSnapshot>): void {
+    const next = { ...turn.execution } as Record<string, unknown>
+    for (const [field, value] of Object.entries(patch)) {
+      if (value === undefined) delete next[field]
+      else next[field] = value
+    }
+    turn.execution = next as unknown as TurnExecutionSnapshot
+  }
+
+  /**
+   * 广播当前执行状态（phase / toolName / phaseStartedAt 等）。
+   * @param turn 轮次
+   */
+  private broadcastStatus(turn: ManagedTurn): void {
+    const { storyId, sessionId } = turn.key
+    const execution = { ...turn.execution }
+    this.emit('turn.status', storyId, sessionId, turn.turnId, {
+      status: execution.state,
+      execution,
+      ...(execution.phase ? { phase: execution.phase } : {}),
+      ...(execution.toolName ? { toolName: execution.toolName } : {}),
+      ...(execution.phaseStartedAt !== undefined
+        ? { phaseStartedAt: execution.phaseStartedAt }
+        : {}),
+    })
+  }
+
+  /**
+   * 落定明确终态（只归并一次）并广播 turn.finished；终态后清除待处理交互。
+   * @param turn 轮次
+   * @param terminal 终态字段
+   */
+  private finishTurn(
+    turn: ManagedTurn,
+    terminal: Pick<TurnExecutionSnapshot, 'state' | 'stopReason' | 'errorMessage'>,
+  ): void {
+    if (turn.settled) return
+    const now = Date.now()
+    turn.settled = true
+    const next: TurnExecutionSnapshot = {
+      ...turn.execution,
+      state: terminal.state,
+      lastEventAt: turn.execution.lastEventAt ?? now,
+      finishedAt: now,
+      ...(terminal.stopReason ? { stopReason: terminal.stopReason } : {}),
+      ...(terminal.errorMessage ? { errorMessage: terminal.errorMessage } : {}),
+    }
+    if (
+      terminal.state === 'completed' ||
+      terminal.state === 'cancelled' ||
+      terminal.state === 'refusal'
+    ) {
+      // 终态后不再展示工具动画，但保留最后已知阶段与工具名便于排查。
+      delete next.toolCallId
+    } else if (terminal.state === 'unconfirmed') {
+      // 结果待确认：保留最后已知阶段、工具与时间，不置成功。
+    }
+    turn.execution = next
+    const key = `${turn.key.storyId}\u0000${turn.key.sessionId}`
+    this.pendingInteractionsBySession.delete(key)
+    const { storyId, sessionId } = turn.key
+    this.emit('turn.finished', storyId, sessionId, turn.turnId, {
+      status: terminal.state,
+      execution: { ...next },
+      ...(next.phase ? { phase: next.phase } : {}),
+      ...(next.toolName ? { toolName: next.toolName } : {}),
+      ...(next.stopReason ? { stopReason: next.stopReason } : {}),
+      ...(next.errorMessage ? { message: next.errorMessage } : {}),
+    })
+  }
+
+  /**
+   * 从 JSON-RPC session/update 消息中提取 update 体。
+   * @param message JSON-RPC 消息
    * @returns update 对象；非 session/update 返回 undefined
    */
-  private parseFrame(rawLine: string): Record<string, unknown> | undefined {
-    const line = rawLine.trim()
-    if (!line.startsWith('data:')) return undefined
-    try {
-      const message = JSON.parse(line.slice(5).trim()) as Record<string, unknown>
-      if (message.method !== 'session/update') return undefined
-      const params =
-        typeof message.params === 'object' && message.params !== null
-          ? (message.params as Record<string, unknown>)
-          : undefined
-      const update =
-        params && typeof params.update === 'object' && params.update !== null
-          ? (params.update as Record<string, unknown>)
-          : undefined
-      return update
-    } catch {
-      return undefined
-    }
+  private parseUpdate(message: Record<string, unknown>): Record<string, unknown> | undefined {
+    if (message.method !== 'session/update') return undefined
+    const params = isRecord(message.params) ? message.params : undefined
+    return params && isRecord(params.update) ? params.update : undefined
   }
 
   /**
@@ -318,8 +842,10 @@ export class AcpTurnManager {
       turnId,
       ...payload,
     }
-    this.recentEvents.push(event)
-    if (this.recentEvents.length > SNAPSHOT_LIMIT) this.recentEvents.shift()
+    const recent = this.recentEventsBySession.get(sessionKey) ?? []
+    recent.push(event)
+    if (recent.length > SNAPSHOT_LIMIT) recent.shift()
+    this.recentEventsBySession.set(sessionKey, recent)
     for (const listener of this.listeners) {
       try {
         listener(event)

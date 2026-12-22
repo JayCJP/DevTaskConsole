@@ -798,6 +798,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   })
   app.addHook('onClose', async () => {
     acpConnectionOwner.releaseAll()
+    acpTurnManager.close()
   })
   registerStoryServiceRoutes(app, {
     supervisor: storyServiceSupervisor,
