@@ -4,7 +4,9 @@
 
 **Blocked by:** 03 Node 托管消息发送与页面级 SSE 实时输出
 
-**Status:** ready-for-agent
+**Status:** resolved
+
+**实现：** 合并提交 `2e6ea28`。Node 层每轮维护独立执行状态（9 种 agentPhase，缺终态 EOF/读取失败进入结果待确认并保留最后阶段/工具/时间，只由明确终态收敛）；新增 `GET /sessions/:id/status` 与 `GET /console/session-status`（只读内存、不唤醒实例）；前端展示阶段+工具+已用时间、等待审批/回答与结果待确认横幅、会话列表执行标记。验证：lint 0 error、typecheck 通过、server 92 files / 859 tests、web 51 files / 398 tests 全绿。已知：status 响应字段名为 `turn`、SSE 事件字段名为 `execution`（语义一致，后续可统一）。
 
 - [ ] 为每个轮次维护独立执行状态，支持准备中、等待模型、输出中、后处理、工具执行、重试、等待审批、等待回答
 - [ ] 前端展示当前执行工具、阶段与已用时间，长时间无正文不误报卡死或成功
