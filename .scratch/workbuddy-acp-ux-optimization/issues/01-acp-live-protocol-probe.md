@@ -4,7 +4,9 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
+
+**实测结论：** 见 [probe-findings.md](../probe-findings.md)。核心事实：浏览器断开后 Session 继续执行并持续落库（回放可见完整正文与工具结果）；上游保证降级为「执行不中断 + 回放可恢复」，无缝续看、双流去重、阶段细分、精确取消、审批恢复均由控制台自行保障。GET 长连接是否持续广播正文与断点续传尚未直接验证，当前方案不依赖。
 
 - [ ] 实测 GET 通知长连接在无操作时能持续多久、是否有心跳或空闲超时
 - [ ] 实测 `session/prompt` 的 POST 流与 GET 通知流是否重复推送同一正文分片，是否各有独有内容
