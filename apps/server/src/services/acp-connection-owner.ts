@@ -22,14 +22,35 @@ export interface AcpServerInfo {
   [key: string]: unknown
 }
 
-/** 按实例（Story）保存的一次 ACP 逻辑连接 */
+/** 按实例（Story）保存的一次 ACP 逻辑连接，以及建立它的实例代次 */
 interface ManagedAcpConnection {
   connectionId: string
+  /** 建立该连接时实例的代次：实例重启/更换后代次递增，旧连接与旧回调不再生效 */
+  instanceGeneration: number
   protocolVersion: string | number | undefined
   serverInfo: AcpServerInfo | undefined
   capabilities: Record<string, unknown> | undefined
   inFlight: number
   idleTimer: NodeJS.Timeout | undefined
+}
+
+/** 释放当前连接时通知轮次管理器的回调：清理该实例旧代次的订阅、计时器与缓冲 */
+export type ConnectionReleasedHandler = (
+  storyId: string,
+  info: { instanceGeneration: number; reason: string },
+) => void
+
+/** 释放原因：归属异常保护日志（不含正文/凭据） */
+export type ConnectionReleaseReason = 'idle' | 'stopped' | 'replaced' | 'server_closed'
+
+/** 连接生命周期脱敏日志：只含方向/原因/实例代次，不含正文、审批内容或凭据 */
+export interface AcpConnectionLog {
+  code: 'ACP_CONNECTION'
+  storyId: string
+  action: 'released' | 'established'
+  reason: ConnectionReleaseReason | 'acquired'
+  instanceGeneration: number
+  direction: 'outbound'
 }
 
 /** 连接所有者依赖 */
@@ -41,6 +62,10 @@ export interface AcpConnectionOwnerDeps {
   api: Pick<CodeBuddyApi, 'request'>
   /** 空闲宽限期；测试可注入短值，默认 10 分钟 */
   idleReleaseMs?: number
+  /** 连接释放通知：清理该实例旧代次的订阅/计时器/缓冲 */
+  onReleased?: ConnectionReleasedHandler
+  /** 可选：脱敏连接生命周期日志 */
+  log?: (entry: AcpConnectionLog) => void
 }
 
 /**
@@ -96,6 +121,8 @@ export class AcpConnectionOwner {
   private readonly idleReleaseMs: number
   /** 已标记停止的实例：停止后不再发起 connect/initialize（实例重启/主动断开会清除） */
   private readonly stoppedSignals = new Map<string, true>()
+  /** 各实例代次：实例停止/重新启动/更换时递增；旧连接与旧回调不再写入新状态 */
+  private readonly instanceGenerations = new Map<string, number>()
 
   /**
    * @param deps 连接所有者依赖
@@ -105,20 +132,61 @@ export class AcpConnectionOwner {
   }
 
   /**
-   * 登记某实例已停止：释放当前连接，并登记停止标记（停止后不再尝试 connect/initialize）。
+   * 读取某实例当前代次（正整数；未建立过时返回 1）。
    * @param storyId 需求 ID
+   * @returns 实例代次
    */
-  markStopped(storyId: string): void {
-    this.release(storyId)
-    this.stoppedSignals.set(storyId, true)
+  getInstanceGeneration(storyId: string): number {
+    return this.instanceGenerations.get(storyId) ?? 1
   }
 
   /**
-   * 登记某实例已恢复运行：清除停止标记，允许后续重新建立连接。
+   * 为某实例建立新代次（实例停止/重启/更换时调用）：旧连接与旧回调不再写入新状态。
+   * @param storyId 需求 ID
+   * @returns 新代次
+   */
+  beginInstanceGeneration(storyId: string): number {
+    const next = this.getInstanceGeneration(storyId) + 1
+    this.instanceGenerations.set(storyId, next)
+    return next
+  }
+
+  /**
+   * 读取某实例的只读连接状态（供状态接口展示连接代次与上游连接状态，不发起上游请求）。
+   * @param storyId 需求 ID
+   * @returns 是否持有当前代次连接、连接 ID 与实例代次
+   */
+  getConnectionInfo(storyId: string): {
+    connected: boolean
+    connectionId?: string
+    instanceGeneration: number
+  } {
+    const connection = this.connections.get(storyId)
+    const instanceGeneration = this.getInstanceGeneration(storyId)
+    return {
+      connected: Boolean(connection) && connection?.instanceGeneration === instanceGeneration,
+      ...(connection ? { connectionId: connection.connectionId } : {}),
+      instanceGeneration,
+    }
+  }
+
+  /**
+   * 登记某实例已停止：释放当前连接（不向已停止实例发任何请求）并登记停止标记。
+   * @param storyId 需求 ID
+   */
+  markStopped(storyId: string): void {
+    // 停止后不再向实例发请求：先登记停止标记，释放时不会尝试通知实例断开
+    this.stoppedSignals.set(storyId, true)
+    this.release(storyId, 'stopped')
+  }
+
+  /**
+   * 登记某实例已恢复运行：清除停止标记并建立新代次，隔离旧实例的连接与回调。
    * @param storyId 需求 ID
    */
   markRunning(storyId: string): void {
     this.stoppedSignals.delete(storyId)
+    this.beginInstanceGeneration(storyId)
   }
 
   /**
@@ -132,6 +200,7 @@ export class AcpConnectionOwner {
 
   /**
    * 取得某实例已初始化的连接；并发调用共享同一次 connect + initialize。
+   * 代次变化后旧连接不再复用（且不触发任何上游断开请求）。
    * @param storyId 需求 ID
    * @returns 带 connectionId 的连接快照
    */
@@ -140,10 +209,16 @@ export class AcpConnectionOwner {
     if (this.stoppedSignals.has(storyId)) {
       throw new StoryServiceStoppedError(storyId)
     }
+    const currentGeneration = this.getInstanceGeneration(storyId)
     const existing = this.connections.get(storyId)
-    if (existing) {
+    if (existing && existing.instanceGeneration === currentGeneration) {
       this.suspendIdleRelease(existing)
       return { connectionId: existing.connectionId }
+    }
+    if (existing) {
+      // 旧代次连接错误已被隔离：直接丢弃本地登记，不复用也不重试
+      this.connections.delete(storyId)
+      if (existing.idleTimer) clearTimeout(existing.idleTimer)
     }
     const inFlight = this.pending.get(storyId)
     if (inFlight) {
@@ -157,6 +232,13 @@ export class AcpConnectionOwner {
       const connection = await connectPromise
       this.connections.set(storyId, connection)
       this.scheduleIdleRelease(storyId, connection)
+      this.log({
+        storyId,
+        action: 'established',
+        reason: 'acquired',
+        instanceGeneration: connection.instanceGeneration,
+        direction: 'outbound',
+      })
       return { connectionId: connection.connectionId }
     } finally {
       this.pending.delete(storyId)
@@ -185,28 +267,93 @@ export class AcpConnectionOwner {
   }
 
   /**
-   * 释放某实例的连接；不向已停止实例发送任何请求。
+   * 释放某实例的连接；不向已停止实例发送任何请求（连接已失效/被替换时仅清理本地状态）。
+   * 释放后若实例仍在运行，会尽力通知实例释放连接句柄（异步、不等待、失败静默），
+   * 这样空闲回收/连接替换不会在上游留下占用句柄。
    * @param storyId 需求 ID
+   * @param reason 释放原因（用于脱敏日志与归属清理）
    */
-  release(storyId: string): void {
+  release(storyId: string, reason: ConnectionReleaseReason = 'replaced'): void {
     const connection = this.connections.get(storyId)
     if (!connection) return
     this.connections.delete(storyId)
     if (connection.idleTimer) clearTimeout(connection.idleTimer)
+    connection.idleTimer = undefined
+    this.log({
+      storyId,
+      action: 'released',
+      reason,
+      instanceGeneration: connection.instanceGeneration,
+      direction: 'outbound',
+    })
+    // 归属清理：通知轮次管理器清理该实例旧代次的订阅、计时器与缓冲
+    try {
+      this.deps.onReleased?.(storyId, {
+        instanceGeneration: connection.instanceGeneration,
+        reason,
+      })
+    } catch {
+      // 清理回调异常不影响释放主流程
+    }
+    // 运行态释放（空闲/被替换）：尽力通知实例释放连接句柄；停止/关闭时不向实例发任何请求
+    if (reason === 'idle' || reason === 'replaced') {
+      this.notifyUpstreamDisconnect(storyId, connection.connectionId, connection.instanceGeneration)
+    }
+  }
+
+  /**
+   * 尽力通知上游实例断开某连接（DELETE /api/v1/acp）；完全异步、不等待、失败静默。
+   * 仅在实例仍处于运行态且代次未变时发送，避免唤醒已停止实例或写入新代次。
+   * @param storyId 需求 ID
+   * @param connectionId 被释放的连接 ID
+   * @param instanceGeneration 建立该连接时的实例代次
+   */
+  private notifyUpstreamDisconnect(
+    storyId: string,
+    connectionId: string,
+    instanceGeneration: number,
+  ): void {
+    if (this.stoppedSignals.has(storyId)) return
+    if (this.getInstanceGeneration(storyId) !== instanceGeneration) return
+    void (async () => {
+      try {
+        const service = await this.deps.ensureStoryService(storyId, { allowStopped: false })
+        if (this.stoppedSignals.has(storyId)) return
+        if (this.getInstanceGeneration(storyId) !== instanceGeneration) return
+        type DisconnectCapable = {
+          request?: (
+            port: number,
+            path: string,
+            method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+            body?: unknown,
+            options?: { headers?: Record<string, string>; timeoutMs?: number },
+          ) => Promise<unknown>
+        }
+        const api = this.deps.api as unknown as DisconnectCapable
+        await api.request?.(service.port, '/api/v1/acp', 'DELETE', undefined, {
+          headers: { 'acp-connection-id': connectionId },
+          timeoutMs: 3000,
+        })
+      } catch {
+        // 句柄释放失败不影响本地释放结论（下次连接会重新 connect + initialize）
+      }
+    })()
   }
 
   /** 释放所有连接（服务关闭时调用；不发起上游请求） */
   releaseAll(): void {
-    for (const storyId of [...this.connections.keys()]) this.release(storyId)
+    for (const storyId of [...this.connections.keys()]) this.release(storyId, 'server_closed')
   }
 
   /**
    * 判断某实例当前是否存在可复用的连接（不发起上游请求，不唤醒实例）。
    * @param storyId 需求 ID
-   * @returns 已登记且未释放返回 true
+   * @returns 已登记且未释放、且属于当前实例代次时返回 true
    */
   has(storyId: string): boolean {
-    return this.connections.has(storyId)
+    const connection = this.connections.get(storyId)
+    if (!connection) return false
+    return connection.instanceGeneration === this.getInstanceGeneration(storyId)
   }
 
   /**
@@ -219,7 +366,7 @@ export class AcpConnectionOwner {
   releaseIfCurrent(storyId: string, connectionId: string): boolean {
     const connection = this.connections.get(storyId)
     if (!connection || connection.connectionId !== connectionId) return false
-    this.release(storyId)
+    this.release(storyId, 'replaced')
     return true
   }
 
@@ -253,6 +400,7 @@ export class AcpConnectionOwner {
    * @returns 初始化后的连接
    */
   private async connect(storyId: string, readOnly = false): Promise<ManagedAcpConnection> {
+    const instanceGeneration = this.getInstanceGeneration(storyId)
     const service = await this.deps.ensureStoryService(
       storyId,
       readOnly ? { allowStopped: false } : undefined,
@@ -281,6 +429,7 @@ export class AcpConnectionOwner {
     const metadata = readInitializeMetadata(unwrapCodeBuddyData(initialize))
     return {
       connectionId,
+      instanceGeneration,
       ...metadata,
       inFlight: 0,
       idleTimer: undefined,
@@ -297,7 +446,8 @@ export class AcpConnectionOwner {
     if (connection.idleTimer) clearTimeout(connection.idleTimer)
     connection.idleTimer = setTimeout(() => {
       if (this.connections.get(storyId) === connection && connection.inFlight === 0) {
-        this.release(storyId)
+        // 空闲宽限期到期：释放连接（不唤醒已停止实例；旧代次连接同样释放）
+        this.release(storyId, 'idle')
       }
     }, this.idleReleaseMs)
     connection.idleTimer.unref?.()
@@ -311,6 +461,18 @@ export class AcpConnectionOwner {
     if (connection.idleTimer) {
       clearTimeout(connection.idleTimer)
       connection.idleTimer = undefined
+    }
+  }
+
+  /**
+   * 写入脱敏连接生命周期日志：只含实例、动作、原因、方向与代次，不含正文/凭据。
+   * @param entry 日志字段
+   */
+  private log(entry: Omit<AcpConnectionLog, 'code'>): void {
+    try {
+      this.deps.log?.({ code: 'ACP_CONNECTION', ...entry })
+    } catch {
+      // 日志异常不影响连接流程
     }
   }
 }

@@ -4,7 +4,9 @@
 
 **Blocked by:** 07 前端 SSE 自动重连与增量补齐, 08 Node 与上游断线恢复, 09 多会话状态隔离与后台进度展示
 
-**Status:** ready-for-agent
+**Status:** resolved
+
+**实现：** 合并提交 `89454db`。增量缓存按条数/字节/保留时间设限并记录 `ACP_CACHE_OVERFLOW`；订阅者独立有界队列、持续慢订阅者断开并提示 `resync.required`（不阻塞健康订阅者/上游）；空闲宽限期释放连接并通知上游释放句柄、释放后新轮次重新握手；实例停止/重启/会话删除按归属清理订阅、计时器、缓冲与连接（停止后拒发新轮次、在途轮次收敛为 shutdown）；代次变化旧游标失效不串代；诊断日志补充 terminalSource/recoveredCount 且脱敏（无正文/审批/token）。验证：lint 0 error、typecheck 通过、server 98 files/902 tests、web 52 files/436 tests 全绿。
 
 - [ ] 增量缓存按条数、字节和保留时间设限，慢浏览器不阻塞上游消费
 - [ ] 无观察者、无在途操作、无活动轮次时空闲宽限期后释放连接
