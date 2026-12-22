@@ -86,8 +86,31 @@ const CONSOLE_SSE_STABLE_MS = 10_000
 interface ConsoleSessionsStatusPayload {
   storyId: string
   sessionId: string
-  turn?: { state?: string; phase?: string; toolName?: string }
+  tracked?: boolean
+  turn?: { state?: string; phase?: string; toolName?: string; phaseStartedAt?: number }
   pendingInteractions?: Array<{ kind?: string }>
+}
+
+/** Node 会话状态响应（含可选历史缓存事件） */
+interface SessionNodeStatusPayload {
+  storyId?: string
+  sessionId?: string
+  tracked?: boolean
+  turn?: {
+    turnId?: string
+    state?: string
+    phase?: string
+    toolName?: string
+    phaseStartedAt?: number
+    lastEventAt?: number
+    finishedAt?: number
+  }
+  history?: Array<Record<string, unknown>>
+}
+
+/** ACP JSON-RPC 错误对象：数值错误码用于恢复能力判断 */
+interface AcpRpcError extends Error {
+  code?: number
 }
 
 /** 控制台 SSE 事件负载（按归属字段过滤） */
@@ -1284,6 +1307,77 @@ export function useStoryAgentSession() {
   }
 
   /**
+   * 判断 recover 结果是否为 JSON-RPC 的「方法不存在」数值错误码 `-32601`。
+   * 只有数值错误码才允许回退 session/load；其他错误不得切换路径。
+   * @param error 抛出的错误对象
+   * @returns 是 -32601 返回 true
+   */
+  function isMethodNotFoundError(error: unknown): boolean {
+    return (
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      (error as AcpRpcError).code === -32601
+    )
+  }
+
+  /**
+   * 查询某会话在 Node 侧的跟踪状态；旧服务（404）或网络失败时返回 undefined。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @returns 状态载荷或 undefined
+   */
+  async function fetchSessionNodeStatus(
+    storyId: string,
+    sessionId: string,
+  ): Promise<SessionNodeStatusPayload | undefined> {
+    try {
+      const raw = await apiRequest<unknown>(
+        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/status`,
+      )
+      if (typeof raw !== 'object' || raw === null) return undefined
+      return raw as SessionNodeStatusPayload
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * 把 Node 返回的活动轮次状态并入当前会话的执行桶，供页面直接复用（不重新发起 resume/load）。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param status Node 状态载荷
+   */
+  function applyNodeSessionStatus(
+    storyId: string,
+    sessionId: string,
+    status: SessionNodeStatusPayload,
+  ): void {
+    const turn = status.turn
+    if (!turn) return
+    if (!isExecutionStateValue(turn.state)) return
+    const next: TrackedSessionExecution = {
+      storyId,
+      sessionId,
+      ...(typeof turn.turnId === 'string' && turn.turnId ? { turnId: turn.turnId } : {}),
+      state: turn.state,
+      ...(typeof turn.phase === 'string' && turn.phase ? { phase: turn.phase } : {}),
+      ...(typeof turn.toolName === 'string' && turn.toolName ? { toolName: turn.toolName } : {}),
+      ...(typeof turn.phaseStartedAt === 'number' ? { phaseStartedAt: turn.phaseStartedAt } : {}),
+      ...(typeof turn.lastEventAt === 'number' ? { lastEventAt: turn.lastEventAt } : {}),
+      ...(typeof turn.finishedAt === 'number' ? { finishedAt: turn.finishedAt } : {}),
+    }
+    setSessionExecution(storyId, sessionId, next)
+    const bucket = getConversation(storyId, sessionId)
+    if (!bucket) return
+    bucket.executionState = next.state
+    if (next.phase) bucket.agentPhase = next.phase
+    if (next.phaseStartedAt !== undefined) bucket.executionPhaseStartedAt = next.phaseStartedAt
+    if (next.toolName) bucket.executionToolName = next.toolName
+    if (next.finishedAt !== undefined) bucket.executionFinishedAt = next.finishedAt
+  }
+
+  /**
    * 底层调用 `POST /api/v1/stories/:storyId/acp` 并解析 SSE 流中的 JSON-RPC 响应。
    */
   async function callAcpRpc(
@@ -1390,8 +1484,10 @@ export function useStoryAgentSession() {
       frame.flushNow()
     }
 
-    if (rpcResult.error?.message) {
-      throw new Error(rpcResult.error.message)
+    if (rpcResult.error && (rpcResult.error.message || typeof rpcResult.error.code === 'number')) {
+      const error = new Error(rpcResult.error.message || 'ACP RPC failed.') as AcpRpcError
+      if (typeof rpcResult.error.code === 'number') error.code = rpcResult.error.code
+      throw error
     }
     return rpcResult
   }
@@ -1665,7 +1761,9 @@ export function useStoryAgentSession() {
   /**
    * 打开并恢复一个已有会话：
    * 1. 拉取 `/replay` 渲染历史；`/cost` 单独异步回填，不参与 historyLoading，超时也不阻塞消息渲染；
-   * 2. 通过 ACP `session/resume`（若不支持或失败再回退 `session/load`）接管运行态并获取模型/模式选项。
+   * 2. 查询 Node 是否正在持续跟踪该会话的活动轮次：已跟踪时直接复用 Node 状态，不重复 resume/load；
+   * 3. 确需恢复运行态时先 `session/resume`，仅数值错误码 `-32601` 回退一次 `session/load`；
+   *    其他错误保留已显示历史并提示，不切换路径、不清空当前内容。
    * 切换只改变当前展示的会话桶：不中断原会话在途轮次、不清空任一草稿、不影响其它桶的执行状态。
    */
   async function openSession(storyId: string, sessionId: string, cwd = ''): Promise<void> {
@@ -1693,11 +1791,16 @@ export function useStoryAgentSession() {
       .catch(() => undefined)
 
     try {
+      // 先查询 Node 已跟踪状态（只读内存，不访问上游），用于判断是否可直接复用活动轮次
+      const nodeStatus = await fetchSessionNodeStatus(storyId, sessionId)
+      if (seq !== openSequence) return
+
+      // 历史先展示：仅首次进入或桶内无内容时应用 /replay，避免二次回放闪烁；
+      // 快速切换时迟到的 replay 结果由上方序号守卫丢弃，不覆盖新会话。
       const replayRaw = await apiRequest<unknown>(
         `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/replay`,
       )
       if (seq !== openSequence) return
-
       const replay = codeBuddySessionReplaySchema.parse(replayRaw)
       // 历史只用于首次展示与会话校准：切回已由实时事件采集过的会话时保留其桶内最新内容，
       // 避免用较旧/为空的 /replay 覆盖切回前已采集的后台消息与流式状态（不闪空、不丢进度）
@@ -1731,6 +1834,14 @@ export function useStoryAgentSession() {
       openSessionFreshKeys.add(sessionExecKey(storyId, sessionId))
       historyLoading.value = false
 
+      // 由本控制台持续跟踪的活动轮次直接复用 Node 状态：不重复 session/resume 或 session/load
+      if (nodeStatus?.tracked) {
+        applyNodeSessionStatus(storyId, sessionId, nodeStatus)
+        if (seq !== openSequence) return
+        // 若状态接口已附带历史缓存，未被 /replay 使用时可合并（无则保持现有回放结果）
+        return
+      }
+
       // 接管 ACP 运行态以支持流式追问与模型/模式切换
       const connectionId = await ensureAcpConnection(storyId)
       if (seq !== openSequence) return
@@ -1742,14 +1853,33 @@ export function useStoryAgentSession() {
         })
         if (seq !== openSequence) return
         bucket.settings = applySessionInitResult(bucket.settings, result)
-      } catch {
-        // 若远端仅支持 session/load，则用 load 接管并覆盖回放结果；load 失败时回滚到已回放的快照
+      } catch (resumeError) {
+        // 仅数值错误码 -32601（方法不支持）时回退一次 session/load；其他错误保留历史并提示
         if (seq !== openSequence) return
+        if (!isMethodNotFoundError(resumeError)) {
+          if (seq === openSequence) {
+            actionError.value =
+              resumeError instanceof Error ? resumeError.message : '恢复会话运行态失败。'
+          }
+          return
+        }
+        // 若远端仅支持 session/load，则用 load 接管并覆盖回放结果；load 失败时回滚到已回放的快照
         const replaySnapshot = getConversation(storyId, sessionId) ?? bucket
         const loadParams: Record<string, unknown> = { sessionId, mcpServers: [] }
         if (activeCwd.value) loadParams.cwd = activeCwd.value
+        // 保留已显示历史：先以现有快照为底，只清理临时 streaming 占位状态，不用空态覆盖
         const fresh = createEmptyConversationState()
+        fresh.messages = replaySnapshot.messages.map((msg) =>
+          msg.role === 'assistant' && msg.status === 'streaming' ? { ...msg, status: 'done' } : msg,
+        )
         fresh.settings = replaySnapshot.settings
+        fresh.availableCommands = replaySnapshot.availableCommands
+        fresh.sessionTitle = replaySnapshot.sessionTitle
+        fresh.executionState = replaySnapshot.executionState
+        fresh.executionPhaseStartedAt = replaySnapshot.executionPhaseStartedAt
+        fresh.executionToolName = replaySnapshot.executionToolName
+        fresh.usage = replaySnapshot.usage
+        fresh.managedAssistantId = replaySnapshot.managedAssistantId
         setConversation(storyId, sessionId, fresh)
         try {
           const { result } = await callAcpRpc(storyId, connectionId, 'session/load', loadParams, {
@@ -1758,6 +1888,7 @@ export function useStoryAgentSession() {
           if (seq !== openSequence) return
           const loaded = ensureConversation(storyId, sessionId)
           loaded.settings = applySessionInitResult(loaded.settings, result)
+          // 历史回放区间内事件不作为实时部分展示：已由 /replay 展示的历史保留且不重复
           for (const msg of loaded.messages) {
             if (msg.role === 'assistant' && msg.status === 'streaming') msg.status = 'done'
           }

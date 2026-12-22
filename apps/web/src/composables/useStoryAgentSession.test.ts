@@ -671,7 +671,9 @@ describe('useStoryAgentSession 消息去重、轻量回复与回放触发边界'
       vi.fn(async (_url: string, init: { body?: string } = {}) => {
         const req = parseRequestBody(init)
         if (req.method === 'session/resume') {
-          return sseResponse([{ jsonrpc: '2.0', id: req.id, error: { message: 'resume 不支持' } }])
+          return sseResponse([
+            { jsonrpc: '2.0', id: req.id, error: { code: -32601, message: 'resume 不支持' } },
+          ])
         }
         if (req.method === 'session/load') {
           return sseResponse([
