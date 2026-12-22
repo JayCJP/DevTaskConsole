@@ -12,7 +12,9 @@ import {
 import { apiRequest, readConsoleToken } from '../api/client'
 import { createFrameCoalescer, resolveTurnPhaseLabel } from '../utils/acp-stream'
 import {
+  applyCancelObservation,
   applyExecutionUnconfirmed,
+  applyLocalCancel,
   applySessionInitResult,
   applySessionUpdate,
   buildConversationFromReplay,
@@ -84,6 +86,8 @@ interface ConsoleEventPayload {
   phase?: string
   toolName?: string
   phaseStartedAt?: number
+  /** turn.cancel_requested 等事件附带的未确认原因 */
+  message?: string
   sequence?: number
   sessionSequence?: number
   execution?: {
@@ -107,7 +111,8 @@ function isExecutionStateValue(value: unknown): value is AcpExecutionState {
     value === 'cancelled' ||
     value === 'refusal' ||
     value === 'error' ||
-    value === 'unconfirmed'
+    value === 'unconfirmed' ||
+    value === 'locally_cancelled'
   )
 }
 
@@ -183,7 +188,8 @@ export function useStoryAgentSession() {
     const key = sessionExecKey(storyId, sessionId)
     const previous = turnExecutionBySession.value[key]
     const execution = event.execution
-    const nextTurnId = execution?.turnId ?? event.turnId ?? previous?.turnId
+    // 事件明确携带轮次时以其为准（不沿用旧轮次）：换轮时不得被上一轮本地中断标记拦截
+    const nextTurnId = execution?.turnId ?? event.turnId
     const state = isExecutionStateValue(event.status)
       ? event.status
       : isExecutionStateValue(execution?.state)
@@ -195,11 +201,26 @@ export function useStoryAgentSession() {
         setSessionExecution(storyId, sessionId, { ...previous, lastEventAt: Date.now() })
       return
     }
-    const isTerminal = isExecutionTerminal(state)
-    // 同一轮次已落定的终态只归并一次：迟到的状态事件不重启动画、不改写终态
-    if (previous && previous.turnId === nextTurnId && isExecutionTerminal(previous.state)) {
+    const isTerminal = isExecutionTerminal(state) && state !== 'locally_cancelled'
+    // 同一轮次已落定的终态只归并一次：迟到的状态事件不重启动画、不改写终态。
+    // 本地已中断后，迟到远端结果只在后端事实层面更新（远端停止/完成），不得把本地中断标记改为普通终态。
+    if (
+      previous &&
+      (previous.turnId === nextTurnId || nextTurnId === undefined) &&
+      (previous.state === 'locally_cancelled' || isExecutionTerminal(previous.state))
+    ) {
+      if (
+        previous.state === 'locally_cancelled' &&
+        (state === 'completed' || state === 'cancelled' || state === 'refusal' || state === 'error')
+      ) {
+        // 远端明确终态（迟到结果）：仅记录远端事实，本地中断标记与动画状态保持不变。
+        if (storyId === activeStoryId.value && sessionId === activeSessionId.value) {
+          conversation.value.remoteStopReason = state
+        }
+      }
       return
     }
+    // 迟到结果不影响下一轮：换轮次时允许新轮次正常进入执行状态。
     const phase = execution?.phase ?? event.phase ?? previous?.phase
     const toolName = execution?.toolName ?? (execution ? undefined : event.toolName) ?? undefined
     const phaseStartedAt =
@@ -217,7 +238,8 @@ export function useStoryAgentSession() {
         ? { finishedAt: execution.finishedAt }
         : isTerminal
           ? { finishedAt: Date.now() }
-          : previous?.finishedAt !== undefined && previous.turnId === nextTurnId
+          : previous?.finishedAt !== undefined &&
+              (nextTurnId === undefined || previous.turnId === nextTurnId)
             ? { finishedAt: previous.finishedAt }
             : {}),
     }
@@ -226,6 +248,23 @@ export function useStoryAgentSession() {
     // 当前会话：把执行事实同步进对话状态与乐观占位消息（只由终态收敛消息状态）
     if (storyId === activeStoryId.value && sessionId === activeSessionId.value) {
       const state_ = conversation.value
+      // 防御：同一轮次本地已中断后，禁止迟到状态把 executionState 拨回 running/completed 等，避免重启动画。
+      // 换轮（新 turnId）时不受旧轮本地中断标记影响，允许新一轮正常进入执行状态。
+      const sameTurnAsLocalCancel =
+        state_.executionState === 'locally_cancelled' &&
+        (nextTurnId === undefined || nextTurnId === previous?.turnId)
+      if (sameTurnAsLocalCancel && state !== 'locally_cancelled') {
+        if (
+          state === 'completed' ||
+          state === 'cancelled' ||
+          state === 'refusal' ||
+          state === 'error'
+        ) {
+          state_.remoteStopReason = state
+        }
+        if (nextTurnId) managedTurns.delete(nextTurnId)
+        return
+      }
       state_.executionState = state
       if (phase) state_.agentPhase = phase
       if (phaseStartedAt !== undefined) state_.executionPhaseStartedAt = phaseStartedAt
@@ -285,8 +324,60 @@ export function useStoryAgentSession() {
   }
 
   /**
-   * 页面级 SSE 建立时拉取一次已跟踪会话状态快照（只读内存状态，不访问上游）。
+   * 处理页面级 SSE 的 `turn.cancel_requested` 事件（任一窗口点击停止后的共享观察）。
+   * - `requested`：取消通知已请求，等待远端确认（不得宣称远端已停止）；
+   * - `unconfirmed`：取消失败或远端未确认，显示未确认提示并保留重新核对入口。
+   * @param event 控制台 SSE 事件
    */
+  function handleCancelRequestedEvent(event: ConsoleEventPayload): void {
+    const storyId = event.storyId
+    const sessionId = event.sessionId
+    const turnId = event.turnId
+    const status = event.status
+    if (!storyId || !sessionId || !turnId) return
+    if (status !== 'requested' && status !== 'unconfirmed') return
+    cancelObservationByTurn.value = {
+      ...cancelObservationByTurn.value,
+      [turnId]: {
+        status,
+        ...(status === 'unconfirmed' && event.message ? { message: event.message } : {}),
+      },
+    }
+    // 仅当前会话生效：其他窗口的会话只更新观察记录，不串话改写当前对话
+    if (storyId === activeStoryId.value && sessionId === activeSessionId.value) {
+      const state_ = conversation.value
+      state_.cancelStatus = status
+      if (status === 'unconfirmed' && event.message) state_.cancelError = event.message
+      else if (status === 'requested') delete state_.cancelError
+    }
+  }
+
+  /**
+   * 读取当前会话用于取消的目标轮次：
+   * 优先取当前窗口最后受理的托管轮次；否则回退到页面 SSE 已跟踪的执行状态轮次。
+   * @returns 目标轮次 ID；无正在执行的托管轮次时返回 undefined
+   */
+  function resolveCancelTurnId(): string | undefined {
+    const storyId = activeStoryId.value
+    const sessionId = activeSessionId.value
+    if (!storyId || !sessionId) return undefined
+    const lastManaged = lastManagedTurnBySession.get(sessionExecKey(storyId, sessionId))
+    if (lastManaged) return lastManaged
+    const tracked = turnExecutionBySession.value[sessionExecKey(storyId, sessionId)]
+    if (tracked && isExecutionActive(tracked.state)) return tracked.turnId
+    return undefined
+  }
+
+  /**
+   * 判断执行状态是否仍处于可取消的运行/等待态。
+   * @param state 执行状态
+   * @returns 运行中或等待交互返回 true
+   */
+  function isExecutionActive(state: AcpExecutionState | undefined): boolean {
+    return state === 'running' || state === 'waiting_permission' || state === 'waiting_answer'
+  }
+
+  /** 页面级 SSE 建立时拉取一次已跟踪会话状态快照（只读内存状态，不访问上游）。 */
   async function refreshConsoleSessionStatus(): Promise<void> {
     try {
       const payload = (await apiRequest<{ sessions?: ConsoleSessionsStatusPayload }>(
@@ -379,7 +470,14 @@ export function useStoryAgentSession() {
             const isExecutionEvent =
               event.type === 'turn.accepted' ||
               event.type === 'turn.status' ||
-              event.type === 'turn.finished'
+              event.type === 'turn.finished' ||
+              event.type === 'turn.cancel_requested'
+            if (event.type === 'turn.cancel_requested') {
+              // 多窗口共享的取消观察：requested 表示已请求，unconfirmed 表示远端未确认（不得宣称已停止）
+              sawTurnActivity = true
+              frame.push(() => handleCancelRequestedEvent(event))
+              return
+            }
             if (isExecutionEvent) {
               sawTurnActivity = true
               frame.push(() => handleExecutionEvent(event))
@@ -465,6 +563,16 @@ export function useStoryAgentSession() {
   let lastConsoleEventSequence = 0
   /** 已受理轮次：turnId → 乐观占位消息 id（托管轮次下作为唯一助手落点） */
   const managedTurns = new Map<string, { turnId: string; assistantId: string }>()
+  /** 托管轮次的取消请求在途标记（按 turnId）：重复点击 / 公告已请求后不再重复发送 */
+  const inFlightCancelTurns = new Set<string>()
+  /** 已发出取消请求的轮次（按 turnId）：本窗口不再重复 POST /cancel；多窗口由 Node 幂等保证 */
+  const requestedCancelTurns = new Set<string>()
+  /** 当前窗口最后受理的托管轮次（按 `storyId:sessionId` 键）：取消时优先作为目标轮次 */
+  const lastManagedTurnBySession = new Map<string, string>()
+  /** 未能确认的取消观察（按 turnId）：供页面展示「远端未确认」与重新核对入口 */
+  const cancelObservationByTurn = ref<
+    Record<string, { status: 'requested' | 'unconfirmed'; message?: string }>
+  >({})
   /** 轮次 `storyId:sessionId` → 最后一次已知执行状态（跨会话保留，供会话列表标记） */
   const turnExecutionBySession = ref<Record<string, TrackedSessionExecution>>({})
   /** 服务端已跟踪的会话执行标记（来自 /api/v1/console/session-status，内存状态不唤醒实例） */
@@ -1190,6 +1298,12 @@ export function useStoryAgentSession() {
         conversation.value.executionPhaseStartedAt = startedAt
         conversation.value.managedAssistantId = optimisticAssistantId
         delete conversation.value.executionFinishedAt
+        // 新一轮开始：清理上一轮的本地中断与取消观察标记，避免误拦截新一轮
+        delete conversation.value.cancelStatus
+        delete conversation.value.cancelError
+        delete conversation.value.locallyCancelledAt
+        delete conversation.value.remoteStopReason
+        delete conversation.value.remotePhase
         setSessionExecution(story, session, {
           storyId: story,
           sessionId: session,
@@ -1220,6 +1334,7 @@ export function useStoryAgentSession() {
             turnId: acceptance.turnId,
             assistantId: optimisticAssistantId,
           })
+          lastManagedTurnBySession.set(sessionExecKey(story, session), acceptance.turnId)
         }
         return true
       }
@@ -1286,6 +1401,11 @@ export function useStoryAgentSession() {
       conversation.value.executionState = 'running'
       conversation.value.executionPhaseStartedAt = startedAt
       delete conversation.value.executionFinishedAt
+      delete conversation.value.cancelStatus
+      delete conversation.value.cancelError
+      delete conversation.value.locallyCancelledAt
+      delete conversation.value.remoteStopReason
+      delete conversation.value.remotePhase
       optimisticCreated = true
 
       if (consoleEventsAvailable) {
@@ -1320,6 +1440,7 @@ export function useStoryAgentSession() {
             turnId: acceptance.turnId,
             assistantId: optimisticAssistantId,
           })
+          lastManagedTurnBySession.set(sessionExecKey(storyId, targetSessionId), acceptance.turnId)
         }
         // 不等待整轮完成：终态由页面级 SSE 事件收尾乐观占位消息。
         return true
@@ -1394,30 +1515,167 @@ export function useStoryAgentSession() {
   }
 
   /**
-   * 实时打断当前 ACP 生成（发送 `session/cancel` 通知，不杀进程）。
+   * 停止生成：立即结束本地动画、显示「已中断 · 等待远端确认」，保留已输出正文与工具记录；
+   * 重复点击不重复发送。托管路径（Node 已受理轮次）按目标 turnId 走 `POST /sessions/:id/cancel`，
+   * 取消只作用于目标轮次；失败/远端未确认时显示「本地已中断，远端停止未确认」，保留重新核对入口。
+   * 旧服务（无托管能力）保留原有 `session/cancel` 通知路径。
    */
   async function cancelTurn(): Promise<void> {
     const storyId = activeStoryId.value
     const sessionId = activeSessionId.value
     if (!storyId || !sessionId || cancelling.value) return
-    const cached = connectionsByStory.get(storyId)
-    if (!cached) {
-      promptAbortController?.abort()
+    const key = sessionExecKey(storyId, sessionId)
+    const tracked = turnExecutionBySession.value[key]
+    const targetTurnId = resolveCancelTurnId()
+    // 旧服务或非托管轮次（无 turnId）：沿用原有 session/cancel 通知路径
+    if (!consoleEventsAvailable || !targetTurnId) {
+      const cached = connectionsByStory.get(storyId)
+      if (!cached) {
+        promptAbortController?.abort()
+        return
+      }
+      cancelling.value = true
+      try {
+        await callAcpRpc(
+          storyId,
+          cached.connectionId,
+          'session/cancel',
+          { sessionId },
+          { notification: true },
+        )
+      } catch (cause) {
+        actionError.value = cause instanceof Error ? cause.message : '停止生成失败。'
+      } finally {
+        cancelling.value = false
+      }
       return
     }
+
+    // 同一轮次的取消已请求或正在请求：重复点击不重复发送（多窗口由 Node 幂等保证）
+    if (requestedCancelTurns.has(targetTurnId) || inFlightCancelTurns.has(targetTurnId)) return
+
+    // 1) 立即结束本地动画：保留已输出正文与工具记录，显示「已中断 · 等待远端确认」
     cancelling.value = true
-    try {
-      await callAcpRpc(
+    inFlightCancelTurns.add(targetTurnId)
+    applyLocalCancel(conversation.value)
+    conversation.value.cancelStatus = 'requested'
+    delete conversation.value.cancelError
+    setSessionExecution(storyId, sessionId, {
+      ...(tracked ?? {
         storyId,
-        cached.connectionId,
-        'session/cancel',
-        { sessionId },
-        { notification: true },
+        sessionId,
+        state: 'running' as AcpExecutionState,
+      }),
+      ...((tracked?.turnId ?? targetTurnId) ? { turnId: tracked?.turnId ?? targetTurnId } : {}),
+      state: 'locally_cancelled',
+      finishedAt: Date.now(),
+      lastEventAt: Date.now(),
+    })
+    // 多窗口共享：本窗口的取消结果由接口返回与 SSE turn.cancel_requested 共同更新
+    const token = readConsoleToken()
+    try {
+      const response = await fetch(
+        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/cancel`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            ...(token ? { 'x-devtask-token': token } : {}),
+          },
+          body: JSON.stringify({ turnId: targetTurnId }),
+        },
       )
+      const outcome = (await response.json().catch(() => ({}))) as {
+        status?: string
+        errorMessage?: string
+        error?: { code?: string; message?: string }
+      }
+      if (!response.ok) {
+        // 轮次不匹配 / 已结束：取消未生效（不清除本地中断标记），保留远端未确认提示与重新核对入口
+        if (response.status === 409) {
+          markCancelUnconfirmed(targetTurnId, outcome.error?.message ?? '目标轮次已变化')
+        } else {
+          markCancelUnconfirmed(
+            targetTurnId,
+            outcome.error?.message ?? `取消失败（HTTP ${response.status}）`,
+          )
+        }
+        return
+      }
+      if (outcome.status === 'unconfirmed') {
+        markCancelUnconfirmed(
+          targetTurnId,
+          outcome.errorMessage ?? outcome.error?.message ?? '取消失败',
+        )
+        return
+      }
+      // 已请求：不宣称远端已停止，仅标记「等待远端确认」；SSE 迟到终态到达后可更新远端事实
+      requestedCancelTurns.add(targetTurnId)
+      cancelObservationByTurn.value = {
+        ...cancelObservationByTurn.value,
+        [targetTurnId]: { status: 'requested' },
+      }
+      if (storyId === activeStoryId.value && sessionId === activeSessionId.value) {
+        applyCancelObservation(conversation.value, 'requested')
+      }
     } catch (cause) {
-      actionError.value = cause instanceof Error ? cause.message : '停止生成失败。'
+      // 网络失败：本地已中断，远端停止未确认；保留重新核对入口
+      markCancelUnconfirmed(targetTurnId, cause instanceof Error ? cause.message : '取消请求失败')
     } finally {
+      inFlightCancelTurns.delete(targetTurnId)
       cancelling.value = false
+    }
+  }
+
+  /**
+   * 标记某轮次的取消为远端未确认：不改写本地中断标记（仍为 locally_cancelled），
+   * 不重启动画；保留重新核对入口供用户再次核对远端事实。
+   * @param turnId 目标轮次
+   * @param message 未确认原因
+   */
+  function markCancelUnconfirmed(turnId: string, message: string): void {
+    cancelObservationByTurn.value = {
+      ...cancelObservationByTurn.value,
+      [turnId]: { status: 'unconfirmed', message },
+    }
+    requestedCancelTurns.delete(turnId)
+    const storyId = activeStoryId.value
+    const sessionId = activeSessionId.value
+    if (!storyId || !sessionId) return
+    if (storyId === activeStoryId.value && sessionId === activeSessionId.value) {
+      applyCancelObservation(conversation.value, 'unconfirmed', message)
+    }
+  }
+
+  /**
+   * 重新核对当前会话目标轮次的远端状态（只读状态接口，不重复发送取消、不改写本地中断标记）。
+   * @returns 核对请求是否成功完成
+   */
+  async function recheckRemoteStatus(): Promise<boolean> {
+    const storyId = activeStoryId.value
+    const sessionId = activeSessionId.value
+    if (!storyId || !sessionId) return false
+    const turnId = resolveCancelTurnId()
+    try {
+      const status = (await apiRequest<Record<string, unknown>>(
+        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/status`,
+      )) as Record<string, unknown>
+      const turn = status?.turn as Record<string, unknown> | undefined
+      const cancel = status?.cancel as Record<string, unknown> | undefined
+      if (turn && typeof turn.state === 'string' && isExecutionStateValue(turn.state)) {
+        // 远端事实：仅记录，不覆盖本地中断标记（locally_cancelled）；已落定终态才更新观察
+        if (cancel && typeof cancel.status === 'string') {
+          const cancelStatus = cancel.status === 'unconfirmed' ? 'unconfirmed' : 'requested'
+          cancelObservationByTurn.value = {
+            ...cancelObservationByTurn.value,
+            ...(turnId ? { [turnId]: { status: cancelStatus } } : {}),
+          }
+        }
+      }
+      return true
+    } catch {
+      // 核对失败：保留当前本地中断与未确认提示，不谎报远端状态
+      return false
     }
   }
 
@@ -1667,6 +1925,7 @@ export function useStoryAgentSession() {
     refreshSessionCost,
     sendPrompt,
     cancelTurn,
+    recheckRemoteStatus,
     sendLightReply,
     setModel,
     setMode,

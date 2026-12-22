@@ -1294,3 +1294,299 @@ describe('useStoryAgentSession 执行状态与终态收敛', () => {
     vi.unstubAllGlobals()
   })
 })
+
+/**
+ * 构造托管停止场景的 fetch mock：
+ * - 页面级 SSE 保持开启（便于测试中途推送 turn.cancel_requested / 迟到 turn.finished）
+ * - POST /prompt 受理并返回 turnId
+ * - POST /cancel 走测试注入的响应
+ * @param sessionId 当前会话
+ * @param onCancel /cancel 处理的响应（默认 200 requested）
+ */
+function managedCancelMocks(
+  sessionId: string,
+  onCancel: (body: { turnId?: string }) => Response = (body) =>
+    new Response(JSON.stringify({ turnId: body.turnId, status: 'requested', duplicate: false }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+) {
+  mockedRequest.mockImplementation(async (path: string) => {
+    if (path.endsWith('/sessions')) return sessionListPayload()
+    if (path.endsWith('/replay')) return { sessionId, events: [] }
+    if (path.endsWith('/cost')) return { totalCost: 0 }
+    if (path.endsWith('/sessions/live')) return { sessionId, writerOccupied: false }
+    if (path === '/api/v1/console-capabilities')
+      return { managedPrompts: true, executionState: true }
+    if (path === '/api/v1/console/session-status') return { sessions: [] }
+    return {}
+  })
+  let sseController: ReadableStreamDefaultController<Uint8Array> | null = null
+  const encoder = new TextEncoder()
+  const cancelCalls: Array<{ turnId?: string }> = []
+  const fetchMock = vi.fn(async (url: string, init: { body?: string } = {}) => {
+    if (url === '/api/v1/events') {
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            sseController = controller
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      )
+    }
+    if (url === '/api/v1/console/session-status') {
+      return new Response(JSON.stringify({ sessions: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (url.includes('/prompt') && !init.body?.includes('session/prompt')) {
+      return new Response(
+        JSON.stringify({ turnId: 'turn-stop', status: 'accepted', duplicate: false }),
+        { status: 202, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    if (url.endsWith(`/sessions/${sessionId}/cancel`)) {
+      const body = JSON.parse(init.body ?? '{}') as { turnId?: string }
+      cancelCalls.push(body)
+      return onCancel(body)
+    }
+    if (url.endsWith(`/sessions/${sessionId}/status`)) {
+      return new Response(
+        JSON.stringify({
+          storyId: 'story-exec',
+          sessionId,
+          tracked: true,
+          turn: { turnId: 'turn-stop', state: 'running', phase: 'model_streaming' },
+          pendingInteractions: [],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return {
+    fetchMock,
+    cancelCalls,
+    push: (events: Array<Record<string, unknown>>) => {
+      sseController?.enqueue(encoder.encode(consoleEventsPayload(events)))
+    },
+  }
+}
+
+describe('useStoryAgentSession 停止生成与轮次精确取消', () => {
+  beforeEach(() => {
+    mockedRequest.mockReset()
+  })
+
+  it('点击停止立即结束本地动画、保留正文与工具记录，按目标 turnId 走 /cancel，重复点击不重复发送', async () => {
+    const sessionId = 'session-stop'
+    const { cancelCalls, push, fetchMock } = managedCancelMocks(sessionId)
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', sessionId)
+    await flushAsync()
+    expect(await agent.sendPrompt('跑一个长任务')).toBe(true)
+    await flushAsync(12)
+    // 已有流式正文与工具执行
+    push([
+      {
+        type: 'session.update',
+        sequence: 1,
+        sessionSequence: 1,
+        storyId: 'story-exec',
+        sessionId,
+        turnId: 'turn-stop',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: '第一段输出' },
+        },
+      },
+      {
+        type: 'session.update',
+        sequence: 2,
+        sessionSequence: 2,
+        storyId: 'story-exec',
+        sessionId,
+        turnId: 'turn-stop',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-1',
+          toolName: 'Bash',
+          title: '跑命令',
+          kind: 'execute',
+          status: 'in_progress',
+        },
+      },
+      {
+        type: 'turn.status',
+        sequence: 3,
+        sessionSequence: 3,
+        storyId: 'story-exec',
+        sessionId,
+        turnId: 'turn-stop',
+        status: 'running',
+        phase: 'tool_executing',
+        execution: {
+          turnId: 'turn-stop',
+          state: 'running',
+          phase: 'tool_executing',
+          toolName: 'Bash',
+        },
+      },
+    ])
+    await flushAsync(12)
+    expect(agent.isStreaming.value).toBe(true)
+    expect(agent.turnExecution.value.active).toBe(true)
+
+    // 点击停止：立即结束本地动画，不必等待接口返回
+    const pending = agent.cancelTurn()
+    expect(agent.isStreaming.value).toBe(false)
+    const assistant = agent.conversation.value.messages.find((m) => m.role === 'assistant')!
+    expect(assistant.status).toBe('cancelled')
+    expect(assistant.content).toBe('第一段输出')
+    expect(assistant.toolCalls).toHaveLength(1)
+    expect(assistant.toolCalls[0]!.toolName).toBe('Bash')
+    await pending
+    await flushAsync()
+
+    // 取消请求按目标 turnId 发出，且无第二次发送
+    expect(cancelCalls).toEqual([{ turnId: 'turn-stop' }])
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/cancel'))).toHaveLength(1)
+    expect(agent.conversation.value.executionState).toBe('locally_cancelled')
+    expect(agent.conversation.value.cancelStatus).toBe('requested')
+    // 请求已发出但仍等远端确认：不能宣称远端已停止
+    expect(agent.conversation.value.executionState).not.toBe('cancelled')
+
+    // 重复点击不重复发送
+    await agent.cancelTurn()
+    await flushAsync()
+    expect(cancelCalls).toHaveLength(1)
+    vi.unstubAllGlobals()
+  })
+
+  it('取消请求失败（HTTP 500）显示远端未确认，不改写本地中断标记、不重启动画', async () => {
+    const sessionId = 'session-stop-fail'
+    const { cancelCalls } = managedCancelMocks(
+      sessionId,
+      () =>
+        new Response(JSON.stringify({ error: { message: 'cancel exploded' } }), {
+          status: 500,
+          headers: { 'content-type': 'application/json' },
+        }),
+    )
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', sessionId)
+    await flushAsync()
+    expect(await agent.sendPrompt('跑一个长任务')).toBe(true)
+    await flushAsync(12)
+    expect(agent.isStreaming.value).toBe(true)
+
+    await agent.cancelTurn()
+    await flushAsync()
+    expect(cancelCalls).toEqual([{ turnId: 'turn-stop' }])
+    // 本地已中断、远端未确认
+    expect(agent.conversation.value.executionState).toBe('locally_cancelled')
+    expect(agent.conversation.value.cancelStatus).toBe('unconfirmed')
+    expect(agent.conversation.value.cancelError).toContain('cancel exploded')
+    // 本地动画不重启
+    expect(agent.isStreaming.value).toBe(false)
+    const assistant = agent.conversation.value.messages.find((m) => m.role === 'assistant')!
+    expect(assistant.status).toBe('cancelled')
+
+    // 重新核对入口：只读状态接口，不重复发送取消
+    expect(typeof agent.recheckRemoteStatus).toBe('function')
+    await agent.recheckRemoteStatus()
+    await flushAsync()
+    expect(cancelCalls).toHaveLength(1)
+    expect(agent.conversation.value.executionState).toBe('locally_cancelled')
+    vi.unstubAllGlobals()
+  })
+
+  it('迟到远端终态可更新远端事实，但不得改写本地中断标记、不重启动画，也不影响下一轮', async () => {
+    const sessionId = 'session-stop-late'
+    const { push } = managedCancelMocks(sessionId)
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', sessionId)
+    await flushAsync()
+    expect(await agent.sendPrompt('跑一个长任务')).toBe(true)
+    await flushAsync(12)
+    // 先收到本轮 turn.status（建立上一态），再点击停止
+    push([
+      {
+        type: 'turn.status',
+        sequence: 1,
+        sessionSequence: 1,
+        storyId: 'story-exec',
+        sessionId,
+        turnId: 'turn-stop',
+        status: 'running',
+        phase: 'model_streaming',
+        execution: { turnId: 'turn-stop', state: 'running', phase: 'model_streaming' },
+      },
+    ])
+    await flushAsync(12)
+    await agent.cancelTurn()
+    await flushAsync()
+
+    // 迟到远端终态：turn.finished completed
+    push([
+      {
+        type: 'turn.finished',
+        sequence: 10,
+        sessionSequence: 10,
+        storyId: 'story-exec',
+        sessionId,
+        turnId: 'turn-stop',
+        status: 'completed',
+        execution: { turnId: 'turn-stop', state: 'completed', finishedAt: 2000 },
+      },
+    ])
+    await flushAsync(12)
+    // 远端事实被记录，但本地中断标记保持不变，动画未重启
+    expect(agent.conversation.value.remoteStopReason).toBe('completed')
+    expect(agent.conversation.value.executionState).toBe('locally_cancelled')
+    expect(agent.isStreaming.value).toBe(false)
+    const assistant = agent.conversation.value.messages.find((m) => m.role === 'assistant')!
+    expect(assistant.status).toBe('cancelled')
+    // 会话列表标记不因本地中断而显示执行中
+    expect(agent.turnExecution.value.active).toBe(false)
+
+    // 下一轮：新 turnId 的终态/阶段可正常进入执行状态，不受旧轮本地中断标记影响
+    push([
+      {
+        type: 'turn.status',
+        sequence: 11,
+        sessionSequence: 11,
+        storyId: 'story-exec',
+        sessionId,
+        turnId: 'turn-stop',
+        status: 'running',
+        phase: 'model_streaming',
+        execution: { turnId: 'turn-stop', state: 'running', phase: 'model_streaming' },
+      },
+    ])
+    await flushAsync(12)
+    // 同一 turnId 的异步状态事件被旧轮终态归并忽略（本地中断标记保持）
+    expect(agent.conversation.value.executionState).toBe('locally_cancelled')
+    expect(agent.turnExecution.value.active).toBe(false)
+    // 新一轮（新 turnId）可正常进入执行状态
+    push([
+      {
+        type: 'turn.accepted',
+        sequence: 12,
+        sessionSequence: 12,
+        storyId: 'story-exec',
+        sessionId,
+        turnId: 'turn-next',
+        status: 'accepted',
+        execution: { turnId: 'turn-next', state: 'running', phase: 'preparing' },
+      },
+    ])
+    await flushAsync(12)
+    expect(agent.conversation.value.executionState).toBe('running')
+    expect(agent.turnExecution.value.active).toBe(true)
+    vi.unstubAllGlobals()
+  })
+})

@@ -28,6 +28,8 @@ import { useStoryUpload } from '../composables/useStoryUpload'
 import { extractPastedFiles } from '../utils/paste-files'
 import {
   mapAcpToolCallsToThoughtItems,
+  resolveLocalCancelBanner,
+  type AcpAvailableCommand,
   type AcpChatMessage,
   type AcpThinkingStatus,
 } from '../utils/acp-events'
@@ -48,7 +50,6 @@ import {
   resolveSlashCommandContext,
   type SlashCommandContext,
 } from '../utils/slash-command'
-import type { AcpAvailableCommand } from '../utils/acp-events'
 import {
   applyFileMentionCompletion,
   resolveFileMentionContext,
@@ -434,8 +435,25 @@ const executionBanner = computed(() => {
   if (tracked.state === 'error') {
     return { kind: 'error', tone: 'err', text: '执行失败：未收到成功结果' }
   }
+  if (tracked.state === 'locally_cancelled') {
+    return localCancelBanner.value
+  }
   return null
 })
+
+/**
+ * 本地中断后的取消观察横幅（与远端事实分离，不谎报远端已停止）：
+ * - 已请求取消：显示「已中断 · 等待远端确认」；
+ * - 取消失败 / 远端未确认：显示「本地已中断，远端停止未确认」并保留重新核对入口。
+ */
+const localCancelBanner = computed(() => resolveLocalCancelBanner(agent.conversation.value))
+
+/**
+ * 重新核对当前轮次的远端状态（只读状态接口，不重复发送取消、不改写本地中断标记）。
+ */
+function recheckRemoteStop(): void {
+  void agent.recheckRemoteStatus()
+}
 
 /**
  * 上下文用量文案（来自 usage_update 事件的 used/size），展示在流式阶段标签旁。
@@ -813,7 +831,14 @@ function compactTypeLabel(compactType: string | undefined): string {
 
 function messageStatusLabel(msg: AcpChatMessage): string {
   if (msg.status === 'streaming') return '生成中'
-  if (msg.status === 'cancelled') return '已中断'
+  if (msg.status === 'cancelled') {
+    // 本地已中断：区分「等待远端确认」与「远端未确认」，不把本地中断当成远端已停止
+    const state = agent.conversation.value
+    if (state.executionState === 'locally_cancelled') {
+      return state.cancelStatus === 'unconfirmed' ? '已中断 · 远端未确认' : '已中断 · 等待远端确认'
+    }
+    return '已中断'
+  }
   if (msg.status === 'error') return msg.errorMessage === '结果待确认' ? '结果待确认' : '异常'
   return ''
 }
@@ -1283,7 +1308,15 @@ watch(
             role="status"
             aria-live="polite"
           >
-            {{ executionBanner.text }}
+            <span>{{ executionBanner.text }}</span>
+            <el-button
+              v-if="executionBanner.kind === 'cancelled-unconfirmed'"
+              link
+              size="small"
+              class="ac-banner-action"
+              @click="recheckRemoteStop()"
+              >重新核对</el-button
+            >
           </div>
           <div v-if="agent.actionError.value" class="ac-banner is-err" role="alert">
             <span>{{ agent.actionError.value }}</span>
@@ -1921,6 +1954,9 @@ watch(
   border-color: color-mix(in oklch, var(--danger) 42%, transparent);
   background: var(--danger-soft);
   color: var(--danger);
+}
+.ac-banner-action {
+  margin-left: auto;
 }
 /* 实时阶段标签：挂在流式助手气泡头部的阶段状态（随 agentPhase 推送变化） */
 .ac-phase-tag {
