@@ -82,6 +82,7 @@ import {
 } from './services/herdr-story-service.js'
 import { createAppHcLifecycle, createCliRunner } from './services/app-hc-story-service.js'
 import { CodeBuddyApi } from './services/codebuddy-api.js'
+import { AcpConnectionOwner } from './services/acp-connection-owner.js'
 import { ScheduledTaskClient } from './services/scheduled-tasks.js'
 import { CronExecutionReader } from './services/cron-executions.js'
 import { CronService } from './services/cron/cron-service.js'
@@ -149,6 +150,10 @@ export interface ServerOptions {
    * 可选的 ACP 回放采集错误日志回调（帧解析 / 回调异常）；未提供时默认接入 `app.log.warn({ code, ... })`。
    */
   logAcpReplayError?: (info: AcpReplayErrorLog) => void
+  /** 空闲 ACP 连接回收宽限期（毫秒）；测试可注入短值 */
+  acpIdleReleaseMs?: number
+  /** 注入 Node 侧 ACP 连接所有者（测试可替换） */
+  acpConnectionOwner?: AcpConnectionOwner
   /**
    * 可选：请求范围内稳定的事件来源标签（透传给 ACP 回放采集日志的 `source`）；缺省 `acp` / `acp-get`。
    * 与 ACP 路由的 `replaySource` 共用同一解析器类型。
@@ -776,8 +781,21 @@ export function buildServer(options: ServerOptions): FastifyInstance {
 
   // 定时巡检路由与 MCP 工具共用同一用例服务
   registerCronRoutes(app, { cronService, onCronsChanged: notifier.cronChanged })
+  const acpConnectionOwner =
+    options.acpConnectionOwner ??
+    new AcpConnectionOwner({
+      ensureStoryService,
+      api: codeBuddyApi,
+      ...(options.acpIdleReleaseMs !== undefined
+        ? { idleReleaseMs: options.acpIdleReleaseMs }
+        : {}),
+    })
+  app.addHook('onClose', async () => {
+    acpConnectionOwner.releaseAll()
+  })
   registerStoryServiceRoutes(app, {
     supervisor: storyServiceSupervisor,
+    onServiceReleased: (storyId) => acpConnectionOwner.release(storyId),
     ...(options.serviceMonitor ? { monitor: options.serviceMonitor } : {}),
     mappings: cronMappings,
     client: scheduledTasks,
@@ -798,6 +816,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   registerAcpRoutes(app, {
     ensureStoryService,
     api: codeBuddyApi,
+    connectionOwner: acpConnectionOwner,
     // 帧解析 / 采集回调异常的结构化日志（不中断透传）
     logReplayError: logAcpReplayError,
     ...(options.replaySource ? { replaySource: options.replaySource } : {}),

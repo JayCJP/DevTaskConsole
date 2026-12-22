@@ -30,6 +30,8 @@ export interface StoryServiceRouteDeps {
   snapshotProvider: (force?: boolean) => Promise<Snapshot>
   /** 服务启动/停止/删除成功后回调（失效实例页与定时页页面缓存） */
   onServiceChanged?: () => void
+  /** 服务停止/删除后释放该实例的常驻 ACP 连接（不触发上游请求） */
+  onServiceReleased?: (storyId: string) => void
 }
 
 /**
@@ -45,6 +47,7 @@ function instanceActionDepsOf(deps: StoryServiceRouteDeps): InstanceActionDeps {
     workspacesRoot: deps.workspacesRoot,
     snapshotProvider: deps.snapshotProvider,
     ...(deps.onServiceChanged ? { onServiceChanged: deps.onServiceChanged } : {}),
+    ...(deps.onServiceReleased ? { onServiceReleased: deps.onServiceReleased } : {}),
   }
 }
 
@@ -190,4 +193,3 @@ function publicStoryService(service: StoryService): {
     ...(service.error ? { error: service.error } : {}),
   }
 }
-

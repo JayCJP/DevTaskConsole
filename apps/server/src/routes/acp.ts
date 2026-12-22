@@ -3,6 +3,7 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { acpConnectResponseSchema, acpJsonRpcRequestSchema } from '@devtask/shared'
 import { CodeBuddyApi, CodeBuddyApiError, unwrapCodeBuddyData } from '../services/codebuddy-api.js'
+import { AcpConnectionOwner } from '../services/acp-connection-owner.js'
 import type { StoryService } from '../services/story-service-supervisor.js'
 import { appendSessionReplayEvents, type ReplayAppendResult } from '../aggregator/sessions-cache.js'
 import { codeBuddyError, StoryWorkspaceUnavailableError } from './errors.js'
@@ -143,6 +144,8 @@ export interface AcpRouteDeps {
   ) => Promise<StoryService>
   /** CodeBuddy 原始 API 客户端 */
   api: CodeBuddyApi
+  /** Node 侧 ACP 连接所有者；提供后浏览器不再直接持有 connectionId */
+  connectionOwner?: AcpConnectionOwner
   /**
    * 一次 ACP 交互结束后的回调（正常结束 / 上游报错 / 客户端 abort 都会调用，放在 finally 里）。
    * 用于失效会话相关缓存与回放写切换：session/new 全量清；有 sessionId 的写操作在采集成功时保留回放增量，
@@ -712,10 +715,34 @@ function buildExchangeInput(
  * POST 响应流与 GET 通知流都采集 `session/update` 并写入会话回放缓存（双流共享去重集合）。
  */
 export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): void {
+  /**
+   * 解析请求使用的 ACP 连接 ID：有显式头（其他既有调用方）时沿用，否则由 Node 所有者提供。
+   * @param storyId 需求 ID
+   * @param explicitConnectionId 请求头携带的连接 ID
+   * @returns 连接 ID 与是否由 Node 托管
+   */
+  async function resolveConnection(
+    storyId: string,
+    explicitConnectionId: string | undefined,
+    readOnly = false,
+  ): Promise<{ connectionId: string; managed: boolean }> {
+    // 显式连接头为既有调用方（含未升级页面）保留原代理行为。
+    if (explicitConnectionId) return { connectionId: explicitConnectionId, managed: false }
+    if (!deps.connectionOwner) {
+      throw new CodeBuddyApiError(400, 'Missing acp-connection-id header.')
+    }
+    const connection = await deps.connectionOwner.ensure(storyId, readOnly)
+    return { connectionId: connection.connectionId, managed: true }
+  }
+
   app.post('/api/v1/stories/:storyId/acp/connect', async (request, reply) => {
     const params = storyParamsSchema.safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
     try {
+      if (deps.connectionOwner) {
+        const connection = await deps.connectionOwner.ensure(params.data.storyId)
+        return { connectionId: connection.connectionId }
+      }
       const service = await deps.ensureStoryService(params.data.storyId)
       const result = await deps.api.request(service.port, '/api/v1/acp/connect', 'POST')
       const parsed = acpConnectResponseSchema.safeParse(unwrapCodeBuddyData(result))
@@ -730,15 +757,21 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
 
   app.get('/api/v1/stories/:storyId/acp', async (request, reply) => {
     const params = storyParamsSchema.safeParse(request.params)
-    const connectionId = readConnectionId(request)
-    if (!params.success || !connectionId) return invalidParameters(reply)
+    if (!params.success) return invalidParameters(reply)
 
     const controller = new AbortController()
     reply.raw.once('close', () => {
       if (!reply.raw.writableEnded) controller.abort()
     })
     try {
+      const { connectionId, managed } = await resolveConnection(
+        params.data.storyId,
+        readConnectionId(request),
+        true,
+      )
       const service = await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
+      const releaseUse = managed ? deps.connectionOwner?.beginUse(params.data.storyId) : undefined
+      controller.signal.addEventListener('abort', () => releaseUse?.(), { once: true })
       const upstream = await deps.api.openStream(service.port, '/api/v1/acp', controller.signal, {
         method: 'GET',
         headers: { 'acp-connection-id': connectionId },
@@ -750,12 +783,16 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
         'get',
         ACP_NOTIFICATION_METHOD,
       )
-      await pipeAcpUpstreamResponse(upstream, reply, undefined, {
-        source: 'get',
-        method: ACP_NOTIFICATION_METHOD,
-        onSessionUpdate: collector.onSessionUpdate,
-        onError: collector.onError,
-      })
+      try {
+        await pipeAcpUpstreamResponse(upstream, reply, undefined, {
+          source: 'get',
+          method: ACP_NOTIFICATION_METHOD,
+          onSessionUpdate: collector.onSessionUpdate,
+          onError: collector.onError,
+        })
+      } finally {
+        releaseUse?.()
+      }
     } catch (error) {
       if (reply.sent) return
       return acpUpstreamError(request, reply, error)
@@ -764,9 +801,8 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
 
   app.post('/api/v1/stories/:storyId/acp', async (request, reply) => {
     const params = storyParamsSchema.safeParse(request.params)
-    const connectionId = readConnectionId(request)
     const body = acpJsonRpcRequestSchema.safeParse(request.body)
-    if (!params.success || !connectionId || !body.success) return invalidParameters(reply)
+    if (!params.success || !body.success) return invalidParameters(reply)
 
     const controller = new AbortController()
     reply.raw.once('close', () => {
@@ -778,8 +814,12 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
     const requestSessionId =
       typeof body.data.params?.sessionId === 'string' ? body.data.params.sessionId : undefined
     const collector = createExchangeCollector(deps, storyId, 'post', method)
+    let releaseUse: (() => void) | undefined
     try {
+      const { connectionId, managed } = await resolveConnection(storyId, readConnectionId(request))
       const service = await deps.ensureStoryService(storyId)
+      releaseUse = managed ? deps.connectionOwner?.beginUse(storyId) : undefined
+      controller.signal.addEventListener('abort', () => releaseUse?.(), { once: true })
       const upstream = await deps.api.openStream(service.port, '/api/v1/acp', controller.signal, {
         method: 'POST',
         body: body.data,
@@ -834,14 +874,25 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
     } catch (error) {
       if (reply.sent) return
       return acpUpstreamError(request, reply, error)
+    } finally {
+      releaseUse?.()
     }
   })
 
   app.delete('/api/v1/stories/:storyId/acp', async (request, reply) => {
     const params = storyParamsSchema.safeParse(request.params)
-    const connectionId = readConnectionId(request)
-    if (!params.success || !connectionId) return invalidParameters(reply)
+    if (!params.success) return invalidParameters(reply)
     try {
+      const { connectionId, managed } = await resolveConnection(
+        params.data.storyId,
+        readConnectionId(request),
+        true,
+      )
+      if (managed) {
+        // 主动断开只释放 Node 侧连接，不向已停止实例发送 DELETE（避免误唤醒）。
+        deps.connectionOwner?.release(params.data.storyId)
+        return reply.code(204).send()
+      }
       const service = await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
       await deps.api.request(service.port, '/api/v1/acp', 'DELETE', undefined, {
         headers: { 'acp-connection-id': connectionId },
