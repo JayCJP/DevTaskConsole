@@ -92,6 +92,19 @@ export type AcpAgentPhase =
   | 'retrying'
   | 'idle'
 
+/** 九种上游阶段与空闲（顺序与 OpenAPI AgentPhaseInfo.phase 一致） */
+export const ACP_AGENT_PHASES: readonly AcpAgentPhase[] = [
+  'preparing',
+  'model_requesting',
+  'model_streaming',
+  'model_done',
+  'tool_executing',
+  'waiting_for_permission',
+  'waiting_for_user',
+  'retrying',
+  'idle',
+]
+
 /** Agent 阶段展示文案 */
 export interface AcpAgentPhaseLabel {
   /** 中文阶段摘要，如「正在调用工具」 */
@@ -135,6 +148,39 @@ export function resolveAgentPhaseLabel(
     default:
       return null
   }
+}
+
+/**
+ * 将轮次执行阶段（来自 node `turn.status` / 轮次状态快照）映射为展示文案与色调。
+ * 复用 `resolveAgentPhaseLabel`，未知阶段不猜测、返回 null。
+ * @param phase 阶段值
+ * @param toolName 当前执行工具名（仅 tool_executing / waiting_for_permission 有值）
+ * @returns 阶段标签或 null
+ */
+export function resolveTurnPhaseLabel(
+  phase: string | undefined,
+  toolName?: string,
+): AcpAgentPhaseLabel | null {
+  return resolveAgentPhaseLabel(phase, toolName)
+}
+
+/**
+ * 格式化「已用时间」：用于长时间无新正文时给出持续计时，避免被误判为卡死。
+ * @param startedAt 起始时间戳（毫秒）
+ * @param now 当前时间（毫秒）
+ * @returns 如「0 秒」「1 分 4 秒」「1 小时 1 分」；入参非法返回 null
+ */
+export function formatElapsed(startedAt: number | undefined, now: number): string | null {
+  if (typeof startedAt !== 'number' || !Number.isFinite(startedAt)) return null
+  const elapsedMs = Math.max(0, now - startedAt)
+  const totalSeconds = Math.floor(elapsedMs / 1000)
+  if (totalSeconds < 60) return `${totalSeconds} 秒`
+  const totalMinutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  if (totalMinutes < 60) return `${totalMinutes} 分 ${seconds} 秒`
+  const hours = Math.floor(totalMinutes / 60)
+  const minutes = totalMinutes % 60
+  return `${hours} 小时 ${minutes} 分`
 }
 
 /**

@@ -1,13 +1,23 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  applyExecutionUnconfirmed,
   applySessionUpdate,
   buildConversationFromReplay,
   createEmptyConversationState,
+  deriveSessionExecutionMark,
   type AcpConversationState,
 } from './acp-events'
 
 function buildState(): AcpConversationState {
   return createEmptyConversationState()
+}
+
+/** 构造一条 session_info_update 阶段推送。 */
+function phaseUpdate(phase: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    sessionUpdate: 'session_info_update',
+    _meta: { 'codebuddy.ai/agentPhase': { phase, startedAt: 1000, ...extra } },
+  }
 }
 
 /**
@@ -612,5 +622,220 @@ describe('回放与追加增量混合重建', () => {
     applySessionUpdate(state, agentChunk('实时内容', 'a-live'))
     expect(state.messages[1]!.status).toBe('streaming')
     expect(state.messages[1]!.content).toBe('实时内容')
+  })
+})
+
+describe('轮次执行事实与终态收敛', () => {
+  it('model_done 不是整轮结束；等待审批归入 waiting_permission，权限解决后清除待处理项', () => {
+    const state = createEmptyConversationState()
+    state.messages.push({
+      id: 'a-exec',
+      role: 'assistant',
+      content: '正文',
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      interruptions: [],
+      status: 'streaming',
+      createdAt: 1,
+    })
+    applySessionUpdate(state, {
+      sessionUpdate: 'session_info_update',
+      _meta: { 'codebuddy.ai/agentPhase': { phase: 'model_done', startedAt: 2000 } },
+    })
+    expect(state.executionState).toBe('running')
+    expect(state.messages[0]!.status).toBe('streaming')
+
+    applySessionUpdate(state, phaseUpdate('waiting_for_permission', { toolName: 'Write' }))
+    expect(state.executionState).toBe('waiting_permission')
+    expect(state.executionToolName).toBe('Write')
+
+    applySessionUpdate(state, {
+      sessionUpdate: 'session_info_update',
+      _meta: {
+        'codebuddy.ai/permissionResolved': true,
+        'codebuddy.ai/toolCallId': 'call-1',
+        'codebuddy.ai/decision': 'allow',
+      },
+    })
+    expect(state.executionState).toBe('running')
+    expect(state.executionToolName).toBeUndefined()
+  })
+
+  it('session_end(end_turn) 才收敛为 completed；缺少终态由结果待确认工具收敛为 unconfirmed', () => {
+    const state = createEmptyConversationState()
+    state.messages.push({
+      id: 'a-1',
+      role: 'assistant',
+      content: '已完成',
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      interruptions: [],
+      status: 'streaming',
+      createdAt: 1,
+    })
+    applySessionUpdate(state, phaseUpdate('model_streaming'))
+    applySessionUpdate(state, { sessionUpdate: 'session_end', stopReason: 'end_turn' })
+    expect(state.executionState).toBe('completed')
+    expect(state.messages[0]!.status).toBe('done')
+
+    const pending = createEmptyConversationState()
+    pending.messages.push(
+      {
+        id: 'local-assistant-1',
+        role: 'assistant',
+        content: '部分正文',
+        thought: '',
+        toolCalls: [],
+        plan: [],
+        interruptions: [],
+        status: 'streaming',
+        createdAt: 1,
+      },
+      {
+        id: 'local-assistant-2',
+        role: 'assistant',
+        content: '',
+        thought: '',
+        toolCalls: [],
+        plan: [],
+        interruptions: [],
+        status: 'streaming',
+        createdAt: 2,
+      },
+    )
+    applySessionUpdate(
+      pending,
+      phaseUpdate('tool_executing', { toolName: 'Bash', startedAt: 3000 }),
+    )
+    applyExecutionUnconfirmed(pending)
+    expect(pending.executionState).toBe('unconfirmed')
+    // 保留最后已知阶段与时间，不置成功
+    expect(pending.agentPhase).toBe('tool_executing')
+    expect(pending.executionToolName).toBe('Bash')
+    expect(pending.executionPhaseStartedAt).toBe(3000)
+    // 结果待确认后迟到的 session_end(end_turn) 不得改写终态为成功
+    applySessionUpdate(pending, { sessionUpdate: 'session_end', stopReason: 'end_turn' })
+    expect(pending.executionState).toBe('unconfirmed')
+    expect(pending.messages[0]!.status).toBe('done')
+    expect(pending.messages[1]!.status).toBe('error')
+    expect(pending.messages[1]!.errorMessage).toBe('结果待确认')
+  })
+
+  it('session_end(cancelled/refusal) 分别收敛为 cancelled / refusal，且迟到的 session_end 不重复改写终态', () => {
+    const state = createEmptyConversationState()
+    state.messages.push({
+      id: 'a-2',
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      interruptions: [],
+      status: 'streaming',
+      createdAt: 1,
+    })
+    applySessionUpdate(state, phaseUpdate('model_streaming'))
+    applySessionUpdate(state, { sessionUpdate: 'session_end', stopReason: 'cancelled' })
+    expect(state.executionState).toBe('cancelled')
+    applySessionUpdate(state, { sessionUpdate: 'session_end', stopReason: 'end_turn' })
+    expect(state.executionState).toBe('cancelled')
+
+    const refused = createEmptyConversationState()
+    refused.messages.push({
+      id: 'a-3',
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      interruptions: [],
+      status: 'streaming',
+      createdAt: 1,
+    })
+    applySessionUpdate(refused, phaseUpdate('model_streaming'))
+    applySessionUpdate(refused, {
+      sessionUpdate: 'session_end',
+      stopReason: 'refusal',
+      errorMessage: '拒绝执行',
+    })
+    expect(refused.executionState).toBe('refusal')
+    expect(refused.messages[0]!.status).toBe('error')
+  })
+
+  it('会话列表状态标记：执行中 / 待审批 / 等待回答 / 结果待确认，空闲与未知不显示', () => {
+    const running = createEmptyConversationState()
+    running.executionState = 'running'
+    expect(deriveSessionExecutionMark('running')).toEqual({ kind: 'running', label: '执行中' })
+
+    const permission = createEmptyConversationState()
+    applySessionUpdate(permission, phaseUpdate('waiting_for_permission', { toolName: 'Bash' }))
+    expect(deriveSessionExecutionMark(permission.executionState)).toEqual({
+      kind: 'permission',
+      label: '待审批',
+    })
+    const answer = createEmptyConversationState()
+    applySessionUpdate(answer, phaseUpdate('waiting_for_user'))
+    expect(deriveSessionExecutionMark(answer.executionState)).toEqual({
+      kind: 'answer',
+      label: '等待回答',
+    })
+    expect(deriveSessionExecutionMark('unconfirmed')).toEqual({
+      kind: 'unconfirmed',
+      label: '结果待确认',
+    })
+    expect(deriveSessionExecutionMark('completed')).toBeNull()
+    expect(deriveSessionExecutionMark('cancelled')).toBeNull()
+    expect(deriveSessionExecutionMark(undefined)).toBeNull()
+  })
+})
+
+describe('托管轮次：模型输出多段不提前收尾，只由明确终态收敛', () => {
+  it('托管占位消息内 model_done 与第二个 messageId 不结束轮次，session_end 才收尾', () => {
+    const state = createEmptyConversationState()
+    state.messages.push({
+      id: 'local-assistant-9',
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      interruptions: [],
+      status: 'streaming',
+      createdAt: 1,
+    })
+    state.managedAssistantId = 'local-assistant-9'
+    state.executionState = 'running'
+    applySessionUpdate(state, {
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'm-1',
+      content: { type: 'text', text: '先看目录' },
+    })
+    applySessionUpdate(state, {
+      sessionUpdate: 'session_info_update',
+      _meta: { 'codebuddy.ai/agentPhase': { phase: 'model_done', startedAt: 1000 } },
+    })
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0]!.status).toBe('streaming')
+    expect(state.executionState).toBe('running')
+    applySessionUpdate(state, {
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'm-2',
+      content: { type: 'text', text: '再执行工具' },
+    })
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0]!.content).toBe('先看目录再执行工具')
+    expect(state.messages[0]!.status).toBe('streaming')
+    // 双推重复分片不重复累积
+    applySessionUpdate(state, {
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'm-2',
+      content: { type: 'text', text: '再执行工具' },
+    })
+    expect(state.messages[0]!.content).toBe('先看目录再执行工具')
+    applySessionUpdate(state, { sessionUpdate: 'session_end', stopReason: 'end_turn' })
+    expect(state.messages[0]!.status).toBe('done')
+    expect(state.executionState).toBe('completed')
   })
 })
