@@ -13,7 +13,11 @@ import {
   type ManagedSettingResult,
 } from '../services/acp-turn-manager.js'
 import type { StoryService } from '../services/story-service-supervisor.js'
-import { appendSessionReplayEvents, type ReplayAppendResult } from '../aggregator/sessions-cache.js'
+import {
+  appendSessionReplayEvents,
+  peekSessionReplayEvents,
+  type ReplayAppendResult,
+} from '../aggregator/sessions-cache.js'
 import { codeBuddyError, StoryWorkspaceUnavailableError } from './errors.js'
 import { acpConnectionIdSchema, codeBuddySessionIdSchema, storyParamsSchema } from './schemas.js'
 import { invalidParameters } from './support.js'
@@ -476,6 +480,20 @@ function readConnectionId(request: FastifyRequest): string | undefined {
   if (typeof header !== 'string') return undefined
   const parsed = acpConnectionIdSchema.safeParse(header)
   return parsed.success ? parsed.data : undefined
+}
+
+/**
+ * 按会话读取最近的回放缓存内容（不访问上游、不写入缓存）。
+ * 仅用于状态接口附带历史事件；缓存缺失/过期时返回 undefined。
+ * @param storyId 需求 ID
+ * @param sessionId 会话 ID
+ * @returns 规范回放事件数组或 undefined
+ */
+function readCachedReplayEvents(
+  storyId: string,
+  sessionId: string,
+): Array<Record<string, unknown>> | undefined {
+  return peekSessionReplayEvents(storyId, sessionId)
 }
 
 function acpUpstreamError(
@@ -1040,6 +1058,11 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
     }
     const sessionId = (request.params as { id: string }).id
     const status = deps.turnManager.getSessionStatus(params.data.storyId, sessionId)
+    // 查询参数 `replay=1` 时附带可恢复的历史事件（来自当前回放缓存，不触发上游代理），
+    // 供历史会话首次打开时与活动轮次状态一起展示，同时避免调用方再走一次完整 /replay 请求。
+    const query = (request.query ?? {}) as Record<string, unknown>
+    const withReplay = query.replay === '1' || query.replay === 1
+    const history = withReplay ? readCachedReplayEvents(params.data.storyId, sessionId) : undefined
     // 连接只读信息：上游连接状态与实例代次（不发起上游请求、不唤醒已停止实例）
     const connection = deps.connectionOwner?.getConnectionInfo(params.data.storyId)
     const instanceGeneration = deps.turnManager.getInstanceGeneration(params.data.storyId)
@@ -1047,6 +1070,7 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
       ...status,
       ...(connection ? { connection } : {}),
       instanceGeneration,
+      ...(history ? { history } : {}),
     }
   })
 

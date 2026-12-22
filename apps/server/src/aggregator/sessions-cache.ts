@@ -1451,6 +1451,28 @@ function fallbackReplayAppend(
 }
 
 /**
+ * 读取某会话当前回放缓存的只读副本（不访问上游、不写回、不推进版本）。
+ * 缓存过期或无缓存时返回 undefined，供状态接口在不触发代理请求的情况下附带已知历史。
+ * @param storyId 需求（Story）ID
+ * @param sessionId 会话 ID
+ * @returns 回放事件数组的浅拷贝；无可用缓存返回 undefined
+ */
+export function peekSessionReplayEvents(
+  storyId: string,
+  sessionId: string,
+): Array<Record<string, unknown>> | undefined {
+  const key = replayKeyOf(storyId, sessionId)
+  const cached = replayBySession.get(key)
+  if (!cached || isReplayEntryExpired(cached, Date.now())) return undefined
+  const events = (cached.value as { events?: unknown } | undefined)?.events
+  if (!Array.isArray(events)) return undefined
+  return events.filter(
+    (event): event is Record<string, unknown> =>
+      typeof event === 'object' && event !== null && !Array.isArray(event),
+  )
+}
+
+/**
  * 读取会话用量缓存（3 小时 TTL）。
  * @param storyId Story ID
  * @param sessionId 会话 ID
