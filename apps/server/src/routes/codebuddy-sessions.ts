@@ -35,6 +35,11 @@ import {
   renameCachedSession,
   updateCachedPins,
 } from '../aggregator/sessions-cache.js'
+import {
+  clearReplyConfirmation,
+  clearStoryReplyConfirmations,
+  recordLightReply,
+} from '../aggregator/reply-confirm.js'
 
 /** 会话子接口（live/cost）单次上游超时：8 秒；超时由 sessionUpstreamError 映射为 504 */
 const SESSION_SUB_TIMEOUT_MS = 8_000
@@ -270,9 +275,11 @@ export function registerCodeBuddySessionRoutes(
         'POST',
         body.data,
       )
-      // 就地更新缓存里的会话名（缓存存在时）；回放可能含旧会话摘要，一并清掉
+      // 就地更新缓存里的会话名（缓存存在时）；回放可能含旧会话摘要，一并清掉（失效会推进该会话回放版本）
       renameCachedSession(params.data.storyId, params.data.sessionId, body.data.name)
       invalidateSessionReplay(params.data.storyId, params.data.sessionId)
+      // 回放已被清空：该会话若仍有轻量回复待确认标记，一并清理，避免超时后重复回退/误记日志
+      clearReplyConfirmation(params.data.storyId, params.data.sessionId)
       return unwrapCodeBuddyData(result) ?? { ok: true }
     } catch (error) {
       return sessionUpstreamError(request, reply, error)
@@ -291,8 +298,15 @@ export function registerCodeBuddySessionRoutes(
         'POST',
         body.data,
       )
-      // 对话回复产生新消息/用量：清该会话回放与用量缓存；列表不重拉（高频读，等自然过期或下次写）
-      invalidateSessionReplay(params.data.storyId, params.data.sessionId)
+      // 轻量回复上游成功：向该会话回放追加合成的规范用户消息事件（带 light: 稳定消息 ID 与 light-reply 来源），
+      // 并设置/重置 30 秒助手确认宽限（窗口内收到助手消息分片或会话结束事件即确认；超时回退清空该会话回放）。
+      // 回放缓存不存在时事件进入待合并队列；追加 fallback 时缓存层已回退清空，不再重复清空。
+      recordLightReply({
+        storyId: params.data.storyId,
+        sessionId: params.data.sessionId,
+        text: body.data.text,
+      })
+      // 对话回复产生新用量/新消息：用量与实时缓存继续按原逻辑失效（不纳入增量）；列表不重拉（高频读，等自然过期或下次写）
       invalidateSessionCost(params.data.storyId, params.data.sessionId)
       invalidateLiveSession(params.data.storyId)
       return unwrapCodeBuddyData(result) ?? { delivered: true }
@@ -344,6 +358,9 @@ export function registerCodeBuddySessionRoutes(
         )
       }
       deps.invalidateSessionsCache?.(storyId)
+      // 删除会话会全量清空该需求缓存：同时清理该会话与该需求的轻量回复待确认标记与定时器，避免超时后误回退/记日志
+      clearReplyConfirmation(storyId, sessionId)
+      clearStoryReplyConfirmations(storyId)
       return { deleted: true, sessionId, affectedTasks: affected.map((mapping) => mapping.taskId) }
     } catch (error) {
       return sessionUpstreamError(request, reply, error)

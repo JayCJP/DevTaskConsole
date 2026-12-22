@@ -1,16 +1,82 @@
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { Writable } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
 import { buildServer } from './server.js'
 import {
   StoryServiceStoppedError,
   StoryServiceSupervisor,
 } from './services/story-service-supervisor.js'
+import {
+  REPLAY_MAX_EVENTS,
+  appendSessionReplayEvents,
+  getReplayCacheStats,
+  getReplayLogSink,
+  invalidateSessionsCache,
+  loadLiveSession,
+  loadSessionCost,
+  loadSessionReplay,
+  loadSessionsPage,
+  resetReplayCacheStats,
+  setReplayLogSink,
+} from './aggregator/sessions-cache.js'
 
 const accessToken = 'd'.repeat(64)
 const workspace = 'C:\\workspaces\\story-one\\repo'
 let upstream: Server | undefined
 let app: ReturnType<typeof buildServer> | undefined
+/** 端到端上游命中计数：`METHOD /path` → 次数（afterEach 清空） */
+const hits = new Map<string, number>()
+/**
+ * 读取某上游键的命中次数（缺省 0）。
+ * @param key `METHOD /path` 键
+ * @returns 命中次数
+ */
+function hitCount(key: string): number {
+  return hits.get(key) ?? 0
+}
+
+/** 从 `logStream` 捕获到的 JSON 日志行解析结果 */
+interface CapturedLogLine {
+  level?: number
+  code?: string
+  storyId?: string
+  sessionId?: string
+  source?: string
+  method?: string
+  error?: unknown
+  [key: string]: unknown
+}
+
+/**
+ * 收集写入的日志文本并按行解析为 JSON（忽略空行 / 非 JSON）。
+ * @returns 读取累计日志行的函数
+ */
+function createLogCollector(): {
+  stream: NodeJS.WritableStream
+  lines: () => CapturedLogLine[]
+  text: () => string
+} {
+  let buffer = ''
+  const stream = new Writable({
+    write(chunk: Buffer | string, _encoding, callback) {
+      buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+      callback()
+    },
+  })
+  const lines = (): CapturedLogLine[] =>
+    buffer
+      .split(/\r?\n/)
+      .filter((line) => line.trim().length > 0)
+      .flatMap((line) => {
+        try {
+          return [JSON.parse(line) as CapturedLogLine]
+        } catch {
+          return []
+        }
+      })
+  return { stream, lines, text: () => buffer }
+}
 
 const recordedRequests: Array<{
   method: string
@@ -29,6 +95,7 @@ afterEach(async () => {
   app = undefined
   upstream = undefined
   recordedRequests.length = 0
+  hits.clear()
 })
 
 async function listen(target: Server): Promise<void> {
@@ -38,7 +105,22 @@ async function listen(target: Server): Promise<void> {
   })
 }
 
-function buildTestServer(port: number, options: { stopped?: boolean } = {}) {
+/**
+ * 构造测试用控制台服务（监督器与快照桩；可注入内存日志流与 ACP 错误日志回调）。
+ * @param port 上游端口
+ * @param options 覆盖项：stopped 模拟服务停止、logStream 捕获 JSON 日志行、logAcpReplayError 替换错误日志回调
+ * @returns Fastify 应用
+ */
+function buildTestServer(
+  port: number,
+  options: {
+    stopped?: boolean
+    logStream?: NodeJS.WritableStream
+    logAcpReplayError?: Parameters<typeof buildServer>[0]['logAcpReplayError']
+    replaySource?: Parameters<typeof buildServer>[0]['replaySource']
+    replayLogSink?: Parameters<typeof buildServer>[0]['replayLogSink']
+  } = {},
+) {
   const supervisor = new StoryServiceSupervisor({ dataDirectory: 'C:\\devtask-test-data' })
   supervisor.inspect = async (storyId) => ({
     storyId,
@@ -61,9 +143,12 @@ function buildTestServer(port: number, options: { stopped?: boolean } = {}) {
   }
   return buildServer({
     token: accessToken,
-    logger: false,
+    ...(options.logStream ? { logStream: options.logStream } : { logger: false }),
     workspacesRoot: 'C:\\workspaces',
     storyServiceSupervisor: supervisor,
+    ...(options.logAcpReplayError ? { logAcpReplayError: options.logAcpReplayError } : {}),
+    ...(options.replaySource ? { replaySource: options.replaySource } : {}),
+    ...(options.replayLogSink ? { replayLogSink: options.replayLogSink } : {}),
     snapshotProvider: async () => ({
       snapshotAt: '2026-01-01T00:00:00.000Z',
       channels: {},
@@ -392,5 +477,1004 @@ describe('CodeBuddy Sessions & ACP proxy routes', () => {
     expect(listRes.statusCode).toBe(503)
     expect(replayRes.statusCode).toBe(503)
     expect(liveRes.statusCode).toBe(503)
+  })
+})
+
+/** 构造一条 SSE `session/update` JSON-RPC 消息 */
+function updateMessage(
+  sessionId: string,
+  update: Record<string, unknown>,
+): Record<string, unknown> {
+  return { jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } }
+}
+
+/** 构造 `agent_message_chunk` 更新体 */
+function chunkUpdate(messageId: string, text: string): Record<string, unknown> {
+  return {
+    sessionUpdate: 'agent_message_chunk',
+    messageId,
+    content: { type: 'text', text },
+    _meta: { 'codebuddy.ai/messageId': messageId },
+  }
+}
+
+/** 把 JSON-RPC 消息数组编码为 SSE/NDJSON 响应文本 */
+function ndjsonBody(messages: Array<Record<string, unknown>>): string {
+  return messages.map((msg) => `data: ${JSON.stringify(msg)}\n\n`).join('')
+}
+
+describe('ACP 提示词回放增量与失效切换（服务装配）', () => {
+  afterEach(async () => {
+    invalidateSessionsCache()
+    resetReplayCacheStats()
+    setReplayLogSink(undefined)
+  })
+
+  /**
+   * 启动可编程上游：按请求的 JSON-RPC method 返回 SSE 文本（bodyFor 返回 null 时回 204）。
+   * @param bodyFor 根据 method 返回 SSE 文本或 null
+   * @returns 上游端口
+   */
+  async function startAcpUpstream(
+    bodyFor: (method: string) => string | null,
+  ): Promise<AddressInfo['port']> {
+    upstream = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const url = request.url ?? ''
+        if (request.method === 'POST' && url === '/api/v1/acp/connect') {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ connectionId: 'conn-1', sessionToken: 'tok-1' }))
+          return
+        }
+        if (request.method === 'POST' && url === '/api/v1/acp') {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { method?: string }
+          const body = bodyFor(parsed.method ?? '')
+          if (body === null) {
+            response.writeHead(204).end()
+            return
+          }
+          response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          response.end(body)
+          return
+        }
+        response.writeHead(404).end()
+      })
+    })
+    await listen(upstream)
+    return (upstream.address() as AddressInfo).port
+  }
+
+  /**
+   * 预置某会话的会话列表/实时/回放/用量缓存，便于断言各失效分支。
+   * @returns 各缓存计数与读取器
+   */
+  async function seedCaches() {
+    let replayLoads = 0
+    let costLoads = 0
+    let liveLoads = 0
+    const loadReplay = () =>
+      loadSessionReplay('STORY-1', 's1', async () => {
+        replayLoads += 1
+        return { events: [] as Record<string, unknown>[] }
+      })
+    const loadCost = () =>
+      loadSessionCost('STORY-1', 's1', async () => {
+        costLoads += 1
+        return { total: { credits: 1 } }
+      })
+    const loadLive = () =>
+      loadLiveSession('STORY-1', async () => {
+        liveLoads += 1
+        return { sessionId: 's1' }
+      })
+    await loadReplay()
+    await loadCost()
+    await loadLive()
+    return {
+      loadReplay,
+      loadCost,
+      loadLive,
+      counts: () => ({ replayLoads, costLoads, liveLoads }),
+    }
+  }
+
+  const headers = { 'x-devtask-token': accessToken, 'acp-connection-id': 'conn-1' }
+
+  it('session/prompt 采集到事件：保留回放增量（不再清空回放），用量与实时缓存仍失效', async () => {
+    const port = await startAcpUpstream((method) =>
+      method === 'session/prompt'
+        ? ndjsonBody([
+            updateMessage('s1', chunkUpdate('m-1', 'hi')),
+            { jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn' } },
+          ])
+        : ndjsonBody([{ jsonrpc: '2.0', id: 1, result: {} }]),
+    )
+    app = buildTestServer(port)
+    const seeded = await seedCaches()
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers,
+      payload: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'session/prompt',
+        params: { sessionId: 's1', prompt: [{ type: 'text', text: 'hello' }] },
+      },
+    })
+    expect(res.statusCode).toBe(200)
+    // 等待服务端收尾完成（onAcpExchange 在流结束后执行）
+    await new Promise((resolve) => setTimeout(resolve, 60))
+
+    // 回放增量保留：仍命中缓存（loader 不被再次调用），且包含刚采集的事件
+    const replay = (await seeded.loadReplay()) as unknown as {
+      events: Array<{ update?: { content?: { text?: string } } }>
+    }
+    expect(replay.events).toHaveLength(1)
+    expect(replay.events[0]?.update?.content?.text).toBe('hi')
+    expect(seeded.counts().replayLoads).toBe(1)
+    expect(getReplayCacheStats().appendedEvents).toBe(1)
+
+    // 用量与实时缓存仍失效：需要重新加载
+    await seeded.loadCost()
+    await seeded.loadLive()
+    expect(seeded.counts().costLoads).toBe(2)
+    expect(seeded.counts().liveLoads).toBe(2)
+  })
+
+  it('session/prompt 未采集到事件（仅返回 result）：回退清空该会话回放，用量与实时仍失效', async () => {
+    const port = await startAcpUpstream((method) =>
+      method === 'session/prompt'
+        ? ndjsonBody([{ jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn' } }])
+        : ndjsonBody([{ jsonrpc: '2.0', id: 1, result: {} }]),
+    )
+    app = buildTestServer(port)
+    const seeded = await seedCaches()
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers,
+      payload: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'session/prompt',
+        params: { sessionId: 's1', prompt: [{ type: 'text', text: 'hello' }] },
+      },
+    })
+    expect(res.statusCode).toBe(200)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+
+    // 回放被清空：再次读取需要重新加载
+    await seeded.loadReplay()
+    expect(seeded.counts().replayLoads).toBe(2)
+    await seeded.loadCost()
+    await seeded.loadLive()
+    expect(seeded.counts().costLoads).toBe(2)
+    expect(seeded.counts().liveLoads).toBe(2)
+  })
+
+  it('session/prompt 非 SSE 响应（204）：未采集事件，回退清空该会话回放', async () => {
+    const port = await startAcpUpstream((method) => (method === 'session/prompt' ? null : null))
+    app = buildTestServer(port)
+    const seeded = await seedCaches()
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers,
+      payload: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'session/prompt',
+        params: { sessionId: 's1', prompt: [{ type: 'text', text: 'hello' }] },
+      },
+    })
+    expect(res.statusCode).toBe(204)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    await seeded.loadReplay()
+    expect(seeded.counts().replayLoads).toBe(2)
+  })
+
+  it('session/new 全量失效：清该需求会话列表、全部会话明细与实时缓存', async () => {
+    const port = await startAcpUpstream((method) =>
+      method === 'session/new'
+        ? ndjsonBody([{ jsonrpc: '2.0', id: 1, result: { sessionId: 's-new' } }])
+        : ndjsonBody([{ jsonrpc: '2.0', id: 1, result: {} }]),
+    )
+    app = buildTestServer(port)
+    // 预置：会话列表 + s1 回放/用量/实时
+    let listLoads = 0
+    await loadSessionsPage('STORY-1', async () => {
+      listLoads += 1
+      return { sessions: [], pinned: [] }
+    })
+    expect(listLoads).toBe(1)
+    const seeded = await seedCaches()
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers,
+      payload: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'session/new',
+        params: { cwd: workspace, mcpServers: [] },
+      },
+    })
+    expect(res.statusCode).toBe(200)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+
+    // 列表缓存被清：下一次读取重新调用上游 loader（invalidateSessionsCache 后 loader 结果不写回；手动调一次）
+    await loadSessionsPage('STORY-1', async () => {
+      listLoads += 1
+      return { sessions: [], pinned: [] }
+    })
+    expect(listLoads).toBe(2)
+    // 会话明细（回放/用量）与实时缓存也被清
+    await seeded.loadReplay()
+    await seeded.loadCost()
+    await seeded.loadLive()
+    expect(seeded.counts().replayLoads).toBe(2)
+    expect(seeded.counts().costLoads).toBe(2)
+    expect(seeded.counts().liveLoads).toBe(2)
+  })
+
+  it('session/prompt 流异常（上游连接中断）：回退清空该会话回放', async () => {
+    // 上游收到 session/prompt 后先推一条事件再直接销毁连接，模拟流出错
+    upstream = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const url = request.url ?? ''
+        if (request.method === 'POST' && url === '/api/v1/acp/connect') {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ connectionId: 'conn-1', sessionToken: 'tok-1' }))
+          return
+        }
+        if (request.method === 'POST' && url === '/api/v1/acp') {
+          response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          response.write(ndjsonBody([updateMessage('s1', chunkUpdate('m-err', '中断前'))]))
+          // 异常断开：首帧已被代理读取后再未正常结束响应即销毁 socket，模拟上游流中断
+          setTimeout(() => response.destroy(), 40)
+          return
+        }
+        response.writeHead(404).end()
+      })
+    })
+    await listen(upstream)
+    const port = (upstream.address() as AddressInfo).port
+    app = buildTestServer(port)
+    const seeded = await seedCaches()
+
+    let statusCode = 0
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/v1/stories/STORY-1/acp',
+        headers,
+        payload: {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'session/prompt',
+          params: { sessionId: 's1', prompt: [{ type: 'text', text: 'hello' }] },
+        },
+      })
+      statusCode = res.statusCode
+    } catch {
+      // 流异常时 inject 可能抛 ERR_STREAM_PREMATURE_CLOSE / terminated，属于预期
+    }
+    expect(statusCode).toBeGreaterThanOrEqual(0)
+    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    // 流异常回退：回放被清空，需要重新加载
+    await seeded.loadReplay()
+    expect(seeded.counts().replayLoads).toBe(2)
+  })
+})
+
+describe('回放可观测性装配：回放日志与 ACP 错误接入应用日志器（结构化、无正文）', () => {
+  afterEach(async () => {
+    invalidateSessionsCache()
+    resetReplayCacheStats()
+    setReplayLogSink(undefined)
+  })
+
+  const authHeaders = { 'x-devtask-token': accessToken, 'acp-connection-id': 'conn-1' }
+  // 带标记的敏感文本：用于验证任何日志都不泄露消息正文或凭据
+  const secretBody = 'SECRET_BODY_请勿写入日志_9f8e7d6c'
+  const secretCredential = 'cred_SECRET_ACCESS_5a4b3c2d'
+
+  it('真实请求路径（POST/GET 双流）触发追加成功与去重丢弃日志：JSON 行含 code/元信息，不含正文或凭据', async () => {
+    await loadSessionReplay('STORY-1', 's1', async () => ({ events: [] as unknown[] }))
+    // 请求流与通知流推送同一条事件：第一次追加成功，第二次命中去重丢弃
+    const sharedMessage = updateMessage('s1', chunkUpdate('m-obs-1', secretBody))
+    upstream = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (b: Buffer) => chunks.push(b))
+      request.on('end', () => {
+        const url = request.url ?? ''
+        if (url === '/api/v1/acp' && request.method === 'POST') {
+          response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          response.end(ndjsonBody([sharedMessage, { jsonrpc: '2.0', id: 1, result: {} }]))
+          return
+        }
+        if (url === '/api/v1/acp' && request.method === 'GET') {
+          response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          response.end(ndjsonBody([sharedMessage]))
+          return
+        }
+        response.writeHead(404).end()
+      })
+    })
+    await listen(upstream)
+    const log = createLogCollector()
+    app = buildTestServer((upstream.address() as AddressInfo).port, { logStream: log.stream })
+
+    // 请求体正文与模拟凭据头都带敏感标记：日志中不得出现
+    const postRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers: { ...authHeaders, authorization: `Bearer ${secretCredential}` },
+      payload: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'session/prompt',
+        params: { sessionId: 's1', prompt: [{ type: 'text', text: secretBody }] },
+      },
+    })
+    expect(postRes.statusCode).toBe(200)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    const getRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers: authHeaders,
+    })
+    expect(getRes.statusCode).toBe(200)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+
+    const parsed = log.lines()
+    const okLines = parsed.filter((line) => line.code === 'REPLAY_APPEND_OK')
+    expect(okLines).toHaveLength(1)
+    expect(okLines[0]).toMatchObject({
+      code: 'REPLAY_APPEND_OK',
+      storyId: 'STORY-1',
+      sessionId: 's1',
+      source: 'acp',
+      count: 1,
+      dropped: 0,
+    })
+    expect(typeof okLines[0]?.bytes).toBe('number')
+    const droppedLines = parsed.filter((line) => line.code === 'REPLAY_APPEND_DEDUP_DROPPED')
+    expect(droppedLines).toHaveLength(1)
+    expect(droppedLines[0]).toMatchObject({
+      code: 'REPLAY_APPEND_DEDUP_DROPPED',
+      storyId: 'STORY-1',
+      sessionId: 's1',
+      source: 'acp-get',
+      dropped: 1,
+    })
+    // 结构化输出到 pino JSON 行（带 level 与 msg），且不含正文/凭据
+    expect(typeof okLines[0]?.level).toBe('number')
+    expect(log.text()).not.toContain(secretBody)
+    expect(log.text()).not.toContain(secretCredential)
+    expect(getReplayCacheStats().appendedEvents).toBe(1)
+  })
+
+  it('真实请求路径触发待合并 / 回退（非法事件）/ 在途读取跳过写回 日志码', async () => {
+    const log = createLogCollector()
+    let replayLoads = 0
+    /** 上游对 POST /acp 的 SSE 响应（按方法可编程） */
+    let upstreamFor: (method: string) => string = () =>
+      ndjsonBody([{ jsonrpc: '2.0', id: 1, result: {} }])
+    upstream = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (b: Buffer) => chunks.push(b))
+      request.on('end', () => {
+        const url = request.url ?? ''
+        if (url === '/api/v1/acp' && request.method === 'POST') {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { method?: string }
+          response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          response.end(upstreamFor(parsed.method ?? ''))
+          return
+        }
+        response.writeHead(404).end()
+      })
+    })
+    await listen(upstream)
+    app = buildTestServer((upstream.address() as AddressInfo).port, { logStream: log.stream })
+
+    // 1) 待合并：会话 s-pending 回放未命中（不预置缓存），POST session/prompt 采集一条事件 → 写待合并队列
+    upstreamFor = (method) =>
+      method === 'session/prompt'
+        ? ndjsonBody([
+            updateMessage('s-pending', chunkUpdate('m-pending-1', secretBody)),
+            { jsonrpc: '2.0', id: 1, result: {} },
+          ])
+        : ndjsonBody([{ jsonrpc: '2.0', id: 1, result: {} }])
+    const pendingRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers: authHeaders,
+      payload: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'session/prompt',
+        params: { sessionId: 's-pending', prompt: [{ type: 'text', text: secretBody }] },
+      },
+    })
+    expect(pendingRes.statusCode).toBe(200)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+
+    // 2) 慢回放在途读取 + 期间追加非法事件触发回退：读取因版本变化跳过写回，追加本身 fallback 清空
+    let releaseLoader: (() => void) | undefined
+    const slowLoader = new Promise<void>((resolve) => {
+      releaseLoader = resolve
+    })
+    const replayPromise = loadSessionReplay('STORY-1', 's-fallback', async () => {
+      replayLoads += 1
+      await slowLoader
+      return { events: [] as unknown[] }
+    })
+    upstreamFor = (method) =>
+      method === 'session/prompt'
+        ? ndjsonBody([
+            updateMessage('s-fallback', { messageId: 'm-bad', content: { text: secretBody } }),
+            { jsonrpc: '2.0', id: 1, result: {} },
+          ])
+        : ndjsonBody([{ jsonrpc: '2.0', id: 1, result: {} }])
+    const fallbackRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers: authHeaders,
+      payload: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'session/prompt',
+        params: { sessionId: 's-fallback', prompt: [{ type: 'text', text: secretBody }] },
+      },
+    })
+    expect(fallbackRes.statusCode).toBe(200)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    releaseLoader?.()
+    await replayPromise
+
+    const parsed = log.lines()
+    const pendingLine = parsed.find((line) => line.code === 'REPLAY_APPEND_PENDING')
+    expect(pendingLine).toMatchObject({
+      code: 'REPLAY_APPEND_PENDING',
+      storyId: 'STORY-1',
+      sessionId: 's-pending',
+      source: 'acp',
+      count: 1,
+    })
+    const fallbackLine = parsed.find((line) => line.code === 'REPLAY_APPEND_FALLBACK')
+    expect(fallbackLine).toMatchObject({
+      code: 'REPLAY_APPEND_FALLBACK',
+      storyId: 'STORY-1',
+      sessionId: 's-fallback',
+      source: 'acp',
+      fallback: 'missing_session_update',
+    })
+    // 在途读取因版本变化跳过写回
+    const skippedLine = parsed.find((line) => line.code === 'REPLAY_APPEND_LOADER_SKIPPED_WRITE')
+    expect(skippedLine).toMatchObject({
+      code: 'REPLAY_APPEND_LOADER_SKIPPED_WRITE',
+      storyId: 'STORY-1',
+      sessionId: 's-fallback',
+      fallback: 'gen_changed',
+    })
+    expect(replayLoads).toBe(1)
+    expect(log.text()).not.toContain(secretBody)
+  })
+
+  it('ACP 采集回调异常：装配层默认 logReplayError 落 warn 日志（ACP_REPLAY_CALLBACK_ERROR，只含错误摘要、不含消息正文）', async () => {
+    await loadSessionReplay('STORY-1', 's1', async () => ({ events: [] as unknown[] }))
+    upstream = createServer((request, response) => {
+      request.resume()
+      request.on('end', () => {
+        response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+        response.end(
+          ndjsonBody([
+            updateMessage('s1', chunkUpdate('m-cb-err', secretBody)),
+            updateMessage('s1', chunkUpdate('m-cb-ok', '回调恢复后的事件')),
+            { jsonrpc: '2.0', id: 1, result: {} },
+          ]),
+        )
+      })
+    })
+    await listen(upstream)
+    const log = createLogCollector()
+    app = buildTestServer((upstream.address() as AddressInfo).port, {
+      logStream: log.stream,
+      // 来源标签生成器抛错 → 采集回调异常（由装配层默认 logAcpReplayError 记录，不中断透传）
+      replaySource: () => {
+        throw new Error('replay source label failed')
+      },
+    })
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers: authHeaders,
+      payload: { jsonrpc: '2.0', id: 1, method: 'session/prompt', params: { sessionId: 's1' } },
+    })
+    expect(res.statusCode).toBe(200)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+
+    const errorLines = log.lines().filter((line) => line.code === 'ACP_REPLAY_CALLBACK_ERROR')
+    // 两条采集事件各自触发一次采集回调异常
+    expect(errorLines.length).toBeGreaterThanOrEqual(1)
+    expect(errorLines[0]).toMatchObject({
+      code: 'ACP_REPLAY_CALLBACK_ERROR',
+      storyId: 'STORY-1',
+      method: 'session/prompt',
+      source: 'post',
+    })
+    // 只记录错误摘要（name/message），不记录事件正文
+    expect(errorLines[0]?.error).toMatchObject({
+      name: 'Error',
+      message: 'replay source label failed',
+    })
+    expect(log.text()).not.toContain(secretBody)
+    // 回调异常不中断透传
+    expect(res.body).toContain('m-cb-err')
+  })
+
+  it('onClose 恢复全局 sink：关闭后不再向已关闭应用的日志器写入', async () => {
+    invalidateSessionsCache()
+    await loadSessionReplay('STORY-1', 's1', async () => ({ events: [] as unknown[] }))
+    const log = createLogCollector()
+    upstream = createServer((request, response) => {
+      request.resume()
+      request.on('end', () => response.writeHead(404).end())
+    })
+    await listen(upstream)
+    app = buildTestServer((upstream.address() as AddressInfo).port, { logStream: log.stream })
+    await app.ready()
+    await app.close()
+    app = undefined
+    // 直接触发一次缓存追加（模拟关闭后的调用）：若 sink 未恢复，会写到已关闭应用的 stream
+    const before = log.lines().length
+    appendSessionReplayEvents('STORY-1', 's1', [
+      {
+        type: 'sessionUpdate',
+        sessionId: 's1',
+        update: chunkUpdate('m-after-close', '关闭后的追加'),
+      },
+    ])
+    // 全局 sink 已恢复为无（不会输出任何日志行）
+    expect(log.lines().length).toBe(before)
+  })
+
+  it('多实例关闭守卫：先关 A 不清除后建实例 B 已安装的 sink；关闭 B 后才清空', async () => {
+    invalidateSessionsCache()
+    const sinkA = () => {}
+    const sinkB = () => {}
+    upstream = createServer((request, response) => {
+      request.resume()
+      request.on('end', () => response.writeHead(404).end())
+    })
+    await listen(upstream)
+    const port = (upstream.address() as AddressInfo).port
+    // 先安装 sinkA；再建实例 B（后装的 sinkB 覆盖全局 sink）
+    setReplayLogSink(sinkA)
+    const appA = buildTestServer(port, { replayLogSink: sinkA })
+    const appB = buildTestServer(port, { replayLogSink: sinkB })
+    await appA.ready()
+    await appB.ready()
+    expect(getReplayLogSink()).toBe(sinkB)
+
+    // 关闭 A：当前全局 sink 是 B，A 的 onClose 不得清空
+    await appA.close()
+    expect(getReplayLogSink()).toBe(sinkB)
+
+    // 关闭 B：当前全局 sink 正是 B 自己，清空恢复
+    app = appB
+    await appB.close()
+    app = undefined
+    expect(getReplayLogSink()).toBeUndefined()
+  })
+
+  it('多实例关闭守卫：当前 sink 是实例自身安装的 App sink 时，关闭后清空', async () => {
+    invalidateSessionsCache()
+    upstream = createServer((request, response) => {
+      request.resume()
+      request.on('end', () => response.writeHead(404).end())
+    })
+    await listen(upstream)
+    app = buildTestServer((upstream.address() as AddressInfo).port)
+    await app.ready()
+    // 未注入 replayLogSink：实例安装的是指向自身日志器的 App sink
+    const installed = getReplayLogSink()
+    expect(installed).toBeTypeOf('function')
+    await app.close()
+    app = undefined
+    expect(getReplayLogSink()).toBeUndefined()
+  })
+})
+
+describe('回放增量端到端验收（双标签页/双流去重、慢回放不覆盖、长会话上限回退）', () => {
+  afterEach(async () => {
+    invalidateSessionsCache()
+    resetReplayCacheStats()
+    setReplayLogSink(undefined)
+  })
+
+  const authHeaders = { 'x-devtask-token': accessToken, 'acp-connection-id': 'conn-1' }
+
+  /**
+   * 启动可编程上游：累计各路径/方法的命中次数，便于断言下一次回放是否重新拉取上游。
+   * @param respond 依据请求方法/URL 返回响应体与 content-type；null 表示 404
+   * @returns 上游端口与命中计数
+   */
+  async function startReplayUpstream(
+    respond: (ctx: {
+      method: string
+      url: string
+      body: string
+    }) => { status?: number; contentType?: string; body?: string } | null,
+  ) {
+    upstream = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (b: Buffer) => chunks.push(b))
+      request.on('end', () => {
+        const method = request.method ?? ''
+        const url = request.url ?? ''
+        const body = Buffer.concat(chunks).toString('utf8')
+        const key = `${method} ${url.split('?')[0]}`
+        hits.set(key, (hits.get(key) ?? 0) + 1)
+        const reply = respond({ method, url, body })
+        if (!reply) {
+          response.writeHead(404).end()
+          return
+        }
+        response.writeHead(reply.status ?? 200, {
+          'content-type': reply.contentType ?? 'application/json',
+        })
+        response.end(reply.body ?? '')
+      })
+    })
+    await listen(upstream)
+    const port = (upstream.address() as AddressInfo).port
+    return { port }
+  }
+
+  it('双标签页：GET 通知流追加后重开会话 replay 可见新增，POST/GET 双流重复事件只出现一次，统计映射一致', async () => {
+    // 上游全量回放初始只有一条历史消息；重开会话时命中缓存（不再拉上游）
+    const newChunk = updateMessage('s1', chunkUpdate('m-live-1', '标签页 B 的新消息'))
+    const { port } = await startReplayUpstream(({ method, url }) => {
+      if (method === 'GET' && url.startsWith('/api/v1/sessions/s1/replay')) {
+        return {
+          contentType: 'application/json',
+          body: JSON.stringify({
+            data: {
+              sessionId: 's1',
+              cwd: workspace,
+              events: [
+                {
+                  type: 'sessionUpdate',
+                  sessionId: 's1',
+                  update: chunkUpdate('m-seed', '历史消息'),
+                },
+              ],
+            },
+          }),
+        }
+      }
+      if (method === 'POST' && url === '/api/v1/acp') {
+        return {
+          contentType: 'text/event-stream; charset=utf-8',
+          body: ndjsonBody([newChunk, { jsonrpc: '2.0', id: 1, result: {} }]),
+        }
+      }
+      if (method === 'GET' && url === '/api/v1/acp') {
+        // 通知流同时收到同一事件（双流重复）+ 一条只来自通知流的新事件
+        return {
+          contentType: 'text/event-stream; charset=utf-8',
+          body: ndjsonBody([
+            newChunk,
+            updateMessage('s1', chunkUpdate('m-live-2', '仅通知流事件')),
+          ]),
+        }
+      }
+      return null
+    })
+    app = buildTestServer(port)
+
+    // 标签页 A 打开会话：首次 GET replay 命中上游，缓存 1 条历史消息
+    const openA = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/s1/replay',
+      headers: { 'x-devtask-token': accessToken },
+    })
+    expect(openA.statusCode).toBe(200)
+    expect(openA.json().events).toHaveLength(1)
+
+    // 标签页 B 发提示词（POST 响应流采集）+ 通知流（GET）回推同一事件
+    const promptRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers: authHeaders,
+      payload: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'session/prompt',
+        params: { sessionId: 's1', prompt: [{ type: 'text', text: 'hi' }] },
+      },
+    })
+    expect(promptRes.statusCode).toBe(200)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    const notifyRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers: authHeaders,
+    })
+    expect(notifyRes.statusCode).toBe(200)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+
+    // 重开会话（再次 GET replay）：命中缓存，不再拉上游；包含历史 + 两条新增；双流重复只出现一次
+    const reopen = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/s1/replay',
+      headers: { 'x-devtask-token': accessToken },
+    })
+    expect(reopen.statusCode).toBe(200)
+    const texts = (reopen.json().events as Array<{ update?: { content?: { text?: string } } }>).map(
+      (event) => event.update?.content?.text,
+    )
+    expect(texts).toEqual(['历史消息', '标签页 B 的新消息', '仅通知流事件'])
+    // 上游 replay 只拉取一次
+    expect(hits.get('GET /api/v1/sessions/s1/replay')).toBe(1)
+    // 统计与场景一致：POST 追加 1、GET 追加 1 并去重 1
+    const stats = getReplayCacheStats()
+    expect(stats.appended).toBe(2)
+    expect(stats.appendedEvents).toBe(2)
+    expect(stats.dropped).toBe(1)
+    expect(stats.entries).toBe(1)
+  })
+
+  it('上游回放慢响应期间追加事件：在途读取不覆盖增量、不写回缓存，下一次 replay 合并待合并事件', async () => {
+    // 慢回放：首次 GET replay 的上游响应被门闩挂起，期间通知流追加一条事件到待合并队列
+    let releaseFirstReplay: (() => void) | undefined
+    const firstReplayGate = new Promise<void>((resolve) => {
+      releaseFirstReplay = resolve
+    })
+    let replayCalls = 0
+    upstream = createServer((request, response) => {
+      request.resume()
+      request.on('end', () => {
+        const method = request.method ?? ''
+        const url = request.url ?? ''
+        const key = `${method} ${url.split('?')[0]}`
+        hits.set(key, (hits.get(key) ?? 0) + 1)
+        if (method === 'GET' && url.startsWith('/api/v1/sessions/s1/replay')) {
+          replayCalls += 1
+          const payload = {
+            data: {
+              sessionId: 's1',
+              cwd: workspace,
+              events: [
+                {
+                  type: 'sessionUpdate',
+                  sessionId: 's1',
+                  update: chunkUpdate('m-seed', '慢回放快照'),
+                },
+              ],
+            },
+          }
+          const send = () => {
+            response.writeHead(200, { 'content-type': 'application/json' })
+            response.end(JSON.stringify(payload))
+          }
+          // 仅首次回放挂起（模拟 13s 慢回放），后续回放立即返回
+          if (replayCalls === 1) {
+            void firstReplayGate.then(send)
+          } else {
+            send()
+          }
+          return
+        }
+        if (method === 'GET' && url === '/api/v1/acp') {
+          response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          response.end(
+            ndjsonBody([updateMessage('s1', chunkUpdate('m-during-slow', '慢回放期间追加'))]),
+          )
+          return
+        }
+        response.writeHead(404).end()
+      })
+    })
+    await listen(upstream)
+    app = buildTestServer((upstream.address() as AddressInfo).port)
+
+    // 先发起一次慢回放读取（不 await）：在读取在途期间插入通知流追加
+    const slowRead = app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/s1/replay',
+      headers: { 'x-devtask-token': accessToken },
+    })
+    // 等待 replay 请求到达上游（在途）
+    const deadline = Date.now() + 2000
+    while (replayCalls === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    expect(replayCalls).toBe(1)
+
+    // 在途期间：通知流追加一条事件到待合并队列（缓存未命中，版本推进）
+    const notifyRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers: authHeaders,
+    })
+    expect(notifyRes.statusCode).toBe(200)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(getReplayCacheStats().pendingSessions).toBe(1)
+    expect(getReplayCacheStats().pendingEvents).toBe(1)
+
+    // 放行慢回放：其版本已变化，结果返回给本次调用方但不写回缓存
+    releaseFirstReplay?.()
+    const slowRes = await slowRead
+    expect(slowRes.statusCode).toBe(200)
+    expect(getReplayCacheStats().loaderSkippedWrites).toBe(1)
+    // 待合并队列仍在（不清）
+    expect(getReplayCacheStats().pendingSessions).toBe(1)
+    // 缓存条目仍未写入（在途旧值被跳过）
+    expect(getReplayCacheStats().entries).toBe(0)
+
+    // 下一次 replay：再次拉上游，合并待合并事件写回缓存
+    const nextReplay = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/s1/replay',
+      headers: { 'x-devtask-token': accessToken },
+    })
+    expect(nextReplay.statusCode).toBe(200)
+    const texts = (
+      nextReplay.json().events as Array<{ update?: { content?: { text?: string } } }>
+    ).map((event) => event.update?.content?.text)
+    expect(texts).toEqual(['慢回放快照', '慢回放期间追加'])
+    expect(hitCount('GET /api/v1/sessions/s1/replay')).toBe(2)
+    expect(getReplayCacheStats().pendingSessions).toBe(0)
+    expect(getReplayCacheStats().entries).toBe(1)
+  })
+
+  it('长会话触达事件数上限（全量快照自身超限）：打开时回退清空，下一次打开全量补齐且无重复', async () => {
+    // 上游全量回放返回 5001 条事件（超过 5000 事件上限）
+    const fullSnapshot = Array.from({ length: REPLAY_MAX_EVENTS + 1 }, (_, index) => ({
+      type: 'sessionUpdate',
+      sessionId: 's1',
+      update: chunkUpdate(`m-full-${index}`, `全量-${index}`),
+    }))
+    const { port } = await startReplayUpstream(({ method, url }) => {
+      if (method === 'GET' && url.startsWith('/api/v1/sessions/s1/replay')) {
+        return {
+          contentType: 'application/json',
+          body: JSON.stringify({ data: { sessionId: 's1', cwd: workspace, events: fullSnapshot } }),
+        }
+      }
+      return null
+    })
+    app = buildTestServer(port)
+
+    // 首次打开：全量快照自身已超过上限 → 加载时回退，不写回缓存
+    const firstOpen = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/s1/replay',
+      headers: { 'x-devtask-token': accessToken },
+    })
+    expect(firstOpen.statusCode).toBe(200)
+    expect(getReplayCacheStats().entries).toBe(0)
+    expect(getReplayCacheStats().fallback).toBeGreaterThanOrEqual(1)
+
+    // 再次打开：缓存仍为空 → 全量重新拉上游并原样返回（不做头部截断、不重复）
+    const secondOpen = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/s1/replay',
+      headers: { 'x-devtask-token': accessToken },
+    })
+    expect(secondOpen.statusCode).toBe(200)
+    const reopenedEvents = secondOpen.json().events as Array<{
+      update?: { content?: { text?: string } }
+    }>
+    expect(reopenedEvents).toHaveLength(REPLAY_MAX_EVENTS + 1)
+    expect(reopenedEvents[0]?.update?.content?.text).toBe('全量-0')
+    expect(reopenedEvents[reopenedEvents.length - 1]?.update?.content?.text).toBe(
+      `全量-${REPLAY_MAX_EVENTS}`,
+    )
+    // 统计与场景一致：上游 replay 被全量拉取 2 次、仍未写回缓存
+    expect(hitCount('GET /api/v1/sessions/s1/replay')).toBe(2)
+    expect(getReplayCacheStats().entries).toBe(0)
+  })
+
+  it('长会话触达事件数上限（增量追加超限）：真实请求触发回退清空，下一次打开全量补齐', async () => {
+    // 上游全量回放返回一条种子消息
+    const seedSnapshot = [
+      { type: 'sessionUpdate', sessionId: 's2', update: chunkUpdate('m-seed-2', '种子消息') },
+    ]
+    const { port } = await startReplayUpstream(({ method, url }) => {
+      if (method === 'GET' && url.startsWith('/api/v1/sessions/s2/replay')) {
+        return {
+          contentType: 'application/json',
+          body: JSON.stringify({ data: { sessionId: 's2', cwd: workspace, events: seedSnapshot } }),
+        }
+      }
+      if (method === 'POST' && url === '/api/v1/acp') {
+        // 真实请求路径推送 1 条事件：缓存已接近上限 → 触发 append fallback（max_events）并清空
+        return {
+          contentType: 'text/event-stream; charset=utf-8',
+          body: ndjsonBody([
+            updateMessage('s2', chunkUpdate('m-overflow', '超限分片')),
+            { jsonrpc: '2.0', id: 1, result: {} },
+          ]),
+        }
+      }
+      return null
+    })
+    app = buildTestServer(port)
+
+    // 预置回放缓存（1 条种子）
+    const open = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/s2/replay',
+      headers: { 'x-devtask-token': accessToken },
+    })
+    expect(open.statusCode).toBe(200)
+    expect(getReplayCacheStats().entries).toBe(1)
+    // 直接追加到刚好达到上限（4999 条，加上 1 条种子 = 5000）
+    const fill = appendSessionReplayEvents(
+      'STORY-1',
+      's2',
+      Array.from({ length: REPLAY_MAX_EVENTS - 1 }, (_, index) => ({
+        type: 'sessionUpdate',
+        sessionId: 's2',
+        update: chunkUpdate(`m-fill-${index}`, `填充-${index}`),
+      })),
+      { source: 'test' },
+    )
+    expect(fill).toEqual({ status: 'appended', appended: REPLAY_MAX_EVENTS - 1, dropped: 0 })
+    expect(getReplayCacheStats().entries).toBe(1)
+
+    // 真实请求路径追加 1 条：超过 5000 事件上限 → 回退清空该会话回放
+    const prompt = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers: authHeaders,
+      payload: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'session/prompt',
+        params: { sessionId: 's2', prompt: [{ type: 'text', text: 'hi' }] },
+      },
+    })
+    expect(prompt.statusCode).toBe(200)
+    // 等待流收尾
+    const deadline = Date.now() + 2000
+    while (getReplayCacheStats().fallback < 1 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    expect(getReplayCacheStats().fallback).toBeGreaterThanOrEqual(1)
+    expect(getReplayCacheStats().entries).toBe(0)
+    // 等待流收尾的 onAcpExchange 幂等清空完成，再打开（避免竞态误判）
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(getReplayCacheStats().entries).toBe(0)
+
+    // 下一次打开：缓存已空 → 全量重拉上游补齐（返回种子消息，不含被回退的增量）
+    const reopen = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/s2/replay',
+      headers: { 'x-devtask-token': accessToken },
+    })
+    expect(reopen.statusCode).toBe(200)
+    expect(
+      (reopen.json().events as Array<{ update?: { content?: { text?: string } } }>).map(
+        (event) => event.update?.content?.text,
+      ),
+    ).toEqual(['种子消息'])
+    expect(hitCount('GET /api/v1/sessions/s2/replay')).toBe(2)
+    expect(getReplayCacheStats().entries).toBe(1)
   })
 })
