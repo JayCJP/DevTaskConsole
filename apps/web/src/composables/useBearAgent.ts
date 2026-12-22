@@ -47,6 +47,17 @@ function isTerminalSseEvent(event: AgentSseEvent): boolean {
 }
 
 /**
+ * 读取请求错误对象上的 HTTP 状态码（兼容 ApiError 与测试替身抛出的带 status 错误）。
+ * @param cause 捕获的异常
+ * @returns HTTP 状态码；非 HTTP 错误返回 undefined
+ */
+function errorStatusOf(cause: unknown): number | undefined {
+  if (typeof cause !== 'object' || cause === null) return undefined
+  const status = (cause as { status?: unknown }).status
+  return typeof status === 'number' ? status : undefined
+}
+
+/**
  * 会让本地工作区列表/绑定发生变化、需要通知前端强制刷新的 MCP 工具名集合。
  * 工具名可能带 `mcp__devtask__` 前缀，匹配时取末段。
  */
@@ -299,6 +310,47 @@ export function useBearAgent() {
     }
   }
 
+  /**
+   * 拉取指定会话的权威详情并回写本地会话摘要与消息列表。
+   * @param sessionId 目标会话 ID
+   * @param options.skipIfStreamActive 为 true 时，本地存在在途 SSE 流则跳过应用（避免旧快照覆盖实时增量）
+   * @returns 更新成功返回会话摘要；本地已销毁或按需跳过时返回 undefined
+   */
+  async function refreshSessionDetailSnapshot(
+    sessionId: string,
+    options: { skipIfStreamActive?: boolean } = {},
+  ): Promise<AgentSession | undefined> {
+    if (options.skipIfStreamActive && streamControllers.has(sessionId)) return undefined
+    const raw: unknown = await apiRequest(`/api/v1/agent/sessions/${encodeURIComponent(sessionId)}`)
+    if (disposed) return undefined
+    if (options.skipIfStreamActive && streamControllers.has(sessionId)) return undefined
+    const detail = agentSessionDetailSchema.parse(raw)
+    const { messages, ...summary } = detail
+    upsertSession(summary)
+    setSessionMessages(sessionId, messages)
+    return summary
+  }
+
+  /**
+   * 在已加载的会话消息中按审批 ID 定位所属会话（供审批失效时刷新对应会话状态）。
+   * @param approvalId 审批 ID
+   * @returns 命中的会话 ID；未命中返回 undefined
+   */
+  function findSessionIdByApprovalId(approvalId: string): string | undefined {
+    for (const [sessionId, list] of Object.entries(messagesBySession.value)) {
+      for (const msg of list) {
+        if (
+          toolCallsOf(msg.parts).some(
+            (tc) => tc.approvalId === approvalId || tc.approval?.approvalId === approvalId,
+          )
+        ) {
+          return sessionId
+        }
+      }
+    }
+    return undefined
+  }
+
   function ensureSessionPolling(sessionId: string, delayMs = 1_500): void {
     if (
       disposed ||
@@ -313,14 +365,10 @@ export function useBearAgent() {
       if (disposed || streamControllers.has(sessionId)) return
       void (async () => {
         try {
-          const raw: unknown = await apiRequest(
-            `/api/v1/agent/sessions/${encodeURIComponent(sessionId)}`,
-          )
-          if (disposed || streamControllers.has(sessionId)) return
-          const detail = agentSessionDetailSchema.parse(raw)
-          const { messages, ...summary } = detail
-          upsertSession(summary)
-          setSessionMessages(sessionId, messages)
+          const summary = await refreshSessionDetailSnapshot(sessionId, {
+            skipIfStreamActive: true,
+          })
+          if (!summary) return
           if (summary.status === 'streaming' || summary.status === 'awaiting_approval') {
             ensureSessionPolling(sessionId, delayMs)
           } else {
@@ -1001,6 +1049,10 @@ export function useBearAgent() {
     /** 本轮终态标记：收到任一 turn_* 终态事件后置 true，后续迟到 part/part_delta 由 applySseEvent 忽略 */
     const turnState = { terminalProcessed: false }
     let receivedTerminalEvent = false
+    /** 是否已收到 2xx SSE 响应（用于区分请求被拒与流建立后连接中断） */
+    let streamOpened = false
+    /** 本轮结束后是否应启动会话轮询兜底（放到 finally 释放控制器后再登记） */
+    let shouldStartPolling = false
 
     /** 无终态事件时本地闭合助手消息（将 streaming 片段与运行中工具置为中断态并写回本地消息） */
     const finalizeLocally = (): void => {
@@ -1051,6 +1103,7 @@ export function useBearAgent() {
         rollbackOptimistic(message)
         return false
       }
+      streamOpened = true
 
       if (pinnedCardIdsToMerge.length > 0) {
         stagedCardIdsBySession.value = { ...stagedCardIdsBySession.value, [targetSessionId]: [] }
@@ -1091,13 +1144,13 @@ export function useBearAgent() {
       }
 
       if (!receivedTerminalEvent) {
-        // 流正常结束但未收到终态事件：本地闭合 streaming 片段 / 运行中工具，会话置 idle 并进入轮询兜底
+        // 流正常结束但未收到终态事件：本地闭合 streaming 片段 / 运行中工具，会话置 idle 并由 finally 启动轮询兜底
         finalizeLocally()
         const current = sessions.value.find((item) => item.id === targetSessionId)
         if (current && isRunningStatus(current.status)) {
           patchLocalSession(targetSessionId, { status: 'idle' })
         }
-        ensureSessionPolling(targetSessionId, 400)
+        shouldStartPolling = true
       }
       return true
     } catch (cause) {
@@ -1109,13 +1162,31 @@ export function useBearAgent() {
         }
         return false
       }
-      rollbackOptimistic(cause instanceof Error ? cause.message : fallbackErrorMessage)
+      const failureMessage = cause instanceof Error ? cause.message : fallbackErrorMessage
+      if (streamOpened) {
+        // 流已建立后连接中断（典型如服务重启）：以服务端持久化状态为准刷新，避免回滚到发送前丢失已落盘内容
+        try {
+          const summary = await refreshSessionDetailSnapshot(targetSessionId)
+          if (summary) {
+            shouldStartPolling =
+              summary.status === 'streaming' || summary.status === 'awaiting_approval'
+            setError(failureMessage)
+            return false
+          }
+        } catch {
+          // 服务暂不可达时退回本地回滚，保留草稿与错误提示
+        }
+      }
+      rollbackOptimistic(failureMessage)
       return false
     } finally {
       if (streamControllers.get(targetSessionId) === controller) {
         streamControllers.delete(targetSessionId)
       }
       setSessionLocalBusy(targetSessionId, false)
+      if (shouldStartPolling) {
+        ensureSessionPolling(targetSessionId, 400)
+      }
     }
   }
 
@@ -1331,8 +1402,49 @@ export function useBearAgent() {
       }
       return true
     } catch (cause) {
+      const failure = cause instanceof Error ? cause : new Error('提交审批决策失败。')
+      const status = errorStatusOf(cause)
+      // 404（审批请求不存在）与 409（已处理或已失效）都说明本地审批卡已过期：
+      // 典型场景是服务重启恢复把进行中的轮次标为 aborted，此时需中止可能僵持的本地 SSE 并刷新权威状态。
+      if (status === 404 || status === 409) {
+        const sessionId = findSessionIdByApprovalId(approvalId)
+        if (sessionId) {
+          if (status === 404) {
+            const controller = streamControllers.get(sessionId)
+            if (controller) {
+              controller.abort()
+              // 等待 runSseTurn 收尾释放本地控制器与忙态，避免随后刷新的服务端状态被旧流收尾覆盖
+              for (
+                let attempt = 0;
+                attempt < 40 && streamControllers.has(sessionId);
+                attempt += 1
+              ) {
+                await new Promise((resolve) => setTimeout(resolve, 25))
+              }
+            }
+            try {
+              await refreshSessionDetailSnapshot(sessionId)
+            } catch {
+              // 服务暂不可达时仍展示审批失效提示，等待用户稍后重试
+            }
+            setError(
+              `${failure.message}（审批已失效，可能因服务重启或本轮已中断，已刷新会话状态。）`,
+            )
+            return false
+          }
+          if (!streamControllers.has(sessionId)) {
+            try {
+              await refreshSessionDetailSnapshot(sessionId)
+            } catch {
+              // 刷新失败不阻断已处理提示展示
+            }
+          }
+          setError(failure.message)
+          return false
+        }
+      }
       setError(
-        cause instanceof Error ? cause.message : '提交审批决策失败。',
+        failure.message,
         () => resolveApproval(approvalId, decision, reason, answers),
         '重试提交审批',
       )

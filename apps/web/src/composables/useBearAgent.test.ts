@@ -1540,6 +1540,240 @@ describe('useBearAgent — 审批、中断与单会话串行保护', () => {
     expect(agent.activeMessages.value[1]?.status).toBe('aborted')
     expect(agent.pendingApprovals.value).toHaveLength(0)
   })
+
+  it('审批提交返回 404（服务重启已中断）时中止僵持 SSE、刷新会话详情并移除陈旧审批卡', async () => {
+    const sess = makeSession({ pinnedCardIds: [] })
+    const approvalRecord = {
+      approvalId: 'appr-gone',
+      toolCallId: 'tc-init',
+      toolName: 'mcp__devtask__init_workspace',
+      risk: 'confirm_required' as const,
+      status: 'pending' as const,
+      paramsPreview: '{"workspace":"qa"}',
+      requestedAt: nowIso,
+      expiresAt: nowIso,
+    }
+    const recoveredAssistant = makeAssistantMessage(
+      'msg-a1',
+      'sess-1',
+      [
+        toolPart({
+          id: 'tc-init',
+          toolName: 'mcp__devtask__init_workspace',
+          source: 'devtask_mcp',
+          risk: 'confirm_required',
+          status: 'aborted',
+          paramsPreview: '{"workspace":"qa"}',
+          approvalId: 'appr-gone',
+          approval: {
+            ...approvalRecord,
+            status: 'aborted',
+            decidedAt: nowIso,
+            reason: '因服务重启已中断',
+          },
+        }),
+        {
+          type: 'notice',
+          id: 'notice:restart-interrupted',
+          kind: 'info',
+          text: '[因服务重启已中断]',
+        },
+      ],
+      { status: 'aborted' },
+    )
+    let approvalFailed = false
+    let detailCalls = 0
+    mockedApiRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/v1/agent/cards') return { cards: [], snapshotAt: nowIso }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
+      if (path === '/api/v1/agent/sessions/sess-1') {
+        detailCalls += 1
+        if (!approvalFailed) return { ...sess, messages: [] }
+        return {
+          ...sess,
+          status: 'aborted',
+          messages: [
+            makeUserMessage('msg-u1', 'sess-1', '为这个需求新建工作区绑定这个需求'),
+            recoveredAssistant,
+          ],
+        }
+      }
+      if (path === '/api/v1/agent/approvals/appr-gone' && init?.method === 'POST') {
+        expect(JSON.parse(String(init.body))).toEqual({ decision: 'reject', reason: '先不要创建' })
+        approvalFailed = true
+        throw Object.assign(new Error('审批请求不存在：appr-gone'), { status: 404 })
+      }
+      throw new Error(`Unexpected ${init?.method ?? 'GET'} ${path}`)
+    })
+
+    const encoder = new TextEncoder()
+    let streamController!: ReadableStreamDefaultController<Uint8Array>
+    let abortSignal: AbortSignal | undefined
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller
+      },
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        abortSignal = init?.signal ?? undefined
+        return new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+        })
+      }),
+    )
+
+    const agent = useBearAgent()
+    await agent.initialize()
+    const sendPromise = agent.sendMessage('为这个需求新建工作区绑定这个需求')
+    await flushMicrotasks()
+    abortSignal?.addEventListener('abort', () => {
+      streamController.error(new DOMException('The operation was aborted.', 'AbortError'))
+    })
+    streamController.enqueue(
+      encoder.encode(
+        encodeSseEvent({
+          type: 'part',
+          sessionId: 'sess-1',
+          messageId: 'msg-a1',
+          index: 0,
+          part: toolPart({
+            id: 'tc-init',
+            toolName: 'mcp__devtask__init_workspace',
+            source: 'devtask_mcp',
+            risk: 'confirm_required',
+            status: 'awaiting_approval',
+            paramsPreview: '{"workspace":"qa"}',
+            approvalId: 'appr-gone',
+            approval: approvalRecord,
+          }),
+        }),
+      ),
+    )
+    await flushMicrotasks()
+    expect(agent.pendingApprovals.value).toHaveLength(1)
+
+    const ok = await agent.resolveApproval('appr-gone', 'reject', '先不要创建')
+    await sendPromise
+    expect(ok).toBe(false)
+    expect(agent.error.value).toContain('审批请求不存在')
+    expect(agent.error.value).toContain('审批已失效')
+    expect(agent.errorRetryAction.value).toBeNull()
+    expect(agent.pendingApprovals.value).toHaveLength(0)
+    expect(agent.activeSession.value?.status).toBe('aborted')
+    expect(agent.isBusy.value).toBe(false)
+    expect(detailCalls).toBeGreaterThanOrEqual(2)
+    const assistant = agent.activeMessages.value[1]!
+    expect(assistant.status).toBe('aborted')
+    expect(
+      assistant.parts.some(
+        (part) => part.type === 'notice' && part.text.includes('因服务重启已中断'),
+      ),
+    ).toBe(true)
+    expect(toolCallsOf(assistant.parts)[0]).toMatchObject({
+      status: 'aborted',
+      approvalId: 'appr-gone',
+      approval: { status: 'aborted', reason: '因服务重启已中断' },
+    })
+    agent.dispose()
+  })
+
+  it('SSE 流无终态结束时释放控制器后启动轮询，并同步服务端重启恢复后的中断状态', async () => {
+    const sess = makeSession({ pinnedCardIds: [] })
+    let recovered = false
+    let detailCalls = 0
+    const recoveredAssistant = makeAssistantMessage(
+      'msg-a1',
+      'sess-1',
+      [
+        toolPart({
+          id: 'tc-init',
+          toolName: 'mcp__devtask__init_workspace',
+          source: 'devtask_mcp',
+          risk: 'confirm_required',
+          status: 'aborted',
+          paramsPreview: '{}',
+          approvalId: 'appr-lost',
+          approval: {
+            approvalId: 'appr-lost',
+            toolCallId: 'tc-init',
+            toolName: 'mcp__devtask__init_workspace',
+            risk: 'confirm_required',
+            status: 'aborted',
+            paramsPreview: '{}',
+            requestedAt: nowIso,
+            expiresAt: nowIso,
+            decidedAt: nowIso,
+            reason: '因服务重启已中断',
+          },
+        }),
+        {
+          type: 'notice',
+          id: 'notice:restart-interrupted',
+          kind: 'info',
+          text: '[因服务重启已中断]',
+        },
+      ],
+      { status: 'aborted' },
+    )
+    mockedApiRequest.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/agent/cards') return { cards: [], snapshotAt: nowIso }
+      if (path === '/api/v1/agent/sessions') return { sessions: [sess] }
+      if (path === '/api/v1/agent/sessions/sess-1') {
+        detailCalls += 1
+        if (!recovered) return { ...sess, messages: [] }
+        return {
+          ...sess,
+          status: 'aborted',
+          messages: [
+            makeUserMessage('msg-u1', 'sess-1', '为这个需求新建工作区绑定这个需求'),
+            recoveredAssistant,
+          ],
+        }
+      }
+      throw new Error(`Unexpected path: ${path}`)
+    })
+    const ssePayload = encodeSseEvent({
+      type: 'part',
+      sessionId: 'sess-1',
+      messageId: 'msg-a1',
+      index: 0,
+      part: toolPart({
+        id: 'tc-init',
+        toolName: 'mcp__devtask__init_workspace',
+        source: 'devtask_mcp',
+        risk: 'confirm_required',
+        status: 'awaiting_approval',
+        paramsPreview: '{}',
+        approvalId: 'appr-lost',
+      }),
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => createSseResponse([ssePayload])),
+    )
+
+    const agent = useBearAgent()
+    await agent.initialize()
+    expect(detailCalls).toBe(1)
+    await agent.sendMessage('为这个需求新建工作区绑定这个需求')
+    // 服务端在流断开后完成重启恢复：轮询必须真正发出并拉回 aborted + 中断提示
+    recovered = true
+    expect(agent.isBusy.value).toBe(false)
+    await vi.waitFor(() => expect(detailCalls).toBeGreaterThanOrEqual(2), { timeout: 1_500 })
+    await vi.waitFor(() =>
+      expect(
+        agent.activeMessages.value[1]?.parts.some(
+          (part) => part.type === 'notice' && part.text.includes('因服务重启已中断'),
+        ),
+      ).toBe(true),
+    )
+    expect(agent.activeSession.value?.status).toBe('aborted')
+    expect(agent.pendingApprovals.value).toHaveLength(0)
+    agent.dispose()
+  })
 })
 
 describe('recomputeMessageTurnStatus 状态推导', () => {

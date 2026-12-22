@@ -220,7 +220,7 @@ const showToolSummary = computed(
           type="text"
           class="va-reject-input"
           aria-label="可选拒绝理由"
-          placeholder="可选：拒绝时填写原因（例如：请先切到 test 分支）"
+          placeholder="可选：拒绝原因或修改意见（例如：只要两个仓库、两个应用；模型会据此调整后重试）"
           :disabled="decisionDisabled"
           @input="emit('update:reject-reason', ($event.target as HTMLInputElement).value)"
         />

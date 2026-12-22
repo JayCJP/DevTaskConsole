@@ -237,7 +237,8 @@ const BEAR_AGENT_SYSTEM_PROMPT = [
   '   - 单条缺陷完整详情与复现步骤：`get_tapd_bug`（支持传缺陷 ID 或缺陷链接）。',
   '2. 上下文事实优先：当消息附带 `<story_context_cards>` 时，优先使用卡片中的 `tapdStoryId`、工作区绝对路径、分支与实例状态，避免重复询问用户。',
   '3. 术语与安全：统一使用「需求上下文卡」「工作区」「实例」「定时巡检」「快照」等术语；发起需人工审批的写操作或 Shell 命令前，简明说明目标与影响范围。',
-  '4. 结构化输出：展示 / 交互类结果用 OpenUI Lang 输出（受下方组件白名单约束），纯叙述性说明保留普通文本。',
+  '4. 审批拒绝与重试：工具审批被拒绝且附带拒绝原因时，把原因视为用户的修改意见；若原因指向参数或方案调整（如数量、应用、仓库、范围、分支等），必须直接按意见修正参数后重新调用同一工具，不要只回复“已拒绝”或让用户重新发起；仅当原因明确表示放弃/取消操作时才停止并简要说明。',
+  '5. 结构化输出：展示 / 交互类结果用 OpenUI Lang 输出（受下方组件白名单约束），纯叙述性说明保留普通文本。',
 ].join('\n')
 
 /**
@@ -250,6 +251,45 @@ const BEAR_AGENT_SYSTEM_PROMPT_WITH_OPENUI = [
   BEAR_AGENT_SYSTEM_PROMPT,
   buildOpenUiSystemPrompt(),
 ].join('\n\n')
+
+/**
+ * 构造工具审批被拒绝时回传给模型的 `tool_result` 文案。
+ *
+ * 拒绝原因常常是“修改参数后重试”（如「两个仓库、两个应用」），仅拼接原因时模型容易
+ * 当成放弃执行而直接结束本轮；附加明确的修改重试指引，让模型按意见修正参数后重调工具。
+ *
+ * @param reason 用户填写的拒绝原因
+ * @returns 返回给 SDK 的拒绝文案
+ */
+export function buildToolRejectionMessage(reason?: string): string {
+  if (!reason) return '用户拒绝执行该操作。'
+  return (
+    `用户拒绝执行该操作：${reason}。` +
+    '如果这是对参数或方案的修改意见，请立即按该意见修正参数并重新调用同一工具，不要只询问用户或结束本轮；' +
+    '如果用户明确要放弃或取消该操作，则停止重试并简要说明。'
+  )
+}
+
+/**
+ * 构造工具卡展示用的简洁审批拒绝摘要（不含给模型的修改重试指引）。
+ * @param toolName 工具名
+ * @param approval 审批记录
+ * @returns 展示在 toolCall.error 的文案
+ */
+export function formatApprovalRejectionDisplay(
+  toolName: string,
+  approval: AgentApprovalRecord | undefined,
+): string | undefined {
+  const reason = approval?.reason?.trim()
+  if (approval?.status === 'timed_out' || approval?.status === 'aborted') return undefined
+  if (toolName === 'AskUserQuestion') {
+    return reason
+      ? `用户拒绝回答问题：${reason}`
+      : '用户跳过或拒绝回答该问题，请基于已知信息继续或直接向用户说明。'
+  }
+  if (!reason) return approval?.status === 'rejected' ? '用户拒绝执行该操作。' : undefined
+  return `用户拒绝执行该操作：${reason}`
+}
 
 /** 未配置 API Key 时抛出的领域错误 */
 export class AgentApiKeyMissingError extends Error {
@@ -1159,9 +1199,7 @@ export class AgentOrchestrator {
       ? reason
         ? `用户拒绝回答问题：${reason}`
         : '用户跳过或拒绝回答该问题，请基于已知信息继续或直接向用户说明。'
-      : reason
-        ? `用户拒绝执行该操作：${reason}`
-        : '用户拒绝执行该操作。'
+      : buildToolRejectionMessage(reason)
 
     this.settleApprovalEntry(entry, resolvedRecord, {
       toolCallStatus: decision === 'approve' ? 'approved' : 'rejected',
@@ -2169,6 +2207,10 @@ export class AgentOrchestrator {
     toolCall.approvalId = approvalId
     toolCall.approval = approvalRecord
 
+    // 先把待审批 toolCall 写回内存 parts（暂不发 SSE），再落盘消息与状态；
+    // 否则 updateMessage 持久化仍是上一版 running 快照：刷新详情看不到审批面板，
+    // 服务重启恢复时也无法把 pending 审批收敛为 aborted 并记录中断原因。
+    turnParts.upsertToolCallPart(activeTurn, toolCall, () => {})
     await this.deps.sessions.updateMessage(activeTurn.assistantMessageId, {
       parts: activeTurn.parts,
       status: 'awaiting_approval',
@@ -2177,7 +2219,7 @@ export class AgentOrchestrator {
       status: 'awaiting_approval',
     })
 
-    // 审批挂起通过更新 tool part 表达，不再发独立 approval_required 事件
+    // 落盘完成后再广播 part 快照（审批挂起通过更新 tool part 表达，不再发独立 approval_required 事件）
     turnParts.upsertToolCallPart(activeTurn, toolCall, (event) => activeTurn.emit?.(event))
 
     return new Promise<PermissionResult>((resolvePermission) => {
@@ -2385,10 +2427,13 @@ export class AgentOrchestrator {
         toolCall.approval?.status === 'aborted') &&
       toolCall.approval?.status !== 'approved'
     if (isApprovalRejectedOutcome) {
-      // 拒绝回执不作为结果预览；清空可能残留的旧 resultPreview
+      // 拒绝回执不作为结果预览；清空可能残留的旧 resultPreview。
+      // 展示字段只保留简洁拒绝摘要（不含回传给模型的修改重试指引），超时/取消沿用原回执文案。
       delete toolCall.resultPreview
-      if (resultPreview) {
-        toolCall.error = resultPreview
+      const displayError = formatApprovalRejectionDisplay(toolCall.toolName, toolCall.approval)
+      const nextError = displayError ?? resultPreview
+      if (nextError) {
+        toolCall.error = nextError
       }
     } else {
       toolCall.resultPreview = resultPreview

@@ -536,6 +536,96 @@ describe('snapshot cron dependency injection', () => {
     expect(result.crons.map((cron) => cron.id).sort()).toEqual(['cron-a', 'cron-b'])
   })
 
+  it('本地已有任务时也按映射查询并合并非持久化临时任务（仅保留映射对应任务）', async () => {
+    const workspacesRootLocal = await mkdtemp(join(tmpdir(), 'devtask-snapshot-memory-owner-'))
+    process.env.DEVTASK_MCP_CONFIG = join(workspacesRootLocal, 'missing-mcp.json')
+    const plansDirectory = join(
+      workspacesRootLocal,
+      'feature-memory',
+      '.codebuddy',
+      'plans',
+      'STORY-MEMORY',
+    )
+    await mkdir(plansDirectory, { recursive: true })
+    await writeFile(
+      join(plansDirectory, 'e2e-state.json'),
+      JSON.stringify({ storyId: 'STORY-MEMORY', title: 'Memory', phase: 1, status: 'running' }),
+    )
+    await writeFile(
+      join(workspacesRootLocal, 'feature-memory', '.codebuddy', 'scheduled_tasks.json'),
+      JSON.stringify({
+        tasks: [{ id: 'cron-local', cron: '15 * * * *', prompt: 'local' }],
+      }),
+    )
+    const list = vi.fn(async (_port: number, query: { sessionId?: string }) => {
+      if (query.sessionId === 'owner-local') {
+        return [{ id: 'cron-local', cron: '15 * * * *', enabled: true }]
+      }
+      if (query.sessionId === 'owner-memory') {
+        return [
+          {
+            id: 'cron-memory',
+            cron: '7 */4 * * *',
+            enabled: true,
+            durable: false,
+            prompt: '临时检查\n第二行',
+          },
+          { id: 'cron-stray', cron: '5 * * * *', enabled: true },
+        ]
+      }
+      return []
+    })
+    const service = {
+      storyId: 'STORY-MEMORY',
+      port: 60302,
+      cwd: join(workspacesRootLocal, 'feature-memory'),
+      status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    }
+    const supervisor = {
+      list: vi.fn(async () => [service]),
+      inspect: vi.fn(async () => service),
+    } as unknown as Pick<StoryServiceSupervisor, 'list' | 'inspect'>
+    const result = await buildCronFacts(workspacesRootLocal, undefined, undefined, undefined, {
+      scheduledTaskClient: {
+        list,
+        listSessionIds: vi.fn(async () => ['owner-local', 'owner-memory']),
+        resolveSessionId: vi.fn(async () => 'main-session'),
+      } as unknown as Pick<ScheduledTaskClient, 'list' | 'listSessionIds'>,
+      cronMappingStore: {
+        list: vi.fn(async () => [
+          {
+            taskId: 'cron-local',
+            storyId: 'STORY-MEMORY',
+            ownerSessionId: 'owner-local',
+            mode: 'query_only' as const,
+          },
+          {
+            taskId: 'cron-memory',
+            storyId: 'STORY-MEMORY',
+            ownerSessionId: 'owner-memory',
+            mode: 'query_fix' as const,
+          },
+        ]),
+      },
+      storyServiceSupervisor: supervisor,
+    })
+    // 本地已有任务时，仍需按新增映射的 owner 查询临时任务
+    expect(list).toHaveBeenCalledWith(60302, { sessionId: 'owner-local' })
+    expect(list).toHaveBeenCalledWith(60302, { sessionId: 'owner-memory' })
+    expect(result.crons.map((cron) => cron.id).sort()).toEqual(['cron-local', 'cron-memory'])
+    expect(result.crons.find((cron) => cron.id === 'cron-memory')).toMatchObject({
+      storyId: 'STORY-MEMORY',
+      ownerSessionId: 'owner-memory',
+      mode: 'query_fix',
+      durable: false,
+      promptFirstLine: '临时检查',
+    })
+    // 同一实例列表返回的其它任务（非本映射）不并入
+    expect(result.crons.some((cron) => cron.id === 'cron-stray')).toBe(false)
+    expect(result.channel.ok).toBe(true)
+  })
+
   it('loads cron facts through the injected client and mapping store', async () => {
     const { deps, list, resolveSessionId, mappingsList } = createInjectedCronDeps()
     workspacesRoot = await mkdtemp(join(tmpdir(), 'devtask-snapshot-inject-facts-'))

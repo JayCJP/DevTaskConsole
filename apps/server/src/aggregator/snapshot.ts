@@ -1232,15 +1232,25 @@ async function loadRealtimeCronsForStory(
       }
     }
     const realtimeTasks: RemoteScheduledTask[] = []
+    const seenRealtimeTaskIds = new Set<string>()
+    /** 去重追加实时任务，避免多 owner 查询返回同一任务时重复并入 */
+    const pushRealtimeTasks = (tasks: RemoteScheduledTask[]): void => {
+      for (const task of tasks) {
+        if (seenRealtimeTaskIds.has(task.id)) continue
+        seenRealtimeTaskIds.add(task.id)
+        realtimeTasks.push(task)
+      }
+    }
+    const storyMappings = mappings.filter((mapping) => mapping.storyId === service.storyId)
+    const localTaskIds = new Set(storyCrons.map((cron) => cron.id))
     if (storyCrons.length === 0) {
       // 本地事实里没有该 Story 的任务：读路径按映射取 owner（只读不重建），
       // 工作区里存在的映射 owner 逐一查询，缺失的映射不查询（不调用兜底式 resolveSessionId）、
       // 没有任何映射时按工作区查一次（上游返回的任务再由映射补归属）
-      const storyMappings = mappings.filter((mapping) => mapping.storyId === service.storyId)
       if (storyMappings.length === 0) {
         try {
           const tasks = await deps.scheduledTaskClient.list(inspected.port, {})
-          realtimeTasks.push(...tasks)
+          pushRealtimeTasks(tasks)
         } catch {
           // 单个查询失败不阻塞其它 Story；错误通过整体结果标记
         }
@@ -1254,7 +1264,7 @@ async function loadRealtimeCronsForStory(
             const tasks = await deps.scheduledTaskClient.list(inspected.port, {
               sessionId: mapping.ownerSessionId,
             })
-            realtimeTasks.push(...tasks)
+            pushRealtimeTasks(tasks)
           } catch {
             // 单个查询失败不阻塞其它任务
           }
@@ -1271,7 +1281,24 @@ async function loadRealtimeCronsForStory(
           const tasks = await deps.scheduledTaskClient.list(inspected.port, {
             sessionId: ownerSessionId,
           })
-          realtimeTasks.push(...tasks)
+          pushRealtimeTasks(tasks)
+        } catch {
+          // 单个查询失败不阻塞其它任务
+        }
+      }
+      // 本地文件没有但数据库已有映射的任务（如非持久化临时任务）：同样按映射 owner 查询，
+      // 只保留映射自身任务，避免把上游返回的其它任务误归到本 Story。
+      for (const mapping of storyMappings) {
+        if (localTaskIds.has(mapping.taskId)) continue
+        if (!sessionIds.includes(mapping.ownerSessionId)) {
+          ownerMissingTaskIds.add(mapping.taskId)
+          continue
+        }
+        try {
+          const tasks = await deps.scheduledTaskClient.list(inspected.port, {
+            sessionId: mapping.ownerSessionId,
+          })
+          pushRealtimeTasks(tasks.filter((task) => task.id === mapping.taskId))
         } catch {
           // 单个查询失败不阻塞其它任务
         }

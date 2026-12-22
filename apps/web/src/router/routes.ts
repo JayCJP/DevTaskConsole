@@ -14,8 +14,8 @@ const views: Record<string, () => Promise<unknown>> = {
 /** 主导航项，顺序与侧边栏一致 */
 export const navItems = [
   { path: '/inbox', title: '收件箱', shortcut: 'g i', icon: 'inbox' },
-  { path: '/board', title: '看板', shortcut: 'g d', icon: 'board' },
-  { path: '/instances', title: '实例', shortcut: 'g c', icon: 'instances' },
+  { path: '/board', title: '需求', shortcut: 'g d', icon: 'board' },
+  { path: '/instances', title: 'WorkBuddy', shortcut: 'g c', icon: 'instances' },
   { path: '/crons', title: '定时', shortcut: 'g t', icon: 'crons' },
   { path: '/releases', title: '发布', shortcut: 'g r', icon: 'releases' },
   { path: '/agent', title: '小熊 Agent', shortcut: 'g a', icon: 'agent' },

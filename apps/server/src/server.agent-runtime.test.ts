@@ -782,6 +782,9 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
         behavior: 'deny',
       })
       expect(permissionResults[13]?.message).toContain('不要删除 dist')
+      // 拒绝原因可能只是参数修改意见：必须引导模型按意见修正后重新调用，而不是直接结束本轮
+      expect(permissionResults[13]?.message).toContain('修正参数')
+      expect(permissionResults[13]?.message).toContain('重新调用同一工具')
 
       // 审批挂起/结算均通过 tool part 快照表达，不再发 approval_required / approval_resolved
       expect(hasPendingApprovalPart(events)).toBe(true)
@@ -1574,6 +1577,13 @@ describe('Bear Agent runtime, SSE streaming, approvals, abort & resume', () => {
         ).json(),
       )
       expect(beforeApproveDetail.status).toBe('awaiting_approval')
+      // 挂起审批必须已随消息落盘：刷新详情可见审批面板，服务重启恢复才能把 pending 审批收敛为 aborted
+      const persistedPendingTool = beforeApproveDetail.messages
+        .flatMap((message) => collectMessageToolCalls(message))
+        .find((toolCall) => toolCall.approvalId === capturedApprovalId)
+      expect(persistedPendingTool?.status).toBe('awaiting_approval')
+      expect(persistedPendingTool?.approval?.status).toBe('pending')
+      expect(persistedPendingTool?.approval?.approvalId).toBe(capturedApprovalId)
 
       // 用户返回页面后提交审批应成功放行并驱动后台轮次正常完结
       const approveRes = await fetch(`${baseUrl}/api/v1/agent/approvals/${capturedApprovalId}`, {
@@ -4662,6 +4672,8 @@ describe('QA 缺陷修复回归：BUG-02 / BUG-03 / BUG-04', () => {
       expect(rejectedTool?.resultPreview ?? '').not.toContain('用户拒绝执行该操作')
       expect(rejectedTool?.resultPreview ?? '').not.toContain('不要执行危险操作')
       expect(rejectedTool?.resultPreview).toBeUndefined()
+      // 工具卡只展示简洁拒绝摘要，不把回传给模型的“修正后重试”指引暴露给用户
+      expect(rejectedTool?.error).toBe('用户拒绝执行该操作：不要执行危险操作')
 
       // 正常工具错误结果：仍同时写入 resultPreview 与 error
       const normalErrorTool = findToolCall(assistant, 'tc-b04-normal-error')

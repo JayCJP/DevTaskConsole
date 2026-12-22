@@ -1817,7 +1817,11 @@ describe('Bear Agent in-process devtask MCP server & safety gates', () => {
       })
       expect(scheduledTasks.create).toHaveBeenCalledWith(
         4555,
-        expect.objectContaining({ ownerSessionId: 'cron-owner-from-mcp' }),
+        expect.objectContaining({
+          ownerSessionId: 'cron-owner-from-mcp',
+          durable: true,
+          expiryDays: 30,
+        }),
       )
       expect(scheduledTasks.renameSession).toHaveBeenLastCalledWith(
         4555,

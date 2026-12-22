@@ -218,11 +218,17 @@ export class CronService {
     mappings: CronTaskMapping[],
   ): Promise<{ tasks: RemoteScheduledTask[]; missingTaskIds: Set<string> }> {
     const mappingByTask = new Map(mappings.map((mapping) => [mapping.taskId, mapping]))
+    const localTaskIds = new Set(localCrons.map((cron) => cron.id))
+    // 本地文件没有但已有映射的任务（例如非持久化临时任务）：仍需按映射 owner 查询，
+    // 否则在本地已有其它定时任务时会漏掉新任务，列表与定位都看不到。
+    const mappingOnlyTasks = mappings.filter(
+      (mapping) => mapping.storyId === service.storyId && !localTaskIds.has(mapping.taskId),
+    )
     const mappedTasks = localCrons.filter((cron) => mappingByTask.has(cron.id))
     const missingTaskIds = new Set<string>()
     // 只读路径仅在有映射归属时列会话做存在性判断；无映射任务不带会话过滤查询（不兜底主会话）
     let known = new Set<string>()
-    if (mappedTasks.length > 0) {
+    if (mappedTasks.length > 0 || mappingOnlyTasks.length > 0) {
       const knownSessionIds = await this.deps.client.listSessionIds(service.port, service.cwd)
       known = new Set(knownSessionIds)
     }
@@ -238,8 +244,8 @@ export class CronService {
       requests.set(key, request)
       return request
     }
-    const results = await Promise.all(
-      localCrons.map(async (cron) => {
+    const results = await Promise.all([
+      ...localCrons.map(async (cron) => {
         const mapping = mappingByTask.get(cron.id)
         if (!mapping) return listByOwner()
         if (!known.has(mapping.ownerSessionId)) {
@@ -248,7 +254,16 @@ export class CronService {
         }
         return listByOwner(mapping.ownerSessionId)
       }),
-    )
+      ...mappingOnlyTasks.map(async (mapping) => {
+        if (!known.has(mapping.ownerSessionId)) {
+          missingTaskIds.add(mapping.taskId)
+          return []
+        }
+        const batch = await listByOwner(mapping.ownerSessionId)
+        // 仅保留该映射对应的任务，避免把同一 owner 返回的其它任务误并入
+        return batch.filter((task) => task.id === mapping.taskId)
+      }),
+    ])
     const seen = new Set<string>()
     const tasks: RemoteScheduledTask[] = []
     for (const batch of results) {
@@ -297,8 +312,15 @@ export class CronService {
     }
     let result: unknown
     try {
+      // 上游创建接口默认 durable=false（仅内存、随会话结束丢失）；控制台按规格
+      // M4-9 默认持久化 30 天，若调用方（如 MCP/HTTP）未显式指定则在服务层补齐。
+      const request: CronCreateRequest = {
+        ...body,
+        durable: body.durable ?? true,
+        expiryDays: body.expiryDays === undefined ? 30 : body.expiryDays,
+      }
       // 上游创建任务（owner 使用控制台新建的专属会话）
-      const payload: CronCreateRequest = { ...body, ownerSessionId }
+      const payload: CronCreateRequest = { ...request, ownerSessionId }
       result = await this.deps.client.create(service.port, payload)
     } catch (error) {
       // 任务创建失败：回滚删除刚建的专属会话，避免留下孤儿会话
@@ -885,6 +907,45 @@ export class CronService {
         this.deps.logSnapshotError?.(
           `读取快照定位任务 ${taskId} 失败：${cause instanceof Error ? cause.message : String(cause)}`,
         )
+      }
+    }
+    if (!cron) {
+      // 兜底：本地任务文件不含仅存在于实例内存的临时任务，且实时聚合可能因超时缺失；
+      // 若有本地映射，则按映射 owner 直查一次实例任务（只认映射 owner，不兜底主会话）。
+      const mapping = await this.deps.mappings.find(taskId)
+      if (mapping) {
+        const service = await this.deps.supervisor.inspect(mapping.storyId)
+        if (service?.status === 'running') {
+          try {
+            const sessionIds = await this.deps.client.listSessionIds(service.port, service.cwd)
+            if (sessionIds.includes(mapping.ownerSessionId)) {
+              const tasks = await this.deps.client.list(service.port, {
+                sessionId: mapping.ownerSessionId,
+              })
+              const remote = tasks.find((item) => item.id === taskId)
+              if (remote) {
+                const workspacePath = facts.requirements.find(
+                  (item) => item.storyId === mapping.storyId,
+                )?.workspacePath
+                cron = mergeCronFacts(
+                  [],
+                  [
+                    {
+                      storyId: mapping.storyId,
+                      ...(workspacePath ? { workspacePath } : {}),
+                      tasks: [remote],
+                    },
+                  ],
+                  [mapping],
+                )[0]
+              }
+            }
+          } catch (cause) {
+            this.deps.logSnapshotError?.(
+              `按映射实时定位任务 ${taskId} 失败：${cause instanceof Error ? cause.message : String(cause)}`,
+            )
+          }
+        }
       }
     }
     if (!cron) {

@@ -286,6 +286,73 @@ describe('CronService per-task owner listing', () => {
     expect(result.tasks.map((cron) => cron.id)).toEqual(['task-1', 'task-2'])
   })
 
+  it('本地已有任务时仍按映射查询并返回未写入本地文件的临时任务', async () => {
+    const localFacts: CronFacts['crons'] = [
+      {
+        id: 'task-1',
+        storyId: 'STORY-1',
+        cron: '15 * * * *',
+        enabled: true,
+        workspacePath: 'work-one/repo-a',
+        ownerSessionId: 'owner-a',
+      },
+    ]
+    const list = vi.fn(async (_port: number, query: { sessionId?: string }) => {
+      if (query.sessionId === 'owner-a') {
+        return [{ id: 'task-1', cron: '15 * * * *', enabled: true }]
+      }
+      if (query.sessionId === 'owner-memory') {
+        return [
+          {
+            id: 'task-memory',
+            cron: '7 */4 * * *',
+            enabled: true,
+            durable: false,
+            prompt: '临时检查\n第二行',
+          },
+          { id: 'task-stray', cron: '5 * * * *', enabled: true },
+        ]
+      }
+      return []
+    })
+    const client = stubClient({
+      list,
+      listSessionIds: vi.fn().mockResolvedValue(['owner-a', 'owner-memory']),
+    })
+    const mappings = mappingStore()
+    ;(mappings.list as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        taskId: 'task-1',
+        storyId: 'STORY-1',
+        ownerSessionId: 'owner-a',
+        mode: 'query_only',
+      },
+      {
+        taskId: 'task-memory',
+        storyId: 'STORY-1',
+        ownerSessionId: 'owner-memory',
+        mode: 'query_fix',
+      },
+    ])
+    const { service } = buildService({
+      client,
+      facts: { crons: localFacts },
+      mappings,
+    })
+    const result = await service.listTasks('STORY-1')
+    expect(result.source).toBe('api')
+    expect(list).toHaveBeenCalledWith(runningService.port, { sessionId: 'owner-memory' })
+    expect(result.tasks.map((cron) => cron.id).sort()).toEqual(['task-1', 'task-memory'])
+    expect(result.tasks.find((cron) => cron.id === 'task-memory')).toMatchObject({
+      storyId: 'STORY-1',
+      ownerSessionId: 'owner-memory',
+      mode: 'query_fix',
+      durable: false,
+      promptFirstLine: '临时检查',
+    })
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+  })
+
   it('无映射的任务不过滤查询且不触发 resolveSessionId', async () => {
     const localFacts: CronFacts['crons'] = [
       {
@@ -407,6 +474,36 @@ describe('CronService.createTask', () => {
     )
   })
 
+  it('未指定 durable/expiryDays 时按规格默认持久化 30 天', async () => {
+    const { service, client } = buildService()
+    await service.createTask({
+      storyId: 'STORY-1',
+      cron: '15,45 * * * *',
+      prompt: '检查缺陷',
+      mode: 'query_only',
+    })
+    expect(client.create).toHaveBeenCalledWith(
+      runningService.port,
+      expect.objectContaining({ durable: true, expiryDays: 30 }),
+    )
+  })
+
+  it('显式 durable=false 与永不过期时保留调用方意图', async () => {
+    const { service, client } = buildService()
+    await service.createTask({
+      storyId: 'STORY-1',
+      cron: '15,45 * * * *',
+      prompt: '检查缺陷',
+      mode: 'query_only',
+      durable: false,
+      expiryDays: null,
+    })
+    expect(client.create).toHaveBeenCalledWith(
+      runningService.port,
+      expect.objectContaining({ durable: false, expiryDays: null }),
+    )
+  })
+
   it('未指定 mode 时按 query_only 落映射并给出告警', async () => {
     const { service, mappings } = buildService()
     const result = await service.createTask({
@@ -521,6 +618,36 @@ describe('CronService.updateTask', () => {
     expect(client.update).toHaveBeenCalledWith(runningService.port, 'task-1', {
       enabled: true,
       ownerSessionId: 'session-a',
+    })
+  })
+
+  it('事实层缺失时可按本地映射即时查询实例任务并定位（临时任务）', async () => {
+    const mapping: CronTaskMapping = {
+      taskId: 'task-memory',
+      storyId: 'STORY-1',
+      ownerSessionId: 'owner-memory',
+      mode: 'query_fix',
+    }
+    const list = vi.fn().mockResolvedValue([
+      { id: 'task-memory', cron: '7 */4 * * *', enabled: true, durable: false },
+      { id: 'task-other', cron: '5 * * * *', enabled: true },
+    ])
+    const client = stubClient({
+      list,
+      listSessionIds: vi.fn().mockResolvedValue(['owner-memory']),
+    })
+    const { service } = buildService({
+      client,
+      facts: { crons: [] },
+      mappings: { find: vi.fn().mockResolvedValue(mapping) },
+    })
+    await service.updateTask('task-memory', { enabled: false })
+    expect(client.resolveSessionId).not.toHaveBeenCalled()
+    expect(client.listSessionIds).toHaveBeenCalledWith(runningService.port, runningService.cwd)
+    expect(list).toHaveBeenCalledWith(runningService.port, { sessionId: 'owner-memory' })
+    expect(client.update).toHaveBeenCalledWith(runningService.port, 'task-memory', {
+      enabled: false,
+      ownerSessionId: 'owner-memory',
     })
   })
 
