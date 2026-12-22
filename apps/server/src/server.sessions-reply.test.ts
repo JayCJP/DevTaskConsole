@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { Writable } from 'node:stream'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -44,6 +45,43 @@ let upstream: Server | undefined
 let app: ReturnType<typeof buildServer> | undefined
 /** 用例创建的临时数据目录（afterEach 统一删除） */
 const tempDirs: string[] = []
+
+/** 捕获到的 JSON 日志行（只断言用到的字段，其余透传） */
+interface CapturedLogLine {
+  level?: number
+  code?: string
+  [key: string]: unknown
+}
+
+/**
+ * 收集写入的 pino 日志文本并按行解析为 JSON（忽略空行 / 非 JSON）。
+ * @returns 日志流与读取累计日志行/原文的函数
+ */
+function createLogCollector(): {
+  stream: NodeJS.WritableStream
+  lines: () => CapturedLogLine[]
+  text: () => string
+} {
+  let buffer = ''
+  const stream = new Writable({
+    write(chunk: Buffer | string, _encoding, callback) {
+      buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+      callback()
+    },
+  })
+  const lines = (): CapturedLogLine[] =>
+    buffer
+      .split(/\r?\n/)
+      .filter((line) => line.trim().length > 0)
+      .flatMap((line) => {
+        try {
+          return [JSON.parse(line) as CapturedLogLine]
+        } catch {
+          return []
+        }
+      })
+  return { stream, lines, text: () => buffer }
+}
 
 /** 轻量回复上游行为：ok 正常返回 delivered；fail 返回 502 */
 type ReplyMode = 'ok' | 'fail'
@@ -321,6 +359,8 @@ function buildTestServer(
     dataDirectory?: string
     cronMappingStore?: CronMappingStore
     cronFactsProvider?: () => Promise<CronFacts>
+    /** 注入内存日志流以捕获应用日志器 JSON 行（验证装配层回放日志 sink） */
+    logStream?: NodeJS.WritableStream
   } = {},
 ) {
   const supervisor = new StoryServiceSupervisor({ dataDirectory: 'C:\\devtask-test-reply' })
@@ -345,7 +385,7 @@ function buildTestServer(
   }
   return buildServer({
     token,
-    logger: false,
+    ...(options.logStream ? { logStream: options.logStream } : { logger: false }),
     workspacesRoot: 'C:\\workspaces',
     storyServiceSupervisor: supervisor,
     ...(options.dataDirectory ? { dataDirectory: options.dataDirectory } : {}),
@@ -773,10 +813,52 @@ describe('助手确认宽限窗口：确认、非确认事件与超时回退', (
     // 日志载荷只含元信息：不含消息正文
     expect(JSON.stringify(logs)).not.toContain(secretText)
 
-    // 回退后下次读取回放：不再命中缓存，重新调用上游 loader
-    const loader = vi.fn(async () => ({ events: [] as Record<string, unknown>[] }))
-    await loadSessionReplay('STORY-1', 'sess-1', loader)
-    expect(loader).toHaveBeenCalledTimes(1)
+    // 回退后下次读取回放：真实 HTTP replay 路由再次打开，缓存已空 → 全量重拉上游（补齐助手回复）
+    const reopen = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/sess-1/replay',
+      headers: { 'x-devtask-token': token },
+    })
+    expect(reopen.statusCode).toBe(200)
+    expect(hitCount('replay:sess-1')).toBe(1)
+    // 上游 mock 回放只有一条种子消息（全量补齐后不会残留被回退的合成用户事件）
+    expect(
+      (reopen.json().events as Array<{ update?: { content?: { text?: string } } }>).map(
+        (event) => event.update?.content?.text,
+      ),
+    ).toEqual(['已有回复'])
+    expect(getReplayCacheStats().entries).toBe(1)
+  })
+
+  it('装配层默认日志 sink：宽限超时日志 REPLAY_REPLY_CONFIRM_TIMEOUT 落入应用日志器 JSON 行且不含正文', async () => {
+    const secretText = 'SECRET_REPLY_BODY_不写入日志'
+    const port = await startUpstream()
+    const log = createLogCollector()
+    app = buildTestServer(port, { logStream: log.stream })
+    await seedCaches()
+    const manual = createManualTimerTracker()
+    setReplyConfirmTracker(manual.tracker)
+
+    expect((await postReply('sess-1', secretText)).statusCode).toBe(200)
+    expect(manual.pendingCallbacks).toHaveLength(1)
+    // 宽限到期：触发超时回退
+    manual.pendingCallbacks[0]?.()
+
+    const parsed = log.lines()
+    const timeoutLines = parsed.filter((line) => line.code === 'REPLAY_REPLY_CONFIRM_TIMEOUT')
+    expect(timeoutLines).toHaveLength(1)
+    expect(timeoutLines[0]).toMatchObject({
+      code: 'REPLAY_REPLY_CONFIRM_TIMEOUT',
+      storyId: 'STORY-1',
+      sessionId: 'sess-1',
+      source: 'light-reply',
+      fallback: 'reply_confirm_timeout',
+    })
+    // 同一次回复的追加成功日志也经默认 sink 输出
+    expect(
+      parsed.some((line) => line.code === 'REPLAY_APPEND_OK' && line.source === 'light-reply'),
+    ).toBe(true)
+    expect(log.text()).not.toContain(secretText)
   })
 
   it('宽限超时回退同时清空待合并队列：缓存未命中期间追加的合成事件不会残留', async () => {

@@ -36,6 +36,10 @@ import {
   invalidateSessionReplay,
   invalidateSessionsCache,
   invalidateStorySessionDetails,
+  setReplayLogSink,
+  type ReplayLogCode,
+  type ReplayLogPayload,
+  type ReplayLogSink,
 } from './aggregator/sessions-cache.js'
 import {
   clearReplyConfirmations,
@@ -85,7 +89,7 @@ import { registerCronRoutes } from './routes/crons.js'
 import { registerStoryServiceRoutes } from './routes/story-services.js'
 import { registerUploadRoutes } from './routes/uploads.js'
 import { registerCodeBuddySessionRoutes } from './routes/codebuddy-sessions.js'
-import { registerAcpRoutes } from './routes/acp.js'
+import { registerAcpRoutes, type AcpReplayErrorLog, type AcpRouteDeps } from './routes/acp.js'
 import { registerFsSearchRoutes } from './routes/fs-search.js'
 import { registerDevOpsRoutes } from './routes/devops.js'
 import { registerGitLabRoutes } from './routes/gitlab.js'
@@ -126,6 +130,24 @@ export interface ServerOptions {
    */
   token?: string
   logger?: boolean
+  /**
+   * 可选的日志输出流：设置后所有日志以 JSON 行写入该 Writable（测试可注入内存流捕获日志）。
+   * 未设置时沿用 Fastify/Pino 默认 stdout 行为（再叠加下方 `replayLogSink` 显式注入的选项）。
+   */
+  logStream?: NodeJS.WritableStream
+  /**
+   * 可选的回放日志回调（测试可注入以便确定性地断言日志码与载荷）；
+   * 未提供时默认接入应用日志器 `app.log.warn({ code, ...payload })`。
+   */
+  replayLogSink?: ReplayLogSink
+  /**
+   * 可选的 ACP 回放采集错误日志回调（帧解析 / 回调异常）；未提供时默认接入 `app.log.warn({ code, ... })`。
+   */
+  logAcpReplayError?: (info: AcpReplayErrorLog) => void
+  /**
+   * 可选：请求范围内稳定的事件来源标签（透传给 ACP 回放采集日志的 `source`）；缺省 `acp` / `acp-get`。
+   */
+  replaySource?: (input: Parameters<NonNullable<AcpRouteDeps['replaySource']>>[0]) => string
   /** 快照构建器；每次实时组装，注入后完全接管 */
   snapshotProvider?: (force?: boolean) => Promise<Snapshot>
   /** 页面级数据构建器；按页只构建必要段，注入后完全接管 */
@@ -333,8 +355,45 @@ function createStoryServiceSupervisor(
   })
 }
 
+/**
+ * 把错误整理为可安全写入日志的摘要：只保留 name 与 message，不附带事件正文/凭据等上下文。
+ * @param error 任意异常值
+ * @returns 摘要对象（非 Error 时 message 为字符串化结果）
+ */
+function describeError(error: unknown): { name: string; message: string } {
+  if (error instanceof Error) {
+    return { name: error.name, message: error.message }
+  }
+  return { name: 'Error', message: String(error) }
+}
+
+/**
+ * 输出一条回放结构化日志：把缓存层日志码与元信息载荷写入应用日志器。
+ * 载荷只含需求/会话 ID、来源、数量、字节与回退原因，不包含消息正文或凭据；
+ * 日志回调异常被吞掉，不影响缓存主流程。
+ * @param app Fastify 应用实例（提供 app.log）
+ * @param code 回放日志码
+ * @param payload 回放日志元信息载荷
+ * @returns 无返回值
+ */
+function logReplayEvent(
+  app: FastifyInstance,
+  code: ReplayLogCode,
+  payload: ReplayLogPayload,
+): void {
+  try {
+    app.log.warn({ code, ...payload }, 'Replay cache event')
+  } catch {
+    // 日志输出异常不得影响缓存主流程
+  }
+}
+
 export function buildServer(options: ServerOptions): FastifyInstance {
-  const app = Fastify({ logger: options.logger ?? true })
+  const app = Fastify({
+    logger: options.logStream
+      ? { level: 'info', stream: options.logStream }
+      : (options.logger ?? true),
+  })
   // 文件上传走 multipart：单文件 10MB、单次最多 5 个，超限由插件直接返回 413。
   void app.register(multipart, {
     limits: { fileSize: 10 * 1024 * 1024, files: 5 },
@@ -677,6 +736,29 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       ? { approvalTimeoutMs: options.agentApprovalTimeoutMs }
       : {}),
   })
+  // 回放可观测性：把缓存层的结构化回放日志接入应用日志器（只记录元信息，不含正文/凭据）。
+  // 缓存模块通过可替换的全局 sink 输出日志，这里在装配时绑定到本 app 的日志器。
+  const replayLogSink: ReplayLogSink = (code, payload) => logReplayEvent(app, code, payload)
+  setReplayLogSink(options.replayLogSink ?? replayLogSink)
+  app.addHook('onClose', async () => {
+    // 恢复全局回放日志 sink：避免多次 buildServer / 测试之间互相污染（后建的实例释放后仍指向已关闭的日志器）
+    setReplayLogSink(undefined)
+  })
+  const logAcpReplayError: (info: AcpReplayErrorLog) => void =
+    options.logAcpReplayError ??
+    ((info) => {
+      app.log.warn(
+        {
+          code: info.code,
+          storyId: info.storyId,
+          method: info.method,
+          source: info.source,
+          // 仅记录错误名与消息，不记录请求/响应载荷（避免正文与凭据外泄）
+          error: describeError(info.error),
+        },
+        'ACP replay collection error',
+      )
+    })
   app.addHook('onClose', async () => {
     invalidateSessionsCache()
     // 释放轻量回复确认宽限定时器：避免服务关闭后残留定时器（含测试进程）误触发超时回退
@@ -708,6 +790,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   registerAcpRoutes(app, {
     ensureStoryService,
     api: codeBuddyApi,
+    // 帧解析 / 采集回调异常的结构化日志（不中断透传）
+    logReplayError: logAcpReplayError,
+    ...(options.replaySource ? { replaySource: options.replaySource } : {}),
     // 只读观察默认 append 路径采集到的会话更新：轻量回复宽限窗口内收到该会话的助手消息分片或会话结束事件即确认
     onReplayUpdateApplied: ({ storyId, sessionId, update }) => {
       confirmFromUpdate(storyId, sessionId, update)
