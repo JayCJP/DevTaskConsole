@@ -6,9 +6,11 @@ import { CodeBuddyApi, CodeBuddyApiError, unwrapCodeBuddyData } from '../service
 import { AcpConnectionOwner } from '../services/acp-connection-owner.js'
 import {
   AcpTurnManager,
+  InteractionDecisionError,
   TurnCancelMismatchError,
   type AcpSubscriberLog,
   type ConsoleEvent,
+  type ManagedSettingResult,
 } from '../services/acp-turn-manager.js'
 import type { StoryService } from '../services/story-service-supervisor.js'
 import { appendSessionReplayEvents, type ReplayAppendResult } from '../aggregator/sessions-cache.js'
@@ -126,6 +128,19 @@ export interface AcpReplayErrorLog {
   source: AcpStreamSource
   /** 原始错误对象（由日志装配方决定记录的字段） */
   error?: unknown
+}
+
+/** 审批决策枚举：沿用既有 `_codebuddy.ai/resolveInterruption` 决策语义，不新增取值 */
+const INTERACTION_DECISIONS = ['allow', 'allowAll', 'deny', 'rejectAndExitPlan'] as const
+type InteractionDecisionValue = (typeof INTERACTION_DECISIONS)[number]
+
+/**
+ * 判断请求携带的决策值是否属于既有审批决策枚举。
+ * @param value 待判定值
+ * @returns 是合法决策枚举返回 true
+ */
+function isInteractionDecision(value: unknown): value is InteractionDecisionValue {
+  return typeof value === 'string' && (INTERACTION_DECISIONS as readonly string[]).includes(value)
 }
 
 /** 请求范围内解析事件来源标签的输入（供装配层按流方向、方法与会话生成稳定的日志 `source`） */
@@ -910,6 +925,11 @@ function createExchangeCollector(
             return
           }
         }
+        // 设置类通知（模型 / 模式 / 可用命令 / 配置项）不依赖活动轮次：按归属实时同步到页面设置区
+        if (deps.turnManager?.syncSettingUpdate({ ...input, update, storyId })) {
+          tracker.handled += 1
+          return
+        }
       }
     }
     const customHandler = deps.onSessionUpdate
@@ -1002,6 +1022,8 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
   app.get('/api/v1/console-capabilities', () => ({
     managedPrompts: Boolean(deps.turnManager),
     executionState: Boolean(deps.turnManager),
+    managedSettings: Boolean(deps.turnManager),
+    interactionDecisions: Boolean(deps.turnManager),
     // 当前服务代次：页面据此判断本地缓存/游标是否属于旧代（Node 重启/实例代次变化后失效）
     ...(deps.turnManager ? { generation: deps.turnManager.getGeneration() } : {}),
   }))
@@ -1027,6 +1049,77 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
       instanceGeneration,
     }
   })
+
+  /**
+   * 提交审批 / 用户提问决策（控制台契约，沿用 `_codebuddy.ai/resolveInterruption` 决策语义）：
+   * - 校验所属需求、会话、轮次与待处理项：归属不符 / 待处理项不存在或已失效 / 轮次不匹配返回 409，不访问上游；
+   * - 多窗口并发提交同一待处理项只向上游提交一次：首个请求提交，后续返回同一结果（duplicate=true）；
+   * - 成功即从待处理项移除并广播 `interaction.resolved` / `turn.interaction` 供所有观察者同步收起；
+   * - 已处理项再次提交幂等返回（duplicate=true），不重复访问上游；重连不重发决策。
+   * - 请求必须带 turnId（提交时校验轮次所属）；toolCallId 可选（与 interruptionId 对应的工具调用校验）。
+   */
+  app.post(
+    '/api/v1/stories/:storyId/sessions/:id/interactions/:interruptionId/resolve',
+    async (request, reply) => {
+      const params = storyParamsSchema
+        .extend({ id: codeBuddySessionIdSchema, interruptionId: codeBuddySessionIdSchema })
+        .safeParse(request.params)
+      const body = request.body as
+        | { decision?: unknown; turnId?: unknown; toolCallId?: unknown; answers?: unknown }
+        | undefined
+      const turnId = typeof body?.turnId === 'string' ? body.turnId.trim() : ''
+      if (!params.success || !turnId) return invalidParameters(reply)
+      if (!deps.turnManager) {
+        return reply
+          .code(404)
+          .send({ error: { message: 'Interaction decisions are unavailable.' } })
+      }
+      const rawDecision = body?.decision
+      const decision =
+        rawDecision === undefined
+          ? undefined
+          : typeof rawDecision === 'string' && isInteractionDecision(rawDecision)
+            ? rawDecision
+            : null
+      if (decision === null) {
+        return reply.code(400).send({
+          error: { code: 'INTERACTION_DECISION_INVALID', message: 'Invalid interaction decision.' },
+        })
+      }
+      const answers =
+        body?.answers && typeof body.answers === 'object' && !Array.isArray(body.answers)
+          ? (body.answers as Record<string, unknown>)
+          : undefined
+      const toolCallId =
+        typeof body?.toolCallId === 'string' && body.toolCallId ? body.toolCallId : undefined
+      try {
+        const outcome = await deps.turnManager.submitInteractionDecision(
+          params.data.storyId,
+          params.data.id,
+          {
+            interruptionId: params.data.interruptionId,
+            ...(decision ? { decision } : {}),
+            ...(answers ? { answers } : {}),
+            turnId,
+            ...(toolCallId ? { toolCallId } : {}),
+          },
+        )
+        return { ...outcome }
+      } catch (error) {
+        if (error instanceof InteractionDecisionError) {
+          return reply.code(error.status).send({
+            error: { code: error.code, message: error.message },
+          })
+        }
+        return reply.code(500).send({
+          error: {
+            code: 'INTERACTION_DECISION_FAILED',
+            message: error instanceof Error ? error.message : 'Interaction decision failed.',
+          },
+        })
+      }
+    },
+  )
 
   /**
    * 已跟踪会话的执行标记（供会话列表展示执行中 / 待审批 / 等待回答）。
@@ -1182,6 +1275,43 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
         },
       })
     }
+  })
+
+  /**
+   * 托管设置入口：模型 / 权限模式 / 会话配置项由 Node 代浏览器调用对应 ACP 方法。
+   * 成功返回 `{ ok: true, ... }` 并广播 `turn.settings`；失败返回 `{ ok: false, message }`（HTTP 200，
+   * 由浏览器回滚本地值并提示）；参数非法返回 400，无托管能力返回 404。
+   * 成功后登记「设置归属」（需求 + 会话），让通知流里的设置类更新可实时同步到页面设置区。
+   */
+  app.post('/api/v1/stories/:storyId/sessions/:id/settings', async (request, reply) => {
+    const paramsSchema = storyParamsSchema.extend({ id: codeBuddySessionIdSchema })
+    const params = paramsSchema.safeParse(request.params)
+    if (!params.success) return invalidParameters(reply)
+    const body = request.body as Record<string, unknown> | undefined
+    const action = typeof body?.action === 'string' ? body.action : ''
+    if (!deps.turnManager) {
+      return reply.code(404).send({ error: { message: 'Managed settings are unavailable.' } })
+    }
+    const storyId = params.data.storyId
+    const sessionId = params.data.id
+    deps.turnManager.registerSession(storyId, sessionId)
+    let outcome: ManagedSettingResult
+    if (action === 'set_model') {
+      const modelId = typeof body?.modelId === 'string' ? body.modelId.trim() : ''
+      if (!modelId) return invalidParameters(reply)
+      outcome = await deps.turnManager.setModel(storyId, sessionId, modelId)
+    } else if (action === 'set_mode') {
+      const modeId = typeof body?.modeId === 'string' ? body.modeId.trim() : ''
+      if (!modeId) return invalidParameters(reply)
+      outcome = await deps.turnManager.setMode(storyId, sessionId, modeId)
+    } else if (action === 'set_config_option') {
+      const configId = typeof body?.configId === 'string' ? body.configId.trim() : ''
+      if (!configId || !('value' in (body ?? {}))) return invalidParameters(reply)
+      outcome = await deps.turnManager.setConfigOption(storyId, sessionId, configId, body?.value)
+    } else {
+      return invalidParameters(reply)
+    }
+    return outcome
   })
 
   /**

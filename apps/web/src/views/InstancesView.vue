@@ -27,6 +27,7 @@ import { useStoryAgentSession } from '../composables/useStoryAgentSession'
 import { useStoryUpload } from '../composables/useStoryUpload'
 import { extractPastedFiles } from '../utils/paste-files'
 import {
+  isBooleanConfigValue,
   mapAcpToolCallsToThoughtItems,
   resolveLocalCancelBanner,
   type AcpAvailableCommand,
@@ -578,6 +579,25 @@ const otherConfigOptions = computed(() =>
     return true
   }),
 )
+/** 深度思考项是否为布尔开关（布尔项用 el-switch 渲染，不依赖子选项） */
+const thinkingIsBoolean = computed(() => isBooleanConfigValue(thinkingOption.value?.currentValue))
+/**
+ * 布尔配置开关当前值：布尔项直接取 currentValue，非布尔项不显示开关。
+ * @param option 配置项
+ * @returns 开关值（仅布尔 true）
+ */
+function booleanValueOf(option: { currentValue: unknown }): boolean {
+  return option.currentValue === true
+}
+/**
+ * 配置项下拉当前值：字符串/数值原样保留类型作为选中值（不强制转字符串）。
+ * @param option 配置项
+ * @returns 当前值
+ */
+function configSelectValue(option: { currentValue: unknown }): string | number {
+  if (typeof option.currentValue === 'number') return option.currentValue
+  return typeof option.currentValue === 'string' ? option.currentValue : ''
+}
 
 const canSend = computed(
   () =>
@@ -1349,39 +1369,71 @@ watch(
                 :value="m.id"
               />
             </el-select>
-            <el-select
-              v-if="thinkingOption"
-              :model-value="thinkingOption.currentValue"
-              size="small"
-              class="ac-select"
-              :aria-label="thinkingOption.name"
-              :disabled="agent.settingBusy.value || agent.isStreaming.value"
-              @update:model-value="(v: string) => agent.setConfigOption(thinkingOption!.id, v)"
-            >
-              <el-option
-                v-for="o in thinkingOption.options"
-                :key="o.value"
-                :label="`${thinkingOption.name}：${o.name}`"
-                :value="o.value"
+            <template v-if="thinkingOption">
+              <span v-if="thinkingIsBoolean" class="ac-config-label">{{
+                thinkingOption.name
+              }}</span>
+              <el-switch
+                v-if="thinkingIsBoolean"
+                :model-value="booleanValueOf(thinkingOption)"
+                size="small"
+                :aria-label="thinkingOption.name"
+                :disabled="agent.settingBusy.value || agent.isStreaming.value"
+                @update:model-value="
+                  (v: string | number | boolean) =>
+                    agent.setConfigOption(thinkingOption!.id, Boolean(v))
+                "
               />
-            </el-select>
-            <el-select
-              v-for="opt in otherConfigOptions"
-              :key="opt.id"
-              :model-value="opt.currentValue"
-              size="small"
-              class="ac-select"
-              :aria-label="opt.name"
-              :disabled="agent.settingBusy.value || agent.isStreaming.value"
-              @update:model-value="(v: string) => agent.setConfigOption(opt.id, v)"
-            >
-              <el-option
-                v-for="o in opt.options"
-                :key="o.value"
-                :label="`${opt.name}：${o.name}`"
-                :value="o.value"
+              <el-select
+                v-else
+                :model-value="configSelectValue(thinkingOption)"
+                size="small"
+                class="ac-select"
+                :aria-label="thinkingOption.name"
+                :disabled="agent.settingBusy.value || agent.isStreaming.value"
+                @update:model-value="
+                  (v: string | number) => agent.setConfigOption(thinkingOption!.id, v)
+                "
+              >
+                <el-option
+                  v-for="o in thinkingOption.options"
+                  :key="o.value"
+                  :label="`${thinkingOption.name}：${o.name}`"
+                  :value="o.value"
+                />
+              </el-select>
+            </template>
+            <template v-for="opt in otherConfigOptions" :key="opt.id">
+              <span v-if="isBooleanConfigValue(opt.currentValue)" class="ac-config-label">{{
+                opt.name
+              }}</span>
+              <el-switch
+                v-if="isBooleanConfigValue(opt.currentValue)"
+                :model-value="booleanValueOf(opt)"
+                size="small"
+                :aria-label="opt.name"
+                :disabled="agent.settingBusy.value || agent.isStreaming.value"
+                @update:model-value="
+                  (v: string | number | boolean) => agent.setConfigOption(opt.id, Boolean(v))
+                "
               />
-            </el-select>
+              <el-select
+                v-else
+                :model-value="configSelectValue(opt)"
+                size="small"
+                class="ac-select"
+                :aria-label="opt.name"
+                :disabled="agent.settingBusy.value || agent.isStreaming.value"
+                @update:model-value="(v: string | number) => agent.setConfigOption(opt.id, v)"
+              >
+                <el-option
+                  v-for="o in opt.options"
+                  :key="o.value"
+                  :label="`${opt.name}：${o.name}`"
+                  :value="o.value"
+                />
+              </el-select>
+            </template>
             <span v-if="!agent.activeSessionId.value" class="ac-muted">
               发送第一条消息将自动创建会话
             </span>
@@ -2038,6 +2090,11 @@ watch(
 }
 .ac-select {
   width: 180px;
+}
+.ac-config-label {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  white-space: nowrap;
 }
 .ac-session-id {
   color: var(--text-faint);

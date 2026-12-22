@@ -3,11 +3,14 @@ import {
   applyCancelObservation,
   applyExecutionUnconfirmed,
   applyLocalCancel,
+  applySessionInitResult,
   applySessionUpdate,
   buildConversationFromReplay,
+  createEmptyAcpSettings,
   createEmptyConversationState,
   deriveSessionExecutionMark,
   isExecutionTerminal,
+  parseConfigOptions,
   resolveLocalCancelBanner,
   type AcpConversationState,
 } from './acp-events'
@@ -972,5 +975,91 @@ describe('本地中断横幅文案', () => {
     const state = createEmptyConversationState()
     expect(resolveLocalCancelBanner(state).text).toBe('已中断 · 等待远端确认')
     expect(resolveLocalCancelBanner(state).recheckable).toBe(false)
+  })
+})
+
+describe('会话配置项类型与非法子项', () => {
+  it('顶层值保留字符串、布尔值与数值（true / false / 0 / 数值均不丢，不被转成字符串）', () => {
+    const parsed = parseConfigOptions([
+      { type: 'select', id: 'mode_flag', name: '安全模式', currentValue: true, options: [] },
+      { type: 'select', id: 'auto_flag', name: '自动放行', currentValue: false, options: [] },
+      { type: 'select', id: 'max_turns', name: '最大轮数', currentValue: 0, options: [] },
+      { type: 'select', id: 'budget', name: '预算', currentValue: 12.5, options: [] },
+      {
+        type: 'select',
+        id: 'thought_level',
+        name: '思考强度',
+        currentValue: 'high',
+        options: [{ value: 'high', name: 'High' }],
+      },
+    ])
+    expect(
+      parsed.options.map((opt) => [opt.id, opt.currentValue, typeof opt.currentValue]),
+    ).toEqual([
+      ['mode_flag', true, 'boolean'],
+      ['auto_flag', false, 'boolean'],
+      ['max_turns', 0, 'number'],
+      ['budget', 12.5, 'number'],
+      ['thought_level', 'high', 'string'],
+    ])
+    expect(parsed.skippedSubOptions).toEqual([])
+    expect(parsed.skippedConfigs).toEqual([])
+  })
+
+  it('子选项仅接受字符串 value：非法子项单独跳过并记录配置标识，不丢弃整个配置', () => {
+    const parsed = parseConfigOptions([
+      {
+        type: 'select',
+        id: 'thought_level',
+        name: '思考强度',
+        currentValue: 'high',
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 123, name: '非法数值' },
+          { name: '缺少值' },
+          { value: null, name: '非法空值' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+      { type: 'select', id: 'broken', currentValue: { invalid: true } },
+    ])
+    // 整个配置仍在（未丢弃），合法字符串子项保留
+    expect(parsed.options).toHaveLength(1)
+    expect(parsed.options[0]?.id).toBe('thought_level')
+    expect(parsed.options[0]?.options.map((opt) => opt.value)).toEqual(['low', 'high'])
+    // 每个非法子项都记录其配置标识
+    expect(parsed.skippedSubOptions.every((item) => item.configId === 'thought_level')).toBe(true)
+    expect(parsed.skippedSubOptions.length).toBe(3)
+    // 顶层值类型不合法的整项被跳过并记录
+    expect(parsed.skippedConfigs.map((item) => item.configId)).toContain('broken')
+  })
+
+  it('config_option_update 通过 applySessionUpdate 写入设置时保留布尔值；applySessionInitResult 同样保留原类型', () => {
+    const state = createEmptyConversationState()
+    applySessionUpdate(state, {
+      sessionUpdate: 'config_option_update',
+      configOptions: [
+        { type: 'select', id: 'safe_mode', name: '安全模式', currentValue: false, options: [] },
+        { type: 'select', id: 'max_turns', name: '最大轮数', currentValue: 0, options: [] },
+      ],
+    })
+    expect(state.settings.configOptions[0]?.currentValue).toBe(false)
+    expect(state.settings.configOptions[1]?.currentValue).toBe(0)
+
+    const next = applySessionInitResult(createEmptyAcpSettings(), {
+      configOptions: [
+        { type: 'select', id: 'safe_mode', name: '安全模式', currentValue: true, options: [] },
+      ],
+    })
+    expect(next.configOptions[0]?.currentValue).toBe(true)
+  })
+
+  it('布尔项无需子选项也可渲染（options 为空数组）', () => {
+    const parsed = parseConfigOptions([
+      { type: 'select', id: 'flag', name: 'Flag', currentValue: true },
+    ])
+    expect(parsed.options).toHaveLength(1)
+    expect(parsed.options[0]?.options).toEqual([])
+    expect(parsed.options[0]?.currentValue).toBe(true)
   })
 })

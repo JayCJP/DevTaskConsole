@@ -544,7 +544,7 @@ describe('长连接资源治理与异常保护', () => {
     behavior.onPrompt = (response) => {
       // 每 30ms 推一条，避免一次性把上游 socket 缓冲打满导致上游自身阻塞（那是上游行为，不是服务端慢订阅者隔离）
       let index = 0
-      setInterval(() => {
+      const timer = setInterval(() => {
         const frame = chunkFrame(`慢-${index}-${'Y'.repeat(512 * 1024)}`, sessionId, `m-${index}`)
         response.write(frame)
         index += 1

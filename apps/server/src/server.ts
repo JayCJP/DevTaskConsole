@@ -846,6 +846,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     connectionOwner: acpConnectionOwner,
     // 断线恢复结构化日志：只记录方向、原因码、重连结果、补齐数量与终态来源，不含正文/审批内容/凭据
     logReconnect: logAcpReconnect,
+    // 被单独跳过的配置子项：只记录配置标识与原因，不含配置值或正文
+    logConfigSkip: (entry) => app.log.warn(entry, 'ACP config sub-option skipped'),
     // 增量缓存/订阅者溢出日志（脱敏）
     logOverflow: (entry) => {
       try {
