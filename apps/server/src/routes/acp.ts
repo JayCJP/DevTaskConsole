@@ -1,10 +1,11 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { Readable, Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { acpConnectResponseSchema, acpJsonRpcRequestSchema } from '@devtask/shared'
+import { acpConnectResponseSchema, acpJsonRpcRequestSchema, isRecord } from '@devtask/shared'
 import { CodeBuddyApi, CodeBuddyApiError, unwrapCodeBuddyData } from '../services/codebuddy-api.js'
 import { AcpConnectionOwner } from '../services/acp-connection-owner.js'
 import {
+  AcpPromptConflictError,
   AcpTurnManager,
   InteractionDecisionError,
   TurnCancelMismatchError,
@@ -224,11 +225,9 @@ export interface PipeAcpUpstreamOptions {
   onError?: (error: unknown, context: { phase: 'parse' | 'callback' }) => void
 }
 
-/** 取普通对象（排除 null 与数组） */
+/** 取普通对象（排除 null 与数组）：复用共享 `isRecord` 判定，未命中返回 undefined */
 function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
+  return isRecord(value) ? value : undefined
 }
 
 /**
@@ -437,8 +436,7 @@ function startConsoleSubscription(
 }
 
 /**
- * 解析页面级 SSE 的续传游标：查询参数 `afterSequence` / `generation` 优先，
- * 其次兼容 `Last-Event-ID: <sequence>|<generation>` 头（浏览器自动重连等价）。
+ * 解析页面级 SSE 的续传游标：仅认查询参数 `afterSequence` / `generation`（控制台契约，不接收 `Last-Event-ID`）。
  * 参数非法时忽略（按无游标首次订阅处理，服务端先发快照）。
  * @param request Fastify 请求
  * @returns 游标对象；无有效游标返回 undefined
@@ -453,17 +451,8 @@ function parseEventsCursor(
       : Array.isArray(value) && typeof value[0] === 'string'
         ? value[0]
         : undefined
-  let rawSequence = pick(query.afterSequence)
-  let rawGeneration = pick(query.generation)
-  if (rawSequence === undefined) {
-    const header = request.headers['last-event-id']
-    const text = Array.isArray(header) ? header[0] : header
-    if (typeof text === 'string' && /^\d+(\|\d+)?$/.test(text.trim())) {
-      const [seqPart, genPart] = text.trim().split('|')
-      rawSequence = seqPart
-      rawGeneration = rawGeneration ?? genPart
-    }
-  }
+  const rawSequence = pick(query.afterSequence)
+  const rawGeneration = pick(query.generation)
   if (rawSequence === undefined || !/^\d+$/.test(rawSequence.trim())) return undefined
   const sequence = Number(rawSequence.trim())
   if (!Number.isSafeInteger(sequence)) return undefined
@@ -826,10 +815,6 @@ async function pipeAcpUpstreamResponse(
  * @returns sessionId；无法提取时返回 undefined
  */
 function extractSessionIdFromMessage(msg: Record<string, unknown>): string | undefined {
-  const asRecord = (v: unknown): Record<string, unknown> | undefined =>
-    typeof v === 'object' && v !== null && !Array.isArray(v)
-      ? (v as Record<string, unknown>)
-      : undefined
   const params = asRecord(msg.params)
   if (params && typeof params.sessionId === 'string' && params.sessionId) return params.sessionId
   const result = asRecord(msg.result)
@@ -860,6 +845,7 @@ interface ExchangeCollectionTracker {
  * @param storyId 需求 ID
  * @param source 流方向
  * @param method 请求方法（通知流为 notification）
+ * @param options.externalPromptWrite 是否为携带显式连接头的外部 prompt 写入（不参与托管轮次归并）
  * @returns 采集上下文与给 `pipeAcpUpstreamResponse` 用的回调
  */
 function createExchangeCollector(
@@ -867,6 +853,7 @@ function createExchangeCollector(
   storyId: string,
   source: AcpStreamSource,
   method: string,
+  options: { externalPromptWrite?: boolean } = {},
 ): {
   tracker: ExchangeCollectionTracker
   onSessionUpdate: (input: AcpCollectedSessionUpdate) => void
@@ -915,9 +902,12 @@ function createExchangeCollector(
     if (source === 'get' && deps.onTurnSessionUpdate) {
       const update = asRecord(input.event.update)
       if (update) {
-        // 只有确认存在活动轮次时才交给管理器统一归并；无法归属的通知仍按原有采集路径处理，
-        // 保持轻量回复确认与外部会话行为不变。
-        if (deps.turnManager?.hasActiveTurn(input.sessionId, storyId)) {
+        // 只有确认存在活动托管轮次时才交给管理器统一归并；无法归属的通知或外部显式连接头的
+        // prompt 写入（不视为控制台持有）仍按原有采集路径处理，保持轻量回复确认与外部会话行为不变。
+        if (
+          !options.externalPromptWrite &&
+          deps.turnManager?.hasActiveTurn(input.sessionId, storyId)
+        ) {
           let handled = false
           try {
             handled = deps.onTurnSessionUpdate({ ...input, update, storyId })
@@ -1145,7 +1135,7 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
   /**
    * 页面级 SSE：一条连接承载多需求多会话的轮次事件。
    * 浏览器断开只移除本连接的监听，不中止 Node 侧上游消费。
-   * 续传游标：查询参数 `?afterSequence=<n>&generation=<g>`（等价 HTTP 头 `Last-Event-ID: <n>[|<g>]`）。
+   * 续传游标：查询参数 `?afterSequence=<n>&generation=<g>`（不读取 `Last-Event-ID`）。
    * 服务端在同一同步边界内决定快照 / 增量 / 缺口，避免「读历史与开始监听之间」漏事件。
    */
   app.get('/api/v1/events', (request, reply) => {
@@ -1248,8 +1238,12 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
       )
       return reply.code(202).send(acceptance)
     } catch (error) {
+      // 冲突细分可区分 error.code：内容冲突 / 轮次重叠 / 实例已停止（未分类冲突保持通用 409）
       return reply.code(409).send({
-        error: { message: error instanceof Error ? error.message : 'Prompt rejected.' },
+        error: {
+          ...(error instanceof AcpPromptConflictError ? { code: error.code } : {}),
+          message: error instanceof Error ? error.message : 'Prompt rejected.',
+        },
       })
     }
   })
@@ -1257,20 +1251,27 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
   /**
    * 托管取消入口：必须指明目标轮次 `turnId`。
    * 仅在目标轮次仍与该会话当前活动轮次匹配时，由 Node 向持有连接转发无 RPC id 的 `session/cancel` 通知；
-   * 同一轮次重复取消幂等（不再发上游）；不匹配/过期/轮次已结束返回 409，绝不作用于新一轮。
+   * 同一轮次重复取消幂等（不再发上游，`duplicate: true`）；仅当请求显式声明 `retry: true` 且携带同一 `turnId`
+   * 且上次未确认时允许重试；不匹配/过期/轮次已结束返回 409，绝不作用于新一轮。
    * 通知已发送仅表示「取消已请求」，上游未确认时返回 `status:'unconfirmed'`，不谎报远端已停止。
    */
   app.post('/api/v1/stories/:storyId/sessions/:id/cancel', async (request, reply) => {
     const paramsSchema = storyParamsSchema.extend({ id: codeBuddySessionIdSchema })
     const params = paramsSchema.safeParse(request.params)
-    const body = request.body as { turnId?: unknown } | undefined
+    const body = request.body as { turnId?: unknown; retry?: unknown } | undefined
     const turnId = typeof body?.turnId === 'string' ? body.turnId.trim() : ''
+    const retry = body?.retry === true
     if (!params.success || !turnId) return invalidParameters(reply)
     if (!deps.turnManager) {
       return reply.code(404).send({ error: { message: 'Managed prompts are unavailable.' } })
     }
     try {
-      const outcome = await deps.turnManager.cancel(params.data.storyId, params.data.id, turnId)
+      const outcome = await deps.turnManager.cancel(
+        params.data.storyId,
+        params.data.id,
+        turnId,
+        retry ? { retry: true } : undefined,
+      )
       return outcome
     } catch (error) {
       if (error instanceof TurnCancelMismatchError) {
@@ -1326,6 +1327,8 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
 
   /**
    * 解析请求使用的 ACP 连接 ID：有显式头（其他既有调用方）时沿用，否则由 Node 所有者提供。
+   * 显式连接头仅代表既有代理调用方直连其自己建立的连接，**不得**作为「控制台托管持有写入」的证据；
+   * 仅 Node 管理的轮次（`turnManager`）才判定写入归属。
    * @param storyId 需求 ID
    * @param explicitConnectionId 请求头携带的连接 ID
    * @returns 连接 ID 与是否由 Node 托管
@@ -1335,13 +1338,27 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
     explicitConnectionId: string | undefined,
     readOnly = false,
   ): Promise<{ connectionId: string; managed: boolean }> {
-    // 显式连接头为既有调用方（含未升级页面）保留原代理行为。
+    // 显式连接头为既有调用方（含未升级页面）保留原代理行为；托管写入权只由 Node 管理轮次判定。
     if (explicitConnectionId) return { connectionId: explicitConnectionId, managed: false }
     if (!deps.connectionOwner) {
       throw new CodeBuddyApiError(400, 'Missing acp-connection-id header.')
     }
     const connection = await deps.connectionOwner.ensure(storyId, readOnly)
     return { connectionId: connection.connectionId, managed: true }
+  }
+
+  /**
+   * 判断携带显式 `acp-connection-id` 的 POST /acp 调用方是否为普通 `session/prompt` 写入。
+   * 外部客户端自身持有的主会话保留只读与轻量回复路径：不把连接存在当作持有写入权，
+   * 不自动接管其轮次，也不因该请求在当前需求下存在活动托管轮次而改写其归属。
+   * @param method JSON-RPC method
+   * @returns 需要按外部只读写入处理（不进入托管归并）返回 true
+   */
+  function isExternalPromptWrite(
+    method: string,
+    explicitConnectionId: string | undefined,
+  ): boolean {
+    return Boolean(explicitConnectionId) && method === 'session/prompt'
   }
 
   app.post('/api/v1/stories/:storyId/acp/connect', async (request, reply) => {
@@ -1423,10 +1440,16 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
     const sessionIdOut: { value?: string } = {}
     const requestSessionId =
       typeof body.data.params?.sessionId === 'string' ? body.data.params.sessionId : undefined
-    const collector = createExchangeCollector(deps, storyId, 'post', method)
+    const explicitConnectionId = readConnectionId(request)
+    // 显式连接头仅代表既有代理调用方；外部客户端自身的 prompt 写入不属于本控制台托管持有，
+    // 回放采集时也不改写托管轮次的归属（仅 Node 管理轮次判定写入归属）。
+    const externalPromptWrite = isExternalPromptWrite(method, explicitConnectionId)
+    const collector = createExchangeCollector(deps, storyId, 'post', method, {
+      externalPromptWrite,
+    })
     let releaseUse: (() => void) | undefined
     try {
-      const { connectionId, managed } = await resolveConnection(storyId, readConnectionId(request))
+      const { connectionId, managed } = await resolveConnection(storyId, explicitConnectionId)
       const service = await deps.ensureStoryService(storyId)
       releaseUse = managed ? deps.connectionOwner?.beginUse(storyId) : undefined
       controller.signal.addEventListener('abort', () => releaseUse?.(), { once: true })

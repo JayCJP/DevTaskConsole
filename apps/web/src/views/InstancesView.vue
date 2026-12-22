@@ -237,10 +237,20 @@ watch(
   { immediate: true },
 )
 
+/**
+ * 读取指定需求的实例工作目录（cwd）。
+ * @param storyId 需求 ID
+ * @returns 工作目录；实例未启动时为空串
+ */
 function cwdOf(storyId: string): string {
   return storyServices.value[storyId]?.cwd ?? ''
 }
 
+/**
+ * 读取指定需求已加载的会话列表。
+ * @param storyId 需求 ID
+ * @returns 会话列表；未加载时为空数组
+ */
 function sessionsOf(storyId: string): CodeBuddySession[] {
   return agent.sessionsByStory.value[storyId] ?? []
 }
@@ -446,6 +456,28 @@ const livePhaseLabel = computed<AcpAgentPhaseLabel | null>(() => {
   if (!phase || phase === 'idle') return null
   return resolveAgentPhaseLabel(phase, lastPhase?.toolName)
 })
+
+/**
+ * 需要展示流式阶段标签的助手消息 id：仅在存在阶段标签时指向最近一条助手消息，
+ * 把模板中的多条件判断收敛为单一计算属性。
+ * @returns 助手消息 id，无阶段或空会话时为空串
+ */
+const livePhaseTagMessageId = computed(() =>
+  livePhaseLabel.value ? lastAssistantMessageId.value : '',
+)
+
+/** 会话列标记表（解包后的映射，供 sessionMarkOf 读取） */
+const sessionExecutionMarksByKey = computed(() => agent.sessionExecutionMarks.value)
+
+/**
+ * 读取指定会话的后台执行标记（执行中 / 待审批 / 待回答 / 结果待确认）。
+ * @param storyId 需求 ID
+ * @param sessionId 会话 ID
+ * @returns 执行标记；无标记返回 undefined
+ */
+function sessionMarkOf(storyId: string, sessionId: string) {
+  return sessionExecutionMarksByKey.value[consoleSessionKey(storyId, sessionId)]
+}
 
 /**
  * 当前轮次「已用时间」：阶段开始时间（优先上游 startedAt）到当前时间，每秒刷新。
@@ -1174,24 +1206,12 @@ watch(
                       />
                       <span class="ac-session-name">{{ session.name }}</span>
                       <span
-                        v-if="
-                          agent.sessionExecutionMarks.value[
-                            consoleSessionKey(requirement.storyId, session.id)
-                          ]
-                        "
+                        v-if="sessionMarkOf(requirement.storyId, session.id)"
                         class="ac-session-exec-mark"
-                        :class="`ac-session-exec-mark--${agent.sessionExecutionMarks.value[consoleSessionKey(requirement.storyId, session.id)]!.kind}`"
+                        :class="`ac-session-exec-mark--${sessionMarkOf(requirement.storyId, session.id)!.kind}`"
                         role="status"
-                        :title="
-                          agent.sessionExecutionMarks.value[
-                            consoleSessionKey(requirement.storyId, session.id)
-                          ]!.label
-                        "
-                        >{{
-                          agent.sessionExecutionMarks.value[
-                            consoleSessionKey(requirement.storyId, session.id)
-                          ]!.label
-                        }}</span
+                        :title="sessionMarkOf(requirement.storyId, session.id)!.label"
+                        >{{ sessionMarkOf(requirement.storyId, session.id)!.label }}</span
                       >
                       <small class="ac-session-meta tabular">
                         <span
@@ -1590,18 +1610,14 @@ watch(
                 <div v-else class="job-output-msg-head">
                   <span class="job-output-role">CodeBuddy</span>
                   <span
-                    v-if="
-                      item.message.id === lastAssistantMessageId &&
-                      item.message.status === 'streaming' &&
-                      livePhaseLabel
-                    "
+                    v-if="item.message.id === livePhaseTagMessageId"
                     class="ac-phase-tag"
-                    :class="`ac-phase-tag--${livePhaseLabel.tone}`"
+                    :class="`ac-phase-tag--${livePhaseLabel?.tone}`"
                     role="status"
                     aria-live="polite"
                   >
                     <span class="ac-phase-tag-dot" aria-hidden="true" />
-                    <span>{{ livePhaseLabel.label }}</span>
+                    <span>{{ livePhaseLabel?.label }}</span>
                     <span
                       v-if="elapsedLabel"
                       class="ac-phase-tag-elapsed tabular"

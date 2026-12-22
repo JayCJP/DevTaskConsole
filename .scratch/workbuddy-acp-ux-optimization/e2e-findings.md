@@ -61,6 +61,6 @@
 
 ## 9. 未实测项
 
-- 仅浏览器断网（DevTools offline）与上游 GET 断开、上游 POST 断开的单独网络故障注入：本次以服务端可控测试（`server.dual-stream.test.ts` / `server.resource-governance.test.ts` 等模拟）与真实环境的并发/取消/EOF 观察代替；未在真实实例上人为断网。浏览器页面级 SSE 的游标续传逻辑由前端单测（`useStoryAgentSession.test.ts`）覆盖。
+- 仅浏览器断网（CDP `Network.emulateNetworkConditions{offline:true}`，真实浏览器 + 真实运行实例 `indicator1v1`，测试专用 `buildServer` 独立端口，对接运行中实例）：已做真实实验（2026-12-23）。托管发送长任务（`tool_executing` 期间）后仅对浏览器注入离线并保持约 45 秒，期间页面对 `/api` 的 fetch 失败、`navigator.onLine=false`；恢复在线后 `navigator.onLine=true`，页面无需刷新自动续传，服务端轮次状态保持 `running`（`tool_executing`）且继续推进，页面在恢复后显示了离线期间产出的工具记录与已用时间（`29 秒`）；随后点击「停止生成」，本地立即显示「已中断 · 等待远端确认」、按钮消失不重复发送，服务端 `session/cancel` 到达后状态收敛为 `cancelled`。上游 GET 断开、上游 POST 断开的单独网络故障注入仍未在真实实例上人为断网（本次以服务端可控测试 `server.dual-stream.test.ts` / `server.resource-governance.test.ts` 等模拟代替）；浏览器页面级 SSE 的游标续传边界由前端单测（`useStoryAgentSession.test.ts`）覆盖。
 - 停止生成后远端未确认（失败）分支的真实触发（需让上游 cancel 失败）未在真实实例上构造，由自动化测试覆盖。
 - 其余历史上游侧异常场景由自动化测试覆盖。

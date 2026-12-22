@@ -422,9 +422,17 @@ describe('轮次精确取消与停止生成', () => {
     expect(first.status).toBe(200)
     expect(first.body).toMatchObject({ status: 'unconfirmed', duplicate: false })
     expect(cancelRequests()).toHaveLength(1)
-    // 未确认后再次取消（同一 turnId）：不是 duplicate 短路，而是重新发往上游
+    // 普通重复点击（未显式 retry）：即使上次未确认也幂等返回 duplicate，不重发上游
+    const plainRepeat = await postCancel(baseUrl, 'sess-retry', { turnId: accepted.turnId })
+    expect(plainRepeat.status).toBe(200)
+    expect(plainRepeat.body).toMatchObject({ status: 'unconfirmed', duplicate: true })
+    expect(cancelRequests()).toHaveLength(1)
+    // 显式重试（retry: true 且同一 turnId）才重新发往上游
     fail = false
-    const retried = await postCancel(baseUrl, 'sess-retry', { turnId: accepted.turnId })
+    const retried = await postCancel(baseUrl, 'sess-retry', {
+      turnId: accepted.turnId,
+      retry: true,
+    })
     expect(retried.status).toBe(200)
     expect(retried.body).toMatchObject({ status: 'requested', duplicate: false })
     expect(cancelRequests()).toHaveLength(2)
@@ -436,6 +444,37 @@ describe('轮次精确取消与停止生成', () => {
     // 取消状态以重试后的确认结果为准
     const status = await fetchStatus(baseUrl, 'sess-retry')
     expect(status.cancel?.status).toBe('requested')
+  }, 15000)
+
+  it('取消已确认（requested）后旧轮次稍后落定：等待其收敛再受理新消息，不并发发出第二次 POST', async () => {
+    const { baseUrl, finish } = await startEnvironment(['sess-settle'])
+    const first = await acceptPrompt(baseUrl, 'sess-settle', 'send-settle-1')
+    await waitFor(() => upstreamBodies.some((body) => body.method === 'session/prompt'))
+    const cancel = await postCancel(baseUrl, 'sess-settle', { turnId: first.turnId })
+    expect(cancel.status).toBe(200)
+    expect(cancel.body).toMatchObject({ status: 'requested', duplicate: false })
+    // 新消息到达时旧轮次仍在取消收尾：服务端短暂等待其落定后再受理（不立刻 409）
+    const secondPromise = acceptPrompt(baseUrl, 'sess-settle', 'send-settle-2')
+    setTimeout(() => finish('sess-settle', 'cancelled'), 120)
+    const second = await secondPromise
+    expect(second.turnId).not.toBe(first.turnId)
+    await waitFor(
+      () => upstreamBodies.filter((body) => body.method === 'session/prompt').length === 2,
+    )
+  }, 15000)
+
+  it('轮次已结束后再取消返回 409 TURN_MISMATCH（过期目标不作用于新一轮）', async () => {
+    const { baseUrl, events, finish } = await startEnvironment(['sess-done-cancel'])
+    const accepted = await acceptPrompt(baseUrl, 'sess-done-cancel', 'send-done-1')
+    await waitFor(() => upstreamBodies.some((body) => body.method === 'session/prompt'))
+    finish('sess-done-cancel', 'end_turn')
+    await waitFor(() =>
+      events.some((event) => event.type === 'turn.finished' && event.turnId === accepted.turnId),
+    )
+    const res = await postCancel(baseUrl, 'sess-done-cancel', { turnId: accepted.turnId })
+    expect(res.status).toBe(409)
+    expect(res.body.error?.code).toBe('TURN_MISMATCH')
+    expect(cancelRequests()).toHaveLength(0)
   }, 15000)
 
   it('同一会话有未落定活动轮次时拒绝不同 sendId 的重叠写入（409），不退休在途轮次、不发第二次 POST', async () => {
@@ -467,7 +506,10 @@ describe('轮次精确取消与停止生成', () => {
       payload('send-b', '第二轮'),
     )
     expect(overlapRes.status).toBe(409)
-    const overlapBody = (await overlapRes.json()) as { error?: { message?: string } }
+    const overlapBody = (await overlapRes.json()) as {
+      error?: { code?: string; message?: string }
+    }
+    expect(overlapBody.error?.code).toBe('PROMPT_TURN_OVERLAP')
     expect(overlapBody.error?.message).toContain('active turn')
     await new Promise((resolve) => setTimeout(resolve, 40))
     expect(upstreamBodies.filter((body) => body.method === 'session/prompt')).toHaveLength(1)

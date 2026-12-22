@@ -1,3 +1,4 @@
+import { isRecord } from '@devtask/shared'
 import { CodeBuddyApiError, unwrapCodeBuddyData, type CodeBuddyApi } from './codebuddy-api.js'
 import { StoryServiceStoppedError, type StoryService } from './story-service-supervisor.js'
 
@@ -13,15 +14,6 @@ export const ACP_IDLE_RELEASE_MS = 10 * 60 * 1000
  */
 export function isAcpConnectionInvalidError(error: unknown): boolean {
   return error instanceof CodeBuddyApiError && [400, 404, 409].includes(error.status)
-}
-
-/**
- * 判断是否为对象记录（排除 null、数组与其它原始值）。
- * @param value 待判定值
- * @returns 是对象记录返回 true
- */
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 /** 协商后记录的服务端信息；原样保存，不驱动业务分支 */
@@ -84,7 +76,7 @@ export interface AcpConnectionOwnerDeps {
  */
 function readConnectionId(payload: unknown): string | undefined {
   const unwrapped = unwrapCodeBuddyData(payload)
-  if (!isPlainRecord(unwrapped)) return undefined
+  if (!isRecord(unwrapped)) return undefined
   const value = unwrapped.connectionId
   return typeof value === 'string' && value ? value : undefined
 }
@@ -99,15 +91,15 @@ function readInitializeMetadata(payload: unknown): {
   serverInfo: AcpServerInfo | undefined
   capabilities: Record<string, unknown> | undefined
 } {
-  const record = isPlainRecord(payload) ? payload : undefined
+  const record = isRecord(payload) ? payload : undefined
   const version = record?.protocolVersion
   const serverInfo = record?.serverInfo
   const capabilities = record?.capabilities
   return {
     protocolVersion:
       typeof version === 'number' || typeof version === 'string' ? version : undefined,
-    serverInfo: isPlainRecord(serverInfo) ? (serverInfo as AcpServerInfo) : undefined,
-    capabilities: isPlainRecord(capabilities) ? capabilities : undefined,
+    serverInfo: isRecord(serverInfo) ? (serverInfo as AcpServerInfo) : undefined,
+    capabilities: isRecord(capabilities) ? capabilities : undefined,
   }
 }
 

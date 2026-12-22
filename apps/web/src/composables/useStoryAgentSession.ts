@@ -8,6 +8,7 @@ import {
   consoleScopedKey,
   consoleSessionKey,
   consoleStoryKeyPrefix,
+  isConfigValue,
   parseConsoleSessionKey,
   type CodeBuddyLiveSession,
   type CodeBuddySession,
@@ -47,12 +48,6 @@ interface ManagedSettingReply {
   modeId?: string
   configOptions?: unknown[]
   skippedSubItems?: string[]
-}
-
-/** 判断配置项顶层值是否为允许的类型：字符串 / 布尔 / 有限数值 */
-function isConfigValueType(value: unknown): value is AcpConfigValue {
-  if (typeof value === 'string' || typeof value === 'boolean') return true
-  return typeof value === 'number' && Number.isFinite(value)
 }
 
 interface AcpRpcResult {
@@ -108,6 +103,27 @@ export type ConsoleConnectionState = 'idle' | 'open' | 'reconnecting' | 'resynci
 const CONSOLE_SSE_BACKOFF_MS = [1000, 2000, 4000, 8000, 16000, 30000] as const
 /** 连接稳定判定：连上后持续存活超过该时长才重置退避序号 */
 const CONSOLE_SSE_STABLE_MS = 10_000
+
+/**
+ * 判断是否为明确远端终态（completed / cancelled / refusal / error；不含 locally_cancelled 与 unconfirmed）。
+ * @param state 执行状态
+ * @returns 明确远端终态返回 true
+ */
+function isRemoteTerminalState(state: AcpExecutionState): boolean {
+  return state === 'completed' || state === 'cancelled' || state === 'refusal' || state === 'error'
+}
+
+/**
+ * 把终态执行状态映射为助手消息收敛状态。
+ * @param state 执行状态
+ * @returns done / cancelled / error；非终态返回 null
+ */
+function terminalMessageStatus(state: AcpExecutionState): 'done' | 'cancelled' | 'error' | null {
+  if (state === 'completed') return 'done'
+  if (state === 'cancelled') return 'cancelled'
+  if (state === 'error' || state === 'refusal' || state === 'unconfirmed') return 'error'
+  return null
+}
 
 /** 服务端 `/api/v1/console/session-status` 的已跟踪会话条目 */
 interface ConsoleSessionsStatusPayload {
@@ -973,10 +989,7 @@ export function useStoryAgentSession() {
       (previous.turnId === nextTurnId || nextTurnId === undefined) &&
       (previous.state === 'locally_cancelled' || isExecutionTerminal(previous.state))
     ) {
-      if (
-        previous.state === 'locally_cancelled' &&
-        (state === 'completed' || state === 'cancelled' || state === 'refusal' || state === 'error')
-      ) {
+      if (previous.state === 'locally_cancelled' && isRemoteTerminalState(state)) {
         // 远端明确终态（迟到结果）：仅记录远端事实，本地中断标记与动画状态保持不变。
         const bucket = getConversation(storyId, sessionId)
         if (bucket) bucket.remoteStopReason = state
@@ -1011,48 +1024,35 @@ export function useStoryAgentSession() {
     // 同步进该会话自己的对话桶（无论是否为当前视图）：切回时直接看到最新执行事实
     const bucket = getConversation(storyId, sessionId)
     if (bucket) {
-      const state_ = bucket
       // 防御：同一轮次本地已中断后，禁止迟到状态把 executionState 拨回 running/completed 等，避免重启动画。
       // 换轮（新 turnId）时不受旧轮本地中断标记影响，允许新一轮正常进入执行状态。
       const sameTurnAsLocalCancel =
-        state_.executionState === 'locally_cancelled' &&
+        bucket.executionState === 'locally_cancelled' &&
         (nextTurnId === undefined || nextTurnId === previous?.turnId)
       if (sameTurnAsLocalCancel && state !== 'locally_cancelled') {
-        if (
-          state === 'completed' ||
-          state === 'cancelled' ||
-          state === 'refusal' ||
-          state === 'error'
-        ) {
-          state_.remoteStopReason = state
+        if (isRemoteTerminalState(state)) {
+          bucket.remoteStopReason = state
         }
         if (nextTurnId) managedTurns.delete(nextTurnId)
         return
       }
-      state_.executionState = state
-      if (phase) state_.agentPhase = phase
-      if (phaseStartedAt !== undefined) state_.executionPhaseStartedAt = phaseStartedAt
-      if (toolName) state_.executionToolName = toolName
+      bucket.executionState = state
+      if (phase) bucket.agentPhase = phase
+      if (phaseStartedAt !== undefined) bucket.executionPhaseStartedAt = phaseStartedAt
+      if (toolName) bucket.executionToolName = toolName
       else if (
         state === 'running' &&
         phase !== 'tool_executing' &&
         phase !== 'waiting_for_permission'
       ) {
-        delete state_.executionToolName
+        delete bucket.executionToolName
       }
       if (isTerminal) {
-        state_.executionFinishedAt = next.finishedAt
+        bucket.executionFinishedAt = next.finishedAt
         const managed = nextTurnId ? managedTurns.get(nextTurnId) : undefined
-        const targetStatus =
-          state === 'completed'
-            ? 'done'
-            : state === 'cancelled'
-              ? 'cancelled'
-              : state === 'error' || state === 'refusal' || state === 'unconfirmed'
-                ? 'error'
-                : null
+        const targetStatus = terminalMessageStatus(state)
         if (targetStatus) {
-          const messages = state_.messages
+          const messages = bucket.messages
           const target =
             (managed && messages.find((m) => m.id === managed.assistantId)) ??
             [...messages].reverse().find((m) => m.role === 'assistant' && m.status === 'streaming')
@@ -1068,7 +1068,7 @@ export function useStoryAgentSession() {
                 tc.status = targetStatus === 'done' ? 'completed' : 'failed'
               }
             }
-            if (state === 'completed') delete state_.executionToolName
+            if (state === 'completed') delete bucket.executionToolName
           }
           // 同轮可能有多条 streaming 残留（如工具占位），统一收敛到终态消息状态
           for (const msg of messages) {
@@ -3260,14 +3260,19 @@ export function useStoryAgentSession() {
    * 停止生成：立即结束本地动画、显示「已中断 · 等待远端确认」，保留已输出正文与工具记录；
    * - 托管路径（Node 已受理轮次）按目标 turnId 走 `POST /sessions/:id/cancel`：取消只作用于目标轮次；
    * - 取消失败 / 远端未确认：显示「本地已中断，远端停止未确认」，保留「重新核对」（只读）与「重试取消」入口；
-   * - 同一轮次确认成功（requested）后重复点击不再发送；未确认（unconfirmed）时再次调用允许用同一 turnId 重试
-   *   （仍幂等：同一时刻只向上游发送一次，服务端按轮次去重）；
+   * - 同一轮次已确认请求（requested）或在途（inFlight）：重复点击一律幂等不重发；仅显式重试（同 turnId、
+   *   上次未确认）才带 `retry: true` 重新发送（服务端同样仅在此显式重试时向上游重发）；
    * - 旧服务（无托管能力）保留原有 `session/cancel` 通知路径。
-   * 重复点击不重复发送。托管路径（Node 已受理轮次）按目标 turnId 走 `POST /sessions/:id/cancel`，
-   * 取消只作用于目标轮次；失败/远端未确认时显示「本地已中断，远端停止未确认」，保留重新核对入口。
-   * 旧服务（无托管能力）保留原有 `session/cancel` 通知路径。
    */
   async function cancelTurn(): Promise<void> {
+    return cancelTurnInternal(false)
+  }
+
+  /**
+   * 停止生成 / 显式重试取消的统一实现（只允许一个主动并发取消）。
+   * @param retry 是否来自显式「重试取消」入口（仅此时在同一 turnId 上次未确认时携带 retry: true）
+   */
+  async function cancelTurnInternal(retry: boolean): Promise<void> {
     const storyId = activeStoryId.value
     const sessionId = activeSessionId.value
     if (!storyId || !sessionId || cancelling.value) return
@@ -3276,8 +3281,9 @@ export function useStoryAgentSession() {
     const tracked = turnExecutionBySession.value[key]
     const targetTurnId = resolveCancelTurnId()
     // 仅当前视图所属会话正在生成时才允许停止：避免查看 B 时误停后台生成的 A 或其它会话；
-    // 例外：该会话已本地中断、但远端停止仍未确认（unconfirmed）时允许重试（仍按同一 turnId 幂等）。
+    // 显式重试且该会话已本地中断（远端未确认）时也允许按同一 turnId 重试。
     const retryingUnconfirmed =
+      retry &&
       getConversation(storyId, sessionId)?.executionState === 'locally_cancelled' &&
       (getConversation(storyId, sessionId)?.cancelStatus === 'unconfirmed' ||
         (targetTurnId !== undefined &&
@@ -3307,11 +3313,16 @@ export function useStoryAgentSession() {
       return
     }
 
-    // 同一轮次的取消已确认请求或在途：重复点击不重复发送（多窗口由 Node 幂等保证）；
-    // 上次结果未确认（unconfirmed）时允许用同一 turnId 显式重试（仍幂等：同一时刻只向上游发送一次）。
+    // 同一轮次的取消在途或已确认请求：重复点击一律不重复发送（多窗口由 Node 幂等保证）；
+    // 仅显式重试且同一 turnId 上次未确认时才会走下面的重发路径。
     if (inFlightCancelTurns.has(targetTurnId)) return
     if (requestedCancelTurns.has(targetTurnId)) return
-    // 其他窗口已委托取消、但结果未确认（观测为 unconfirmed）时允许重试；已确认（requested）由页面 SSE 记录后拦截。
+    if (!retry && cancelObservationByTurn.value[targetTurnId]?.status !== 'unconfirmed') {
+      // 非重试路径下已存在未确认观察（如后端状态查询已标记未确认）也只返回，不自动重发；
+      // 显式重试入口才允许对同一 turnId 附加 retry: true。
+      const observed = cancelObservationByTurn.value[targetTurnId]
+      if (observed && observed.status === 'unconfirmed') return
+    }
     // 本地已中断标记保持不变：重试只重发取消，不重启动画、不改写远端事实。
     const firstAttempt =
       tracked?.state !== 'locally_cancelled' &&
@@ -3347,7 +3358,7 @@ export function useStoryAgentSession() {
             'content-type': 'application/json',
             ...(token ? { 'x-devtask-token': token } : {}),
           },
-          body: JSON.stringify({ turnId: targetTurnId }),
+          body: JSON.stringify({ turnId: targetTurnId, ...(retry ? { retry: true } : {}) }),
         },
       )
       const outcome = (await response.json().catch(() => ({}))) as {
@@ -3400,8 +3411,8 @@ export function useStoryAgentSession() {
     const turnId = resolveCancelTurnId()
     if (!turnId) return false
     if (cancelObservationByTurn.value[turnId]?.status !== 'unconfirmed') return false
-    // 以同一轮次重新提交：与 cancelTurn 共用幂等规则（inFlight / requested / unconfirmed 判定）
-    await cancelTurn()
+    // 显式重试：与 cancelTurn 共用幂等规则，但携带 retry 标记让服务端仅在此场景重发上游取消
+    await cancelTurnInternal(true)
     // 重试后以最新取消观察为准
     const latest = cancelObservationByTurn.value[turnId]
     return latest !== undefined && latest.status !== 'unconfirmed'
@@ -3638,7 +3649,7 @@ export function useStoryAgentSession() {
     const storyId = activeStoryId.value
     const sessionId = activeSessionId.value
     if (!storyId || !sessionId || !configId) return
-    if (!isConfigValueType(value)) {
+    if (!isConfigValue(value)) {
       actionError.value = '配置值类型不受支持。'
       return
     }
