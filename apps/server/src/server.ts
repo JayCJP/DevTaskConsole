@@ -83,7 +83,7 @@ import {
 import { createAppHcLifecycle, createCliRunner } from './services/app-hc-story-service.js'
 import { CodeBuddyApi } from './services/codebuddy-api.js'
 import { AcpConnectionOwner } from './services/acp-connection-owner.js'
-import { AcpTurnManager } from './services/acp-turn-manager.js'
+import { AcpTurnManager, type UpstreamReconnectLog } from './services/acp-turn-manager.js'
 import { ScheduledTaskClient } from './services/scheduled-tasks.js'
 import { CronExecutionReader } from './services/cron-executions.js'
 import { CronService } from './services/cron/cron-service.js'
@@ -155,6 +155,8 @@ export interface ServerOptions {
   acpIdleReleaseMs?: number
   /** 注入 Node 侧 ACP 连接所有者（测试可替换） */
   acpConnectionOwner?: AcpConnectionOwner
+  /** 可选的 ACP 断线恢复日志回调（测试可捕获；缺省写入应用日志器，不含正文/审批内容/凭据） */
+  logAcpReconnect?: (entry: UpstreamReconnectLog) => void
   /**
    * 可选：请求范围内稳定的事件来源标签（透传给 ACP 回放采集日志的 `source`）；缺省 `acp` / `acp-get`。
    * 与 ACP 路由的 `replaySource` 共用同一解析器类型。
@@ -795,14 +797,23 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     ensureStoryService,
     api: codeBuddyApi,
     connectionOwner: acpConnectionOwner,
+    // 断线恢复结构化日志：只记录方向、原因码、重连结果与补齐数量，不含正文/审批内容/凭据
+    logReconnect:
+      options.logAcpReconnect ?? ((entry) => app.log.warn(entry, 'ACP upstream reconnect')),
   })
   app.addHook('onClose', async () => {
-    acpConnectionOwner.releaseAll()
     acpTurnManager.close()
+    acpConnectionOwner.releaseAll()
   })
   registerStoryServiceRoutes(app, {
     supervisor: storyServiceSupervisor,
-    onServiceReleased: (storyId) => acpConnectionOwner.release(storyId),
+    onServiceReleased: (storyId) => {
+      // 实例停止/释放：标记停止并清理通知流与重试计时器，停止后不再重连
+      acpConnectionOwner.markStopped(storyId)
+      acpTurnManager.onStoryStopped(storyId)
+    },
+    // 实例重新启动：恢复连接资格，后续发送/订阅可重新 initialize
+    onServiceStarted: (storyId) => acpConnectionOwner.markRunning(storyId),
     ...(options.serviceMonitor ? { monitor: options.serviceMonitor } : {}),
     mappings: cronMappings,
     client: scheduledTasks,
@@ -819,6 +830,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     mappings: cronMappings,
     deleteSession: (port, sessionId, cwd) => scheduledTasks.deleteSession(port, sessionId, cwd),
     invalidateSessionsCache,
+    // 会话删除：停止该会话的通知流监听且不重连
+    onSessionDeleted: ({ storyId, sessionId }) =>
+      acpTurnManager.markSessionStopped(sessionId, storyId),
   })
   registerAcpRoutes(app, {
     ensureStoryService,
