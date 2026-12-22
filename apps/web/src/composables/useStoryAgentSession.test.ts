@@ -88,6 +88,43 @@ describe('useStoryAgentSession 会话按需加载', () => {
     vi.unstubAllGlobals()
   })
 
+  it('托管连接（/acp/connect 返回 managed=true）不再重复 initialize、也不再开旧 GET 通知流', async () => {
+    const rpcMethods: string[] = []
+    const fetchCalls: Array<{ url: string; method: string }> = []
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/acp/connect')) return { connectionId: 'conn-managed', managed: true }
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method ?? 'GET'
+        fetchCalls.push({ url, method })
+        try {
+          const body = init?.body ? (JSON.parse(String(init.body)) as { method?: string }) : {}
+          if (body.method) rpcMethods.push(body.method)
+        } catch {
+          // 非 JSON 请求（如 SSE GET）忽略
+        }
+        return new Response(JSON.stringify({ result: { sessionId: 'session-new' } }), {
+          status: 200,
+        })
+      }),
+    )
+    const agent = useStoryAgentSession()
+    const created = await agent.createNewSession('story-managed')
+    expect(created).toBe('session-new')
+    expect(rpcMethods).toContain('session/new')
+    expect(rpcMethods).not.toContain('initialize')
+    // 真实实例只允许一个 ACP 客户端连接：托管后浏览器不得再对 /acp 开旧 GET 通知流（会 409 触发连接重建）
+    expect(
+      fetchCalls.some((c) => c.method === 'GET' && /\/stories\/story-managed\/acp$/.test(c.url)),
+    ).toBe(false)
+    vi.unstubAllGlobals()
+  })
+
   it('loadStorySessions 中 live 失败不阻塞会话列表渲染', async () => {
     mockedRequest.mockImplementation(async (path: string) => {
       if (path.endsWith('/sessions')) return sessionListPayload()

@@ -1475,7 +1475,10 @@ export function useStoryAgentSession() {
   const settingBusy = ref(false)
 
   /** 每个 Story 复用一条 ACP 连接 */
-  const connectionsByStory = new Map<string, { connectionId: string; initialized: boolean }>()
+  const connectionsByStory = new Map<
+    string,
+    { connectionId: string; initialized: boolean; managed?: boolean }
+  >()
   /**
    * 已成功加载过会话列表的 Story 集合，仅用于点击选中时的按需加载去重。
    * 与 sessionsLoadingByStory（仅表示请求在途）区分：loading 为 false 不代表已加载过。
@@ -1964,7 +1967,8 @@ export function useStoryAgentSession() {
   async function ensureAcpConnection(storyId: string): Promise<string> {
     const cached = connectionsByStory.get(storyId)
     if (cached?.initialized) {
-      startNotificationStream(storyId, cached.connectionId)
+      // 托管连接由 Node 持有并消费通知流：真实实例只允许一个 ACP 连接，浏览器不得再开旧 GET 通知流
+      if (!cached.managed) startNotificationStream(storyId, cached.connectionId)
       return cached.connectionId
     }
 
@@ -1974,7 +1978,14 @@ export function useStoryAgentSession() {
         `/api/v1/stories/${encodeURIComponent(storyId)}/acp/connect`,
         { method: 'POST' },
       )
-      const { connectionId } = acpConnectResponseSchema.parse(rawConnect)
+      const parsedConnect = acpConnectResponseSchema.parse(rawConnect)
+      const { connectionId } = parsedConnect
+      // 托管连接（Node 已完成 connect + initialize）：不再重复 initialize（真实实例会回 400 already initialized），
+      // 也不再启动旧浏览器通知流（上游只允许一个 ACP 客户端连接，重复 GET 会触发 409 导致连接被重建）。
+      if (parsedConnect.managed === true) {
+        connectionsByStory.set(storyId, { connectionId, initialized: true, managed: true })
+        return connectionId
+      }
       connectionsByStory.set(storyId, { connectionId, initialized: false })
       await callAcpRpc(storyId, connectionId, 'initialize', {
         protocolVersion: 1,
