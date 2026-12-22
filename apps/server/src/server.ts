@@ -697,17 +697,20 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   registerAcpRoutes(app, {
     ensureStoryService,
     api: codeBuddyApi,
-    onAcpExchange: ({ storyId, method, sessionId }) => {
-      // 对话类请求（prompt/new 等）会改回放与用量：清该会话的 replay/cost（拿不到 sessionId 时清该 Story）；
-      // session/new 还会在列表里多出一条会话，清该 Story 列表缓存让下次读取重新拉取
+    onAcpExchange: ({ storyId, method, sessionId, collected, appendedCount, fallback, failed }) => {
+      // 对话类请求（prompt/new 等）会改回放与用量：用量与实时缓存无论是否保留回放增量都要失效；
+      // 回放：session/new 与无 sessionId 请求全 Story 清；有 sessionId 的写操作在采集到事件且追加成功时
+      // 保留回放增量（路由层已写入回放缓存），未采集到事件 / 流异常 / 追加 fallback 时回退清空该会话回放
       if (method === 'session/new' || !sessionId) {
         invalidateStorySessionDetails(storyId)
         invalidateLiveSession(storyId)
       } else {
-        invalidateSessionReplay(storyId, sessionId)
+        const keepReplayIncrement = collected && appendedCount > 0 && !fallback && !failed
+        if (!keepReplayIncrement) invalidateSessionReplay(storyId, sessionId)
         invalidateSessionCost(storyId, sessionId)
         invalidateLiveSession(storyId)
       }
+      // session/new 会在列表里多出一条会话，清该 Story 列表缓存让下次读取重新拉取
       if (method === 'session/new') invalidateSessionsCache(storyId)
     },
   })
