@@ -37,6 +37,12 @@ import {
   invalidateSessionsCache,
   invalidateStorySessionDetails,
 } from './aggregator/sessions-cache.js'
+import {
+  clearReplyConfirmations,
+  clearReplyConfirmation,
+  clearStoryReplyConfirmations,
+  confirmFromUpdate,
+} from './aggregator/reply-confirm.js'
 import { buildBoard } from './aggregator/board.js'
 import {
   buildStoryContextCards,
@@ -585,13 +591,16 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       notifier.cronChanged()
       if (created) {
         invalidateSessionsCache(storyId)
+        clearStoryReplyConfirmations(storyId)
         return
       }
       if (sessionId) {
         invalidateSessionReplay(storyId, sessionId)
+        clearReplyConfirmation(storyId, sessionId)
         invalidateSessionCost(storyId, sessionId)
       } else {
         invalidateStorySessionDetails(storyId)
+        clearStoryReplyConfirmations(storyId)
       }
       invalidateLiveSession(storyId)
     },
@@ -670,6 +679,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   })
   app.addHook('onClose', async () => {
     invalidateSessionsCache()
+    // 释放轻量回复确认宽限定时器：避免服务关闭后残留定时器（含测试进程）误触发超时回退
+    clearReplyConfirmations()
     await agentOrchestrator.shutdown()
   })
 
@@ -697,16 +708,25 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   registerAcpRoutes(app, {
     ensureStoryService,
     api: codeBuddyApi,
+    // 只读观察默认 append 路径采集到的会话更新：轻量回复宽限窗口内收到该会话的助手消息分片或会话结束事件即确认
+    onReplayUpdateApplied: ({ storyId, sessionId, update }) => {
+      confirmFromUpdate(storyId, sessionId, update)
+    },
     onAcpExchange: ({ storyId, method, sessionId, collected, appendedCount, fallback, failed }) => {
       // 对话类请求（prompt/new 等）会改回放与用量：用量与实时缓存无论是否保留回放增量都要失效；
       // 回放：session/new 与无 sessionId 请求全 Story 清；有 sessionId 的写操作在采集到事件且追加成功时
       // 保留回放增量（路由层已写入回放缓存），未采集到事件 / 流异常 / 追加 fallback 时回退清空该会话回放
       if (method === 'session/new' || !sessionId) {
         invalidateStorySessionDetails(storyId)
+        clearStoryReplyConfirmations(storyId)
         invalidateLiveSession(storyId)
       } else {
         const keepReplayIncrement = collected && appendedCount > 0 && !fallback && !failed
-        if (!keepReplayIncrement) invalidateSessionReplay(storyId, sessionId)
+        if (!keepReplayIncrement) {
+          invalidateSessionReplay(storyId, sessionId)
+          // 回放已被清空：清理该会话残留的轻量回复待确认标记，避免超时后重复回退
+          clearReplyConfirmation(storyId, sessionId)
+        }
         invalidateSessionCost(storyId, sessionId)
         invalidateLiveSession(storyId)
       }
@@ -1018,11 +1038,17 @@ export async function startConsoleServer(
               pageNotifier?.cronChanged()
               if (created) {
                 invalidateSessionsCache(storyId)
+                clearStoryReplyConfirmations(storyId)
                 return
               }
               if (sessionId) {
                 invalidateSessionReplay(storyId, sessionId)
+                clearReplyConfirmation(storyId, sessionId)
                 invalidateSessionCost(storyId, sessionId)
+              } else {
+                // 拿不到具体 sessionId：与 cron 回调一致，按需求清空全部会话回放与用量，并清理该需求确认标记
+                invalidateStorySessionDetails(storyId)
+                clearStoryReplyConfirmations(storyId)
               }
               invalidateLiveSession(storyId)
             },

@@ -83,6 +83,25 @@ export interface AcpExchangeInput {
   aborted: boolean
 }
 
+/** 单条更新追加后的结果（供观察回调区分：已追加 / 去重丢弃 / 回退清空） */
+export type AcpReplayApplyOutcome = 'appended' | 'pending' | 'fallback' | 'deduplicated'
+
+/** 默认 append 路径处理完一条通过过滤的会话更新后的只读观察入参 */
+export interface AcpReplayUpdateAppliedInput extends AcpCollectedSessionUpdate {
+  /** 事件所属需求（Story）ID */
+  storyId: string
+  /** 归一化后的 `params.update` 更新体（如 `agent_message_chunk` / `session_end`），便于观察方按类型过滤 */
+  update: Record<string, unknown>
+  /** 本次 append 的处理结果（pending 表示缓存未命中、已写入待合并队列） */
+  outcome: AcpReplayApplyOutcome
+  /** append 实际写入/暂存的事件数 */
+  appendedCount: number
+  /** 被去重集合丢弃的事件数 */
+  droppedCount: number
+  /** append 回退原因（仅 outcome 为 fallback 时有值） */
+  fallback?: string
+}
+
 /** ACP 路由依赖 */
 export interface AcpRouteDeps {
   /** 确保某 Story 的 CodeBuddy 服务在运行并返回 */
@@ -107,6 +126,14 @@ export interface AcpRouteDeps {
   onSessionUpdate?: (input: AcpCollectedSessionUpdate) => void
   /** 可选：请求范围内稳定的事件来源标签（日志用）；缺省使用 `acp` / `acp-get` */
   replaySource?: (input: { source: AcpStreamSource; method: string; sessionId: string }) => string
+  /**
+   * 可选只读观察回调：路由层默认把过滤后的更新追加进回放缓存后调用（含去重丢弃与回退结果），
+   * 供装配层感知采集到的会话更新（如轻量回复的助手确认）。回调异常被吞掉，不影响追加结果与透传；
+   * 装配层自定义 `onSessionUpdate` 时不走默认追加路径，也不会调用本回调。
+   * @param input 归一化事件、所属需求与会话、append 结果
+   * @returns 无返回值
+   */
+  onReplayUpdateApplied?: (input: AcpReplayUpdateAppliedInput) => void
   /** 可选：追加失败或回调异常时的日志器；缺省静默（不引入对 request.log 的强依赖） */
   logReplayError?: (info: {
     code: string
@@ -587,6 +614,26 @@ function createExchangeCollector(
     tracker.droppedCount += appendResult.dropped
     if (appendResult.status === 'fallback') {
       tracker.fallback = appendResult.fallback ?? tracker.fallback ?? 'fallback'
+    }
+    // 只读观察回调：任何异常都不得影响追加结果与透传
+    try {
+      const update = asRecord(input.event.update)
+      deps.onReplayUpdateApplied?.({
+        ...input,
+        ...(update ? { update } : { update: {} }),
+        storyId,
+        outcome:
+          appendResult.status === 'fallback'
+            ? 'fallback'
+            : appendResult.appended > 0
+              ? appendResult.status
+              : 'deduplicated',
+        appendedCount: appendResult.appended,
+        droppedCount: appendResult.dropped,
+        ...(appendResult.fallback ? { fallback: appendResult.fallback } : {}),
+      })
+    } catch {
+      // 观察回调异常不影响透传与采集
     }
   }
   return { tracker, onSessionUpdate, onError: recordError }

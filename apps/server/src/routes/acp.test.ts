@@ -118,11 +118,14 @@ afterEach(async () => {
 
 /**
  * 构建挂载 ACP 路由的测试 Fastify 应用；上游流由 `streamHandler` 控制。
- * @param options 可覆盖 onAcpExchange，以观察采集结果
+ * @param options 可覆盖 onAcpExchange（观察采集结果）与 onReplayUpdateApplied（观察默认 append 结果）
  * @returns Fastify 应用实例
  */
 async function buildAcpApp(
-  options: { onAcpExchange?: NonNullable<AcpRouteDeps['onAcpExchange']> } = {},
+  options: {
+    onAcpExchange?: NonNullable<AcpRouteDeps['onAcpExchange']>
+    onReplayUpdateApplied?: NonNullable<AcpRouteDeps['onReplayUpdateApplied']>
+  } = {},
 ): Promise<Fastify.FastifyInstance> {
   // forceCloseConnections：abort 用例中客户端已断开的长连接否则会让 close 等到 keep-alive 超时（约 4s）
   const instance = Fastify({ logger: false, forceCloseConnections: true })
@@ -154,6 +157,9 @@ async function buildAcpApp(
       }) as never,
     api,
     onAcpExchange: options.onAcpExchange ?? ((input) => exchanges.push(input)),
+    ...(options.onReplayUpdateApplied
+      ? { onReplayUpdateApplied: options.onReplayUpdateApplied }
+      : {}),
   })
   await instance.ready()
   app = instance
@@ -573,5 +579,148 @@ describe('ACP HTTP 层回放事件采集（POST/GET 双流）', () => {
     expect(exchange.collected).toBe(true)
     // 客户端主动中断：必须让回调知道流异常，才能回退清空该会话回放
     expect(Boolean(exchange.aborted || exchange.failed)).toBe(true)
+  })
+})
+
+describe('ACP 默认 append 路径的只读观察回调（onReplayUpdateApplied）', () => {
+  beforeEach(() => {
+    invalidateSessionsCache()
+    resetReplayCacheStats()
+  })
+
+  it('默认追加后回调：POST 与 GET 采集到的更新都带 storyId/update/outcome，去重重复项标记 deduplicated', async () => {
+    await loadSessionReplay(STORY_ID, 'sess-1', async () => ({ events: [] }))
+    const applied: Array<Parameters<NonNullable<AcpRouteDeps['onReplayUpdateApplied']>>[0]> = []
+    const shared = sessionUpdateMessage('sess-1', chunkUpdate('msg-apply', '观察'))
+    streamHandler = () =>
+      new Response(sseText([shared]), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    const instance = await buildAcpApp({ onReplayUpdateApplied: (input) => applied.push(input) })
+
+    await postAcp(instance, 'session/prompt', { sessionId: 'sess-1' })
+    await getAcp(instance)
+
+    expect(applied).toHaveLength(2)
+    expect(applied[0]).toMatchObject({
+      storyId: STORY_ID,
+      sessionId: 'sess-1',
+      source: 'post',
+      method: 'session/prompt',
+      outcome: 'appended',
+      appendedCount: 1,
+      droppedCount: 0,
+      update: { sessionUpdate: 'agent_message_chunk', messageId: 'msg-apply' },
+    })
+    expect(applied[1]).toMatchObject({
+      storyId: STORY_ID,
+      sessionId: 'sess-1',
+      source: 'get',
+      method: 'notification',
+      outcome: 'deduplicated',
+      appendedCount: 0,
+      droppedCount: 1,
+    })
+  })
+
+  it('缓存未命中时事件进入待合并队列，观察回调 outcome 为 pending；追加回退时为 fallback 并带原因', async () => {
+    const applied: Array<Parameters<NonNullable<AcpRouteDeps['onReplayUpdateApplied']>>[0]> = []
+    // 缓存未命中（不预置回放）
+    streamHandler = () =>
+      new Response(
+        sseText([sessionUpdateMessage('sess-1', chunkUpdate('msg-pending', '待合并'))]),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      )
+    const instance = await buildAcpApp({ onReplayUpdateApplied: (input) => applied.push(input) })
+    await postAcp(instance, 'session/prompt', { sessionId: 'sess-1' })
+    expect(applied).toHaveLength(1)
+    expect(applied[0]).toMatchObject({ outcome: 'pending', appendedCount: 1, droppedCount: 0 })
+
+    // 归一化失败（缺 sessionUpdate）触发回退
+    streamHandler = () =>
+      new Response(sseText([sessionUpdateMessage('sess-1', { messageId: 'no-type' })]), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    await postAcp(instance, 'session/prompt', { sessionId: 'sess-1' })
+    expect(applied).toHaveLength(2)
+    expect(applied[1]).toMatchObject({
+      outcome: 'fallback',
+      fallback: 'missing_session_update',
+      appendedCount: 0,
+    })
+  })
+
+  it('观察回调抛错不影响追加结果与透传；被过滤的更新不触发观察回调', async () => {
+    await loadSessionReplay(STORY_ID, 'sess-1', async () => ({ events: [] }))
+    const onAcpExchange = vi.fn()
+    const body = sseText([
+      sessionUpdateMessage('sess-1', chunkUpdate('msg-ok', '照常追加')),
+      sessionUpdateMessage('sess-1', replayBoundaryUpdate('start')),
+      sessionUpdateMessage('sess-1', chunkUpdate('msg-history', '历史段丢弃')),
+      sessionUpdateMessage('sess-1', replayBoundaryUpdate('end')),
+    ])
+    streamHandler = () =>
+      new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    const observed: string[] = []
+    const instance = await buildAcpApp({
+      onAcpExchange,
+      onReplayUpdateApplied: (input) => {
+        observed.push(String(input.update.sessionUpdate))
+        throw new Error('observer exploded')
+      },
+    })
+
+    const res = await postAcp(instance, 'session/prompt', { sessionId: 'sess-1' }, 1, {
+      waitFor: () => onAcpExchange.mock.calls.length > 0,
+    })
+    expect(res.statusCode).toBe(200)
+    expect(res.body).toBe(body)
+    // 只有区间外实时事件进入追加与观察；边界事件与历史区间事件被过滤
+    expect(observed).toEqual(['agent_message_chunk'])
+    const replay = await loadSessionReplay(STORY_ID, 'sess-1', async () => ({ events: [] }))
+    expect(textsOf(replay.events)).toEqual(['照常追加'])
+    expect(onAcpExchange.mock.calls[0]?.[0]).toMatchObject({
+      collected: true,
+      appendedCount: 1,
+      failed: false,
+    })
+  })
+
+  it('装配层自定义 onSessionUpdate 时不走默认追加路径，也不触发观察回调', async () => {
+    const instance = Fastify({ logger: false, forceCloseConnections: true })
+    const onReplayUpdateApplied = vi.fn()
+    const custom = vi.fn()
+    const api = {
+      openStream: async (): Promise<Response> =>
+        new Response(
+          sseText([sessionUpdateMessage('sess-1', chunkUpdate('msg-custom', '自定义'))]),
+          {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          },
+        ),
+    } as unknown as CodeBuddyApi
+    registerAcpRoutes(instance, {
+      ensureStoryService: async (storyId) =>
+        ({
+          storyId,
+          port: 1,
+          cwd: 'C:\\workspaces\\story-one\\repo',
+          status: 'running',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        }) as never,
+      api,
+      onSessionUpdate: custom,
+      onReplayUpdateApplied,
+      onAcpExchange: (input) => exchanges.push(input),
+    })
+    await instance.ready()
+    app = instance
+    await postAcp(instance, 'session/prompt', { sessionId: 'sess-1' })
+
+    expect(custom).toHaveBeenCalledTimes(1)
+    expect(onReplayUpdateApplied).not.toHaveBeenCalled()
   })
 })
