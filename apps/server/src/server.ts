@@ -886,8 +886,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   })
   acpTurnRef.manager = acpTurnManager
   app.addHook('onClose', async () => {
-    // 关闭顺序：先收敛（停止通知流/结束订阅/清理计时器），再释放连接句柄（不发上游请求）
-    acpTurnManager.close()
+    // 关闭顺序（ADR-0014）：先停止接收并等待后台任务与轮次收敛，再释放连接句柄与运行权（不发上游请求）
+    await acpTurnManager.close()
     acpConnectionOwner.releaseAll()
   })
   registerStoryServiceRoutes(app, {

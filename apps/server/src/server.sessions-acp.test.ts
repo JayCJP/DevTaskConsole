@@ -1869,4 +1869,59 @@ describe('回放增量端到端验收（双标签页/双流去重、慢回放不
     expect(hitCount('GET /api/v1/sessions/s2/replay')).toBe(2)
     expect(getReplayCacheStats().entries).toBe(1)
   })
+
+  it('managed DELETE /acp releases the connection without marking a running Story service stopped', async () => {
+    let connectSeq = 0
+    upstream = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const url = request.url ?? ''
+        if (request.method === 'POST' && url === '/api/v1/acp/connect') {
+          connectSeq += 1
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ connectionId: `conn-${connectSeq}` }))
+          return
+        }
+        if (request.method === 'POST' && url === '/api/v1/acp') {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } }))
+          return
+        }
+        if (request.method === 'DELETE' && url === '/api/v1/acp') {
+          response.writeHead(204).end()
+          return
+        }
+        response.writeHead(404).end()
+      })
+    })
+    await listen(upstream)
+    const port = (upstream.address() as AddressInfo).port
+    app = buildTestServer(port)
+    const headers = { 'x-devtask-token': accessToken }
+
+    const first = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp/connect',
+      headers,
+    })
+    expect(first.statusCode).toBe(200)
+    expect(first.json().connectionId).toBe('conn-1')
+
+    // 无显式连接头时 DELETE /acp 只释放节点连接，不得把运行中实例标为停止
+    const del = await app.inject({
+      method: 'DELETE',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers,
+    })
+    expect(del.statusCode).toBe(204)
+
+    const second = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp/connect',
+      headers,
+    })
+    expect(second.statusCode).toBe(200)
+    expect(second.json().connectionId).toBe('conn-2')
+  })
 })

@@ -366,7 +366,12 @@ export class AcpConnectionOwner {
     operation: (connectionId: string) => Promise<T>,
   ): Promise<T> {
     const { connectionId } = await this.ensure(storyId)
-    return operation(connectionId)
+    const release = this.beginUse(storyId)
+    try {
+      return await operation(connectionId)
+    } finally {
+      release()
+    }
   }
 
   /**
@@ -382,14 +387,22 @@ export class AcpConnectionOwner {
     operation: (connectionId: string) => Promise<T>,
   ): Promise<T> {
     const { connectionId } = await this.ensure(storyId)
+    const runWithUse = async (id: string): Promise<T> => {
+      const release = this.beginUse(storyId)
+      try {
+        return await operation(id)
+      } finally {
+        release()
+      }
+    }
     try {
-      return await operation(connectionId)
+      return await runWithUse(connectionId)
     } catch (error) {
       if (!isAcpConnectionInvalidError(error)) throw error
       // 连接已失效：丢弃本次使用的连接并重新握手；并发失败只重建一次
       this.releaseIfCurrent(storyId, connectionId)
       const reconnected = await this.ensure(storyId)
-      return operation(reconnected.connectionId)
+      return runWithUse(reconnected.connectionId)
     }
   }
 
@@ -429,7 +442,29 @@ export class AcpConnectionOwner {
         accept: 'application/json, text/event-stream',
       },
     )
-    const metadata = readInitializeMetadata(unwrapCodeBuddyData(initialize))
+    const initReply = unwrapCodeBuddyData(initialize)
+    const initResult =
+      typeof initialize === 'string'
+        ? (() => {
+            const trimmed = initialize.trim()
+            for (const block of trimmed.split(/\r?\n\r?\n/).reverse()) {
+              const data = block
+                .split(/\r?\n/)
+                .filter((line) => line.startsWith('data:'))
+                .map((line) => line.slice(5).trimStart())
+                .join('\n')
+              if (!data || data === '[DONE]') continue
+              try {
+                const parsed = JSON.parse(data) as unknown
+                if (isRecord(parsed) && 'result' in parsed) return parsed.result
+              } catch {
+                // 忽略非 JSON SSE 帧
+              }
+            }
+            return initReply
+          })()
+        : initReply
+    const metadata = readInitializeMetadata(initResult)
     return {
       connectionId,
       instanceGeneration,

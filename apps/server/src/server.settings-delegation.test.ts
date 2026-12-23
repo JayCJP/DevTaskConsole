@@ -530,4 +530,31 @@ describe('托管会话设置（模型 / 模式 / 配置项）', () => {
     subscription.controller.abort()
     await Promise.allSettled([subscription.done, notifyPromise])
   }, 15000)
+
+  it('上游以 text/event-stream 返回 JSON-RPC error 时能正确解析并返回 ok=false 供前端回滚', async () => {
+    acpResponder = (body, response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+      response.end(
+        `data: ${JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          error: { code: -32602, message: 'Unknown config option in SSE' },
+        })}\n\n`,
+      )
+    }
+    const port = await startUpstream()
+    app = buildTestServer(port)
+    await app.listen({ port: 0, host: '127.0.0.1' })
+
+    const outcome = await postSetting('STORY-1', 'sess-sse-err', {
+      action: 'set_config_option',
+      configId: 'invalid_key',
+      value: true,
+    })
+    expect(outcome.statusCode).toBe(200)
+    expect(outcome.json).toMatchObject({
+      ok: false,
+      message: 'Unknown config option in SSE',
+    })
+  })
 })

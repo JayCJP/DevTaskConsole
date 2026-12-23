@@ -73,7 +73,6 @@ describe('useStoryAgentSession ticket 12 历史恢复与回放一致性', () => 
           resolveCost = resolve
         })
       }
-      if (path.includes('/acp/connect')) return { connectionId: 'conn-a' }
       return {}
     })
 
@@ -126,9 +125,7 @@ describe('useStoryAgentSession ticket 12 历史恢复与回放一致性', () => 
       if (path.endsWith('/sessions/session-b/replay')) {
         return { sessionId: 'session-b', events: [historyEvent('session-b', 'B 历史')] }
       }
-      if (path.includes('/acp/connect')) return { connectionId: 'conn-1', managed: true }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.includes('/acp/connect')) return { connectionId: 'conn-1' }
       return {}
     })
 
@@ -200,7 +197,6 @@ describe('useStoryAgentSession ticket 12 历史恢复与回放一致性', () => 
       if (path.endsWith('/sessions/session-b/replay')) {
         return { sessionId: 'session-b', events: [historyEvent('session-b', 'B 历史')] }
       }
-      if (path.includes('/acp/connect')) return { connectionId: 'conn-1', managed: true }
       if (path.endsWith('/cost')) return { totalCost: 0 }
       return {}
     })
@@ -270,7 +266,6 @@ describe('useStoryAgentSession ticket 12 历史恢复与回放一致性', () => 
       if (path.endsWith('/sessions/session-b/replay')) {
         return { sessionId: 'session-b', events: [historyEvent('session-b', 'B 历史')] }
       }
-      if (path.includes('/acp/connect')) return { connectionId: 'conn-1', managed: true }
       if (path.endsWith('/cost')) return { totalCost: 0 }
       return {}
     })
@@ -291,5 +286,61 @@ describe('useStoryAgentSession ticket 12 历史恢复与回放一致性', () => 
     expect(replaySignalA?.aborted).toBe(true)
     expect(agent.activeSessionId.value).toBe('session-b')
     expect(agent.actionError.value).toBe('')
+  })
+
+  it('tracked=true 但轮次已落定（completed）且无待处理交互时仍调用 session/resume 恢复模型与配置', async () => {
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/sessions/session-a/status')) {
+        return {
+          storyId: 'story-1',
+          sessionId: 'session-a',
+          tracked: true,
+          pendingInteractions: [],
+          turn: {
+            turnId: 'turn-done',
+            state: 'completed',
+            phase: 'idle',
+            phaseStartedAt: 100,
+            finishedAt: 200,
+          },
+        }
+      }
+      if (path.endsWith('/sessions/session-a/replay')) {
+        return { sessionId: 'session-a', events: [historyEvent('session-a', '已完成历史')] }
+      }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.includes('/acp/connect')) return { connectionId: 'conn-1', managed: true }
+      return {}
+    })
+
+    const fetchMock = vi.fn(async (_url: string, init: { body?: string } = {}) => {
+      const request = JSON.parse(init.body ?? '{}') as { method?: string; id?: number }
+      if (request.method === 'session/resume') {
+        return new Response(
+          `data: ${JSON.stringify({
+            jsonrpc: '2.0',
+            id: request.id,
+            result: {
+              models: {
+                availableModels: [{ modelId: 'm-1', name: 'Model 1' }],
+                currentModelId: 'm-1',
+              },
+            },
+          })}\n\n`,
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        )
+      }
+      return new Response('', { status: 204 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-1', 'session-a')
+
+    expect(
+      fetchMock.mock.calls.some(([, init]) => String(init?.body ?? '').includes('session/resume')),
+    ).toBe(true)
+    expect(agent.conversation.value.settings.currentModelId).toBe('m-1')
   })
 })

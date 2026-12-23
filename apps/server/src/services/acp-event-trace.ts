@@ -33,6 +33,8 @@ export class ConsoleEventTrace {
   /** 增量缓存上限（条数 / 字节 / 保留时间），三者任一超限即淘汰并显式要求重新同步 */
   private readonly limits: AcpTraceLimits
   private readonly deps: ConsoleEventTraceDeps
+  /** 单条事件估算字节数缓存：避免 append / 淘汰 / 按会话清理时对同一事件重复 JSON.stringify */
+  private readonly sizeCache = new WeakMap<ConsoleEvent, number>()
 
   /**
    * @param deps 日志依赖（溢出日志回调）
@@ -114,7 +116,7 @@ export class ConsoleEventTrace {
     while (this.events.length > 0) {
       const oldest = this.events[0]!
       if (oldest.emittedAt === undefined || oldest.emittedAt >= cutoff) break
-      removedBytes += eventByteSize(oldest)
+      removedBytes += this.sizeOf(oldest)
       this.events.shift()
       removed += 1
     }
@@ -140,7 +142,7 @@ export class ConsoleEventTrace {
    * @returns 是否因条数或字节上限淘汰过最旧事件
    */
   append(event: ConsoleEvent, currentSequence: number): boolean {
-    const size = eventByteSize(event)
+    const size = this.sizeOf(event)
     const sessionKey = consoleSessionKey(event.storyId, event.sessionId)
     const recent = this.eventsBySession.get(sessionKey) ?? []
     recent.push(event)
@@ -154,7 +156,10 @@ export class ConsoleEventTrace {
     let trimmed = 0
     if (this.events.length > this.limits.maxEvents) {
       trimmed += this.events.length - this.limits.maxEvents
-      this.events.splice(0, trimmed)
+      const evicted = this.events.splice(0, trimmed)
+      let trimmedBytes = 0
+      for (const item of evicted) trimmedBytes += this.sizeOf(item)
+      this.traceBytes = Math.max(0, this.traceBytes - trimmedBytes)
       this.logOverflow({
         storyId: event.storyId,
         reason: 'count_limit',
@@ -167,7 +172,7 @@ export class ConsoleEventTrace {
     while (this.traceBytes > this.limits.maxBytes && this.events.length > 1) {
       // 至少保留最新一条（单条超大事件仍对实时订阅者可见，但不作为可恢复历史无限保留）
       const oldest = this.events.shift()!
-      this.traceBytes = Math.max(0, this.traceBytes - eventByteSize(oldest))
+      this.traceBytes = Math.max(0, this.traceBytes - this.sizeOf(oldest))
       byteTrimmed += 1
     }
     if (byteTrimmed > 0) {
@@ -207,10 +212,19 @@ export class ConsoleEventTrace {
     for (let index = this.events.length - 1; index >= 0; index -= 1) {
       const event = this.events[index]!
       if (event.storyId === storyId && event.sessionId === sessionId) {
-        this.traceBytes = Math.max(0, this.traceBytes - eventByteSize(event))
+        this.traceBytes = Math.max(0, this.traceBytes - this.sizeOf(event))
         this.events.splice(index, 1)
       }
     }
+  }
+
+  /** 读取或缓存单条事件的估算字节数，避免同一事件在入队和淘汰阶段重复序列化 */
+  private sizeOf(event: ConsoleEvent): number {
+    const cached = this.sizeCache.get(event)
+    if (cached !== undefined) return cached
+    const size = eventByteSize(event)
+    this.sizeCache.set(event, size)
+    return size
   }
 
   /**

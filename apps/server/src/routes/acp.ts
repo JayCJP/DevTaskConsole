@@ -4,11 +4,11 @@ import { pipeline } from 'node:stream/promises'
 import { acpConnectResponseSchema, acpJsonRpcRequestSchema, isRecord } from '@devtask/shared'
 import { CodeBuddyApi, CodeBuddyApiError, unwrapCodeBuddyData } from '../services/codebuddy-api.js'
 import { AcpConnectionOwner } from '../services/acp-connection-owner.js'
+import { consumeNotifyLine, type NotifyLineState } from '../services/acp-notify-frame.js'
 import {
   AcpPromptConflictError,
   AcpTurnManager,
   InteractionDecisionError,
-  isResumableCursor,
   TurnCancelMismatchError,
   type AcpSubscriberLog,
   type ConsoleEvent,
@@ -257,67 +257,6 @@ function formatConsoleSseFrame(event: {
   return `event: ${event.type}\nid: ${id}\ndata: ${JSON.stringify(event)}\n\n`
 }
 
-/**
- * 计算页面 SSE 连接的边界包与实时游标（同一同步调用内完成，中间无 await）。
- * - 无游标：边界包 = 快照控制事件（携带边界游标与代次）+ 缓冲内既有内容，实时从边界游标续上；
- * - 游标仍在缓冲内且代次一致：边界包为空，实时从游标之后补发（不发快照）；
- * - 游标过期/代次不符/领先：边界包 = 缺口提示（resync.required）+ 快照控制事件 + 缓冲内既有内容。
- * @param turnManager 轮次管理器
- * @param after 浏览器携带的续传游标（空为首次订阅）
- * @returns 边界包事件（需立即写出）与实时订阅游标
- */
-function planConsoleSubscription(
-  turnManager: AcpTurnManager,
-  after: { sequence: number; generation?: number } | undefined,
-): { boundaryEvents: ConsoleEvent[]; liveAfter: { sequence: number; generation: number } } {
-  const boundaryEvents: ConsoleEvent[] = []
-  const trace = turnManager.readTrace()
-  const control = (
-    stream: 'snapshot' | 'resync.required',
-    generation: number,
-    requested?: { sequence: number; generation?: number },
-  ): ConsoleEvent => ({
-    type: 'heartbeat',
-    stream,
-    sequence: trace.boundary,
-    generation,
-    sessionSequence: 0,
-    storyId: '',
-    sessionId: '',
-    turnId: '',
-    cursor: { sequence: trace.boundary, generation },
-    ...(requested ? { requestedCursor: requested } : {}),
-  })
-  if (after) {
-    // 与轮次管理器共用同一游标有效性口径（代次一致 / 不领先边界 / 不早于缓冲起点）
-    if (
-      isResumableCursor(after, {
-        generation: trace.generation,
-        boundary: trace.boundary,
-        oldest: trace.events[0]?.sequence ?? trace.boundary + 1,
-      })
-    ) {
-      // 游标有效：无需快照，实时订阅从游标之后增量补齐
-      return {
-        boundaryEvents,
-        liveAfter: { sequence: after.sequence, generation: trace.generation },
-      }
-    }
-    boundaryEvents.push(
-      control('resync.required', trace.generation, {
-        sequence: after.sequence,
-        ...(after.generation !== undefined ? { generation: after.generation } : {}),
-      }),
-    )
-  }
-  boundaryEvents.push(control('snapshot', trace.generation))
-  for (const event of trace.events) boundaryEvents.push(event)
-  return {
-    boundaryEvents,
-    liveAfter: { sequence: trace.boundary, generation: trace.generation },
-  }
-}
-
 /** 页面 SSE 一次连接的订阅会话：边界包写出后再衔接实时增量 */
 interface ConsoleSseSubscription {
   /** 取消订阅（连接关闭 / 写失败时调用） */
@@ -326,14 +265,13 @@ interface ConsoleSseSubscription {
 
 /** 慢订阅者判定阈值（字节）：连续写缓冲积压超过此值判为慢订阅者（不再硬截断健康/瞬时抖动连接） */
 const SSE_SLOW_SUBSCRIBER_BYTES = 4 * 1024 * 1024
-/** 短时间内单连接积压超过阈值的次数达到该值，持续慢则断开（瞬时抖动仅走有界读者队列，不丢事件） */
+/** 短时间内单连接积压超过阈值的次数达到该值，持续慢则断开（瞬时抖动仅走背压计数容错，不立刻切断） */
 const SSE_SLOW_STRIKES_LIMIT = 3
 
 /**
  * 向单个 SSE 响应写一帧的函数；处理写背压与已关闭连接：
- * - 连接已销毁/已结束/已关闭：返回 false（调用方据此退订，不触发重连）；
- * - 写缓冲超过慢订阅者阈值：计数一次，累计达到上限判定为持续慢订阅者，返回 false（路由层关闭该连接，它重连后重新同步）；
- *   瞬时抖动不会直接丢帧，有界读者队列负责缓冲。
+ * - 连接已销毁/已结束/已关闭：返回 false（调用方据此退订）；
+ * - 写缓冲超过慢订阅者阈值：计数一次，累计达到上限判定为持续慢订阅者，返回 false（路由层关闭该连接，它重连后重新同步）。
  * @param raw 底层响应
  * @returns 写帧函数；返回 false 表示该连接已不可继续写入（应退订并关闭）
  */
@@ -364,14 +302,8 @@ function createSseFrameWriter(
 }
 
 /**
- * 在页面 SSE 连接上建立一次「同边界」订阅。
- * - 边界判定与首包在同一个同步块内完成（先按游标决定续传 / 重新同步 + 快照 + 缓冲内既有内容）；
- * - 随后在同一同步块内直接登记实时监听，避免「先写首包再登记」之间漏事件；
- * - 实时段每个事件经写函数输出；写函数返回 false（连接关闭 / 写背压超限 / 慢订阅者）时立即退订。
- * @param turnManager 轮次管理器
- * @param after 浏览器携带的续传游标（空为首次订阅）
- * @param write 向当前连接写一帧事件（返回 false 表示连接不可继续写）
- * @returns 取消句柄
+ * 在页面 SSE 连接上建立一次「同边界」订阅，由 `ConsoleSubscriberHub` 在同一同步块内完成
+ * 快照 / 增量续传与实时监听；写函数返回 false（关闭 / 持续背压）时立即退订并回调 `onEnd`。
  */
 function startConsoleSubscription(
   turnManager: AcpTurnManager,
@@ -379,7 +311,6 @@ function startConsoleSubscription(
   write: (event: ConsoleEvent) => boolean,
   onEnd?: (reason: 'overflow' | 'closed') => void,
 ): ConsoleSseSubscription {
-  const plan = planConsoleSubscription(turnManager, after)
   let stopped = false
   let liveUnsubscribe: (() => void) | undefined
   const finish = (reason: 'overflow' | 'closed'): void => {
@@ -392,43 +323,18 @@ function startConsoleSubscription(
   const writeOrStop = (event: ConsoleEvent): boolean => {
     if (stopped) return false
     if (!write(event)) {
-      // 连接不可写（慢浏览器/已关闭）：立即退订并通知路由层关闭连接，不继续向该连接投递
       finish('overflow')
       return false
     }
     return true
   }
-  for (const event of plan.boundaryEvents) {
-    if (!writeOrStop(event)) break
-  }
-  if (!stopped) {
-    // 与边界包处于同一同步块：中间没有 await，边界之后的新事件只会以增量送达一次。
-    // 以「已确认的边界游标」登记实时订阅，避免订阅入参里的旧游标再次触发缺口判定。
-    const liveCursor = {
-      sequence: Math.max(
-        plan.liveAfter.sequence,
-        plan.boundaryEvents.length > 0 ? plan.boundaryEvents[0]!.sequence : plan.liveAfter.sequence,
-      ),
-      generation: plan.liveAfter.generation,
-    }
-    liveUnsubscribe = turnManager.subscribe(
-      (event) => {
-        writeOrStop(event)
-      },
-      {
-        after: liveCursor,
-        snapshot: false,
-        observer: {
-          // 实例停止等归属清理：结束该订阅（浏览器重连时会按新代次重新同步）
-          onClosed: () => finish('closed'),
-          onOverflow: () => {
-            // 订阅者队列溢出（慢订阅者）：要求该连接重新同步 —— 断开连接，浏览器自动重连带旧游标
-            finish('overflow')
-          },
-        },
-      },
-    )
-  }
+  liveUnsubscribe = turnManager.subscribe(writeOrStop, {
+    ...(after ? { after } : {}),
+    observer: {
+      onClosed: () => finish('closed'),
+      onOverflow: () => finish('overflow'),
+    },
+  })
   return {
     unsubscribe: () => {
       if (stopped) return
@@ -720,49 +626,17 @@ async function pipeAcpUpstreamResponse(
   }
   const decoder = new TextDecoder('utf-8', { fatal: false })
   let buffer = ''
-  let pendingDataLines: string[] = []
-  let lineMode: 'unknown' | 'ndjson' | 'sse' = 'unknown'
-
-  /**
-   * 处理一行文本：标准 SSE 以空行分隔事件（同一事件可多行 data 拼接）；无空行的 NDJSON 流每条 data 行独立成事件。
-   * @param rawLine 原始行（不含换行符）
-   */
-  const processLine = (rawLine: string): void => {
-    const line = rawLine.replace(/\r$/, '')
-    if (line === '') {
-      if (pendingDataLines.length > 0) {
-        const joined = pendingDataLines.join('\n')
-        pendingDataLines = []
-        result.collected += processAcpSsePayload(joined, sessionIdOut, decodeOptions, filter)
-      }
-      if (lineMode === 'unknown') lineMode = 'sse'
-      return
-    }
-    if (
-      line.startsWith(':') ||
-      line.startsWith('event:') ||
-      line.startsWith('id:') ||
-      line.startsWith('retry:')
-    ) {
-      return
-    }
-    if (!line.startsWith('data:')) return
-    const value = line.slice('data:'.length).trimStart()
-    if (lineMode === 'ndjson' || (lineMode === 'unknown' && pendingDataLines.length === 0)) {
-      // 尚无空行分隔：按每条 data 行独立事件处理（NDJSON 兼容）
-      lineMode = 'ndjson'
-      result.collected += processAcpSsePayload(value, sessionIdOut, decodeOptions, filter)
-      return
-    }
-    lineMode = 'sse'
-    pendingDataLines.push(value)
-  }
+  const lineState: NotifyLineState = { mode: 'unknown', pending: [] }
 
   const inspectChunk = (chunk: Uint8Array | string): void => {
     buffer += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true })
     const lines = buffer.split(/\r?\n/)
     buffer = lines.pop() ?? ''
-    for (const line of lines) processLine(line)
+    for (const line of lines) {
+      consumeNotifyLine(lineState, line, (payload) => {
+        result.collected += processAcpSsePayload(payload, sessionIdOut, decodeOptions, filter)
+      })
+    }
   }
 
   const observer = new TransformStream<Uint8Array, Uint8Array>({
@@ -789,9 +663,9 @@ async function pipeAcpUpstreamResponse(
           buffer = ''
           inspectChunk(tail + '\n')
         }
-        if (pendingDataLines.length > 0) {
-          const joined = pendingDataLines.join('\n')
-          pendingDataLines = []
+        if (lineState.pending.length > 0) {
+          const joined = lineState.pending.join('\n')
+          lineState.pending = []
           result.collected += processAcpSsePayload(joined, sessionIdOut, decodeOptions, filter)
         }
       } catch (error) {
@@ -1532,9 +1406,8 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
       // 主动断开：先停止该需求下的通知流监听并清理重试计时器（主动断开不重连），再释放连接
       deps.turnManager?.stopNotificationStream(params.data.storyId)
       if (managed) {
-        // 主动断开只释放 Node 侧连接，不向已停止实例发送 DELETE（避免误唤醒）。
-        deps.connectionOwner?.markStopped(params.data.storyId)
-        deps.connectionOwner?.release(params.data.storyId)
+        // 主动断开只释放 Node 侧连接，不向已停止实例发送 DELETE（且不标为实例已停止）。
+        deps.connectionOwner?.release(params.data.storyId, 'replaced')
         return reply.code(204).send()
       }
       const service = await deps.ensureStoryService(params.data.storyId, { allowStopped: false })

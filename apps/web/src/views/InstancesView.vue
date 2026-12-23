@@ -21,12 +21,7 @@ import {
   Star,
   StarFilled,
 } from '@element-plus/icons-vue'
-import {
-  consoleSessionKey,
-  parseConsoleSessionKey,
-  type CodeBuddySession,
-  type Requirement,
-} from '@devtask/shared'
+import { consoleSessionKey, type CodeBuddySession, type Requirement } from '@devtask/shared'
 import { apiRequest } from '../api/client'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { useStoryAgentSession } from '../composables/useStoryAgentSession'
@@ -70,7 +65,6 @@ import SessionThoughtChain, {
   type AcpThoughtDotColors,
 } from '../components/chat/SessionThoughtChain.vue'
 import InstanceStoryCard from '../components/InstanceStoryCard.vue'
-import SessionBackgroundRail from '../components/chat/SessionBackgroundRail.vue'
 
 const ctx = useConsoleContext()
 const {
@@ -287,6 +281,12 @@ async function selectStory(storyId: string): Promise<void> {
 async function openSession(storyId: string, sessionId: string): Promise<void> {
   ctx.focusStory(storyId)
   confirmingDeleteId.value = null
+  if (!agent.sessionsByStory.value[storyId] && storyServices.value[storyId]?.status !== 'stopped') {
+    void agent.loadStorySessionsOnly(storyId)
+  }
+  if (storyServices.value[storyId]?.status !== 'stopped') {
+    void agent.refreshLiveSession(storyId)
+  }
   await agent.openSession(storyId, sessionId, cwdOf(storyId))
   if (agent.activeStoryId.value !== storyId || agent.activeSessionId.value !== sessionId) return
   await scrollToBottom()
@@ -326,29 +326,6 @@ function isCronOwner(sessionId: string, sessionName?: string): boolean {
 function isSessionActive(storyId: string, sessionId: string): boolean {
   return agent.activeStoryId.value === storyId && agent.activeSessionId.value === sessionId
 }
-
-/**
- * 后台会话进度条：展示所有已跟踪会话的执行中、待审批、等待回答与结果待确认标记（点击回到对应会话）。
- * 键与 composable 的会话归属键同口径（共享 `consoleSessionKey` / `parseConsoleSessionKey`）。
- * 无论会话属于哪个 Story、是否当前选中，都能在左侧列表看到后台状态。
- */
-const backgroundSessionRail = computed(() =>
-  Object.entries(agent.sessionExecutionMarks.value).flatMap(([key, mark]) => {
-    const parsed = parseConsoleSessionKey(key)
-    if (!parsed) return []
-    const { storyId, sessionId } = parsed
-    const sessions = sessionsOf(storyId)
-    const meta = sessions.find((item) => item.id === sessionId)
-    return {
-      storyId,
-      sessionId,
-      name: meta?.name ?? sessionId.slice(0, 8),
-      kind: mark.kind,
-      label: mark.label,
-      active: isSessionActive(storyId, sessionId),
-    }
-  }),
-)
 
 /** 中栏是否展示对话工作台 */
 const showChat = computed(() => Boolean(currentStory.value) && currentServiceRunning.value)
@@ -749,7 +726,6 @@ function syncSlashContext(): void {
   const context = resolveSlashCommandContext(text, cursor)
   slashContext.value = context
   slashMenuOpen.value = context !== null
-  if (context) void agent.warmupCommandCatalog(selectedStoryId.value ?? '')
 }
 
 /** 关闭斜杠命令弹层并清空上下文 */
@@ -897,17 +873,6 @@ function onComposerKeydown(event: KeyboardEvent): void {
   void send()
 }
 
-/** 触发 `/` 命令菜单所需的预热（进入对话工作台时预取命令清单） */
-watch(
-  () => [showChat.value, selectedStoryId.value, agent.activeSessionId.value] as const,
-  ([chat, storyId]) => {
-    if (chat && storyId && !agent.activeSessionId.value) {
-      void agent.warmupCommandCatalog(storyId)
-    }
-  },
-  { immediate: true },
-)
-
 /** 快捷模板：沿用原「需求开发 / Bug 修复」提示词 */
 function applyTemplate(story: Requirement, mode: 'run' | 'fixbugs'): void {
   composerText.value = promptTemplateOf(story, mode)
@@ -1008,7 +973,7 @@ async function copyMessage(msg: AcpChatMessage): Promise<void> {
 
 async function refreshSessions(): Promise<void> {
   if (selectedStoryId.value) {
-    await agent.loadStorySessions(selectedStoryId.value, { includeLive: false })
+    await agent.loadStorySessions(selectedStoryId.value)
   }
 }
 
@@ -1111,10 +1076,6 @@ watch(
   <div class="split-layout agent-console">
     <!-- 左栏：工作区 / Story 服务 / 会话 -->
     <section class="surface split-list" aria-label="Story 实例与会话">
-      <SessionBackgroundRail
-        :marks="backgroundSessionRail"
-        @select="(storyId, sessionId) => openSession(storyId, sessionId)"
-      />
       <div class="section-heading">
         <div>
           <h2>CodeBuddy 实例</h2>

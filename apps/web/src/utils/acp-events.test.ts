@@ -845,6 +845,96 @@ describe('托管轮次：模型输出多段不提前收尾，只由明确终态�
     expect(state.messages[0]!.status).toBe('done')
     expect(state.executionState).toBe('completed')
   })
+
+  it('同会话连续两轮托管分片按目标消息隔离，第 2 轮不串接第 1 轮正文（BUG-01）', () => {
+    const state = createEmptyConversationState()
+    // 第 1 轮托管占位
+    state.messages.push({
+      id: 'local-assistant-1',
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      interruptions: [],
+      status: 'streaming',
+      createdAt: 1,
+    })
+    state.managedAssistantId = 'local-assistant-1'
+    state.executionState = 'running'
+    applySessionUpdate(
+      state,
+      {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-r1',
+        content: { type: 'text', text: '第一轮正文' },
+      },
+      { source: 'post' },
+    )
+    for (let i = 0; i < 3; i += 1) {
+      applySessionUpdate(
+        state,
+        {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'm-r1',
+          content: { type: 'text', text: '哈' },
+        },
+        { source: 'post' },
+      )
+    }
+    applySessionUpdate(state, { sessionUpdate: 'session_end', stopReason: 'end_turn' })
+    expect(state.messages[0]!.content).toBe('第一轮正文哈哈哈')
+    expect(state.messages[0]!.status).toBe('done')
+    expect(state.executionState).toBe('completed')
+
+    // 第 2 轮新建托管占位：分片序列应从空开始，不能拼接第 1 轮内容，且同字符上限仍独立生效
+    state.messages.push({
+      id: 'local-assistant-2',
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      interruptions: [],
+      status: 'streaming',
+      createdAt: 2,
+    })
+    state.managedAssistantId = 'local-assistant-2'
+    state.executionState = 'running'
+    applySessionUpdate(
+      state,
+      {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-r2',
+        content: { type: 'text', text: '第二轮正文' },
+      },
+      { source: 'post' },
+    )
+    // 第 2 轮双流重复推送与单字符 3 次上限均在本轮独立计数
+    applySessionUpdate(
+      state,
+      {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-r2',
+        content: { type: 'text', text: '第二轮正文' },
+      },
+      { source: 'notify' },
+    )
+    for (let i = 0; i < 4; i += 1) {
+      applySessionUpdate(
+        state,
+        {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'm-r2',
+          content: { type: 'text', text: '哈' },
+        },
+        { source: 'post' },
+      )
+    }
+    applySessionUpdate(state, { sessionUpdate: 'session_end', stopReason: 'end_turn' })
+    expect(state.messages[0]!.content).toBe('第一轮正文哈哈哈')
+    expect(state.messages[1]!.content).toBe('第二轮正文哈哈哈')
+  })
 })
 
 describe('本地中断与迟到远端结果', () => {

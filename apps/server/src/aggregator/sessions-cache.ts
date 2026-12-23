@@ -174,6 +174,8 @@ const replayBySession = new Map<string, ReplayCacheEntry>()
 const pendingReplayEvents = new Map<string, PendingReplayEntry>()
 /** LRU 访问顺序：删除后再 set 即移到队尾（最近访问），队首为最久未访问 */
 const replayLruOrder = new Map<string, true>()
+/** 由调用方显式指定单流出现序号的事件映射（仅内存去重使用，不污染事件对象序列化） */
+const eventDedupeOccurrence = new WeakMap<object, number>()
 
 /** Story ID → 会话列表缓存 */
 const cacheByStory = new Map<string, SessionListCache>()
@@ -516,17 +518,23 @@ function canonicalUpdate(update: ReplayUpdate): Record<string, unknown> {
  * @param occurrence 无稳定 ID 事件的窗口内出现序号（从 1 开始）；有稳定 ID 时忽略
  * @returns 事件身份字符串；缺少更新类型时返回 undefined
  */
-function computeEventId(update: ReplayUpdate, occurrence = 1): string | undefined {
+function computeEventId(
+  update: ReplayUpdate,
+  occurrence = 1,
+  keyedOccurrence?: number,
+): string | undefined {
   if (!isRecord(update)) return undefined
   const stableKey = stableEventKey(update)
   const sessionUpdate = update.sessionUpdate
   if (typeof sessionUpdate !== 'string' || !sessionUpdate) return undefined
   if (stableKey) {
     // 稳定 ID 事件：同一 ID 的不同内容（如 tool_call_update 的状态/输出变化）是不同的合法事件；
-    // 只有 ID、类型与规范化内容完全一致才算重复（跨流重复推送）
+    // 只有 ID、类型与规范化内容完全一致才算重复（跨流重复推送）。
+    // 若单流明确携带分片出现序号（如同一 messageId 下连续输出的合法重复分片），按序号区分后仍可跨双流对齐去重。
     const content = canonicalize(canonicalUpdate(update))
     const hash = createHash('sha1')
-    hash.update(`${sessionUpdate}|${stableKey}|${content}`)
+    const suffix = keyedOccurrence !== undefined && keyedOccurrence > 1 ? `#${keyedOccurrence}` : ''
+    hash.update(`${sessionUpdate}|${stableKey}|${content}${suffix}`)
     return hash.digest('hex')
   }
   const identity = contentIdentity(update)
@@ -559,10 +567,11 @@ function nextOccurrence(contentId: string, existingIds: Iterable<string>): numbe
  * @param raw 原始事件（未知形态）
  * @returns 事件对象、更新体、稳定身份键（若有）、内容身份与估算字节数；无法归一化时带 error
  */
-function normalizeReplayEvent(raw: unknown): NormalizedReplayEvent {
+function normalizeReplayEvent(raw: unknown, keyedOccurrence?: number): NormalizedReplayEvent {
   if (!isRecord(raw)) {
     return { event: {}, bytes: 0, error: 'event_not_object' }
   }
+  const resolvedKeyedOccurrence = keyedOccurrence ?? eventDedupeOccurrence.get(raw)
   const build = (
     event: Record<string, unknown>,
     update: Record<string, unknown>,
@@ -571,10 +580,11 @@ function normalizeReplayEvent(raw: unknown): NormalizedReplayEvent {
       return { event, bytes: byteSize(event), error: 'missing_session_update' }
     }
     const stable = stableEventKey(update)
+    const eventOccurrence = resolvedKeyedOccurrence ?? eventDedupeOccurrence.get(event)
     return {
       event,
       // 无稳定 ID 时 eventId 先占位为出现序号 1，最终序号由 resolveEventId 按已有身份分配
-      eventId: computeEventId(update),
+      eventId: computeEventId(update, 1, eventOccurrence),
       stableKey: stable,
       contentIdentity: contentIdentity(update),
       bytes: byteSize(event),
@@ -1331,7 +1341,7 @@ export function appendSessionReplayEvents(
   storyId: string,
   sessionId: string,
   events: readonly unknown[],
-  opts?: { source?: ReplayAppendSource },
+  opts?: { source?: ReplayAppendSource; dedupeOccurrence?: number },
 ): ReplayAppendResult {
   const source = opts?.source ?? 'unknown'
   const key = replayKeyOf(storyId, sessionId)
@@ -1346,7 +1356,7 @@ export function appendSessionReplayEvents(
   // 归一化全部输入事件；归一化失败整批回退（不做部分写入，避免顺序缺失）
   const normalized: NormalizedReplayEvent[] = []
   for (const raw of events) {
-    const item = normalizeReplayEvent(raw)
+    const item = normalizeReplayEvent(raw, opts?.dedupeOccurrence)
     if (item.error || !item.eventId) {
       return fallbackReplayAppend(
         storyId,
@@ -1355,6 +1365,9 @@ export function appendSessionReplayEvents(
         events.length,
         item.error ?? 'invalid_event',
       )
+    }
+    if (opts?.dedupeOccurrence !== undefined) {
+      eventDedupeOccurrence.set(item.event, opts.dedupeOccurrence)
     }
     normalized.push(item)
   }

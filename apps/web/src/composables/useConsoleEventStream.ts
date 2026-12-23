@@ -111,12 +111,6 @@ export interface ConsoleEventStreamController {
   consoleConnection: Ref<ConsoleConnectionState>
   /** 无法补齐事件缺口时的提示文本（空串表示无缺口）；保留当前可见内容不清空 */
   consoleConnectionNotice: Ref<string>
-  /** 返回控制台托管能力探测结果；尚未探测时按需探测一次并缓存（旧服务返回 404/空响应时为 false） */
-  resolveConsoleEventsAvailable: () => Promise<boolean | undefined>
-  /** 读取当前缓存的托管能力探测结果（`undefined` 尚未探测；`true` 已证明；`false` 旧服务） */
-  isConsoleEventsAvailable: () => boolean | undefined
-  /** 标记控制台托管能力可用（收到带归属的控制台事件或托管状态接口返回待处理交互时） */
-  markConsoleEventsAvailable: () => void
   /** 删除会话时释放该会话的托管轮次映射与最近托管轮次跟踪 */
   forgetManagedTurn: (sessionKey: string) => void
   /** 清理某会话相关的发送标识记录（未确认发送与已受理发送） */
@@ -185,6 +179,8 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
    * 重连时携带，服务端据此在同一个序列边界只补发游标之后的事件。
    */
   let consoleSseCursor: { sequence: number; generation?: number } | null = null
+  /** 本窗口已实际消费过的最高事件序号：仅用于增量去重，不因 snapshot 边界值提前吞掉同批缓冲事件 */
+  let appliedSseCursor: { sequence: number; generation?: number } | null = null
   /** 本窗口已收到但可能尚未落入权威历史（/replay）的已知尾部：重新同步时合并，避免丢可见内容 */
   let consolePendingTail: Array<{
     storyId: string
@@ -197,52 +193,9 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
   let consoleSseToken = 0
   /** 页面级 SSE 已主动退订（实例停止/销毁）：不再由宿主挂载或后台轮次自动重建订阅 */
   let consoleSseRetired = false
-  /** 控制台托管能力：`undefined` 尚未探测；`true` 已证明（收到带归属的控制台事件或能力接口）；`false` 旧服务 */
-  let consoleEventsAvailable: boolean | undefined
-  /** 已消费的控制台事件序号：同一会话的重复推送与快照回放不再重复渲染 */
-  let lastConsoleEventSequence = 0
 
   /** 实际事件分发器：首次连接时绑定，之后每条事件按归属交给会话编排的处理器 */
   let dispatch: EventDispatcher = () => undefined
-
-  /**
-   * 探测控制台托管能力（`/api/v1/console-capabilities`）：旧服务返回 404/空响应时视为不可用。
-   * @returns 是否具备托管发送能力
-   */
-  async function probeConsoleCapabilities(): Promise<boolean> {
-    try {
-      const capabilities = (await apiRequest<{ managedPrompts?: boolean }>(
-        '/api/v1/console-capabilities',
-      )) as { managedPrompts?: boolean }
-      return capabilities?.managedPrompts === true
-    } catch {
-      return false
-    }
-  }
-
-  /**
-   * 返回控制台托管能力探测结果；尚未探测时按需探测一次并缓存（旧服务返回 404/空响应时为 false）。
-   * @returns `true`/`false`；未探测且接口返回非法时仍给出布尔结论
-   */
-  async function resolveConsoleEventsAvailable(): Promise<boolean | undefined> {
-    if (consoleEventsAvailable === undefined) {
-      consoleEventsAvailable = await probeConsoleCapabilities()
-    }
-    return consoleEventsAvailable
-  }
-
-  /**
-   * 读取当前缓存的托管能力探测结果。
-   * @returns `undefined` 尚未探测；`true` 已证明；`false` 旧服务
-   */
-  function isConsoleEventsAvailable(): boolean | undefined {
-    return consoleEventsAvailable
-  }
-
-  /** 标记控制台托管能力可用（收到带归属字段的控制台事件即证明对端为控制台事件流） */
-  function markConsoleEventsAvailable(): void {
-    consoleEventsAvailable = true
-  }
 
   /**
    * 按控制台事件类型分发到会话编排的处理器（经帧合并器排队，保证一帧内多次状态写入合并）。
@@ -270,6 +223,9 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
             ...(typeof cursor.generation === 'number' ? { generation: cursor.generation } : {}),
           }
         }
+        // snapshot 控制帧之后会紧跟边界内既有缓冲事件（sequence <= cursor.sequence）：
+        // 重置已消费游标避免把整批缓冲快照事件过滤掉；resync.required 同样从新边界重新消费。
+        appliedSseCursor = null
         if (streamControl === 'resync.required') {
           // 游标过期 / 代次变化：不清空当前内容；服务端随后的快照与增量将继续送达，
           // 同时拉取权威历史并合并已知尾部自动重新同步（下一次重连不再携带旧游标）。
@@ -280,33 +236,44 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
         return
       }
       if (!event.storyId || !event.sessionId || !event.type) return
-      // Node 归并后的事件带全局单调序号与代次：按全局游标去重并推进本地游标
+      // Node 归并后的事件带全局单调序号与代次：按已消费游标去重，并独立推进重连游标
       const eventSequence = event.sequence
       const eventGeneration = (event as { generation?: number }).generation
       if (typeof eventSequence === 'number') {
-        // 同代次：按全局游标去重（跨会话统一递增）；代次变化：接受新代次并重置游标
-        const sameGeneration =
-          consoleSseCursor?.generation === undefined ||
+        const sameAppliedGeneration =
+          appliedSseCursor?.generation === undefined ||
           eventGeneration === undefined ||
-          consoleSseCursor.generation === eventGeneration
-        if (sameGeneration && consoleSseCursor && eventSequence <= consoleSseCursor.sequence) {
+          appliedSseCursor.generation === eventGeneration
+        if (
+          sameAppliedGeneration &&
+          appliedSseCursor &&
+          eventSequence <= appliedSseCursor.sequence
+        ) {
           return
         }
-        consoleSseCursor =
-          sameGeneration && consoleSseCursor
-            ? { ...consoleSseCursor, sequence: eventSequence }
+        appliedSseCursor =
+          sameAppliedGeneration && appliedSseCursor
+            ? { ...appliedSseCursor, sequence: eventSequence }
             : {
                 sequence: eventSequence,
                 ...(typeof eventGeneration === 'number' ? { generation: eventGeneration } : {}),
               }
-        if (eventGeneration === undefined) {
-          // 旧服务无代次：维持原有按会话序号去重
-          if (eventSequence <= lastConsoleEventSequence) return
-          lastConsoleEventSequence = eventSequence
-        }
+        // 同代次重连游标单调前移（保留 snapshot 声明的更高边界，避免空增量或乱序退回）
+        const sameCursorGeneration =
+          consoleSseCursor?.generation === undefined ||
+          eventGeneration === undefined ||
+          consoleSseCursor.generation === eventGeneration
+        consoleSseCursor =
+          sameCursorGeneration && consoleSseCursor
+            ? {
+                ...consoleSseCursor,
+                sequence: Math.max(consoleSseCursor.sequence, eventSequence),
+              }
+            : {
+                sequence: eventSequence,
+                ...(typeof eventGeneration === 'number' ? { generation: eventGeneration } : {}),
+              }
       }
-      // 带归属字段即证明对端为控制台事件流；旧代理流无这些字段，不启用托管路径。
-      consoleEventsAvailable = true
       const isExecutionEvent =
         event.type === 'turn.accepted' ||
         event.type === 'turn.status' ||
@@ -341,18 +308,14 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
         const turnId = event.turnId || event.execution?.turnId
         if (turnId) deps.rememberTurnId(consoleSessionKey(storyId, sessionId), turnId)
       }
-      // 归属由事件自带的 storyId/sessionId 决定，而不是当前选中的会话：
-      // 后台会话的更新仍写入它自己的桶，只在切回时展示，不串入当前视图。
+      // 单会话模式：当前已打开会话直接应用增量；尚未打开具体会话（如刷新后刚建链等待点击）时仅按轮次缓冲，不建后台会话桶
       if (event.type === 'session.update' && event.update) {
         const { storyId, sessionId } = event
         const update = event.update
-        recordConsolePendingTail(storyId, sessionId, update)
-        // 带轮次归属的更新同时按轮次缓冲：刷新/重开时订阅先于打开建立，快照内当前轮次内容
-        // 会被随后的 /replay 重建覆盖，打开会话确认 Node 跟踪该轮次后从缓冲回填
+        const isTargetActive = deps.isActiveSession(storyId, sessionId)
+        if (isTargetActive) recordConsolePendingTail(storyId, sessionId, update)
         const updateTurnId = event.turnId || event.execution?.turnId
         const hasTurnId = typeof updateTurnId === 'string' && Boolean(updateTurnId)
-        // 打开会话时快照尚未到达的进行中轮次（订阅晚于打开）：本条缓冲后由帧内逻辑补做恢复；
-        // 恢复会把缓冲（含本条）应用到新建占位，随后下方常规应用按 messageId / 内容去重为空操作
         const pendingRestore = hasTurnId
           ? deps.resolvePendingInflightRestore(storyId, sessionId, updateTurnId as string)
           : undefined
@@ -360,9 +323,10 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
           Boolean(pendingRestore) &&
           pendingRestore!.turnId === updateTurnId &&
           Boolean(deps.getConversation(storyId, sessionId))
-        if (hasTurnId) {
+        if (hasTurnId && (isTargetActive || !deps.activeSessionId.value)) {
           deps.bufferInflightTurnUpdate(storyId, sessionId, updateTurnId as string, update)
         }
+        if (!isTargetActive) return
         frame.push(() => {
           const bucket = deps.ensureConversation(storyId, sessionId)
           if (restoreBeforeApply) {
@@ -375,12 +339,10 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
           }
           deps.syncSessionResetId(update, storyId, sessionId)
           applySessionUpdate(bucket, update, { source: 'post' })
-          // 进行中轮次的用户回显晚于占位到达：挪到占位之前，保持对话顺序
           if (hasTurnId) {
             if (resolveManagedAssistant(bucket)) deps.reorderInflightUserMessages(bucket)
           }
-          // 仅当前视图且用户上翻阅读时累计新内容提示；后台会话不打扰当前视图
-          if (deps.isActiveSession(storyId, sessionId) && !deps.scrollAtBottom.value) {
+          if (!deps.scrollAtBottom.value) {
             deps.unseenUpdateCount.value += 1
           }
         })
@@ -393,11 +355,9 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
   }
 
   /**
-   * 重新进入会话时确保页面级事件订阅已建立，以便恢复待处理交互并同步多窗口处理结果。
-   * 仅在托管能力可用且尚未订阅时触发一次；主动退订 / 实例停止后不自动重连。
+   * 重新进入会话时确保页面级事件订阅已建立（主动退订 / 实例停止后不自动重连）。
    */
   function ensureConsoleEventsForRestore(): void {
-    if (consoleEventsAvailable !== true) return
     if (consoleSseAbortController && !consoleSseAbortController.signal.aborted) return
     if (consoleSseRetryTimer !== null) return
     if (deps.activeStoryId.value) startConsoleEventStream()
@@ -429,6 +389,7 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
       consoleConnectionNotice.value = ''
       consoleSseRetryAttempt = 0
       consoleSseCursor = null
+      appliedSseCursor = null
       consolePendingTail = []
     }
   }
@@ -621,9 +582,6 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
   return {
     consoleConnection,
     consoleConnectionNotice,
-    resolveConsoleEventsAvailable,
-    isConsoleEventsAvailable,
-    markConsoleEventsAvailable,
     forgetManagedTurn: (sessionKey) => deps.lifecycle.forgetManagedTurn(sessionKey),
     clearSessionSendRecords: (sessionKey) => deps.lifecycle.clearSessionSendRecords(sessionKey),
     clearStorySendRecords: (storyId) => deps.lifecycle.clearStorySendRecords(storyId),

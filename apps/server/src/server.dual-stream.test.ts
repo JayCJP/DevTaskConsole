@@ -490,4 +490,111 @@ describe('ACP 双流归并外部行为', () => {
     notifyController.abort()
     await notifyPromise.catch(() => undefined)
   }, 15000)
+
+  it('同 messageId 在 POST 连续输出的相同分片全部保留，而 GET 重复同序分片被去重', async () => {
+    const sessionId = 'sess-same-msg-repeat'
+    const sharedChunk = (text: string) =>
+      sessionUpdateFrame(
+        {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'msg-shared',
+          content: { type: 'text', text },
+        },
+        sessionId,
+      )
+    upstream = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const url = request.url ?? ''
+        let body: Record<string, unknown> = {}
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
+        } catch {
+          body = {}
+        }
+        const method = typeof body.method === 'string' ? body.method : (request.method ?? '')
+        upstreamMethods.push(method)
+        if (url === '/api/v1/acp/connect') {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ data: { connectionId: 'conn-1' } }))
+          return
+        }
+        if (body.method === 'initialize') {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: {} }))
+          return
+        }
+        if (request.method === 'GET' && url === '/api/v1/acp') {
+          response.writeHead(200, { 'content-type': 'text/event-stream' })
+          response.write(': connected\n\n')
+          notificationResponse = response
+          return
+        }
+        if (request.method === 'GET' && url.startsWith('/api/v1/sessions/')) {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ data: { sessionId, events: [] } }))
+          return
+        }
+        if (body.method === 'session/prompt') {
+          response.writeHead(200, { 'content-type': 'text/event-stream' })
+          // 同一 messageId 下合法连续输出三个「哈」，等待通知流连接建立后再结束以保证双推时序确定
+          response.write(sharedChunk('哈') + sharedChunk('哈') + sharedChunk('哈'))
+          const finishAfterNotify = async () => {
+            await waitFor(() => notificationResponse !== undefined, 3000)
+            notificationResponse!.write(sharedChunk('哈'))
+            notificationResponse!.write(sharedChunk('！'))
+            notificationResponse!.write(
+              sessionUpdateFrame(
+                { sessionUpdate: 'session_end', stopReason: 'end_turn' },
+                sessionId,
+              ),
+            )
+            setTimeout(() => response.end(), 30)
+          }
+          void finishAfterNotify()
+          return
+        }
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ data: {} }))
+      })
+    })
+    await new Promise<void>((resolve, reject) => {
+      upstream?.once('error', reject)
+      upstream?.listen(0, '127.0.0.1', resolve)
+    })
+    app = buildTestServer((upstream.address() as AddressInfo).port)
+    await app.listen({ port: 0, host: '127.0.0.1' })
+    const baseUrl = (app.server.address() as AddressInfo).port
+
+    const accepted = await fetch(
+      `http://127.0.0.1:${baseUrl}/api/v1/stories/STORY-1/sessions/${sessionId}/prompt`,
+      {
+        method: 'POST',
+        headers: { 'x-devtask-token': accessToken, 'content-type': 'application/json' },
+        body: JSON.stringify({ sendId: 'send-same-id', prompt: [{ type: 'text', text: '重复' }] }),
+      },
+    )
+    expect(accepted.status).toBe(202)
+    let texts: Array<string | undefined> = []
+    // 通过轮询回放缓存确保 GET 通知与 POST 流均已落定
+    const deadline = Date.now() + 5000
+    while (Date.now() < deadline) {
+      const replay = await app.inject({
+        method: 'GET',
+        url: `/api/v1/stories/STORY-1/sessions/${sessionId}/replay`,
+        headers: { 'x-devtask-token': accessToken },
+      })
+      expect(replay.statusCode).toBe(200)
+      texts = replay
+        .json<{
+          events: Array<{ update: { sessionUpdate?: string; content?: { text?: string } } }>
+        }>()
+        .events.filter((e) => e.update?.sessionUpdate === 'agent_message_chunk')
+        .map((e) => e.update.content?.text)
+      if (texts.includes('！')) break
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    expect(texts).toEqual(['哈', '哈', '哈', '！'])
+  }, 15000)
 })

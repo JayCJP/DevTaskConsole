@@ -109,6 +109,7 @@ export interface SessionNodeStatusPayload {
   }
   /** 当前在途轮次的提示词原文（仅内存态，用于刷新/重开恢复用户消息；无在途轮次时省略） */
   prompt?: string
+  pendingInteractions?: ConsolePendingInteraction[]
   history?: Array<Record<string, unknown>>
 }
 

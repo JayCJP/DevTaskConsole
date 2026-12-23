@@ -178,12 +178,14 @@ interface AgentChunkDedupTracker {
   resetMessageIds: Set<string>
   /** messageId -> 已计入的 POST 主数据源分片序列，POST 流完整有序，覆盖通知流的乱序拼接 */
   byMessagePostChunks: Map<string, string[]>
+  /** messageId -> (内容 -> POST 主流已接受次数)，防止重复分片丢失或通知流覆盖计数 */
+  byMessagePostCount: Map<string, Map<string, number>>
   /** 无 messageId 分片：最近一次计入的快照（按目标消息区分） */
   noId?: AgentChunkLastApplied & { messageKey: string }
   /** toolCallId -> 已应用到 outputText 的 combinedOutput 精确集合（按内容精确去重，不看是否连续到达） */
   toolOutputApplied: Map<string, ToolOutputAppliedEntry>
-  /** 托管轮次：已计入的正文分片（到达顺序，含 GET 独有分片，按内容去重计数） */
-  managedChunks?: ManagedChunkRecord[]
+  /** 托管轮次：按目标消息 ID 隔离的已计入正文分片（到达顺序，含 GET 独有分片，按内容去重计数） */
+  managedChunksByTarget?: Map<string, ManagedChunkRecord[]>
 }
 
 /** 单个 toolCallId 已应用的输出内容集合与最近更新时间（TTL 清理用） */
@@ -692,6 +694,7 @@ function getAgentChunkDedupTracker(
       byMessageContentCount: new Map(),
       resetMessageIds: new Set(),
       byMessagePostChunks: new Map(),
+      byMessagePostCount: new Map(),
       toolOutputApplied: new Map(),
     }
     holder[AGENT_CHUNK_TRACKER] = tracker
@@ -702,6 +705,8 @@ function getAgentChunkDedupTracker(
       tracker.byMessageId.delete(messageId)
       tracker.byMessageChunks.delete(messageId)
       tracker.byMessageContentCount.delete(messageId)
+      tracker.byMessagePostChunks.delete(messageId)
+      tracker.byMessagePostCount.delete(messageId)
       tracker.resetMessageIds.add(messageId)
     }
   }
@@ -796,11 +801,21 @@ function recordAgentChunkArrival(
   // 多字符分片：同 messageId 同内容只接受 1 次（双流/重连重复直接丢弃）；
   // 单字符分片（如「哈」「哈」「哈」）允许 3 次（连续相同字符是流式输出的合法形态）
   const limit = key.length <= 1 ? AGENT_CHUNK_SINGLE_CHAR_RUN_LIMIT : 1
-  // POST 主数据源分片始终进入有序 POST 序列（通知流可能乱序/先到，不能让它决定最终顺序）
+  // POST 主数据源分片始终进入有序 POST 序列（通知流可能乱序/先到，不能让它决定最终顺序）；
+  // 与 arrival 同等允许合法重复单字符分片，不用 includes() 误删「哈」「哈」「哈」后续出现。
   if (source === 'post') {
-    const postList = tracker.byMessagePostChunks.get(messageId) ?? []
-    if (!postList.includes(key)) postList.push(key)
-    tracker.byMessagePostChunks.set(messageId, postList)
+    let postCounts = tracker.byMessagePostCount.get(messageId)
+    if (!postCounts) {
+      postCounts = new Map()
+      tracker.byMessagePostCount.set(messageId, postCounts)
+    }
+    const postSeen = postCounts.get(key) ?? 0
+    if (postSeen < limit) {
+      postCounts.set(key, postSeen + 1)
+      const postList = tracker.byMessagePostChunks.get(messageId) ?? []
+      postList.push(key)
+      tracker.byMessagePostChunks.set(messageId, postList)
+    }
   }
   if (seenCount >= limit) {
     // 重复分片不进入到达序列；调用方仍会触发一次重建（返回类型为 void，调用方不依赖布尔结果）
@@ -1151,7 +1166,12 @@ function consumeManagedChunk(
 ): void {
   const now = Date.now()
   const tracker = getAgentChunkDedupTracker(state, now)
-  const chunks = (tracker.managedChunks ??= [])
+  const chunksByTarget = (tracker.managedChunksByTarget ??= new Map<string, ManagedChunkRecord[]>())
+  let chunks = chunksByTarget.get(target.id)
+  if (!chunks) {
+    chunks = []
+    chunksByTarget.set(target.id, chunks)
+  }
   const key = normalizeAgentChunkKey(chunkText)
   const limit = key.length <= 1 ? AGENT_CHUNK_SINGLE_CHAR_RUN_LIMIT : 1
   const sameKeyCount = chunks.filter((item) => item.key === key).length
@@ -1179,9 +1199,7 @@ function consumeManagedChunk(
     target.content = chunks.map((item) => item.text).join('')
     return
   }
-  chunks.push({ text: chunkText, key, source, notifyOnly: source !== 'post' && !key.length })
-  // 单字符合法重复分片（哈/哈/哈）需要逐条计入，notifyOnly 标记仅用于普通分片
-  if (chunks.length > 0) chunks[chunks.length - 1]!.notifyOnly = source !== 'post'
+  chunks.push({ text: chunkText, key, source, notifyOnly: source !== 'post' })
   target.content = chunks.map((item) => item.text).join('')
 }
 

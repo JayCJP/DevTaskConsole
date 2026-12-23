@@ -445,8 +445,8 @@ describe('长连接资源治理与异常保护', () => {
     }
     behavior.onNotify = (response) => response.write(': keepalive\n\n')
     await acceptPrompt(baseUrl, sessionId, 'send-trace-limit')
-    await settle(150)
     // 容量不足时服务端应发出明确的重新同步提示事件（日志可观察）
+    await waitFor(() => logsOf('ACP_CACHE_OVERFLOW').length >= 1)
     const overflow = logsOf('ACP_CACHE_OVERFLOW')
     expect(overflow.length).toBeGreaterThanOrEqual(1)
     expect(overflow[0]!.reason).toBe('count_limit')
@@ -522,7 +522,6 @@ describe('长连接资源治理与异常保护', () => {
     const stream = openEventStream(baseUrl)
     await waitFor(() => stream.events.some((event) => event.stream === 'snapshot'))
     await acceptPrompt(baseUrl, sessionId, 'send-trace-bytes')
-    await settle(150)
     // 实时订阅者照常收到所有事件（字节上限只约束可恢复缓冲）
     await waitFor(
       () =>
@@ -530,6 +529,7 @@ describe('长连接资源治理与异常保护', () => {
           (event) => event.type === 'session.update' && event.turnId !== undefined,
         ).length >= 8,
     )
+    await waitFor(() => logsOf('ACP_CACHE_OVERFLOW').some((entry) => entry.reason === 'byte_limit'))
     expect(logsOf('ACP_CACHE_OVERFLOW').some((entry) => entry.reason === 'byte_limit')).toBe(true)
   }, 15000)
 

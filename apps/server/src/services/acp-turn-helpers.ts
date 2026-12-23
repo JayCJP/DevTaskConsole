@@ -138,12 +138,56 @@ export function cloneCancelOutcome(outcome: TurnCancelOutcome): TurnCancelOutcom
 }
 
 /**
- * 解析上游 ACP JSON-RPC 响应：兼容 data 包装、JSON-RPC 包络与裸 result；提取 error 文本与 result。
+ * 从 SSE / NDJSON 字符串响应中解析最后一条带 `result` 或 `error` 的 JSON-RPC 包络。
+ * @param text 原始 SSE / NDJSON 响应文本
+ * @returns 命中的 JSON-RPC 响应对象；未命中返回 undefined
+ */
+function parseJsonRpcFromTextStream(text: string): Record<string, unknown> | undefined {
+  let matched: Record<string, unknown> | undefined
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith(':') || line === 'data: [DONE]' || line === '[DONE]') continue
+    const payload = line.startsWith('data:') ? line.slice('data:'.length).trimStart() : line
+    if (!payload || payload === '[DONE]') continue
+    try {
+      const parsed = JSON.parse(payload) as unknown
+      if (isRecord(parsed) && ('error' in parsed || 'result' in parsed)) {
+        matched = parsed
+      }
+    } catch {
+      // 忽略 SSE 注释/控制行与跨行分片无法独立解析的文本
+    }
+  }
+  if (matched) return matched
+  for (const block of text.split(/\r?\n\r?\n/)) {
+    const data = block
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith('data:'))
+      .map((l) => l.slice('data:'.length).trimStart())
+      .join('\n')
+      .trim()
+    if (!data || data === '[DONE]') continue
+    try {
+      const parsed = JSON.parse(data) as unknown
+      if (isRecord(parsed) && ('error' in parsed || 'result' in parsed)) {
+        matched = parsed
+      }
+    } catch {
+      // 忽略非 JSON SSE 块
+    }
+  }
+  return matched
+}
+
+/**
+ * 解析上游 ACP JSON-RPC 响应：兼容 data 包装、JSON-RPC 包络、SSE/NDJSON 文本与裸 result；提取 error 文本与 result。
  * @param raw 上游响应（`CodeBuddyApi.request` 的返回）
  * @returns 解析出的 JSON-RPC 错误消息与 result
  */
 export function readAcpRpcReply(raw: unknown): { result?: unknown; error?: string } {
-  const root = isRecord(raw) && isRecord(raw.data) ? raw.data : raw
+  const fromStream = typeof raw === 'string' ? parseJsonRpcFromTextStream(raw) : undefined
+  const source = fromStream ?? raw
+  const root = isRecord(source) && isRecord(source.data) ? source.data : source
   if (!isRecord(root)) return { result: raw }
   const hasRpcShape = root.jsonrpc === '2.0' || 'result' in root || 'error' in root
   if (!hasRpcShape) return { result: root }

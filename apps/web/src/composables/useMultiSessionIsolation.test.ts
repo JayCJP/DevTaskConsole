@@ -137,8 +137,6 @@ function setupMultiSession() {
     if (path.includes('/replay')) return { sessionId: 'session-b', events: [] }
     if (path.endsWith('/cost')) return { totalCost: 0 }
     if (path.endsWith('/sessions/live')) return { sessionId: 'session-a', writerOccupied: false }
-    if (path === '/api/v1/console-capabilities')
-      return { managedPrompts: true, executionState: true }
     if (path === '/api/v1/console/session-status') return { sessions: [] }
     return {}
   })
@@ -181,7 +179,7 @@ describe('useStoryAgentSession 多会话状态隔离与后台进度', () => {
     vi.unstubAllGlobals()
   })
 
-  it('A 生成中切到 B 再切回 A：A 持续采集后台更新，B 不串话，切回可见最新进度', async () => {
+  it('A 生成中切到 B 再切回 A：B 不串话且忽略非当前会话的 session.update，切回 A 保留已收内容并继续接收增量', async () => {
     const { sse } = setupMultiSession()
     const agent = useStoryAgentSession()
     await agent.openSession('story-1', 'session-a')
@@ -201,25 +199,28 @@ describe('useStoryAgentSession 多会话状态隔离与后台进度', () => {
     expect(agent.activeSessionId.value).toBe('session-b')
     expect(agent.conversation.value.messages.some((m) => m.content.includes('A 首段'))).toBe(false)
 
-    // A 在后台继续输出：B 当前视图不串入 A 的正文
-    sse.push(updateEvent(2, 'session-a', ' A 后台新增', 'a-msg'))
+    // 单会话模式：停留在 B 时收到 A 的 session.update 不串入 B，也不在后台继续写入 A 的对话桶
+    sse.push(updateEvent(2, 'session-a', ' A 后台期间忽略', 'a-msg'))
     await flushAsync()
-    expect(agent.conversation.value.messages.some((m) => m.content.includes('A 后台新增'))).toBe(
-      false,
-    )
+    expect(
+      agent.conversation.value.messages.some((m) => m.content.includes('A 后台期间忽略')),
+    ).toBe(false)
     // 左侧会话列表：A 仍显示执行中标记，B 没有标记
     expect(agent.sessionExecutionMarks.value['story-1\u0000session-a']?.kind).toBe('running')
     expect(agent.sessionExecutionMarks.value['story-1\u0000session-b']).toBeUndefined()
 
-    // 切回 A：直接看到首段 + 后台新增，无须重发提示词
+    // 切回 A：保留切走前已收内容，并继续接收切回后的实时增量
     await agent.openSession('story-1', 'session-a')
+    await flushAsync()
+    sse.push(updateEvent(3, 'session-a', ' A 切回新增', 'a-msg'))
     await flushAsync()
     const aAssistant = agent.conversation.value.messages
       .filter((m) => m.role === 'assistant')
       .map((m) => m.content)
       .join('|')
     expect(aAssistant).toContain('A 首段')
-    expect(aAssistant).toContain('A 后台新增')
+    expect(aAssistant).not.toContain('A 后台期间忽略')
+    expect(aAssistant).toContain('A 切回新增')
   })
 
   it('A 生成中在 B 不能并发发送、不能误停 A；回到 A 仍可正常停止 A', async () => {
