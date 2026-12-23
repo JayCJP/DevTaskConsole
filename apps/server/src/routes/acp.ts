@@ -1046,8 +1046,12 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
     const history = withReplay ? peekSessionReplayEvents(params.data.storyId, sessionId) : undefined
     // 连接只读信息：上游连接状态与实例代次（不发起上游请求、不唤醒已停止实例）
     const connection = deps.connectionOwner?.getConnectionInfo(params.data.storyId)
+    // 在途轮次的提示词原文仅由 `/status` 按需返回（内存态，不写入会话列表标记或日志），
+    // 供浏览器刷新 / 重开后恢复当前轮次的用户消息，不重发提示词。
+    const prompt = deps.turnManager.getTrackedTurnPrompt(params.data.storyId, sessionId)
     return {
       ...status,
+      ...(prompt ? { prompt } : {}),
       ...(connection ? { connection } : {}),
       ...(connection ? { instanceGeneration: connection.instanceGeneration } : {}),
       ...(history ? { history } : {}),

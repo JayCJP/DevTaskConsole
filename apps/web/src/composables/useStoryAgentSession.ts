@@ -1251,14 +1251,15 @@ export function useStoryAgentSession() {
    * 打开一个 Node 正在跟踪的活动轮次时恢复当前轮次的可见内容（刷新 / 关闭重开 / 他窗口发起的轮次）：
    * `/replay` 只含已落入上游历史的旧轮次，进行中的轮次需要按已知事实重建——
    * 1. 助手占位：建立托管落点（`managedAssistantId`，已存在本轮 streaming 占位时沿用），承接缓冲内的正文 / 思考 / 工具；
-   * 2. 本轮用户消息：取快照缓冲中该轮次的 `user_message_chunk`（上游尚未回显时无法得知原文，不臆造），
-   *    按 messageId / 正文去重，不与历史消息重复；
+   * 2. 本轮用户消息：优先取快照缓冲中该轮次的 `user_message_chunk`；上游停滞尚未回显时，
+   *    回退使用 `/status` 从 Node 内存返回的提示词原文恢复本地用户消息，按正文与占位前一条去重；
    * 3. 把缓冲中属于该轮次（storyId + sessionId + turnId）的更新按到达顺序应用到本会话桶。
    * 不重发 `/prompt`、不推断完成：执行事实随后由 Node 状态与新增事件推进。
    * @param storyId 需求 ID
    * @param sessionId 会话 ID
    * @param turnId Node 跟踪的活动轮次 ID
    * @param startedAt 轮次已知起始时间（缺省取当前时间）
+   * @param promptText Node 内存中的本轮提示词原文（上游未回显用户分片时用于恢复用户消息）
    * @returns 是否找到了会话桶并完成恢复
    */
   function restoreInflightTurn(
@@ -1266,6 +1267,7 @@ export function useStoryAgentSession() {
     sessionId: string,
     turnId: string,
     startedAt: number,
+    promptText?: string,
   ): boolean {
     const bucket = getConversation(storyId, sessionId)
     if (!bucket) return false
@@ -1279,9 +1281,28 @@ export function useStoryAgentSession() {
     const now = Date.now()
     // 先恢复本轮用户消息（取缓冲内该轮次的用户分片，按 messageId / 正文去重，不与历史重复）：
     // 必须先于助手占位落入，保证对话顺序为「上一轮历史 → 本轮用户消息 → 本轮助手占位」
+    let echoedUser = false
     for (const update of updates) {
       if (update.sessionUpdate === 'user_message_chunk') {
+        echoedUser = true
         applySessionUpdate(bucket, update, { source: 'post' })
+      }
+    }
+    // 上游停滞、尚无 user_message_chunk 回显时，用 Node 受理时记住的原文恢复用户消息；
+    // 检查助手占位前一条是否已恢复过同正文，避免重复调用恢复时产生两条用户气泡
+    if (promptText && !echoedUser) {
+      const managed = resolveManagedAssistant(bucket)
+      const placeholderIndex = managed
+        ? bucket.messages.findIndex((msg) => msg.id === managed.id)
+        : -1
+      const preceding =
+        placeholderIndex > 0
+          ? bucket.messages[placeholderIndex - 1]
+          : bucket.messages[bucket.messages.length - 1]
+      const alreadyRestored =
+        preceding?.role === 'user' && preceding.content.trim() === promptText.trim()
+      if (!alreadyRestored) {
+        bucket.messages.push(createLocalUserMessage(promptText, startedAt))
       }
     }
     // 已有属于本轮的 streaming 助手占位（例如本窗口发送后未刷新）时沿用该占位，不重复建立
@@ -2213,6 +2234,7 @@ export function useStoryAgentSession() {
             typeof trackedTurn.phaseStartedAt === 'number'
               ? trackedTurn.phaseStartedAt
               : Date.now(),
+            nodeStatus.prompt,
           )
         }
         // 执行事实以 Node 已跟踪状态为准（在恢复占位后写入，阶段 / 工具 / 起始时间不被覆盖）

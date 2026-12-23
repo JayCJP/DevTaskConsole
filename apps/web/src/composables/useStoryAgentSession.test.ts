@@ -3865,6 +3865,36 @@ describe('useStoryAgentSession QA-ACP 修复：刷新/重开进行中轮次的�
     agent.stopConsoleEventStream({ reset: true })
   })
 
+  it('上游停滞无 session.update 回显时，按 /status.prompt 恢复本轮用户消息与助手占位，不重发且不重复', async () => {
+    const api = mockReloadApi('running')
+    mockedRequest.mockImplementation(async (path: string) => {
+      const result = await api(path)
+      if (path.endsWith('/status')) return { ...result, prompt: '刷新校验：请只回复 DONE' }
+      return result
+    })
+    const { fetchMock, promptCalls } = mockReloadFetch([])
+    vi.stubGlobal('fetch', fetchMock)
+    const agent = useStoryAgentSession()
+    agent.startConsoleEventStream()
+    await flushAsync(12)
+    await agent.openSession(storyId, sessionId)
+    await flushAsync(12)
+    expect(agent.conversation.value.messages.map((m) => [m.role, m.content])).toEqual([
+      ['user', '上一轮的问题'],
+      ['assistant', '上一轮的回答'],
+      ['user', '刷新校验：请只回复 DONE'],
+      ['assistant', ''],
+    ])
+    expect(agent.conversation.value.messages[3]!.status).toBe('streaming')
+    expect(agent.isSessionStreaming(storyId, sessionId)).toBe(true)
+    expect(promptCalls).toHaveLength(0)
+    // 重复恢复（再次打开同一会话）不得产生重复用户气泡或重复占位
+    await agent.openSession(storyId, sessionId)
+    await flushAsync(12)
+    expect(agent.conversation.value.messages).toHaveLength(4)
+    agent.stopConsoleEventStream({ reset: true })
+  })
+
   it('恢复出的进行中轮次点击停止：远端确认 cancelled 后横幅收敛为「已中断」，本地中断标记保留、不重启动画', async () => {
     mockedRequest.mockImplementation(mockReloadApi('running'))
     const { fetchMock, push, promptCalls } = mockReloadFetch(inflightSnapshotEvents(turnId))

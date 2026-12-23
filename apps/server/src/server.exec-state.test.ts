@@ -273,6 +273,40 @@ describe('Session 执行状态外部行为', () => {
     expect(done.turn.state).toBe('completed')
   }, 15000)
 
+  it('上游停滞未回显时 /status 返回在途提示词原文供刷新恢复，终态后不再暴露', async () => {
+    let finish: (() => void) | undefined
+    let promptReceived = false
+    const { baseUrl, events } = await startEnvironment((response) => {
+      promptReceived = true
+      new Promise<void>((resolve) => {
+        finish = resolve
+      }).then(() =>
+        response.end(
+          sessionUpdateFrame(
+            { sessionUpdate: 'session_end', stopReason: 'end_turn' },
+            'sess-stalled',
+          ),
+        ),
+      )
+    })
+    const accepted = await acceptPrompt(baseUrl, 'sess-stalled', 'send-stalled')
+    await waitFor(() => promptReceived)
+    const status = await fetchStatus(baseUrl, 'sess-stalled')
+    expect(status.tracked).toBe(true)
+    expect(status.turn.turnId).toBe(accepted.turnId)
+    expect(status.prompt).toBe('执行任务')
+    const unknown = await fetchStatus(baseUrl, 'sess-unknown')
+    expect(unknown.tracked).toBe(false)
+    expect(unknown.prompt).toBeUndefined()
+    finish?.()
+    await waitFor(() =>
+      events.some((event) => event.type === 'turn.finished' && event.turnId === accepted.turnId),
+    )
+    const done = await fetchStatus(baseUrl, 'sess-stalled')
+    expect(done.turn.state).toBe('completed')
+    expect(done.prompt).toBeUndefined()
+  }, 15000)
+
   it('无正文长时间执行工具时保持工具阶段与已用时间，不因无正文判失败或成功', async () => {
     let finish: (() => void) | undefined
     const { baseUrl, events } = await startEnvironment((response) => {

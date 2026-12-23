@@ -2859,6 +2859,39 @@ export class AcpTurnManager {
   }
 
   /**
+   * 读取当前被跟踪轮次的提示词原文（仅内存，不落盘、不写日志、不触发上游请求）。
+   * 供浏览器刷新 / 重开后恢复本轮用户消息：上游停滞未回显 `user_message_chunk` 时
+   * 仍可展示用户刚发送的指令，避免只能看到空进度。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @returns 提示词文本；未跟踪或无文本块时返回 undefined
+   */
+  getTrackedTurnPrompt(storyId: string, sessionId: string): string | undefined {
+    const active = this.sessionSlots.get(consoleSessionKey(storyId, sessionId))?.active
+    // 已落定终态的轮次不再需要恢复用户消息，避免继续暴露提示词原文
+    if (!active || active.settled) return undefined
+    let blocks: unknown
+    try {
+      blocks = JSON.parse(active.key.content)
+    } catch {
+      return undefined
+    }
+    if (!Array.isArray(blocks)) return undefined
+    const texts: string[] = []
+    for (const block of blocks) {
+      if (
+        isRecord(block) &&
+        block.type === 'text' &&
+        typeof block.text === 'string' &&
+        block.text
+      ) {
+        texts.push(block.text)
+      }
+    }
+    return texts.join('\n') || undefined
+  }
+
+  /**
    * 返回所有仍被跟踪的会话状态，供会话列表标记（执行中 / 待审批 / 等待回答）。
    * @returns 已跟踪会话的状态数组
    */
