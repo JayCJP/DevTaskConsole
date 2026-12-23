@@ -979,6 +979,42 @@ describe('本地中断横幅文案', () => {
     expect(resolveLocalCancelBanner(state).recheckable).toBe(false)
     expect(resolveLocalCancelBanner(state).retryable).toBe(false)
   })
+
+  it('远端已确认取消后横幅收敛为「已中断」，不再停留在「等待远端确认」', () => {
+    const state = createEmptyConversationState()
+    applyLocalCancel(state)
+    applyCancelObservation(state, 'requested')
+    expect(resolveLocalCancelBanner(state).text).toBe('已中断 · 等待远端确认')
+    // 远端终态到达：与事实一致（已停止），本地中断标记保持不变
+    state.remoteStopReason = 'cancelled'
+    const banner = resolveLocalCancelBanner(state)
+    expect(banner.kind).toBe('cancelled-confirmed')
+    expect(banner.tone).toBe('info')
+    expect(banner.text).toBe('已中断')
+    expect(banner.recheckable).toBe(false)
+    expect(banner.retryable).toBe(false)
+    expect(state.executionState).toBe('locally_cancelled')
+  })
+
+  it('本地中断后远端以完成 / 失败收尾：提示迟到结果，不谎报远端已停止', () => {
+    const state = createEmptyConversationState()
+    applyLocalCancel(state)
+    applyCancelObservation(state, 'requested')
+    state.remoteStopReason = 'completed'
+    expect(resolveLocalCancelBanner(state).text).toBe('本地已中断 · 远端已完成该轮次')
+    state.remoteStopReason = 'end_turn'
+    expect(resolveLocalCancelBanner(state).text).toBe('本地已中断 · 远端已完成该轮次')
+    state.remoteStopReason = 'error'
+    expect(resolveLocalCancelBanner(state).text).toBe('本地已中断 · 远端执行失败')
+  })
+
+  it('远端已确认取消后，之前的未确认提示同样收敛（远端事实优先）', () => {
+    const state = createEmptyConversationState()
+    applyLocalCancel(state)
+    applyCancelObservation(state, 'unconfirmed', 'boom')
+    state.remoteStopReason = 'cancelled'
+    expect(resolveLocalCancelBanner(state).kind).toBe('cancelled-confirmed')
+  })
 })
 
 describe('会话配置项类型与非法子项', () => {

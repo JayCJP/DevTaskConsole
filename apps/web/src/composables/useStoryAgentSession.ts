@@ -36,6 +36,7 @@ import {
   type AcpConversationState,
   type AcpExecutionState,
   type AcpInterruptionItem,
+  type AcpSessionSettings,
 } from '../utils/acp-events'
 
 /** Node 托管设置接口（POST /sessions/:id/settings）的返回体 */
@@ -1089,6 +1090,7 @@ export function useStoryAgentSession() {
     if (isTerminal) {
       // 终态：清理本窗口的轮次跟踪（最近托管轮次不再作为取消/审批目标；已请求的取消随轮次结束失效）
       clearTurnLocalTracking(key, nextTurnId)
+      if (nextTurnId) clearInflightTurnUpdates(storyId, sessionId, nextTurnId)
       if (state === 'completed' || state === 'cancelled' || state === 'refusal') {
         // 明确终态：该会话未确认的发送已确定受理结果，清理发送标识记录
         const accepted = acceptedManagedSends.get(key)
@@ -1397,6 +1399,143 @@ export function useStoryAgentSession() {
   let consoleSseToken = 0
   /** 页面级 SSE 已主动退订（实例停止/销毁）：不再由宿主挂载或后台轮次自动重建订阅 */
   let consoleSseRetired = false
+  /**
+   * 页面级 SSE 首包快照中按轮次归属的活动轮次更新缓冲（`storyId \0 sessionId \0 turnId` → update 列表）。
+   * 刷新 / 重开时订阅先于会话打开建立：此时对话桶尚未由 `/replay` 重建，快照内当前轮次的
+   * `session.update` 会随重建被覆盖丢失；先按轮次缓冲，打开会话确认 Node 跟踪该轮次后再回填。
+   */
+  const inflightTurnUpdates = new Map<string, Record<string, unknown>[]>()
+  /** 单个进行中轮次最多缓冲的更新条数（超出淘汰最旧，防止长轮次无界增长） */
+  const INFLIGHT_TURN_UPDATES_MAX = 400
+  /**
+   * 已确认由 Node 跟踪、但打开时尚无缓冲内容可回填的进行中轮次（会话键 → 轮次 ID 与起始时间）：
+   * 订阅晚于打开（如深链并行进入）时，快照随后才到；收到该轮次首条更新时补做恢复。
+   */
+  const pendingInflightRestore = new Map<string, { turnId: string; startedAt: number }>()
+
+  /** 进行中轮次缓冲键：`storyId \0 sessionId \0 turnId`（按 storyId + sessionId + turnId 归属，不串会话） */
+  function inflightTurnKey(storyId: string, sessionId: string, turnId: string): string {
+    return consoleScopedKey(storyId, sessionId, turnId)
+  }
+
+  /**
+   * 缓冲一条属于某进行中轮次的上游更新（供刷新 / 重开后恢复当前轮次）。
+   * 仅缓存带轮次归属的 `session.update`；超出上限淘汰最旧一条。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param turnId 轮次 ID
+   * @param update 归一化后的 session/update 负载
+   */
+  function bufferInflightTurnUpdate(
+    storyId: string,
+    sessionId: string,
+    turnId: string,
+    update: Record<string, unknown>,
+  ): void {
+    const key = inflightTurnKey(storyId, sessionId, turnId)
+    const list = inflightTurnUpdates.get(key) ?? []
+    list.push(update)
+    if (list.length > INFLIGHT_TURN_UPDATES_MAX) list.shift()
+    inflightTurnUpdates.set(key, list)
+  }
+
+  /**
+   * 清除某轮次的进行中缓冲（轮次落定终态后不再需要）。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param turnId 轮次 ID
+   */
+  function clearInflightTurnUpdates(storyId: string, sessionId: string, turnId: string): void {
+    inflightTurnUpdates.delete(inflightTurnKey(storyId, sessionId, turnId))
+  }
+
+  /**
+   * 读取并清空某轮次的进行中缓冲。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param turnId 轮次 ID
+   * @returns 该轮次缓冲的更新列表（按到达顺序）
+   */
+  function takeInflightTurnUpdates(
+    storyId: string,
+    sessionId: string,
+    turnId: string,
+  ): Record<string, unknown>[] {
+    const key = inflightTurnKey(storyId, sessionId, turnId)
+    const list = inflightTurnUpdates.get(key) ?? []
+    inflightTurnUpdates.delete(key)
+    return list
+  }
+
+  /**
+   * 打开一个 Node 正在跟踪的活动轮次时恢复当前轮次的可见内容（刷新 / 关闭重开 / 他窗口发起的轮次）：
+   * `/replay` 只含已落入上游历史的旧轮次，进行中的轮次需要按已知事实重建——
+   * 1. 助手占位：建立托管落点（`managedAssistantId`，已存在本轮 streaming 占位时沿用），承接缓冲内的正文 / 思考 / 工具；
+   * 2. 本轮用户消息：取快照缓冲中该轮次的 `user_message_chunk`（上游尚未回显时无法得知原文，不臆造），
+   *    按 messageId / 正文去重，不与历史消息重复；
+   * 3. 把缓冲中属于该轮次（storyId + sessionId + turnId）的更新按到达顺序应用到本会话桶。
+   * 不重发 `/prompt`、不推断完成：执行事实随后由 Node 状态与新增事件推进。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param turnId Node 跟踪的活动轮次 ID
+   * @param startedAt 轮次已知起始时间（缺省取当前时间）
+   * @returns 是否找到了会话桶并完成恢复
+   */
+  function restoreInflightTurn(
+    storyId: string,
+    sessionId: string,
+    turnId: string,
+    startedAt: number,
+  ): boolean {
+    const bucket = getConversation(storyId, sessionId)
+    if (!bucket) return false
+    const updates = takeInflightTurnUpdates(storyId, sessionId, turnId)
+    const sessionKey = sessionExecKey(storyId, sessionId)
+    pendingInflightRestore.delete(sessionKey)
+    // 打开时快照尚未到达（订阅晚于打开）：登记待恢复，收到该轮次首条更新时再补做
+    if (updates.length === 0) {
+      pendingInflightRestore.set(sessionKey, { turnId, startedAt })
+    }
+    const now = Date.now()
+    // 先恢复本轮用户消息（取缓冲内该轮次的用户分片，按 messageId / 正文去重，不与历史重复）：
+    // 必须先于助手占位落入，保证对话顺序为「上一轮历史 → 本轮用户消息 → 本轮助手占位」
+    for (const update of updates) {
+      if (update.sessionUpdate === 'user_message_chunk') {
+        applySessionUpdate(bucket, update, { source: 'post' })
+      }
+    }
+    // 已有属于本轮的 streaming 助手占位（例如本窗口发送后未刷新）时沿用该占位，不重复建立
+    const existing = resolveManagedAssistant(bucket)
+    if (!existing || existing.status !== 'streaming') {
+      const assistantId = nextLocalId('local-assistant')
+      bucket.messages.push(createLocalAssistantPlaceholder(assistantId, now))
+      bucket.managedAssistantId = assistantId
+      bucket.executionState = 'running'
+      bucket.executionPhaseStartedAt = startedAt
+      delete bucket.executionFinishedAt
+      registerManagedTurn(sessionKey, turnId, assistantId)
+    }
+    // 缓冲内属于该轮次的其余更新按到达顺序应用：正文 / 思考 / 工具落入占位，阶段事件校准执行态
+    for (const update of updates) applySessionUpdate(bucket, update, { source: 'post' })
+    // 用户消息晚于占位到达（上游先推正文、后回显用户消息）：把本轮用户分片挪到占位之前，保持对话顺序
+    reorderInflightUserMessages(bucket)
+    return true
+  }
+
+  /**
+   * 把紧跟在进行中助手占位之后的本轮用户消息挪到占位之前，保持「用户提问 → 助手回答」的对话顺序
+   * （恢复时上游可能先推送正文、后回显用户消息）。只调整占位之后连续的用户消息，不动历史消息。
+   * @param bucket 目标会话对话桶
+   */
+  function reorderInflightUserMessages(bucket: AcpConversationState): void {
+    const placeholderIndex = bucket.messages.findIndex((msg) => msg.id === bucket.managedAssistantId)
+    if (placeholderIndex < 0) return
+    // 占位之后若已出现其他助手消息（如 compact），不重排，避免打乱既有顺序
+    const trailing = bucket.messages.slice(placeholderIndex + 1)
+    if (trailing.length === 0 || trailing.some((msg) => msg.role !== 'user')) return
+    bucket.messages.splice(placeholderIndex + 1, trailing.length)
+    bucket.messages.splice(placeholderIndex, 0, ...trailing)
+  }
 
   /**
    * 清除待重试计时器（主动退订 / 实例停止 / 组件销毁时不再重连）。
@@ -1688,10 +1827,36 @@ export function useStoryAgentSession() {
                 const { storyId, sessionId } = event
                 const update = event.update
                 recordConsolePendingTail(storyId, sessionId, update)
+                // 带轮次归属的更新同时按轮次缓冲：刷新/重开时订阅先于打开建立，快照内当前轮次内容
+                // 会被随后的 /replay 重建覆盖，打开会话确认 Node 跟踪该轮次后从缓冲回填
+                const updateTurnId = event.turnId || event.execution?.turnId
+                const hasTurnId = typeof updateTurnId === 'string' && Boolean(updateTurnId)
+                // 打开会话时快照尚未到达的进行中轮次（订阅晚于打开）：本条缓冲后由帧内逻辑补做恢复；
+                // 恢复会把缓冲（含本条）应用到新建占位，随后下方常规应用按 messageId / 内容去重为空操作
+                const pendingRestore = hasTurnId
+                  ? pendingInflightRestore.get(sessionExecKey(storyId, sessionId))
+                  : undefined
+                const restoreBeforeApply =
+                  Boolean(pendingRestore) &&
+                  pendingRestore!.turnId === updateTurnId &&
+                  Boolean(getConversation(storyId, sessionId))
+                if (hasTurnId) {
+                  bufferInflightTurnUpdate(storyId, sessionId, updateTurnId as string, update)
+                }
                 frame.push(() => {
                   const bucket = ensureConversation(storyId, sessionId)
+                  if (restoreBeforeApply) {
+                    restoreInflightTurn(
+                      storyId,
+                      sessionId,
+                      updateTurnId as string,
+                      pendingRestore!.startedAt,
+                    )
+                  }
                   syncSessionResetId(update, storyId, sessionId)
                   applySessionUpdate(bucket, update, { source: 'post' })
+                  // 进行中轮次的用户回显晚于占位到达：挪到占位之前，保持对话顺序
+                  if (hasTurnId && resolveManagedAssistant(bucket)) reorderInflightUserMessages(bucket)
                   // 仅当前视图且用户上翻阅读时累计新内容提示；后台会话不打扰当前视图
                   if (isActiveSession(storyId, sessionId) && !scrollAtBottom.value) {
                     unseenUpdateCount.value += 1
@@ -1786,6 +1951,57 @@ export function useStoryAgentSession() {
     }
   }
   const historyLoading = ref(false)
+
+  /**
+   * 会话设置不可用的会话键集合（`storyId \0 sessionId`）：resume 成功但上游未返回任何配置时标记，
+   * 供页面给出可见提示，而不是设置区静默空白。成功返回配置或切换会话重新打开时清除。
+   */
+  const settingsUnavailableKeys = ref<Record<string, boolean>>({})
+
+  /**
+   * 判断 resume / load 结果是否携带任何会话配置（模型 / 模式 / 配置项任一字段）。
+   * @param result session/resume 或 session/load 的 result（未知类型按无配置处理）
+   * @returns 携带任一配置字段返回 true
+   */
+  function hasAnySessionConfig(result: unknown): boolean {
+    return (
+      typeof result === 'object' &&
+      result !== null &&
+      ('models' in result || 'modes' in result || 'configOptions' in result)
+    )
+  }
+
+  /**
+   * 判断会话设置对象是否已含任何可展示的配置（模型 / 模式 / 配置项任一非空）。
+   * @param settings 会话设置
+   * @returns 已含任一配置返回 true
+   */
+  function hasAnySessionConfigSettings(settings: AcpSessionSettings): boolean {
+    return (
+      settings.availableModels.length > 0 ||
+      settings.availableModes.length > 0 ||
+      settings.configOptions.length > 0
+    )
+  }
+
+  /**
+   * 标记或清除某会话「设置不可用」状态（不可变替换以触发响应式更新）。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param unavailable 是否不可用
+   */
+  function setSettingsUnavailable(storyId: string, sessionId: string, unavailable: boolean): void {
+    const key = sessionExecKey(storyId, sessionId)
+    const next = { ...settingsUnavailableKeys.value }
+    if (unavailable) next[key] = true
+    else delete next[key]
+    settingsUnavailableKeys.value = next
+  }
+
+  /** 当前会话的设置是否不可用（resume 成功但上游未返回任何配置） */
+  const settingsUnavailable = computed(() =>
+    Boolean(activeSessionKey.value && settingsUnavailableKeys.value[activeSessionKey.value]),
+  )
   const connecting = ref(false)
   /** 本窗口在途托管发送（受理请求尚未返回）：全局只允许一个主动生成轮次 */
   const sending = ref(false)
@@ -2570,6 +2786,8 @@ export function useStoryAgentSession() {
     actionError.value = ''
     unseenUpdateCount.value = 0
     scrollAtBottom.value = true
+    // 重新打开会话时清除上次的「设置不可用」标记：本次 resume 结果重新判定
+    setSettingsUnavailable(storyId, sessionId, false)
     // 目标会话桶：若该会话正在后台生成，保留其运行态与已采集消息，仅以历史校准为空/无消息时不覆盖 streaming 桶
     const existing = getConversation(storyId, sessionId)
     const bucket = existing ?? ensureConversation(storyId, sessionId)
@@ -2597,6 +2815,9 @@ export function useStoryAgentSession() {
       )
       if (seq !== openSequence) return
       const replay = codeBuddySessionReplaySchema.parse(replayRaw)
+      // 深链 / 书签直接进入时实例服务列表可能尚未加载（视图层拿不到 cwd）：
+      // 上游 session/resume 要求 cwd 必填，从权威回放响应补齐，避免 -32602 Invalid params
+      if (!activeCwd.value && replay.cwd) activeCwd.value = replay.cwd
       // 历史只用于首次展示与会话校准：切回已由实时事件采集过的会话时保留其桶内最新内容，
       // 避免用较旧/为空的 /replay 覆盖切回前已采集的后台消息与流式状态（不闪空、不丢进度）
       const hasLiveContent = bucket.messages.length > 0
@@ -2633,8 +2854,24 @@ export function useStoryAgentSession() {
 
       // 由本控制台持续跟踪的活动轮次直接复用 Node 状态：不重复 session/resume 或 session/load
       if (nodeStatus?.tracked) {
-        applyNodeSessionStatus(storyId, sessionId, nodeStatus)
         if (seq !== openSequence) return
+        // 进行中的轮次：/replay 只含已落入上游历史的旧轮次，恢复本轮用户消息、助手占位与缓冲内已收内容
+        const trackedTurn = nodeStatus.turn
+        if (
+          typeof trackedTurn?.turnId === 'string' &&
+          trackedTurn.turnId &&
+          isExecutionStateValue(trackedTurn.state) &&
+          isExecutionActive(trackedTurn.state)
+        ) {
+          restoreInflightTurn(
+            storyId,
+            sessionId,
+            trackedTurn.turnId,
+            typeof trackedTurn.phaseStartedAt === 'number' ? trackedTurn.phaseStartedAt : Date.now(),
+          )
+        }
+        // 执行事实以 Node 已跟踪状态为准（在恢复占位后写入，阶段 / 工具 / 起始时间不被覆盖）
+        applyNodeSessionStatus(storyId, sessionId, nodeStatus)
         // 既有 ACP 连接仍按需建立（用于旧路径回退/取消等），但不触发 resume/load
         await ensureAcpConnection(storyId)
         return
@@ -2650,7 +2887,7 @@ export function useStoryAgentSession() {
       }
 
       // 接管 ACP 运行态以支持流式追问与模型/模式切换
-      await resumeSessionRuntime(storyId, sessionId, seq, bucket)
+      await resumeSessionRuntime(storyId, sessionId, seq)
     } catch (cause) {
       if (seq !== openSequence) return
       // replay 失败不清空已加载的会话列表与骨架，仅记录错误提示
@@ -2669,13 +2906,11 @@ export function useStoryAgentSession() {
    * @param storyId 需求 ID
    * @param sessionId 会话 ID
    * @param seq 打开会话的序号（过期结果丢弃，避免串话）
-   * @param bucket 目标会话当前对话桶
    */
   async function resumeSessionRuntime(
     storyId: string,
     sessionId: string,
     seq: number,
-    bucket: AcpConversationState,
   ): Promise<void> {
     const connectionId = await ensureAcpConnection(storyId)
     if (seq !== openSequence) return
@@ -2686,7 +2921,16 @@ export function useStoryAgentSession() {
         sessionId,
       })
       if (seq !== openSequence) return
-      bucket.settings = applySessionInitResult(bucket.settings, result)
+      // 以当前对话桶为准（而非打开时捕获的引用）：/replay 重建会替换桶对象，
+      // 写入旧引用会让设置区静默为空（刷新后打开历史会话偶发设置区空白）
+      const current = ensureConversation(storyId, sessionId)
+      current.settings = applySessionInitResult(current.settings, result)
+      // resume 成功但未返回任何配置且会话原本也没有配置：标记为不可用，供页面给出可见提示而非静默空白
+      setSettingsUnavailable(
+        storyId,
+        sessionId,
+        !hasAnySessionConfig(result) && !hasAnySessionConfigSettings(current.settings),
+      )
     } catch (resumeError) {
       // 仅数值错误码 -32601（方法不支持）时回退一次 session/load；其他错误保留历史并提示
       if (seq !== openSequence) return
@@ -2698,7 +2942,7 @@ export function useStoryAgentSession() {
         return
       }
       // 若远端仅支持 session/load，则用 load 接管并覆盖回放结果；load 失败时回滚到已回放的快照
-      const replaySnapshot = getConversation(storyId, sessionId) ?? bucket
+      const replaySnapshot = getConversation(storyId, sessionId) ?? createEmptyConversationState()
       const loadParams: Record<string, unknown> = { sessionId, mcpServers: [] }
       if (activeCwd.value) loadParams.cwd = activeCwd.value
       // 保留已显示历史：先以现有快照为底，只清理临时 streaming 占位状态，不用空态覆盖
@@ -2787,7 +3031,7 @@ export function useStoryAgentSession() {
         // 延后恢复发生在较晚时刻：以现有对话桶（而非打开时的旧引用）承载初始化结果
         const current = getConversation(targetStory, targetSession)
         if (!current) return
-        await resumeSessionRuntime(targetStory, targetSession, seq, current)
+        await resumeSessionRuntime(targetStory, targetSession, seq)
       } catch {
         // 延后恢复失败保持历史可见，不打断阅读、不重试
       }
@@ -2901,8 +3145,33 @@ export function useStoryAgentSession() {
     startConsoleEventStream()
   }
 
-  /**
-   * 提交一次托管发送（POST `/sessions/:id/prompt`）并登记受理结果（两个托管分支共用）：
+/** 托管发送 409 的 error.code → 中文提示：按冲突原因给出可执行的下一步 */
+const PROMPT_CONFLICT_MESSAGES: Record<string, string> = {
+  PROMPT_CONTENT_CONFLICT: '发送标识冲突：同一发送标识已用于不同内容，请重新发送',
+  PROMPT_TURN_OVERLAP: '会话仍在执行上一轮次，请等待其结束后稍后再试',
+  PROMPT_INSTANCE_STOPPED: '实例已停止，请先启动实例后再发送',
+}
+
+/**
+ * 解析托管发送 409 响应为面向用户的中文提示：优先按 `error.code` 给出明确原因与下一步，
+ * 未分类冲突回退到服务端 `error.message`，响应体不可读时回退到通用说明。
+ * @param response /prompt 的 409 响应
+ * @returns 中文提示文案
+ */
+async function describePromptConflict(response: Response): Promise<string> {
+  try {
+    const body = (await response.json()) as { error?: { code?: string; message?: string } }
+    const code = body.error?.code
+    if (code && PROMPT_CONFLICT_MESSAGES[code]) return PROMPT_CONFLICT_MESSAGES[code]!
+    if (body.error?.message) return `发送被拒绝：${body.error.message}`
+    return '发送被拒绝：请求与当前会话状态冲突，请稍后重试'
+  } catch {
+    return '发送被拒绝：请求与当前会话状态冲突，请稍后重试'
+  }
+}
+
+/**
+ * 提交一次托管发送（POST `/sessions/:id/prompt`）并登记受理结果（两个托管分支共用）：
    * - 同一会话 + 同一内容存在未确认的发送时复用原 sendId（服务端按 sendId 幂等返回原轮次，不重复执行）；
    * - 新发送首次即生成并登记 sendId；受理成功后保留为「已受理发送」，供结果待确认后的显式重试复用原轮次；
    * - 明确冲突（409：同 sendId 不同内容 / 会话已有未落定活动轮次）后清理该未确认发送：下次调用视为新发送重新申请标识；
@@ -2946,6 +3215,7 @@ export function useStoryAgentSession() {
       if (acceptResponse.status === 409) {
         // 明确冲突（同 sendId 不同内容 / 会话已有未落定活动轮次）：清理未确认发送，下次视为新发送
         pendingManagedSends.delete(sendKey)
+        throw new AcpRpcCallError(await describePromptConflict(acceptResponse))
       }
       throw new AcpRpcCallError(`托管发送失败（HTTP ${acceptResponse.status}）`)
     }
@@ -3918,6 +4188,7 @@ export function useStoryAgentSession() {
     focusStoryWorkspace,
     createNewSession,
     openSession,
+    settingsUnavailable,
     refreshSessionCost,
     sendPrompt,
     cancelTurn,

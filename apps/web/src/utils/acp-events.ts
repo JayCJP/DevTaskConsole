@@ -957,8 +957,8 @@ export function applyCancelObservation(
 
 /** 本地中断后的横幅描述（与远端事实分离，不谎报远端已停止） */
 export interface LocalCancelBanner {
-  kind: 'cancelled-requested' | 'cancelled-unconfirmed'
-  tone: 'warn' | 'err'
+  kind: 'cancelled-requested' | 'cancelled-unconfirmed' | 'cancelled-confirmed'
+  tone: 'warn' | 'err' | 'info'
   text: string
   /** 是否可重新核对远端状态（只读） */
   recheckable: boolean
@@ -966,14 +966,51 @@ export interface LocalCancelBanner {
   retryable: boolean
 }
 
+/** 远端明确「已停止」的终态：执行状态 cancelled，或上游 session_end 的 stopReason cancelled */
+const REMOTE_STOPPED_REASONS = new Set(['cancelled'])
+
+/** 远端「正常完成」的终态：执行状态 completed，或上游 stopReason end_turn */
+const REMOTE_COMPLETED_REASONS = new Set(['completed', 'end_turn'])
+
 /**
- * 依据本地中断后的取消观察状态生成横幅文案：
- * - 已请求/未知：显示「已中断 · 等待远端确认」；
- * - 取消失败或远端未确认：显示「本地已中断，远端停止未确认」，并保留重新核对（只读）与重试取消入口。
+ * 依据本地中断后的取消观察状态与远端终态生成横幅文案：
+ * - 远端已确认停止（cancelled）：显示「已中断」，不再停留在等待确认；
+ * - 远端以完成 / 失败收尾（迟到结果）：如实提示，不谎报远端已停止，本地中断标记保持不变；
+ * - 取消失败或远端未确认：显示「本地已中断，远端停止未确认」，并保留重新核对（只读）与重试取消入口；
+ * - 其余（已请求 / 未知）：显示「已中断 · 等待远端确认」。
  * @param state 会话状态
  * @returns 横幅描述
  */
 export function resolveLocalCancelBanner(state: AcpConversationState): LocalCancelBanner {
+  const remote = state.remoteStopReason
+  // 远端事实优先：已收到明确终态后横幅必须与事实一致，不再长期停留在「等待远端确认」
+  if (remote && REMOTE_STOPPED_REASONS.has(remote)) {
+    return {
+      kind: 'cancelled-confirmed',
+      tone: 'info',
+      text: '已中断',
+      recheckable: false,
+      retryable: false,
+    }
+  }
+  if (remote && REMOTE_COMPLETED_REASONS.has(remote)) {
+    return {
+      kind: 'cancelled-confirmed',
+      tone: 'info',
+      text: '本地已中断 · 远端已完成该轮次',
+      recheckable: false,
+      retryable: false,
+    }
+  }
+  if (remote && isRemoteFailureReason(remote)) {
+    return {
+      kind: 'cancelled-confirmed',
+      tone: 'warn',
+      text: '本地已中断 · 远端执行失败',
+      recheckable: false,
+      retryable: false,
+    }
+  }
   if (state.cancelStatus === 'unconfirmed') {
     return {
       kind: 'cancelled-unconfirmed',
@@ -990,6 +1027,15 @@ export function resolveLocalCancelBanner(state: AcpConversationState): LocalCanc
     recheckable: false,
     retryable: false,
   }
+}
+
+/**
+ * 判断远端终态是否为失败类（执行状态 error / refusal / unconfirmed，上游 stopReason 同名）。
+ * @param reason 远端终态或上游 stopReason
+ * @returns 属于失败类返回 true
+ */
+function isRemoteFailureReason(reason: string): boolean {
+  return reason === 'error' || reason === 'refusal' || reason === 'unconfirmed'
 }
 
 /**

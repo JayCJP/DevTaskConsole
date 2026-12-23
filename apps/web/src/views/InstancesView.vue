@@ -6,7 +6,8 @@
  * 切换模型/权限模式/Thinking、工具调用时间线、计划与权限审批。
  */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
+import { nextSelectionQuery } from '../utils/instance-route'
 import type { UploadFile } from 'element-plus'
 import {
   Check,
@@ -135,12 +136,14 @@ const visibleInstanceGroups = computed(() => {
 })
 
 const route = useRoute()
+const router = useRouter()
 const agent = useStoryAgentSession()
 /** 附件上传：复用 Story 上传封装，统一点击选择与粘贴两条入口 */
 const { uploading: attachmentUploading, uploadImage } = useStoryUpload()
 
 /**
- * 按路由查询参数打开指定 Story 的专属会话（从定时页跳转而来）。
+ * 按路由查询参数打开指定 Story 的专属会话（从定时页跳转、深链或刷新后恢复）。
+ * URL 已与当前选中的 Story / 会话一致时跳过，避免「选择时同步 URL」触发重复打开。
  * @returns 无返回值
  */
 async function openFromQuery(): Promise<void> {
@@ -148,10 +151,24 @@ async function openFromQuery(): Promise<void> {
   const sessionId = typeof route.query.sessionId === 'string' ? route.query.sessionId : ''
   if (!storyId) return
   if (sessionId) {
+    if (agent.activeStoryId.value === storyId && agent.activeSessionId.value === sessionId) return
     await openSession(storyId, sessionId)
   } else {
+    if (agent.activeStoryId.value === storyId) return
     await selectStory(storyId)
   }
+}
+
+/**
+ * 把当前选中的 Story / 会话同步到 URL 查询参数：刷新后可回到原会话（深链亦可分享）。
+ * 使用 replace 不新增历史记录；参数已一致时不导航。
+ * @param storyId 需求 ID
+ * @param sessionId 会话 ID（未选中会话时为空串，仅同步 Story）
+ */
+function syncRouteSelection(storyId: string, sessionId = ''): void {
+  const nextQuery = nextSelectionQuery(route.query, storyId, sessionId)
+  if (!nextQuery) return
+  void router.replace({ path: route.path, query: nextQuery })
 }
 
 watch(
@@ -261,6 +278,7 @@ async function selectStory(storyId: string): Promise<void> {
   ctx.focusStory(storyId)
   agent.focusStoryWorkspace(storyId, cwdOf(storyId))
   confirmingDeleteId.value = null
+  syncRouteSelection(storyId)
   if (storyServices.value[storyId]?.status === 'running') {
     await agent.loadStorySessionsOnly(storyId)
   }
@@ -270,6 +288,8 @@ async function openSession(storyId: string, sessionId: string): Promise<void> {
   ctx.focusStory(storyId)
   confirmingDeleteId.value = null
   await agent.openSession(storyId, sessionId, cwdOf(storyId))
+  // 打开完成后再同步 URL：此时选中态已落定，路由监听不会重复打开同一会话
+  syncRouteSelection(storyId, sessionId)
   await scrollToBottom()
 }
 
@@ -559,9 +579,30 @@ const executionBanner = computed(() => {
 /**
  * 本地中断后的取消观察横幅（与远端事实分离，不谎报远端已停止）：
  * - 已请求取消：显示「已中断 · 等待远端确认」；
- * - 取消失败 / 远端未确认：显示「本地已中断，远端停止未确认」并保留重新核对入口。
+ * - 取消失败 / 远端未确认：显示「本地已中断，远端停止未确认」并保留重新核对入口；
+ * - 远端已确认终态（取消 / 完成 / 失败）：收敛为与事实一致的文案，不再停留在等待确认。
  */
 const localCancelBanner = computed(() => resolveLocalCancelBanner(agent.conversation.value))
+
+/**
+ * 重新打开当前会话（设置未加载时的可见恢复入口）：不改变当前选择，仅重新走打开流程拉取设置。
+ */
+function retryOpenActiveSession(): void {
+  const storyId = agent.activeStoryId.value
+  const sessionId = agent.activeSessionId.value
+  if (!storyId || !sessionId) return
+  void openSession(storyId, sessionId)
+}
+
+/**
+ * 执行状态横幅的色调样式类：err 为红色警示，warn 为黄色提醒，info（已收敛的事实提示）为中性默认样式。
+ */
+const executionBannerToneClass = computed(() => {
+  const tone = executionBanner.value?.tone
+  if (tone === 'err') return 'is-err'
+  if (tone === 'warn') return 'is-warn'
+  return 'is-info'
+})
 
 /**
  * 重新核对当前轮次的远端状态（只读状态接口，不重复发送取消、不改写本地中断标记）。
@@ -1499,7 +1540,7 @@ watch(
           <div
             v-if="executionBanner"
             class="ac-banner"
-            :class="executionBanner.tone === 'err' ? 'is-err' : 'is-warn'"
+            :class="executionBannerToneClass"
             :data-execution-state="executionBanner.kind"
             role="status"
             aria-live="polite"
@@ -1525,6 +1566,18 @@ watch(
           <div v-if="agent.actionError.value" class="ac-banner is-err" role="alert">
             <span>{{ agent.actionError.value }}</span>
             <el-button link size="small" @click="agent.actionError.value = ''">关闭</el-button>
+          </div>
+          <!-- 会话设置未加载（上游未返回配置）：给出可见提示，不让设置区静默空白 -->
+          <div
+            v-if="agent.settingsUnavailable.value"
+            class="ac-banner is-info"
+            data-execution-state="settings-unavailable"
+            role="status"
+          >
+            <span>会话设置暂未加载：上游未返回模型 / 权限模式等配置，对话不受影响。</span>
+            <el-button link size="small" class="ac-banner-action" @click="retryOpenActiveSession()"
+              >重新加载</el-button
+            >
           </div>
 
           <!-- 对话流 -->
@@ -2161,6 +2214,10 @@ watch(
   border-color: color-mix(in oklch, var(--danger) 42%, transparent);
   background: var(--danger-soft);
   color: var(--danger);
+}
+/* 已收敛的事实提示（如远端已确认中断）：中性样式，不再以警示色吸引注意 */
+.ac-banner.is-info {
+  color: var(--text-muted);
 }
 .ac-banner-action {
   margin-left: auto;
