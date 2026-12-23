@@ -181,6 +181,13 @@ const cacheByStory = new Map<string, SessionListCache>()
 const liveByStory = new Map<string, { at: number; value: unknown }>()
 /** `storyId|sessionId` → 会话用量缓存 */
 const costBySession = new Map<string, { at: number; value: unknown }>()
+/** 回放读取的按版本单飞在途表（同一会话同一回放版本并发 miss 合并为一次上游请求） */
+const replayInFlight = new Map<string, { before: string; promise: Promise<unknown> }>()
+/** 通用 TTL 缓存的在途单飞表（按缓存 Map 分区） */
+const readThroughInFlight = new WeakMap<
+  Map<string, { at: number; value: unknown }>,
+  Map<string, { before: string; promise: Promise<unknown> }>
+>()
 
 /**
  * 每个 Story 的写版本号：写操作（失效/删除/新增会话）递增，loader 写回前校验，
@@ -365,10 +372,27 @@ async function readThrough<T>(
   const cached = map.get(key)
   if (cached && Date.now() - cached.at < ttlMs) return cached.value as T
   const before = genResolver(genKey)
-  const fresh = await loader()
-  // 版本号在 loader 期间变化（写操作/失效）：不写回旧值，避免覆盖新状态
-  if (genResolver(genKey) === before) map.set(key, { at: Date.now(), value: fresh })
-  return fresh
+  let inFlightByKey = readThroughInFlight.get(map)
+  if (!inFlightByKey) {
+    inFlightByKey = new Map()
+    readThroughInFlight.set(map, inFlightByKey)
+  }
+  const existing = inFlightByKey.get(key)
+  if (existing && existing.before === before) {
+    return (await existing.promise) as T
+  }
+  const promise = (async () => {
+    const fresh = await loader()
+    // 版本号在 loader 期间变化（写操作/失效）：不写回旧值，避免覆盖新状态
+    if (genResolver(genKey) === before) map.set(key, { at: Date.now(), value: fresh })
+    return fresh
+  })()
+  inFlightByKey.set(key, { before, promise })
+  try {
+    return await promise
+  } finally {
+    if (inFlightByKey.get(key)?.promise === promise) inFlightByKey.delete(key)
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -894,9 +918,12 @@ export function invalidateSessionsCache(storyId?: string): void {
     cacheByStory.clear()
     liveByStory.clear()
     replayBySession.clear()
+    replayInFlight.clear()
     pendingReplayEvents.clear()
     replayLruOrder.clear()
     costBySession.clear()
+    readThroughInFlight.get(liveByStory)?.clear()
+    readThroughInFlight.get(costBySession)?.clear()
     genByStory.clear()
     replayGenBySession.clear()
     replayStoryGen.clear()
@@ -905,12 +932,18 @@ export function invalidateSessionsCache(storyId?: string): void {
   }
   cacheByStory.delete(storyId)
   liveByStory.delete(storyId)
+  readThroughInFlight.get(liveByStory)?.delete(storyId)
   dropStoryReplayEntries(storyId)
+  const prefix = replayKeyPrefix(storyId)
+  for (const key of replayInFlight.keys()) if (key.startsWith(prefix)) replayInFlight.delete(key)
   // 推进该需求全部会话的回放版本；注意不能直接清空版本记录：清空等于版本回到 0，
   // 可能恰好等于失效前在途读取记下的版本号，导致旧值仍被写回。
   bumpStoryReplayGen(storyId)
-  const prefix = replayKeyPrefix(storyId)
+  const costInFlight = readThroughInFlight.get(costBySession)
   for (const key of costBySession.keys()) if (key.startsWith(prefix)) costBySession.delete(key)
+  if (costInFlight) {
+    for (const key of costInFlight.keys()) if (key.startsWith(prefix)) costInFlight.delete(key)
+  }
   bumpGen(storyId)
 }
 
@@ -924,6 +957,7 @@ export function invalidateSessionsCache(storyId?: string): void {
  */
 export function invalidateSessionReplay(storyId: string, sessionId: string): void {
   const key = replayKeyOf(storyId, sessionId)
+  replayInFlight.delete(key)
   dropReplaySession(key)
   // 即使该会话从未被读取过（版本未登记），也先登记再递增，确保后续读取能看到版本变化
   registerReplayGen(key)
@@ -937,7 +971,9 @@ export function invalidateSessionReplay(storyId: string, sessionId: string): voi
  * @returns 无返回值
  */
 export function invalidateSessionCost(storyId: string, sessionId: string): void {
-  costBySession.delete(replayKeyOf(storyId, sessionId))
+  const key = replayKeyOf(storyId, sessionId)
+  costBySession.delete(key)
+  readThroughInFlight.get(costBySession)?.delete(key)
 }
 
 /**
@@ -947,6 +983,7 @@ export function invalidateSessionCost(storyId: string, sessionId: string): void 
  */
 export function invalidateLiveSession(storyId: string): void {
   liveByStory.delete(storyId)
+  readThroughInFlight.get(liveByStory)?.delete(storyId)
 }
 
 /**
@@ -957,10 +994,15 @@ export function invalidateLiveSession(storyId: string): void {
  */
 export function invalidateStorySessionDetails(storyId: string): void {
   dropStoryReplayEntries(storyId)
+  const prefix = replayKeyPrefix(storyId)
+  for (const key of replayInFlight.keys()) if (key.startsWith(prefix)) replayInFlight.delete(key)
   // 统一推进该需求下全部会话的回放版本（含在途、尚未拉取过的会话），拦截失效前启动的回放写回
   bumpStoryReplayGen(storyId)
-  const prefix = replayKeyPrefix(storyId)
+  const costInFlight = readThroughInFlight.get(costBySession)
   for (const key of costBySession.keys()) if (key.startsWith(prefix)) costBySession.delete(key)
+  if (costInFlight) {
+    for (const key of costInFlight.keys()) if (key.startsWith(prefix)) costInFlight.delete(key)
+  }
 }
 
 /**
@@ -1074,80 +1116,98 @@ export async function loadSessionReplay<T>(
     touchReplayAccess(replayKey)
     return cached.value as T
   }
-  // 过期条目先移除，避免过期内容参与后续合并；不做刷新
-  if (cached) deleteReplayEntry(replayKey)
 
   const before = genOfReplay(replayKey)
-  // 待合并队列快照：加载期间新到的待合并事件不在本次快照内（版本会变化，本次不写回）
-  const pending = takeFreshPendingEvents(replayKey, now)
-  const fresh = await loader()
-  const merged = mergeIntoReplayValue(fresh, pending, now)
-
-  // 归并失败：不把不完整/冲突内容写入缓存，回退清空该会话并返回原 upstream 结果
-  if (merged.kind === 'unmergeable') {
-    replayStats.fallback += 1
-    dropReplaySession(replayKey)
-    bumpReplayGen(storyId, sessionId)
-    emitReplayLog(REPLAY_APPEND_LOG.fallback, {
-      storyId,
-      sessionId,
-      count: pending.length,
-      fallback: merged.reason,
-    })
-    return fresh
+  const existingFlight = replayInFlight.get(replayKey)
+  if (existingFlight && existingFlight.before === before) {
+    return (await existingFlight.promise) as T
   }
 
-  // 版本在 loader 期间变化（追加/失效）：不写回旧值、不清待合并队列，本次合并结果仍返回调用方
-  if (genOfReplay(replayKey) !== before) {
-    replayStats.loaderSkippedWrites += 1
-    emitReplayLog(REPLAY_APPEND_LOG.loaderSkippedWrite, {
-      storyId,
-      sessionId,
-      count: pending.length,
-      fallback: 'gen_changed',
-    })
+  const flightPromise = (async (): Promise<T> => {
+    // 过期条目先移除，避免过期内容参与后续合并；不做刷新
+    const currentCached = replayBySession.get(replayKey)
+    if (currentCached) deleteReplayEntry(replayKey)
+
+    // 待合并队列快照：加载期间新到的待合并事件不在本次快照内（版本会变化，本次不写回）
+    const pending = takeFreshPendingEvents(replayKey, now)
+    const fresh = await loader()
+    const merged = mergeIntoReplayValue(fresh, pending, now)
+
+    // 归并失败：不把不完整/冲突内容写入缓存，回退清空该会话并返回原 upstream 结果
+    if (merged.kind === 'unmergeable') {
+      replayStats.fallback += 1
+      dropReplaySession(replayKey)
+      bumpReplayGen(storyId, sessionId)
+      emitReplayLog(REPLAY_APPEND_LOG.fallback, {
+        storyId,
+        sessionId,
+        count: pending.length,
+        fallback: merged.reason,
+      })
+      return fresh
+    }
+
+    // 版本在 loader 期间变化（追加/失效）：不写回旧值、不清待合并队列，本次合并结果仍返回调用方
+    if (genOfReplay(replayKey) !== before) {
+      replayStats.loaderSkippedWrites += 1
+      emitReplayLog(REPLAY_APPEND_LOG.loaderSkippedWrite, {
+        storyId,
+        sessionId,
+        count: pending.length,
+        fallback: 'gen_changed',
+      })
+      return merged.value as T
+    }
+
+    // 版本一致：写回缓存（刷新 at/去重集合/字节/LRU），并清除该会话的待合并队列。
+    // 回放版本相等已保证加载期间没有任何因本次写入而丢失的追加：期间若有新追加/失效会推进版本，走上面的跳过写回分支。
+    const mergedEventCount = merged.events.length
+    const nextEntry: ReplayCacheEntry = {
+      at: Date.now(),
+      value: merged.value,
+      seenKeys: merged.seenKeys,
+      bytes: merged.bytes,
+    }
+    const oversized = mergedEventCount > REPLAY_MAX_EVENTS || nextEntry.bytes > REPLAY_MAX_BYTES
+    if (oversized) {
+      // 全量快照自身（含待合并事件）已超上限：不写回（不做头部截断），回退清空该会话并记录原因
+      replayStats.fallback += 1
+      dropReplaySession(replayKey)
+      bumpReplayGen(storyId, sessionId)
+      emitReplayLog(REPLAY_APPEND_LOG.fallback, {
+        storyId,
+        sessionId,
+        count: mergedEventCount,
+        bytes: nextEntry.bytes,
+        fallback: mergedEventCount > REPLAY_MAX_EVENTS ? 'max_events' : 'max_bytes',
+      })
+      return fresh
+    }
+    replayBySession.set(replayKey, nextEntry)
+    touchReplayAccess(replayKey)
+    // 写回成功后直接清除该 key 的待合并队列：版本一致说明队列仍是本次快照对应的队列，没有未合并的新增事件
+    pendingReplayEvents.delete(replayKey)
+    if (merged.mergedCount > 0) {
+      emitReplayLog(REPLAY_APPEND_LOG.ok, {
+        storyId,
+        sessionId,
+        source: 'replay-load',
+        count: merged.mergedCount,
+        bytes: merged.mergedBytes,
+      })
+    }
+    evictOverflowReplayEntries(storyId)
     return merged.value as T
-  }
+  })()
 
-  // 版本一致：写回缓存（刷新 at/去重集合/字节/LRU），并清除该会话的待合并队列。
-  // 回放版本相等已保证加载期间没有任何因本次写入而丢失的追加：期间若有新追加/失效会推进版本，走上面的跳过写回分支。
-  const mergedEventCount = merged.events.length
-  const nextEntry: ReplayCacheEntry = {
-    at: Date.now(),
-    value: merged.value,
-    seenKeys: merged.seenKeys,
-    bytes: merged.bytes,
+  replayInFlight.set(replayKey, { before, promise: flightPromise })
+  try {
+    return await flightPromise
+  } finally {
+    if (replayInFlight.get(replayKey)?.promise === flightPromise) {
+      replayInFlight.delete(replayKey)
+    }
   }
-  const oversized = mergedEventCount > REPLAY_MAX_EVENTS || nextEntry.bytes > REPLAY_MAX_BYTES
-  if (oversized) {
-    // 全量快照自身（含待合并事件）已超上限：不写回（不做头部截断），回退清空该会话并记录原因
-    replayStats.fallback += 1
-    dropReplaySession(replayKey)
-    bumpReplayGen(storyId, sessionId)
-    emitReplayLog(REPLAY_APPEND_LOG.fallback, {
-      storyId,
-      sessionId,
-      count: mergedEventCount,
-      bytes: nextEntry.bytes,
-      fallback: mergedEventCount > REPLAY_MAX_EVENTS ? 'max_events' : 'max_bytes',
-    })
-    return fresh
-  }
-  replayBySession.set(replayKey, nextEntry)
-  touchReplayAccess(replayKey)
-  // 写回成功后直接清除该 key 的待合并队列：版本一致说明队列仍是本次快照对应的队列，没有未合并的新增事件
-  pendingReplayEvents.delete(replayKey)
-  if (merged.mergedCount > 0) {
-    emitReplayLog(REPLAY_APPEND_LOG.ok, {
-      storyId,
-      sessionId,
-      source: 'replay-load',
-      count: merged.mergedCount,
-      bytes: merged.mergedBytes,
-    })
-  }
-  evictOverflowReplayEntries(storyId)
-  return merged.value as T
 }
 
 /**

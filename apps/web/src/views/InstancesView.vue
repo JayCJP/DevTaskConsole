@@ -7,7 +7,7 @@
  */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { nextSelectionQuery } from '../utils/instance-route'
+import { createInstanceRouteSync } from '../utils/instance-route'
 import type { UploadFile } from 'element-plus'
 import {
   Check,
@@ -142,34 +142,35 @@ const agent = useStoryAgentSession()
 const { uploading: attachmentUploading, uploadImage } = useStoryUpload()
 
 /**
- * 按路由查询参数打开指定 Story 的专属会话（从定时页跳转、深链或刷新后恢复）。
- * URL 已与当前选中的 Story / 会话一致时跳过，避免「选择时同步 URL」触发重复打开。
- * @returns 无返回值
+ * 路由查询参数 ↔ 当前选中 Story / 会话双向同步协调器。
+ * - 状态 → URL 由下方 `[activeStoryId, activeSessionId]` 监听统一同步，不在异步 `openSession` 结束后延迟回写；
+ * - 路由变化时通过 `openFromQuery` 恢复深链或浏览器前进/后退，并跳过过期编程式导航造成的中间态回跳。
  */
-async function openFromQuery(): Promise<void> {
-  const storyId = typeof route.query.storyId === 'string' ? route.query.storyId : ''
-  const sessionId = typeof route.query.sessionId === 'string' ? route.query.sessionId : ''
-  if (!storyId) return
-  if (sessionId) {
-    if (agent.activeStoryId.value === storyId && agent.activeSessionId.value === sessionId) return
-    await openSession(storyId, sessionId)
-  } else {
-    if (agent.activeStoryId.value === storyId) return
-    await selectStory(storyId)
-  }
+const routeSync = createInstanceRouteSync({
+  getQuery: () => route.query,
+  getActiveSelection: () => ({
+    storyId: agent.activeStoryId.value ?? '',
+    sessionId: agent.activeSessionId.value ?? '',
+  }),
+  replaceQuery: (nextQuery) => router.replace({ path: route.path, query: nextQuery }),
+  openSession: (storyId, sessionId) => openSession(storyId, sessionId),
+  selectStory: (storyId) => selectStory(storyId),
+  schedulePostFlush: (fn) => {
+    void nextTick(fn)
+  },
+})
+
+function openFromQuery(): Promise<void> {
+  return routeSync.openFromQuery()
 }
 
-/**
- * 把当前选中的 Story / 会话同步到 URL 查询参数：刷新后可回到原会话（深链亦可分享）。
- * 使用 replace 不新增历史记录；参数已一致时不导航。
- * @param storyId 需求 ID
- * @param sessionId 会话 ID（未选中会话时为空串，仅同步 Story）
- */
-function syncRouteSelection(storyId: string, sessionId = ''): void {
-  const nextQuery = nextSelectionQuery(route.query, storyId, sessionId)
-  if (!nextQuery) return
-  void router.replace({ path: route.path, query: nextQuery })
-}
+watch(
+  () => [agent.activeStoryId.value ?? '', agent.activeSessionId.value ?? ''] as const,
+  ([storyId, sessionId]) => {
+    if (!storyId) return
+    routeSync.syncSelection(storyId, sessionId)
+  },
+)
 
 watch(
   () => [route.query.storyId, route.query.sessionId],
@@ -278,7 +279,6 @@ async function selectStory(storyId: string): Promise<void> {
   ctx.focusStory(storyId)
   agent.focusStoryWorkspace(storyId, cwdOf(storyId))
   confirmingDeleteId.value = null
-  syncRouteSelection(storyId)
   if (storyServices.value[storyId]?.status === 'running') {
     await agent.loadStorySessionsOnly(storyId)
   }
@@ -288,8 +288,7 @@ async function openSession(storyId: string, sessionId: string): Promise<void> {
   ctx.focusStory(storyId)
   confirmingDeleteId.value = null
   await agent.openSession(storyId, sessionId, cwdOf(storyId))
-  // 打开完成后再同步 URL：此时选中态已落定，路由监听不会重复打开同一会话
-  syncRouteSelection(storyId, sessionId)
+  if (agent.activeStoryId.value !== storyId || agent.activeSessionId.value !== sessionId) return
   await scrollToBottom()
 }
 

@@ -521,6 +521,33 @@ describe('会话回放独立版本与在途写回竞态', () => {
     expect(replayAgain).not.toHaveBeenCalled()
     expect(cachedReplay).toEqual({ events: ['replay-fresh'] })
   })
+
+  it('同一版本并发读取 replay 与 cost 时单飞合并，只调用一次上游 loader', async () => {
+    const controlledReplay = createControlledReplayLoader()
+    const r1 = loadSessionReplay('story-1', 'sess-1', controlledReplay.loader)
+    const r2 = loadSessionReplay('story-1', 'sess-1', controlledReplay.loader)
+    await Promise.resolve()
+    expect(controlledReplay.loader).toHaveBeenCalledTimes(1)
+    controlledReplay.resolveAll(['single-flight'])
+    expect(await Promise.all([r1, r2])).toEqual([
+      { events: ['single-flight'] },
+      { events: ['single-flight'] },
+    ])
+
+    let resolveCost: ((value: { totalCost: number }) => void) | undefined
+    const costLoader = vi.fn(
+      () =>
+        new Promise<{ totalCost: number }>((resolve) => {
+          resolveCost = resolve
+        }),
+    )
+    const c1 = loadSessionCost('story-1', 'sess-1', costLoader)
+    const c2 = loadSessionCost('story-1', 'sess-1', costLoader)
+    await Promise.resolve()
+    expect(costLoader).toHaveBeenCalledTimes(1)
+    resolveCost?.({ totalCost: 88 })
+    expect(await Promise.all([c1, c2])).toEqual([{ totalCost: 88 }, { totalCost: 88 }])
+  })
 })
 
 /**

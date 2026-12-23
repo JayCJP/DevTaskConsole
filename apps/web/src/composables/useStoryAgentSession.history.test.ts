@@ -126,6 +126,7 @@ describe('useStoryAgentSession ticket 12 历史恢复与回放一致性', () => 
       if (path.endsWith('/sessions/session-b/replay')) {
         return { sessionId: 'session-b', events: [historyEvent('session-b', 'B 历史')] }
       }
+      if (path.includes('/acp/connect')) return { connectionId: 'conn-1', managed: true }
       if (path.endsWith('/cost')) return { totalCost: 0 }
       if (path.includes('/acp/connect')) return { connectionId: 'conn-1' }
       return {}
@@ -199,6 +200,7 @@ describe('useStoryAgentSession ticket 12 历史恢复与回放一致性', () => 
       if (path.endsWith('/sessions/session-b/replay')) {
         return { sessionId: 'session-b', events: [historyEvent('session-b', 'B 历史')] }
       }
+      if (path.includes('/acp/connect')) return { connectionId: 'conn-1', managed: true }
       if (path.endsWith('/cost')) return { totalCost: 0 }
       return {}
     })
@@ -246,5 +248,48 @@ describe('useStoryAgentSession ticket 12 历史恢复与回放一致性', () => 
       .filter((m) => m.role === 'assistant')
       .map((m) => m.content)
     expect(assistantContents.filter((text) => text.includes('历史回答'))).toHaveLength(1)
+  })
+
+  it('切换会话时中止上一会话在途的 openSession 请求信号，且不产生错误提示', async () => {
+    const capturedSignals: Array<{ path: string; signal?: AbortSignal }> = []
+    mockedRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      capturedSignals.push({ path, ...(init?.signal ? { signal: init.signal } : {}) })
+      if (path.endsWith('/sessions/session-a/status')) {
+        return { storyId: 'story-1', sessionId: 'session-a', tracked: false }
+      }
+      if (path.endsWith('/sessions/session-a/replay')) {
+        return await new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('The operation was aborted.', 'AbortError'))
+          })
+        })
+      }
+      if (path.endsWith('/sessions/session-b/status')) {
+        return { storyId: 'story-1', sessionId: 'session-b', tracked: true }
+      }
+      if (path.endsWith('/sessions/session-b/replay')) {
+        return { sessionId: 'session-b', events: [historyEvent('session-b', 'B 历史')] }
+      }
+      if (path.includes('/acp/connect')) return { connectionId: 'conn-1', managed: true }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('', { status: 204 })),
+    )
+
+    const agent = useStoryAgentSession()
+    const openA = agent.openSession('story-1', 'session-a')
+    await flushAsync(2)
+    await agent.openSession('story-1', 'session-b')
+    await openA
+
+    const replaySignalA = capturedSignals.find((item) =>
+      item.path.endsWith('/sessions/session-a/replay'),
+    )?.signal
+    expect(replaySignalA?.aborted).toBe(true)
+    expect(agent.activeSessionId.value).toBe('session-b')
+    expect(agent.actionError.value).toBe('')
   })
 })

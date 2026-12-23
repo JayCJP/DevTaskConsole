@@ -130,6 +130,20 @@ import { StoryStore } from './storage/stories-store.js'
 import { TapdSourceStore } from './storage/tapd-source-store.js'
 import { acquireRuntimeOwnership } from './runtime/data-directory-ownership.js'
 
+/**
+ * 不产生新对话消息或用量变化的 ACP 控制/恢复方法：
+ * 交互结束后不回退清空 replay 或 cost 缓存，避免切换会话时刚预热的缓存被自己销毁。
+ */
+const ACP_NON_CONTENT_METHODS = new Set([
+  'initialize',
+  'session/resume',
+  'session/load',
+  'session/cancel',
+  'session/set_model',
+  'session/set_mode',
+  'session/set_config_option',
+])
+
 export interface ServerOptions {
   /**
    * 访问令牌（仅测试注入用）。注入后即为唯一校验基准，并视为已完成初始化：
@@ -939,6 +953,19 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       confirmFromUpdate(storyId, sessionId, update)
     },
     onAcpExchange: ({ storyId, method, sessionId, collected, appendedCount, fallback, failed }) => {
+      // 恢复/加载/初始化/取消/设置类请求不产生新对话消息或用量变化：
+      // 避免切换会话调 session/resume（或回退 session/load）时反手清掉刚预热的 replay 与 cost 缓存，
+      // 造成下次切回必然 cache miss 并重打上游。
+      if (ACP_NON_CONTENT_METHODS.has(method)) {
+        if (fallback && sessionId) {
+          invalidateSessionReplay(storyId, sessionId)
+          clearReplyConfirmation(storyId, sessionId)
+        }
+        if (method === 'session/resume' || method === 'session/load') {
+          invalidateLiveSession(storyId)
+        }
+        return
+      }
       // 对话类请求（prompt/new 等）会改回放与用量：用量与实时缓存无论是否保留回放增量都要失效；
       // 回放：session/new 与无 sessionId 请求全 Story 清；有 sessionId 的写操作在采集到事件且追加成功时
       // 保留回放增量（路由层已写入回放缓存），未采集到事件 / 流异常 / 追加 fallback 时回退清空该会话回放

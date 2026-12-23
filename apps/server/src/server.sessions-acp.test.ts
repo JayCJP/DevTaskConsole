@@ -1135,6 +1135,38 @@ describe('ACP 提示词回放增量与失效切换（服务装配）', () => {
     await seeded.loadReplay()
     expect(seeded.counts().replayLoads).toBe(2)
   })
+
+  it('session/resume 与 session/load 不清空已预热的回放与用量缓存', async () => {
+    const port = await startAcpUpstream((method) => {
+      if (method === 'session/resume' || method === 'session/load') {
+        return ndjsonBody([{ jsonrpc: '2.0', id: 1, result: { models: {}, modes: {} } }])
+      }
+      return ndjsonBody([{ jsonrpc: '2.0', id: 1, result: {} }])
+    })
+    app = buildTestServer(port)
+    const seeded = await seedCaches()
+
+    for (const method of ['session/resume', 'session/load'] as const) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/v1/stories/STORY-1/acp',
+        headers,
+        payload: {
+          jsonrpc: '2.0',
+          id: 1,
+          method,
+          params: { sessionId: 's1', cwd: workspace },
+        },
+      })
+      expect(res.statusCode).toBe(200)
+    }
+    await new Promise((resolve) => setTimeout(resolve, 60))
+
+    await seeded.loadReplay()
+    await seeded.loadCost()
+    expect(seeded.counts().replayLoads).toBe(1)
+    expect(seeded.counts().costLoads).toBe(1)
+  })
 })
 
 describe('回放可观测性装配：回放日志与 ACP 错误接入应用日志器（结构化、无正文）', () => {

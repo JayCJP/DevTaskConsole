@@ -256,13 +256,15 @@ export function useStoryAgentSession() {
     storyId: string,
     sessionId: string,
     seq: number,
+    signal?: AbortSignal,
   ): Promise<void> {
     try {
       const raw = (await apiRequest<Record<string, unknown>>(
         `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/status`,
+        signal ? { signal } : undefined,
       )) as Record<string, unknown>
       // 会话已切换 / 已重新打开：丢弃过期恢复结果，避免串话写入当前对话
-      if (seq !== openSequence) return
+      if (seq !== openSequence || signal?.aborted) return
       const turn = raw?.turn as
         | {
             turnId?: unknown
@@ -1473,6 +1475,13 @@ export function useStoryAgentSession() {
   /** 页面级 SSE 设置事件按会话的接收顺序（`seq` 缺省时按到达顺序）：过期设置事件不覆盖较新结果 */
   const receivedSettingSeqBySession = new Map<string, number>()
   let openSequence = 0
+  /** 当前正在进行的 openSession 请求控制器：切走或离开会话时立即中止旧请求 */
+  let openAbortController: AbortController | null = null
+
+  function abortPendingOpen(): void {
+    openAbortController?.abort()
+    openAbortController = null
+  }
   /** 延后运行态恢复请求：在途轮次占用连接时打开其他会话，仅回放渲染、待轮次落定后最多尝试一次 resume */
   let pendingResumeAfterIdle: {
     storyId: string
@@ -1661,10 +1670,12 @@ export function useStoryAgentSession() {
   async function fetchSessionNodeStatus(
     storyId: string,
     sessionId: string,
+    signal?: AbortSignal,
   ): Promise<SessionNodeStatusPayload | undefined> {
     try {
       const raw = await apiRequest<unknown>(
         `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/status`,
+        signal ? { signal } : undefined,
       )
       if (typeof raw !== 'object' || raw === null) return undefined
       return raw as SessionNodeStatusPayload
@@ -2077,6 +2088,8 @@ export function useStoryAgentSession() {
   }
 
   function resetActiveConversation(): void {
+    openSequence += 1
+    abortPendingOpen()
     promptAbortController?.abort()
     promptAbortController = null
     activeSessionId.value = null
@@ -2095,6 +2108,8 @@ export function useStoryAgentSession() {
    * 不销毁其它会话的状态桶，只切换当前视图。
    */
   function focusStoryWorkspace(storyId: string, cwd = ''): void {
+    openSequence += 1
+    abortPendingOpen()
     activeStoryId.value = storyId
     activeCwd.value = cwd
     activeSessionId.value = null
@@ -2107,6 +2122,8 @@ export function useStoryAgentSession() {
    * 创建全新的 ACP 会话并直接激活，适合手动点「+ 新建会话」。
    */
   async function createNewSession(storyId: string, cwd = ''): Promise<string | null> {
+    openSequence += 1
+    abortPendingOpen()
     activeStoryId.value = storyId
     if (cwd) activeCwd.value = cwd
     activeSessionId.value = null
@@ -2147,6 +2164,10 @@ export function useStoryAgentSession() {
    */
   async function openSession(storyId: string, sessionId: string, cwd = ''): Promise<void> {
     const seq = ++openSequence
+    abortPendingOpen()
+    const openController = new AbortController()
+    openAbortController = openController
+    const signal = openController.signal
     // 打开其他会话：此前延后的运行态恢复只对原目标会话有效，切走后放弃（避免对用户已离开的会话发 resume）
     if (
       pendingResumeAfterIdle &&
@@ -2170,9 +2191,10 @@ export function useStoryAgentSession() {
     // 用量属只读增强：单独发起后回填，失败静默；不与 replay 一起进入 historyLoading 的等待
     apiRequest<unknown>(
       `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/cost`,
+      { signal },
     )
       .then((costRaw) => {
-        if (seq !== openSequence) return
+        if (seq !== openSequence || signal.aborted) return
         const parsedCost = codeBuddySessionCostSchema.safeParse(costRaw)
         if (parsedCost.success) setSessionCost(storyId, sessionId, parsedCost.data)
       })
@@ -2180,15 +2202,16 @@ export function useStoryAgentSession() {
 
     try {
       // 先查询 Node 已跟踪状态（只读内存，不访问上游），用于判断是否可直接复用活动轮次
-      const nodeStatus = await fetchSessionNodeStatus(storyId, sessionId)
-      if (seq !== openSequence) return
+      const nodeStatus = await fetchSessionNodeStatus(storyId, sessionId, signal)
+      if (seq !== openSequence || signal.aborted) return
 
       // 历史先展示：仅首次进入或桶内无内容时应用 /replay，避免二次回放闪烁；
       // 快速切换时迟到的 replay 结果由上方序号守卫丢弃，不覆盖新会话。
       const replayRaw = await apiRequest<unknown>(
         `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/replay`,
+        { signal },
       )
-      if (seq !== openSequence) return
+      if (seq !== openSequence || signal.aborted) return
       const replay = codeBuddySessionReplaySchema.parse(replayRaw)
       // 深链 / 书签直接进入时实例服务列表可能尚未加载（视图层拿不到 cwd）：
       // 上游 session/resume 要求 cwd 必填，从权威回放响应补齐，避免 -32602 Invalid params
@@ -2214,11 +2237,11 @@ export function useStoryAgentSession() {
       openSessionFreshKeys.add(sessionExecKey(storyId, sessionId))
       historyLoading.value = false
       // 恢复 Node 保存的待处理审批 / 提问（只读 /status，不访问上游、不重发任何决策；空或失效项不恢复）
-      void restorePendingInteractions(storyId, sessionId, seq)
+      void restorePendingInteractions(storyId, sessionId, seq, signal)
 
       // 由本控制台持续跟踪的活动轮次直接复用 Node 状态：不重复 session/resume 或 session/load
       if (nodeStatus?.tracked) {
-        if (seq !== openSequence) return
+        if (seq !== openSequence || signal.aborted) return
         // 进行中的轮次：/replay 只含已落入上游历史的旧轮次，恢复本轮用户消息、助手占位与缓冲内已收内容
         const trackedTurn = nodeStatus.turn
         if (
@@ -2254,12 +2277,13 @@ export function useStoryAgentSession() {
       }
 
       // 接管 ACP 运行态以支持流式追问与模型/模式切换
-      await resumeSessionRuntime(storyId, sessionId, seq)
+      await resumeSessionRuntime(storyId, sessionId, seq, signal)
     } catch (cause) {
-      if (seq !== openSequence) return
+      if (seq !== openSequence || signal.aborted) return
       // replay 失败不清空已加载的会话列表与骨架，仅记录错误提示
       actionError.value = cause instanceof Error ? cause.message : '加载会话失败。'
     } finally {
+      if (openAbortController === openController) openAbortController = null
       if (seq === openSequence) historyLoading.value = false
     }
   }
@@ -2273,21 +2297,24 @@ export function useStoryAgentSession() {
    * @param storyId 需求 ID
    * @param sessionId 会话 ID
    * @param seq 打开会话的序号（过期结果丢弃，避免串话）
+   * @param signal 中止信号（切走会话时取消在途 RPC）
    */
   async function resumeSessionRuntime(
     storyId: string,
     sessionId: string,
     seq: number,
+    signal?: AbortSignal,
   ): Promise<void> {
     const connectionId = await ensureAcpConnection(storyId)
-    if (seq !== openSequence) return
+    if (seq !== openSequence || signal?.aborted) return
     const resumeParams: Record<string, unknown> = { sessionId }
     if (activeCwd.value) resumeParams.cwd = activeCwd.value
     try {
       const { result } = await callAcpRpc(storyId, connectionId, 'session/resume', resumeParams, {
         sessionId,
+        ...(signal ? { signal } : {}),
       })
-      if (seq !== openSequence) return
+      if (seq !== openSequence || signal?.aborted) return
       // 以当前对话桶为准（而非打开时捕获的引用）：/replay 重建会替换桶对象，
       // 写入旧引用会让设置区静默为空（刷新后打开历史会话偶发设置区空白）
       const current = ensureConversation(storyId, sessionId)
@@ -2300,7 +2327,7 @@ export function useStoryAgentSession() {
       )
     } catch (resumeError) {
       // 仅数值错误码 -32601（方法不支持）时回退一次 session/load；其他错误保留历史并提示
-      if (seq !== openSequence) return
+      if (seq !== openSequence || signal?.aborted) return
       if (!isMethodNotFoundError(resumeError)) {
         if (seq === openSequence) {
           actionError.value =
@@ -2329,8 +2356,9 @@ export function useStoryAgentSession() {
       try {
         const { result } = await callAcpRpc(storyId, connectionId, 'session/load', loadParams, {
           sessionId,
+          ...(signal ? { signal } : {}),
         })
-        if (seq !== openSequence) return
+        if (seq !== openSequence || signal?.aborted) return
         const loaded = ensureConversation(storyId, sessionId)
         loaded.settings = applySessionInitResult(loaded.settings, result)
         // 历史回放区间内事件不作为实时部分展示：已由 /replay 展示的历史保留且不重复
@@ -2338,10 +2366,9 @@ export function useStoryAgentSession() {
           if (msg.role === 'assistant' && msg.status === 'streaming') msg.status = 'done'
         }
       } catch (loadError) {
-        if (seq === openSequence) setConversation(storyId, sessionId, replaySnapshot)
-        if (seq === openSequence) {
-          actionError.value = loadError instanceof Error ? loadError.message : '加载会话失败。'
-        }
+        if (seq !== openSequence || signal?.aborted) return
+        setConversation(storyId, sessionId, replaySnapshot)
+        actionError.value = loadError instanceof Error ? loadError.message : '加载会话失败。'
       }
     }
   }
@@ -3458,6 +3485,8 @@ export function useStoryAgentSession() {
   }
 
   function disposeAll(): void {
+    openSequence += 1
+    abortPendingOpen()
     promptAbortController?.abort()
     promptAbortController = null
     streamingSessionKey.value = null
