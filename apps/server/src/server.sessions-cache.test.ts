@@ -1,5 +1,6 @@
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import type { ServerResponse } from 'node:http'
 import { afterEach, describe, expect, it } from 'vitest'
 import { buildServer } from './server.js'
 import { StoryServiceSupervisor } from './services/story-service-supervisor.js'
@@ -10,6 +11,8 @@ const workspace = 'C:\\workspaces\\story-one\\repo'
 let upstream: Server | undefined
 let app: ReturnType<typeof buildServer> | undefined
 let sessionListHits = 0
+/** 上游是否已把新会话 sess-new 纳入列表（模拟：首条消息后才出现在上游列表） */
+let upstreamHasNewSession = false
 
 afterEach(async () => {
   await app?.close()
@@ -17,6 +20,7 @@ afterEach(async () => {
   app = undefined
   upstream = undefined
   sessionListHits = 0
+  upstreamHasNewSession = false
   invalidateSessionsCache()
 })
 
@@ -65,9 +69,39 @@ function buildTestServer(port: number) {
   })
 }
 
-function startUpstream(): Promise<number> {
+/**
+ * 启动假上游。
+ * @param onPrompt 可选：收到 ACP `session/prompt` 时的 SSE 响应钩子（返回结束响应的函数），缺省直接结束
+ * @returns 上游监听端口
+ */
+function startUpstream(onPrompt?: (response: ServerResponse) => () => void): Promise<number> {
   upstream = createServer((request, response) => {
     const url = request.url ?? ''
+    if (url === '/api/v1/acp/connect') {
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({ data: { connectionId: 'conn-1' } }))
+      return
+    }
+    if (url === '/api/v1/acp') {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        let body: Record<string, unknown> = {}
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
+        } catch {
+          body = {}
+        }
+        if (body.method === 'session/prompt' && onPrompt) {
+          response.writeHead(200, { 'content-type': 'text/event-stream' })
+          onPrompt(response)()
+          return
+        }
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: {} }))
+      })
+      return
+    }
     if (url.startsWith('/api/v1/sessions?')) {
       sessionListHits += 1
       response.writeHead(200, { 'content-type': 'application/json' })
@@ -94,6 +128,20 @@ function startUpstream(): Promise<number> {
                 cwd: workspace,
                 isCurrent: false,
               },
+              // 新会话：上游仅在首条消息后才把它纳入列表（空会话被上游过滤）
+              ...(upstreamHasNewSession
+                ? [
+                    {
+                      id: 'sess-new',
+                      name: 'session-new',
+                      createdAt: 2,
+                      updatedAt: 300,
+                      messageCount: 1,
+                      cwd: workspace,
+                      isCurrent: false,
+                    },
+                  ]
+                : []),
             ],
           },
         }),
@@ -123,6 +171,16 @@ async function getSessions(): Promise<number> {
     headers: { 'x-devtask-token': token },
   })
   return res.statusCode
+}
+
+/** 轮询等待条件成立。 */
+async function waitFor(predicate: () => Promise<boolean>, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await predicate()) return
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  throw new Error('waitFor timeout')
 }
 
 /** 读取会话列表响应体（供就地更新断言使用） */
@@ -204,4 +262,58 @@ describe('会话列表缓存链路（HTTP 层）', () => {
     expect(await getSessions()).toBe(200)
     expect(sessionListHits).toBe(2)
   }, 20_000)
+
+  it('托管 /prompt 受理新轮次并落定后清空该 Story 的列表缓存，新会话随下次 GET 出现（BUG-02）', async () => {
+    let releasePrompt: (() => void) | undefined
+    const promptGate = new Promise<void>((resolve) => {
+      releasePrompt = resolve
+    })
+    const port = await startUpstream((response) => {
+      response.write(
+        'data: {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-new","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"hi"}}}}\n\n',
+      )
+      // 提示词流保持打开，直到测试显式放行（模拟长轮次）
+      return () => void promptGate.then(() => response.end())
+    }).then(() => (upstream?.address() as AddressInfo).port)
+    app = buildTestServer(port)
+
+    // 1. 预热缓存：此时上游列表还没有新会话
+    expect(await getSessions()).toBe(200)
+    expect(sessionListHits).toBe(1)
+    expect((await getSessionsBody()).sessions.map((session) => session.id)).not.toContain(
+      'sess-new',
+    )
+
+    // 2. 经托管 /prompt 发送首条消息；上游随后把新会话纳入列表
+    const prompt = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/sessions/sess-new/prompt',
+      headers: { 'x-devtask-token': token, 'content-type': 'application/json' },
+      payload: { sendId: 'send-1', prompt: [{ type: 'text', text: '你好' }] },
+    })
+    expect(prompt.statusCode, prompt.body).toBe(202)
+    upstreamHasNewSession = true
+    // 受理后页面再次读取列表（或刷新）：缓存已失效，应重新拉取上游并看到新会话
+    const afterAccept = await getSessionsBody()
+    expect(sessionListHits).toBe(2)
+    expect(afterAccept.sessions.map((session) => session.id)).toContain('sess-new')
+
+    // 3. 轮次落定：再次失效，使名称/消息数/更新时间等随下次读取刷新
+    let settled = 'running'
+    releasePrompt?.()
+    await waitFor(async () => {
+      const status = await app!.inject({
+        method: 'GET',
+        url: '/api/v1/stories/STORY-1/sessions/sess-new/status',
+        headers: { 'x-devtask-token': token },
+      })
+      settled = status.json<{ turn?: { state?: string } }>().turn?.state ?? 'none'
+      return settled !== 'running'
+    })
+    expect(['completed', 'unconfirmed']).toContain(settled)
+    // 轮次落定已同步触发失效；此时再读列表应重新请求上游
+    const hitsBeforeSettleRead = sessionListHits
+    expect(await getSessions()).toBe(200)
+    expect(sessionListHits).toBeGreaterThan(hitsBeforeSettleRead)
+  }, 20000)
 })

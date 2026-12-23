@@ -873,6 +873,18 @@ export function resetReplayCacheStats(): void {
 }
 
 /**
+ * 只失效某 Story 的会话列表缓存（不触碰回放 / 实时活会话 / 用量缓存与待合并队列）。
+ * 用于托管轮次受理 / 落定：会话进入列表或名称、消息数、更新时间变化，下次读取重新拉取上游；
+ * 同步推进该 Story 的列表版本，拦截失效前启动的在途列表读取把旧值写回缓存。
+ * @param storyId Story ID
+ * @returns 无返回值
+ */
+export function invalidateSessionList(storyId: string): void {
+  cacheByStory.delete(storyId)
+  bumpGen(storyId)
+}
+
+/**
  * 失效某 Story 的会话缓存（列表、实时、回放、用量一起清）。
  * @param storyId Story ID；不传时清空全部（服务关闭等场景）
  * @returns 无返回值

@@ -8,6 +8,7 @@ import {
   AcpPromptConflictError,
   AcpTurnManager,
   InteractionDecisionError,
+  isResumableCursor,
   TurnCancelMismatchError,
   type AcpSubscriberLog,
   type ConsoleEvent,
@@ -288,11 +289,14 @@ function planConsoleSubscription(
     ...(requested ? { requestedCursor: requested } : {}),
   })
   if (after) {
-    const generationMatches =
-      after.generation === undefined || after.generation === trace.generation
-    const sequenceValid = after.sequence >= 0 && after.sequence <= trace.boundary
-    const oldest = trace.events[0]?.sequence ?? trace.boundary + 1
-    if (generationMatches && sequenceValid && after.sequence >= oldest - 1) {
+    // 与轮次管理器共用同一游标有效性口径（代次一致 / 不领先边界 / 不早于缓冲起点）
+    if (
+      isResumableCursor(after, {
+        generation: trace.generation,
+        boundary: trace.boundary,
+        oldest: trace.events[0]?.sequence ?? trace.boundary + 1,
+      })
+    ) {
       // 游标有效：无需快照，实时订阅从游标之后增量补齐
       return {
         boundaryEvents,
