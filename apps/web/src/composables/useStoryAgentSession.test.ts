@@ -6,9 +6,30 @@ vi.mock('../api/client', () => ({ apiRequest: vi.fn(), readConsoleToken: vi.fn()
 import { apiRequest } from '../api/client'
 import { deriveSessionExecutionMark, resolveLocalCancelBanner } from '../utils/acp-events'
 import { formatElapsed, resolveTurnPhaseLabel } from '../utils/acp-stream'
-import { useStoryAgentSession } from './useStoryAgentSession'
+import { useStoryAgentSession as createStoryAgentSession } from './useStoryAgentSession'
 
 const mockedRequest = vi.mocked(apiRequest)
+
+/** 本文件内创建的全部 agent 实例：用例结束后统一停掉其页面级订阅与重连计时器 */
+const createdAgents: Array<ReturnType<typeof createStoryAgentSession>> = []
+
+/**
+ * 创建 agent 并登记，供 afterEach 统一清理。
+ * 每个实例各自持有 SSE 重连计时器；不清理时遗留计时器会在后续用例执行期间触发，
+ * 调用到后续用例替换的全局 fetch，造成 `eventsCall` 等订阅计数被其他实例污染（并行负载下偶发失败）。
+ * @returns 新建的 agent
+ */
+function useStoryAgentSession(): ReturnType<typeof createStoryAgentSession> {
+  const agent = createStoryAgentSession()
+  createdAgents.push(agent)
+  return agent
+}
+
+afterEach(() => {
+  for (const agent of createdAgents.splice(0)) {
+    agent.stopConsoleEventStream({ reset: true })
+  }
+})
 
 /** 构造符合 codeBuddySessionListResponseSchema 的最小响应 */
 function sessionListPayload() {
@@ -3726,10 +3747,10 @@ describe('useStoryAgentSession QA-ACP 修复：刷新/重开进行中轮次的�
       }
       if (String(url).endsWith(`/sessions/${sessionId}/prompt`)) {
         promptCalls.push(String(init?.body ?? ''))
-        return new Response(
-          JSON.stringify({ turnId, status: 'accepted', duplicate: false }),
-          { status: 202, headers: { 'content-type': 'application/json' } },
-        )
+        return new Response(JSON.stringify({ turnId, status: 'accepted', duplicate: false }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        })
       }
       if (url.endsWith('/acp/connect'))
         return new Response(JSON.stringify({ connectionId: 'conn-reload', managed: true }), {
@@ -3810,7 +3831,9 @@ describe('useStoryAgentSession QA-ACP 修复：刷新/重开进行中轮次的�
       },
     ])
     // 首条轮次更新到达：补做恢复，正文落入占位
-    await waitForReloadState(() => agent.conversation.value.messages[2]?.content === 'README 的用途是')
+    await waitForReloadState(
+      () => agent.conversation.value.messages[2]?.content === 'README 的用途是',
+    )
     push([
       {
         type: 'session.update',
@@ -3824,8 +3847,8 @@ describe('useStoryAgentSession QA-ACP 修复：刷新/重开进行中轮次的�
         },
       },
     ])
-    await waitForReloadState(
-      () => agent.conversation.value.messages.some((m) => m.content === '刷新校验：请总结 README'),
+    await waitForReloadState(() =>
+      agent.conversation.value.messages.some((m) => m.content === '刷新校验：请总结 README'),
     )
 
     const messages = agent.conversation.value.messages
@@ -3851,8 +3874,8 @@ describe('useStoryAgentSession QA-ACP 修复：刷新/重开进行中轮次的�
     await flushAsync(12)
     await agent.openSession(storyId, sessionId)
     // 等快照缓冲内容落入占位（轮次已由 Node 跟踪登记），再点击停止，确保取消作用于原 turnId
-    await waitForReloadState(
-      () => agent.conversation.value.messages.some((m) => m.content === 'README 的用途是'),
+    await waitForReloadState(() =>
+      agent.conversation.value.messages.some((m) => m.content === 'README 的用途是'),
     )
     await agent.cancelTurn()
     await flushAsync()
