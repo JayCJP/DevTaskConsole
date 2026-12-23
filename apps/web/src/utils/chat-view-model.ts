@@ -70,7 +70,7 @@ export interface ThoughtItem {
 export interface ChatBubbleSource {
   id: string
   role: 'user' | 'assistant'
-  /** 消息样式类型：'compact' 表示上下文压缩提示 */
+  /** 消息样式类型：'compact' 表示上下文压缩提示，'teammate' 表示 Team 成员消息 */
   kind?: string
   content: string
   status: string
@@ -112,7 +112,7 @@ export function resolveThoughtStatusVisual(status: string | undefined): ThoughtD
  */
 export function buildChatBubbleItems(messages: readonly ChatBubbleSource[]): ChatBubbleItem[] {
   return messages.map((msg) => {
-    const isUser = msg.role === 'user'
+    const isUser = msg.role === 'user' && msg.kind !== 'teammate'
     const hasParts = msg.partCount === undefined ? true : msg.partCount > 0
     const loading =
       !isUser &&

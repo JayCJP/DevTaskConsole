@@ -761,4 +761,162 @@ describe('审批与用户提问：保存、恢复、单次提交与同步收起'
       sessionUpdateFrame({ sessionUpdate: 'session_end', stopReason: 'end_turn' }, sessionId),
     )
   }, 15000)
+
+  it('AskUserQuestion 关联 tool_call 入参补全 toolInput/toolName，并在 resolve 时透传 answers 到返回值与 interaction.resolved', async () => {
+    const { baseUrl } = await startEnvironment()
+    const sessionId = 'sess-ask-enrich'
+    const accepted = await acceptPrompt(baseUrl, sessionId, 'send-ask-enrich')
+    await waitFor(() => upstreamWrites.length === 1)
+    const upstreamRes = upstreamWrites[0]!
+
+    const stream = openEventStream(baseUrl)
+    await waitFor(() => stream.events.some((event) => event.stream === 'snapshot'))
+
+    // 1) interruption_request 缺省 toolName 与 toolInput：按 toolCallId 关联前面 tool_call 的 rawInput
+    upstreamRes.write(
+      sessionUpdateFrame(
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call-ask-1',
+          toolName: 'AskUserQuestion',
+          rawInput: {
+            questions: [
+              { question: '请选择目标环境', header: '环境', options: [{ label: 'staging' }] },
+            ],
+          },
+        },
+        sessionId,
+      ) +
+        interruptionFrame(sessionId, {
+          interruptionId: 'intr-ask-1',
+          toolCallId: 'call-ask-1',
+          toolName: undefined,
+          reason: '需要用户选择',
+          options: ['allow', 'deny'],
+        }),
+    )
+    await waitFor(() =>
+      stream.events.some(
+        (event) =>
+          event.type === 'turn.interaction' &&
+          Array.isArray(event.pendingInteractions) &&
+          event.pendingInteractions.some((item: any) => item.interruptionId === 'intr-ask-1'),
+      ),
+    )
+    const status1 = await fetchStatus(baseUrl, sessionId)
+    expect(status1.pendingInteractions[0]).toMatchObject({
+      kind: 'permission',
+      interruptionId: 'intr-ask-1',
+      toolCallId: 'call-ask-1',
+      toolName: 'AskUserQuestion',
+      toolInput: {
+        questions: [
+          { question: '请选择目标环境', header: '环境', options: [{ label: 'staging' }] },
+        ],
+      },
+    })
+    // permission 类型仍要求 decision（缺省返回 400）
+    const missingDecision = await submitDecision(baseUrl, sessionId, 'intr-ask-1', {
+      turnId: accepted.turnId,
+      answers: { 请选择目标环境: 'staging' },
+    })
+    expect(missingDecision.status).toBe(400)
+    expect(missingDecision.body.error?.code).toBe('INTERACTION_DECISION_INVALID')
+
+    const permResolved = await submitDecision(baseUrl, sessionId, 'intr-ask-1', {
+      turnId: accepted.turnId,
+      decision: 'allow',
+      answers: { 请选择目标环境: 'staging' },
+    })
+    expect(permResolved.status).toBe(200)
+    expect(permResolved.body).toMatchObject({
+      interruptionId: 'intr-ask-1',
+      decision: 'allow',
+      answers: { 请选择目标环境: 'staging' },
+      duplicate: false,
+    })
+
+    // 2) session_info_update 缺省 toolCallId 且 interruptionRequest 无 questions：兜底关联最近 AskUserQuestion tool_call（兼容 input 字段）
+    upstreamRes.write(
+      sessionUpdateFrame(
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call-ask-2',
+          toolName: 'AskUserQuestion',
+          input: {
+            questions: [
+              { question: '请选择发布分支', header: '分支', options: [{ label: 'main' }] },
+            ],
+          },
+        },
+        sessionId,
+      ) +
+        sessionUpdateFrame(
+          {
+            sessionUpdate: 'session_info_update',
+            _meta: {
+              'codebuddy.ai/agentPhase': { phase: 'waiting_for_user', startedAt: 2000 },
+              'codebuddy.ai/interruptionRequest': {
+                id: 'ask-2',
+                reason: '请选择分支',
+              },
+            },
+          },
+          sessionId,
+        ),
+    )
+    await waitFor(() =>
+      stream.events.some(
+        (event) =>
+          event.type === 'turn.interaction' &&
+          Array.isArray(event.pendingInteractions) &&
+          event.pendingInteractions.some((item: any) => item.interruptionId === 'ask-2'),
+      ),
+    )
+    const status2 = await fetchStatus(baseUrl, sessionId)
+    expect(status2.pendingInteractions[0]).toMatchObject({
+      kind: 'user',
+      interruptionId: 'ask-2',
+      toolName: 'AskUserQuestion',
+      toolInput: {
+        id: 'ask-2',
+        reason: '请选择分支',
+        questions: [{ question: '请选择发布分支', header: '分支', options: [{ label: 'main' }] }],
+      },
+    })
+
+    // user 类型允许缺省 decision，仅提交 answers；透传至返回值、重复调用与 interaction.resolved 事件
+    const userAnswers = { 请选择发布分支: 'main' }
+    const userResolved = await submitDecision(baseUrl, sessionId, 'ask-2', {
+      turnId: accepted.turnId,
+      answers: userAnswers,
+    })
+    expect(userResolved.status).toBe(200)
+    expect(userResolved.body).toMatchObject({
+      interruptionId: 'ask-2',
+      answers: userAnswers,
+      duplicate: false,
+    })
+    const duplicateUserResolved = await submitDecision(baseUrl, sessionId, 'ask-2', {
+      turnId: accepted.turnId,
+      answers: userAnswers,
+    })
+    expect(duplicateUserResolved.status).toBe(200)
+    expect(duplicateUserResolved.body).toMatchObject({
+      interruptionId: 'ask-2',
+      answers: userAnswers,
+      duplicate: true,
+    })
+    await waitFor(() =>
+      stream.events.some(
+        (event) =>
+          event.type === 'interaction.resolved' &&
+          event.interactionId === 'ask-2' &&
+          event.answers?.['请选择发布分支'] === 'main',
+      ),
+    )
+    upstreamRes.end(
+      sessionUpdateFrame({ sessionUpdate: 'session_end', stopReason: 'end_turn' }, sessionId),
+    )
+  }, 15000)
 })

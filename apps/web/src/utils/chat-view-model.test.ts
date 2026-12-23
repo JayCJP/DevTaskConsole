@@ -63,6 +63,38 @@ describe('chat-view-model 通用视图模型', () => {
     expect(items[3]).toMatchObject({ id: 'a-tooling', loading: false })
   })
 
+  it('teammate 消息无论 role 为何均靠左无边框展示，绝不映射为右对齐用户气泡', () => {
+    const items = buildChatBubbleItems([
+      buildMessage({
+        id: 'tm-1',
+        role: 'assistant',
+        kind: 'teammate',
+        content: '已完成调研',
+      }),
+      buildMessage({
+        id: 'tm-2',
+        role: 'user',
+        kind: 'teammate',
+        content: '兼容未转换 role 的 teammate 消息',
+      }),
+    ])
+
+    expect(items[0]).toMatchObject({
+      id: 'tm-1',
+      placement: 'start',
+      variant: 'borderless',
+      maxWidth: '96%',
+      loading: false,
+    })
+    expect(items[1]).toMatchObject({
+      id: 'tm-2',
+      placement: 'start',
+      variant: 'borderless',
+      maxWidth: '96%',
+      loading: false,
+    })
+  })
+
   it('将通用思考过程状态映射为触发器图标与旋转标记', () => {
     expect(resolveThinkingStatusVisual('thinking')).toEqual({
       icon: 'loading',

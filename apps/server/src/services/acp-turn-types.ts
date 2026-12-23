@@ -129,6 +129,8 @@ export interface ResolvedInteraction {
   toolCallId?: string
   toolName?: string
   decision?: string
+  /** 用户提问提交的答案映射（存在时透传，便于多窗口同步回显） */
+  answers?: Record<string, unknown>
   /** 所属轮次（提交决策时校验、对账用）；不参与自动重发 */
   turnId?: string
   resolvedAt: number
@@ -144,6 +146,8 @@ export interface InteractionDecisionOutcome {
   interruptionId: string
   /** 决策枚举（用户提问无枚举时缺省） */
   decision?: InteractionDecision
+  /** 用户提问提交的答案映射（存在时透传） */
+  answers?: Record<string, unknown>
   /** true 表示此前已处理或同批重复提交，未再次发往上游 */
   duplicate: boolean
   /** 当前是否仍在上游提交中 */
@@ -324,8 +328,8 @@ export const SNAPSHOT_LIMIT = 200
 /** 增量缓存默认上限：按条数 / 字节 / 保留时间（三者任一超限即淘汰并显式要求重新同步） */
 export const ACP_TRACE_LIMITS = {
   maxEvents: SNAPSHOT_LIMIT,
-  maxBytes: 4 * 1024 * 1024,
-  retentionMs: 10 * 60 * 1000,
+  maxBytes: 8 * 1024 * 1024,
+  retentionMs: 30 * 60 * 1000,
 } as const
 
 /**
@@ -347,8 +351,8 @@ export const GAP_FINAL_UNKNOWN =
   '提示词流已意外结束但未收到明确终态，也无法从回放确认结果；不会自动重发提示词'
 export const GAP_CALIBRATION_FAILED = '断线后的回放校准失败，结果仍待确认；不会自动重发提示词'
 
-/** 同一会话允许暂存的待归并通知上限（避免上游异常刷屏导致内存增长） */
-export const MAX_NOTIFY_BUFFER = 500
+/** 同一会话允许暂存的待归并通知上限（避免长流程被过早丢弃或上游异常刷屏导致内存增长） */
+export const MAX_NOTIFY_BUFFER = 2000
 
 /** 上游 session_end 的 stopReason 枚举 */
 export const STOP_REASONS = new Set(['end_turn', 'cancelled', 'refusal'])

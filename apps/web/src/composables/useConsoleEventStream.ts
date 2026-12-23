@@ -407,8 +407,8 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
     update: Record<string, unknown>,
   ): void {
     consolePendingTail.push({ storyId, sessionId, update })
-    if (consolePendingTail.length > 200)
-      consolePendingTail.splice(0, consolePendingTail.length - 200)
+    if (consolePendingTail.length > 1000)
+      consolePendingTail.splice(0, consolePendingTail.length - 1000)
   }
 
   /**

@@ -10,6 +10,7 @@ import {
   type AcpConfigOption,
   type AcpConfigValue,
   type AcpConfigOptionsParseResult,
+  type AgentAskQuestion,
 } from '@devtask/shared'
 
 export {
@@ -18,6 +19,7 @@ export {
   type AcpConfigOption,
   type AcpConfigOptionsParseResult,
   type AcpConfigValue,
+  type AgentAskQuestion,
 }
 
 export interface AcpModelOption {
@@ -65,7 +67,11 @@ export interface AcpToolCallItem {
   diffs: AcpToolDiff[]
   locations: Array<{ path: string; line?: number }>
   isSubagent?: boolean
+  subagentType?: string
+  isBackground?: boolean
   memberName?: string
+  parentToolCallId?: string
+  planContent?: string
   /** 工具原始入参对象（rawInput），结构随工具而异，供 action 摘要与详情展示 */
   rawInput?: Record<string, unknown>
   /** 工具原始输出文本（rawOutput.text / toolResult），与 outputText 互补 */
@@ -80,6 +86,7 @@ export interface AcpPlanEntry {
 
 export interface AcpInterruptionItem {
   interruptionId: string
+  kind?: 'permission' | 'user'
   toolCallId?: string
   toolName?: string
   reason: string
@@ -87,15 +94,48 @@ export interface AcpInterruptionItem {
   toolInput?: unknown
   resolved?: boolean
   decision?: string
+  answers?: Record<string, string>
+}
+
+export interface AcpTeamMemberTokenUsage {
+  inputTokens?: number
+  outputTokens?: number
+  lastContextWindow?: number
+}
+
+export interface AcpTeamMemberState {
+  name: string
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'killed'
+  agentType?: string
+  color?: string
+  description?: string
+  taskId?: string
+  sessionId?: string
+  tokenUsage?: AcpTeamMemberTokenUsage
+  toolCallCount?: number
+}
+
+export interface AcpTeamState {
+  teamName?: string
+  status: 'created' | 'busy' | 'idle' | 'deleted'
+  members: AcpTeamMemberState[]
 }
 
 export interface AcpChatMessage {
   id: string
   role: 'user' | 'assistant'
-  /** 消息样式类型：普通消息不填，'compact' 表示上下文压缩提示（compact 内部摘要） */
-  kind?: 'compact'
+  /** 消息样式类型：普通消息不填，'compact' 表示上下文压缩提示，'teammate' 表示 Team 成员消息 */
+  kind?: 'compact' | 'teammate'
   /** 压缩类型（仅 kind='compact' 时，如 pre-message-auto） */
   compactType?: string
+  /** Team 成员 ID（来自 `<teammate-message teammate_id="...">`） */
+  teammateId?: string
+  /** Team 成员消息摘要（来自 `<teammate-message summary="...">`） */
+  teammateSummary?: string
+  /** Team 成员事件标识（来自 `_meta['codebuddy.ai/memberEvent']`） */
+  memberEvent?: string
+  /** 父工具调用 ID（来自 `_meta['codebuddy.ai/parentToolCallId']`） */
+  parentToolCallId?: string
   content: string
   thought: string
   toolCalls: AcpToolCallItem[]
@@ -158,6 +198,8 @@ export interface AcpConversationState {
   settings: AcpSessionSettings
   /** 当前会话可用的斜杠命令清单（ACP `available_commands_update` 全量下发） */
   availableCommands: AcpAvailableCommand[]
+  /** Agent Team 运行态（来自 `session_info_update._meta['codebuddy.ai/teamUpdate']`） */
+  teamState?: AcpTeamState
 }
 
 /**
@@ -186,6 +228,10 @@ interface AgentChunkDedupTracker {
   toolOutputApplied: Map<string, ToolOutputAppliedEntry>
   /** 托管轮次：按目标消息 ID 隔离的已计入正文分片（到达顺序，含 GET 独有分片，按内容去重计数） */
   managedChunksByTarget?: Map<string, ManagedChunkRecord[]>
+  /** 托管轮次：按目标消息 ID 记录已归属的 messageId 集合 */
+  managedMessageIdsByTarget?: Map<string, Set<string>>
+  /** 流式 `<teammate-message>` 原始文本缓冲（按消息 id 索引，用于分片拼接与标签剥离） */
+  teammateRawByMsgId?: Map<string, string>
 }
 
 /** 单个 toolCallId 已应用的输出内容集合与最近更新时间（TTL 清理用） */
@@ -283,6 +329,8 @@ export function resolveAcpToolIconKey(toolCall: AcpToolCallItem): AcpThoughtIcon
       break
   }
   const name = toolCall.toolName.toLowerCase()
+  if (/askuserquestion|ask_user/.test(name)) return 'think'
+  if (/\bagent\b|subagent|teamcreate|team_create|teamdelete|team_delete/.test(name)) return 'think'
   if (/grep|glob|search|find|list_dir|ls\b|query/.test(name)) return 'search'
   if (/web|fetch|http|browser|url/.test(name)) return 'fetch'
   if (/send|message|notify|reply|mail|chat|post/.test(name)) return 'send'
@@ -513,7 +561,13 @@ export function ensureAssistantMessage(
   options: { streaming?: boolean; fresh?: boolean } = {},
 ): AcpChatMessage {
   const last = state.messages[state.messages.length - 1]
-  if (!options.fresh && last && last.role === 'assistant' && last.status === 'streaming') {
+  if (
+    !options.fresh &&
+    last &&
+    last.role === 'assistant' &&
+    last.status === 'streaming' &&
+    !last.kind
+  ) {
     return last
   }
   // 轻量回复可能已在本地预置空的 streaming 助手占位（local-assistant-），
@@ -580,8 +634,8 @@ function isLocalAssistantPlaceholder(id: string): boolean {
 }
 
 /**
- * 按 messageId 查找已存在的用户消息下标（优先最近一条）。
- * 用于回放/追加增量混合重建、双流回显时定位同一条用户消息，避免重复渲染。
+ * 按 messageId 查找已存在的用户消息或 Team 成员消息下标（优先最近一条）。
+ * 用于回放/追加增量混合重建、双流回显与 `<teammate-message>` 多分片拼接时定位同一条消息。
  * @param state 会话状态
  * @param msgId 消息 ID
  * @returns 命中的消息下标；未命中返回 -1
@@ -589,9 +643,114 @@ function isLocalAssistantPlaceholder(id: string): boolean {
 function findUserMessageIndexByMessageId(state: AcpConversationState, msgId: string): number {
   for (let index = state.messages.length - 1; index >= 0; index -= 1) {
     const msg = state.messages[index]!
-    if (msg.role === 'user' && msg.messageId === msgId) return index
+    if ((msg.role === 'user' || msg.kind === 'teammate') && msg.messageId === msgId) return index
   }
   return -1
+}
+
+/** `<teammate-message ...>` 闭合标签常量（用于流式未闭合尾标签片段识别） */
+const TEAMMATE_CLOSE_TAG = '</teammate-message>'
+
+/**
+ * 判断文本是否以 `<teammate-message` 开头（忽略前导空白）。
+ * @param text 原始消息文本
+ * @returns 匹配 `<teammate-message` 起始标签时返回 true
+ */
+function isTeammateMessageText(text: string): boolean {
+  return /^<teammate-message(?=[\s>]|$)/.test(text.trimStart())
+}
+
+/**
+ * 从 XML/HTML 属性片段中提取指定属性值（支持双引号与单引号）。
+ * @param attrs 属性片段字符串
+ * @param attrName 属性名
+ * @returns 提取出的属性值（无则返回 undefined）
+ */
+function extractTagAttr(attrs: string, attrName: string): string | undefined {
+  const re = new RegExp(`(?:^|\\s)${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`)
+  const match = attrs.match(re)
+  const val = match?.[1] ?? match?.[2]
+  return typeof val === 'string' && val ? val : undefined
+}
+
+interface ParsedTeammateMessage {
+  teammateId?: string
+  summary?: string
+  content: string
+  closed: boolean
+}
+
+/**
+ * 解析 `<teammate-message teammate_id="..." summary="...">...</teammate-message>`。
+ * - 完整闭合：剥离首尾 `<teammate-message ...>` / `</teammate-message>` 并清理首尾空白；
+ * - 未闭合流式分片：先剥离开头标签与暂隐末尾可能被截断的 `</teammate-message>` 前缀片段，
+ *   待完整到达后再提取完整正文。
+ * @param rawText 累积的原始文本
+ * @returns 解析出的成员 ID、摘要、清洗后正文与是否已闭合
+ */
+function parseTeammateMessage(rawText: string): ParsedTeammateMessage {
+  const trimmed = rawText.trimStart()
+  const openMatch = trimmed.match(/^<teammate-message(?:\s+([^>]*))?>([\s\S]*)$/)
+  if (!openMatch) {
+    // 起始标签自身尚未闭合（例如分片截断在 `<teammate-message teammate_id="a"`）
+    return {
+      teammateId: extractTagAttr(trimmed, 'teammate_id'),
+      summary: extractTagAttr(trimmed, 'summary'),
+      content: '',
+      closed: false,
+    }
+  }
+  const attrs = openMatch[1] ?? ''
+  const teammateId = extractTagAttr(attrs, 'teammate_id')
+  const summary = extractTagAttr(attrs, 'summary')
+  let body = openMatch[2] ?? ''
+  const closeIdx = body.lastIndexOf(TEAMMATE_CLOSE_TAG)
+  if (closeIdx >= 0) {
+    return {
+      teammateId,
+      summary,
+      content: body.slice(0, closeIdx).trim(),
+      closed: true,
+    }
+  }
+  // 流式未闭合：暂隐末尾可能被分片截断的 `</teammate-message>` 前缀（如 `<`、`</`、`</teammate-`）
+  const lastLt = body.lastIndexOf('<')
+  if (lastLt >= 0) {
+    const tail = body.slice(lastLt)
+    if (TEAMMATE_CLOSE_TAG.startsWith(tail)) {
+      body = body.slice(0, lastLt)
+    }
+  }
+  body = body.replace(/^(?:\r?\n)+/, '')
+  return {
+    teammateId,
+    summary,
+    content: body,
+    closed: false,
+  }
+}
+
+/**
+ * 将 `user_message_chunk` 累积的 `<teammate-message>` 文本转换为助手侧 `teammate` 消息并更新原始缓冲。
+ * @param state 会话状态
+ * @param msg 目标消息对象（原地更新）
+ * @param rawText 完整的 `<teammate-message>` 原始缓冲文本
+ */
+function applyTeammateMessageToMsg(
+  state: AcpConversationState,
+  msg: AcpChatMessage,
+  rawText: string,
+): void {
+  const tracker = getAgentChunkDedupTracker(state, Date.now())
+  const rawMap = (tracker.teammateRawByMsgId ??= new Map<string, string>())
+  rawMap.set(msg.id, rawText)
+  const parsed = parseTeammateMessage(rawText)
+  msg.role = 'assistant'
+  msg.kind = 'teammate'
+  if (parsed.teammateId) msg.teammateId = parsed.teammateId
+  if (parsed.summary) msg.teammateSummary = parsed.summary
+  msg.content = parsed.content
+  msg.status = parsed.closed ? 'done' : 'streaming'
 }
 
 /**
@@ -1157,15 +1316,27 @@ interface ManagedChunkRecord {
  * @param target 落点消息
  * @param chunkText 正文分片
  * @param source 事件来源
+ * @param messageId 可选的消息 ID，记录到托管消息归属集合中
  */
 function consumeManagedChunk(
   state: AcpConversationState,
   target: AcpChatMessage,
   chunkText: string,
   source: 'post' | 'notify' | undefined,
+  messageId?: string,
 ): void {
   const now = Date.now()
   const tracker = getAgentChunkDedupTracker(state, now)
+  if (messageId) {
+    if (!target.messageId) target.messageId = messageId
+    const idMap = (tracker.managedMessageIdsByTarget ??= new Map<string, Set<string>>())
+    let idSet = idMap.get(target.id)
+    if (!idSet) {
+      idSet = new Set<string>()
+      idMap.set(target.id, idSet)
+    }
+    idSet.add(messageId)
+  }
   const chunksByTarget = (tracker.managedChunksByTarget ??= new Map<string, ManagedChunkRecord[]>())
   let chunks = chunksByTarget.get(target.id)
   if (!chunks) {
@@ -1216,6 +1387,418 @@ export function resolveManagedAssistant(state: AcpConversationState): AcpChatMes
 }
 
 /**
+ * 判断托管轮次下的更新应落到当前 `managedAssistantId`，还是在插入了用户/teammate 消息后
+ * 轮转到新的助手消息，避免把 `teammate-message` 之后的新内容继续粘在旧消息里。
+ * - 若同一轮次内没有在 `managedAssistantId` 之后插入用户/`teammate`/`compact` 消息，恒返回原占位；
+ * - 若插入了 `teammate` / 用户消息且原占位已有内容或工具调用，而新事件属于新 `messageId`、新工具调用或 `teammate` 后续输出，
+ *   则把原占位收尾并创建新的托管助手消息（同步更新 `state.managedAssistantId`）。
+ * @param state 会话状态
+ * @param context 当前更新上下文
+ * @returns 应落点的托管助手消息；非托管轮次返回 undefined
+ */
+function resolveManagedTargetForUpdate(
+  state: AcpConversationState,
+  context: { messageId?: string; toolCallId?: string; isToolCall?: boolean } = {},
+): AcpChatMessage | undefined {
+  const managed = resolveManagedAssistant(state)
+  if (!managed) return undefined
+  const managedIndex = state.messages.indexOf(managed)
+  if (managedIndex < 0 || managedIndex >= state.messages.length - 1) {
+    return managed
+  }
+  const trailing = state.messages.slice(managedIndex + 1)
+  const hasTeammateOrCompact = trailing.some(
+    (msg) => msg.kind === 'teammate' || msg.kind === 'compact',
+  )
+  const hasUser = trailing.some((msg) => msg.role === 'user')
+  if (!hasTeammateOrCompact && !hasUser) {
+    return managed
+  }
+  const managedHasContentOrTools = Boolean(
+    managed.content || managed.thought || managed.toolCalls.length > 0,
+  )
+  if (!managedHasContentOrTools) {
+    return managed
+  }
+  if (context.toolCallId && managed.toolCalls.some((tc) => tc.toolCallId === context.toolCallId)) {
+    return managed
+  }
+  if (context.messageId) {
+    const tracker = getAgentChunkDedupTracker(state, Date.now())
+    const ownedIds = tracker.managedMessageIdsByTarget?.get(managed.id)
+    if (managed.messageId === context.messageId || ownedIds?.has(context.messageId)) {
+      return managed
+    }
+  }
+  // 仅在插入了 teammate/compact 消息，或插入了 user 消息且收到明确新 messageId / 新 tool_call 时轮转，
+  // 保留「先推正文分片、后回显 user_message_chunk 再重排」场景下的同占位合包语义。
+  if (
+    !hasTeammateOrCompact &&
+    !context.isToolCall &&
+    (!context.messageId || managed.messageId === context.messageId)
+  ) {
+    return managed
+  }
+  if (managed.status === 'streaming') {
+    managed.status = 'done'
+  }
+  const next = ensureAssistantMessage(state, { fresh: true })
+  state.managedAssistantId = next.id
+  return next
+}
+
+/**
+ * 将 `_meta['codebuddy.ai/memberEvent']` 与 `_meta['codebuddy.ai/parentToolCallId']` 写入助手消息（如有）。
+ * @param msg 目标消息
+ * @param meta 事件元数据
+ */
+function applyMessageMemberMeta(
+  msg: AcpChatMessage,
+  meta: Record<string, unknown> | undefined,
+): void {
+  const memberEvent = pickString(meta?.['codebuddy.ai/memberEvent'])
+  if (memberEvent && !msg.memberEvent) msg.memberEvent = memberEvent
+  const parentToolCallId = pickString(meta?.['codebuddy.ai/parentToolCallId'])
+  if (parentToolCallId && !msg.parentToolCallId) msg.parentToolCallId = parentToolCallId
+}
+
+/** 合法的 Team 成员状态枚举 */
+const VALID_TEAM_MEMBER_STATUSES = new Set<AcpTeamMemberState['status']>([
+  'pending',
+  'running',
+  'completed',
+  'failed',
+  'killed',
+])
+
+/**
+ * 解析 `session_info_update._meta['codebuddy.ai/teamUpdate']` 并合并进 `state.teamState`。
+ * @param state 会话状态
+ * @param rawTeamUpdate 原始 teamUpdate 对象
+ */
+function applyTeamUpdate(state: AcpConversationState, rawTeamUpdate: unknown): void {
+  if (!isRecord(rawTeamUpdate)) return
+  const eventType = pickString(rawTeamUpdate.type)
+  if (!eventType) return
+  const prev = state.teamState
+  const teamName = pickString(rawTeamUpdate.teamName) ?? prev?.teamName
+  let members: AcpTeamMemberState[] = prev?.members ? [...prev.members] : []
+  if (Array.isArray(rawTeamUpdate.members)) {
+    const parsedMembers: AcpTeamMemberState[] = []
+    for (const item of rawTeamUpdate.members) {
+      if (!isRecord(item)) continue
+      const name = pickString(item.name)
+      if (!name) continue
+      const rawStatus = pickString(item.status)
+      const status: AcpTeamMemberState['status'] =
+        rawStatus && VALID_TEAM_MEMBER_STATUSES.has(rawStatus as AcpTeamMemberState['status'])
+          ? (rawStatus as AcpTeamMemberState['status'])
+          : 'pending'
+      const agentType = pickString(item.agentType)
+      const color = pickString(item.color)
+      const description = pickString(item.description)
+      const taskId = pickString(item.taskId)
+      const sessionId = pickString(item.sessionId)
+      const rawTokenUsage = isRecord(item.tokenUsage) ? item.tokenUsage : undefined
+      let tokenUsage: AcpTeamMemberTokenUsage | undefined
+      if (rawTokenUsage) {
+        const usage: AcpTeamMemberTokenUsage = {}
+        if (typeof rawTokenUsage.inputTokens === 'number')
+          usage.inputTokens = rawTokenUsage.inputTokens
+        if (typeof rawTokenUsage.outputTokens === 'number')
+          usage.outputTokens = rawTokenUsage.outputTokens
+        if (typeof rawTokenUsage.lastContextWindow === 'number') {
+          usage.lastContextWindow = rawTokenUsage.lastContextWindow
+        }
+        if (Object.keys(usage).length > 0) tokenUsage = usage
+      }
+      const toolCallCount =
+        typeof item.toolCallCount === 'number' && Number.isFinite(item.toolCallCount)
+          ? item.toolCallCount
+          : undefined
+      parsedMembers.push({
+        name,
+        status,
+        ...(agentType ? { agentType } : {}),
+        ...(color ? { color } : {}),
+        ...(description ? { description } : {}),
+        ...(taskId ? { taskId } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        ...(tokenUsage ? { tokenUsage } : {}),
+        ...(toolCallCount !== undefined ? { toolCallCount } : {}),
+      })
+    }
+    members = parsedMembers
+  } else if (eventType === 'team_created') {
+    members = []
+  }
+
+  let status: AcpTeamState['status']
+  switch (eventType) {
+    case 'team_created':
+      status = 'created'
+      break
+    case 'team_busy':
+      status = 'busy'
+      break
+    case 'team_idle':
+      status = 'idle'
+      break
+    case 'team_deleted':
+      status = 'deleted'
+      break
+    case 'member_status_change':
+      if (prev && prev.status !== 'deleted') {
+        status = prev.status
+      } else {
+        status = members.some((m) => m.status === 'running') ? 'busy' : 'created'
+      }
+      break
+    default:
+      status = prev?.status ?? 'created'
+      break
+  }
+
+  state.teamState = {
+    ...(teamName ? { teamName } : {}),
+    status,
+    members,
+  }
+}
+
+/**
+ * 判断工具入参对象中是否已包含非空 `questions` 数组。
+ * @param input 工具入参
+ * @returns 包含非空 questions 时返回 true
+ */
+function hasAskQuestions(input: unknown): boolean {
+  return isRecord(input) && Array.isArray(input.questions) && input.questions.length > 0
+}
+
+/**
+ * 当 `interruption_request` 或 `_meta['codebuddy.ai/interruptionRequest']` 的 `toolInput` 缺少 `questions` 时，
+ * 从同消息或相邻助手消息中按 `toolCallId`（其次最近 `AskUserQuestion` `tool_call.rawInput`）补齐 `toolInput`。
+ * @param state 会话状态
+ * @param target 目标助手消息
+ * @param toolCallId 关联工具调用 ID
+ * @param toolName 关联工具名称
+ * @param rawToolInput 原始 toolInput
+ * @returns 补齐后的 toolInput
+ */
+function resolveBackfilledToolInput(
+  state: AcpConversationState,
+  target: AcpChatMessage,
+  toolCallId: string | undefined,
+  toolName: string | undefined,
+  rawToolInput: unknown,
+): unknown {
+  if (hasAskQuestions(rawToolInput)) return rawToolInput
+  const searchMessages: AcpChatMessage[] = [target]
+  for (let i = state.messages.length - 1; i >= 0; i -= 1) {
+    const msg = state.messages[i]!
+    if (msg.role === 'assistant' && msg.id !== target.id) {
+      searchMessages.push(msg)
+    }
+  }
+  let candidate: AcpToolCallItem | undefined
+  if (toolCallId) {
+    for (const msg of searchMessages) {
+      const hit = [...msg.toolCalls]
+        .reverse()
+        .find((tc) => tc.toolCallId === toolCallId && tc.rawInput)
+      if (hit) {
+        candidate = hit
+        break
+      }
+    }
+  }
+  if (!candidate && toolName === 'AskUserQuestion') {
+    for (const msg of searchMessages) {
+      const hit = [...msg.toolCalls]
+        .reverse()
+        .find((tc) => tc.toolName === 'AskUserQuestion' && tc.rawInput)
+      if (hit) {
+        candidate = hit
+        break
+      }
+    }
+  }
+  if (!candidate?.rawInput) return rawToolInput
+  if (rawToolInput === undefined) return candidate.rawInput
+  if (isRecord(rawToolInput) && hasAskQuestions(candidate.rawInput)) {
+    return { ...candidate.rawInput, ...rawToolInput }
+  }
+  return rawToolInput
+}
+
+/**
+ * 判断一条 ACP 中断项是否为 `AskUserQuestion` 用户提问交互。
+ * @param intr ACP 中断项
+ * @returns 是 AskUserQuestion 提问时返回 true
+ */
+export function isAskUserQuestionInterruption(
+  intr: Pick<AcpInterruptionItem, 'toolName' | 'kind' | 'toolInput'>,
+): boolean {
+  if (intr.toolName === 'AskUserQuestion') return true
+  return hasAskQuestions(intr.toolInput)
+}
+
+/**
+ * 从未知结构中提取原始 questions 数组（兼容对象与 JSON 字符串）。
+ * @param value toolInput 或 rawInput
+ * @returns questions 原始数组（不存在时返回 null）
+ */
+function extractRawQuestionsArray(value: unknown): unknown[] | null {
+  if (isRecord(value) && Array.isArray(value.questions) && value.questions.length > 0) {
+    return value.questions
+  }
+  if (typeof value === 'string' && value.trim()) {
+    try {
+      const parsed = JSON.parse(value) as unknown
+      if (isRecord(parsed) && Array.isArray(parsed.questions) && parsed.questions.length > 0) {
+        return parsed.questions
+      }
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+/**
+ * 从 ACP 中断项（及可选工具调用列表）解析结构化的 `AskUserQuestion` 问题列表，
+ * 结构与 `AgentAskQuestionPanel.vue` 消费的 `AgentAskQuestion` 完全对齐。
+ * @param intr ACP 中断项
+ * @param toolCalls 所在消息（或会话）的工具调用列表，用于在 `toolInput` 缺少 `questions` 时兜底
+ * @returns 归一化后的问题列表
+ */
+export function resolveAcpInterruptionQuestions(
+  intr: Pick<AcpInterruptionItem, 'toolCallId' | 'toolInput'>,
+  toolCalls: readonly AcpToolCallItem[] = [],
+): AgentAskQuestion[] {
+  let rawQuestions = extractRawQuestionsArray(intr.toolInput)
+  if (!rawQuestions && toolCalls.length > 0) {
+    if (intr.toolCallId) {
+      const matchedTc = [...toolCalls].reverse().find((tc) => tc.toolCallId === intr.toolCallId)
+      if (matchedTc) {
+        rawQuestions =
+          extractRawQuestionsArray(matchedTc.rawInput) ??
+          extractRawQuestionsArray(matchedTc.inputText)
+      }
+    }
+    if (!rawQuestions) {
+      const latestAskTc = [...toolCalls].reverse().find((tc) => tc.toolName === 'AskUserQuestion')
+      if (latestAskTc) {
+        rawQuestions =
+          extractRawQuestionsArray(latestAskTc.rawInput) ??
+          extractRawQuestionsArray(latestAskTc.inputText)
+      }
+    }
+  }
+  if (!rawQuestions) return []
+
+  const parsed: AgentAskQuestion[] = []
+  for (let idx = 0; idx < rawQuestions.length; idx += 1) {
+    const item = rawQuestions[idx]
+    if (!isRecord(item)) continue
+    const header = typeof item.header === 'string' ? item.header.trim() : ''
+    const rawQuestion = typeof item.question === 'string' ? item.question.trim() : ''
+    const question = rawQuestion || header || `Q${idx + 1}`
+    const rawOptions = Array.isArray(item.options)
+      ? item.options
+      : Array.isArray(item.answers)
+        ? item.answers
+        : []
+    const options: AgentAskQuestion['options'] = []
+    for (const opt of rawOptions) {
+      if (typeof opt === 'string') {
+        const label = opt.trim()
+        if (label) options.push({ label, description: '' })
+      } else if (isRecord(opt)) {
+        const label = typeof opt.label === 'string' ? opt.label.trim() : ''
+        const description = typeof opt.description === 'string' ? opt.description.trim() : ''
+        if (label) options.push({ label, description })
+      }
+    }
+    parsed.push({
+      question,
+      header,
+      options,
+      multiSelect: Boolean(item.multiSelect),
+    })
+  }
+  return parsed
+}
+
+/**
+ * 将 `interruption_request` 或 `_meta['codebuddy.ai/interruptionRequest']` 归并写入目标消息的 `interruptions`（去重并补齐 `toolInput`）。
+ * @param state 会话状态
+ * @param target 目标助手消息
+ * @param payload 原始中断请求体
+ * @param meta 外层事件 `_meta`
+ * @param options.defaultKind 默认交互类型（`session_info_update` 通道传 `'user'`）
+ * @param options.skipExecutionStateUpdate 是否跳过执行态改写（同事件已含 agentPhase 时由后者驱动）
+ */
+function appendInterruptionFromPayload(
+  state: AcpConversationState,
+  target: AcpChatMessage,
+  payload: Record<string, unknown>,
+  meta: Record<string, unknown> | undefined,
+  options: { defaultKind?: 'permission' | 'user'; skipExecutionStateUpdate?: boolean } = {},
+): void {
+  const interruptionId = pickString(payload.interruptionId) ?? pickString(payload.id)
+  if (!interruptionId) return
+  const linkedToolCallId =
+    pickString(payload.toolCallId) ?? pickString(meta?.['codebuddy.ai/toolCallId'])
+  const toolName = pickString(payload.toolName) ?? pickString(meta?.['codebuddy.ai/toolName'])
+  const resolvedToolInput = resolveBackfilledToolInput(
+    state,
+    target,
+    linkedToolCallId,
+    toolName,
+    payload.toolInput,
+  )
+  const existing = target.interruptions.find((item) => item.interruptionId === interruptionId)
+  if (existing) {
+    if (!hasAskQuestions(existing.toolInput) && hasAskQuestions(resolvedToolInput)) {
+      existing.toolInput = resolvedToolInput
+    }
+    return
+  }
+  const rawOptions = Array.isArray(payload.options) ? payload.options : []
+  const validOptions = rawOptions.filter(
+    (opt): opt is AcpInterruptionItem['options'][number] =>
+      opt === 'allow' || opt === 'allowAll' || opt === 'deny' || opt === 'rejectAndExitPlan',
+  )
+  const intrKind: AcpInterruptionItem['kind'] | undefined =
+    payload.kind === 'permission'
+      ? 'permission'
+      : payload.kind === 'user'
+        ? 'user'
+        : options.defaultKind
+  if (!options.skipExecutionStateUpdate && !isExecutionTerminal(state.executionState)) {
+    if (toolName === 'AskUserQuestion' || hasAskQuestions(resolvedToolInput)) {
+      state.executionState = 'waiting_answer'
+      delete state.executionToolName
+    } else {
+      state.executionState = 'waiting_permission'
+      if (toolName) {
+        state.executionToolName = toolName
+      }
+    }
+  }
+  target.interruptions.push({
+    interruptionId,
+    ...(intrKind ? { kind: intrKind } : {}),
+    ...(linkedToolCallId ? { toolCallId: linkedToolCallId } : {}),
+    ...(toolName ? { toolName } : {}),
+    reason: pickString(payload.reason) ?? '需要确认后才能继续执行',
+    options: validOptions.length > 0 ? validOptions : ['allow', 'deny'],
+    ...(resolvedToolInput !== undefined ? { toolInput: resolvedToolInput } : {}),
+  })
+}
+
+/**
  * 将单条 `SessionUpdate`（来自实时 SSE 或历史 Replay）合并进对话状态（原地可变更新以保持 Vue 响应式性能）。
  * @param state 会话状态（原地更新）
  * @param rawUpdate 原始 update / SSE params.update / replay 事件（兼容三种包裹形态）
@@ -1258,12 +1841,36 @@ export function applySessionUpdate(
       last.status = 'done'
     }
     const currentLast = state.messages[state.messages.length - 1]
-    // 1) 本地气泡/末尾用户消息遇到真实分片：内容相同直接去重并补齐 messageId；不同则按新消息处理
+    // 1) 本地气泡/末尾用户消息/teammate 消息遇到真实分片
     if (msgId) {
-      // 先按 messageId 查找已对齐的用户消息（回放+追加增量重复、双流回显、上一轮已补齐的本地气泡）
       const matchedIndex = findUserMessageIndexByMessageId(state, msgId)
       if (matchedIndex >= 0) {
         const matched = state.messages[matchedIndex]!
+        if (matched.kind === 'teammate') {
+          const tracker = getAgentChunkDedupTracker(state, Date.now())
+          const rawMap = (tracker.teammateRawByMsgId ??= new Map<string, string>())
+          let rawBuffer = rawMap.get(matched.id) ?? matched.content
+          const alreadyClosed = rawBuffer.includes(TEAMMATE_CLOSE_TAG)
+          if (alreadyClosed && isDuplicateUserChunk(rawBuffer, textChunk)) return
+          if (isTeammateMessageText(textChunk)) {
+            if (rawBuffer === textChunk || rawBuffer.startsWith(textChunk)) return
+            if (textChunk.startsWith(rawBuffer)) {
+              rawBuffer = textChunk
+            } else if (!alreadyClosed) {
+              rawBuffer += textChunk
+            } else {
+              return
+            }
+          } else if (alreadyClosed) {
+            return
+          } else if (textChunk.trim().length > 1 && rawBuffer.endsWith(textChunk)) {
+            return
+          } else {
+            rawBuffer += textChunk
+          }
+          applyTeammateMessageToMsg(state, matched, rawBuffer)
+          return
+        }
         if (isDuplicateUserChunk(matched.content, textChunk)) return
         // 仅回放内同一消息的合法多分片按顺序拼接；实时流到分片只去重不拼接
         if (
@@ -1271,33 +1878,61 @@ export function applySessionUpdate(
           resolveReplayUserTargetIndex(state, matchedIndex) === matchedIndex
         ) {
           matched.content += textChunk
+          if (isTeammateMessageText(matched.content)) {
+            applyTeammateMessageToMsg(state, matched, matched.content)
+          }
         }
         return
       }
-      // 已存在同正文的用户消息（含通知流先到的真实回显、本地气泡）：去重不新增；
-      // 本地气泡（local-user- / light-user-）补齐 messageId 便于后续增量对齐
-      const sameTextUser = findLatestUserMessageByContent(state, textChunk)
-      if (sameTextUser) {
-        if (isLocalUserMessageId(sameTextUser.id) && !sameTextUser.messageId) {
-          sameTextUser.messageId = msgId
+      // 非 `<teammate-message>` 时才按同正文去重对齐本地用户气泡（避免误匹配）
+      if (!isTeammateMessageText(textChunk)) {
+        const sameTextUser = findLatestUserMessageByContent(state, textChunk)
+        if (sameTextUser) {
+          if (isLocalUserMessageId(sameTextUser.id) && !sameTextUser.messageId) {
+            sameTextUser.messageId = msgId
+          }
+          return
         }
-        return
       }
-      pushUserMessage(state, textChunk, msgId)
+      const created = pushUserMessage(state, textChunk, msgId)
+      if (isTeammateMessageText(textChunk)) {
+        applyTeammateMessageToMsg(state, created, textChunk)
+      }
       return
     }
+    // 无 messageId：若末尾是尚未闭合的 teammate 消息且当前分片不是新 `<teammate-message>`，继续拼接
+    if (currentLast && currentLast.kind === 'teammate' && !isTeammateMessageText(textChunk)) {
+      const tracker = getAgentChunkDedupTracker(state, Date.now())
+      const rawBuffer = tracker.teammateRawByMsgId?.get(currentLast.id)
+      if (rawBuffer && !rawBuffer.includes(TEAMMATE_CLOSE_TAG)) {
+        if (textChunk.trim().length > 1 && rawBuffer.endsWith(textChunk)) return
+        applyTeammateMessageToMsg(state, currentLast, rawBuffer + textChunk)
+        return
+      }
+    }
     // 无 messageId：回放阶段归并连续 chunk 为同一用户消息；实时回显仅在不重复时追加
-    if (currentLast && currentLast.role === 'user' && options.isReplay) {
+    if (
+      currentLast &&
+      currentLast.role === 'user' &&
+      options.isReplay &&
+      !isTeammateMessageText(textChunk)
+    ) {
       const prevContent = typeof currentLast.content === 'string' ? currentLast.content : ''
       if (prevContent !== textChunk && !prevContent.endsWith(textChunk)) {
         currentLast.content += textChunk
+        if (isTeammateMessageText(currentLast.content)) {
+          applyTeammateMessageToMsg(state, currentLast, currentLast.content)
+        }
       }
       return
     }
     if (!options.isReplay && currentLast && currentLast.role === 'user') {
       if (currentLast.content.trim() === textChunk.trim()) return
     }
-    pushUserMessage(state, textChunk)
+    const created = pushUserMessage(state, textChunk)
+    if (isTeammateMessageText(textChunk)) {
+      applyTeammateMessageToMsg(state, created, textChunk)
+    }
     return
   }
 
@@ -1343,16 +1978,20 @@ export function applySessionUpdate(
     const chunkText = content.text
     if (!chunkText) return
     const messageId = resolveMessageId(update, meta)
-    // 托管轮次：正文统一落入固定占位消息，不新建消息、不提前收尾（只有终态收敛整轮）
-    const managedTarget = options.isReplay ? undefined : resolveManagedAssistant(state)
+    // 托管轮次：正文统一落入托管占位（插入用户/teammate 消息后如有新 messageId 则自动轮转）
+    const managedTarget = options.isReplay
+      ? undefined
+      : resolveManagedTargetForUpdate(state, { messageId })
     if (managedTarget) {
-      void messageId
-      consumeManagedChunk(state, managedTarget, chunkText, options.source)
+      applyMessageMemberMeta(managedTarget, meta)
+      consumeManagedChunk(state, managedTarget, chunkText, options.source, messageId)
       return
     }
     const lastAssistant = state.messages[state.messages.length - 1]
     const reusingLastStreaming =
-      lastAssistant?.role === 'assistant' && lastAssistant.status === 'streaming'
+      lastAssistant?.role === 'assistant' &&
+      lastAssistant.status === 'streaming' &&
+      !lastAssistant.kind
     const now = Date.now()
     const tracker = getAgentChunkDedupTracker(state, now)
     // 1) 同一 messageId 已归属到已有的助手消息：定位到该消息并按去重规则拼接（回放/双流交错时
@@ -1388,6 +2027,7 @@ export function applySessionUpdate(
     if (effectiveMessageId) {
       const cur = state.messages.find((item) => item.id === target.id)
       if (cur) {
+        applyMessageMemberMeta(cur, meta)
         // POST 响应流完整有序，优先以其分片序列重建；无 POST 序列时退回按到达顺序的序列
         const postChunks = tracker.byMessagePostChunks.get(effectiveMessageId)
         const chunks =
@@ -1410,6 +2050,7 @@ export function applySessionUpdate(
     // 无 messageId：沿用累积拼接
     const cur = state.messages.find((item) => item.id === target.id)
     if (cur) {
+      applyMessageMemberMeta(cur, meta)
       cur.content = cur.content + chunkText
     }
     return
@@ -1418,9 +2059,11 @@ export function applySessionUpdate(
   if (kind === 'agent_thought_chunk') {
     const content = isRecord(update.content) ? update.content : undefined
     if (!content || typeof content.text !== 'string') return
+    const messageId = resolveMessageId(update, meta)
     const target =
-      (options.isReplay ? undefined : resolveManagedAssistant(state)) ??
+      (options.isReplay ? undefined : resolveManagedTargetForUpdate(state, { messageId })) ??
       ensureAssistantMessage(state)
+    applyMessageMemberMeta(target, meta)
     target.thought += content.text
     return
   }
@@ -1429,8 +2072,11 @@ export function applySessionUpdate(
     const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : ''
     if (!toolCallId) return
     const target =
-      (options.isReplay ? undefined : resolveManagedAssistant(state)) ??
+      (options.isReplay
+        ? undefined
+        : resolveManagedTargetForUpdate(state, { toolCallId, isToolCall: true })) ??
       ensureAssistantMessage(state)
+    applyMessageMemberMeta(target, meta)
     const rawToolName =
       typeof update.toolName === 'string'
         ? update.toolName
@@ -1457,6 +2103,16 @@ export function applySessionUpdate(
             : [],
         )
       : []
+    const subagentType = pickString(meta?.['codebuddy.ai/subagentType'])
+    const isBackground =
+      typeof meta?.['codebuddy.ai/isBackground'] === 'boolean'
+        ? meta['codebuddy.ai/isBackground']
+        : undefined
+    const parentToolCallId = pickString(meta?.['codebuddy.ai/parentToolCallId'])
+    const planContent = pickString(meta?.['codebuddy.ai/planContent'])
+    const explicitMemberName = pickString(meta?.['codebuddy.ai/memberName'])
+    const memberEvent = pickString(meta?.['codebuddy.ai/memberEvent'])
+    const resolvedMemberName = explicitMemberName ?? memberEvent
 
     const existing = target.toolCalls.find((tc) => tc.toolCallId === toolCallId)
     if (existing) {
@@ -1468,8 +2124,15 @@ export function applySessionUpdate(
       if (diffs.length > 0) existing.diffs = diffs
       if (locations.length > 0) existing.locations = locations
       if (contentText && !existing.outputText) existing.outputText = contentText
-      if (typeof meta?.['codebuddy.ai/memberName'] === 'string') {
-        existing.memberName = meta['codebuddy.ai/memberName']
+      if (meta?.['codebuddy.ai/isSubagent'] === true) existing.isSubagent = true
+      if (subagentType) existing.subagentType = subagentType
+      if (isBackground !== undefined) existing.isBackground = isBackground
+      if (parentToolCallId) existing.parentToolCallId = parentToolCallId
+      if (planContent) existing.planContent = planContent
+      if (explicitMemberName) {
+        existing.memberName = explicitMemberName
+      } else if (memberEvent && !existing.memberName) {
+        existing.memberName = memberEvent
       }
       return
     }
@@ -1485,22 +2148,39 @@ export function applySessionUpdate(
       diffs,
       locations,
       ...(meta?.['codebuddy.ai/isSubagent'] === true ? { isSubagent: true } : {}),
-      ...(typeof meta?.['codebuddy.ai/memberName'] === 'string'
-        ? { memberName: meta['codebuddy.ai/memberName'] }
-        : {}),
+      ...(subagentType ? { subagentType } : {}),
+      ...(isBackground !== undefined ? { isBackground } : {}),
+      ...(resolvedMemberName ? { memberName: resolvedMemberName } : {}),
+      ...(parentToolCallId ? { parentToolCallId } : {}),
+      ...(planContent ? { planContent } : {}),
     })
     return
   }
   if (kind === 'tool_call_update') {
     const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : ''
     if (!toolCallId) return
-    // 托管轮次下工具记录归属轮次占位消息；未命中时再按既有逻辑兜底
-    const managedToolTarget = options.isReplay ? undefined : resolveManagedAssistant(state)
-    const target =
-      managedToolTarget &&
-      managedToolTarget.toolCalls.some((item) => item.toolCallId === toolCallId)
-        ? managedToolTarget
-        : (managedToolTarget ?? ensureAssistantMessage(state))
+    // 优先在已有助手消息中查找同 toolCallId（托管轮转后旧消息中的后台工具仍需原位更新）；
+    // 未命中时再落到当前托管目标或最新助手消息
+    const managedToolTarget = options.isReplay
+      ? undefined
+      : resolveManagedTargetForUpdate(state, { toolCallId, isToolCall: true })
+    let ownerMsg: AcpChatMessage | undefined
+    if (managedToolTarget?.toolCalls.some((item) => item.toolCallId === toolCallId)) {
+      ownerMsg = managedToolTarget
+    } else {
+      for (let i = state.messages.length - 1; i >= 0; i -= 1) {
+        const candidate = state.messages[i]!
+        if (
+          candidate.role === 'assistant' &&
+          candidate.toolCalls.some((item) => item.toolCallId === toolCallId)
+        ) {
+          ownerMsg = candidate
+          break
+        }
+      }
+    }
+    const target = ownerMsg ?? managedToolTarget ?? ensureAssistantMessage(state)
+    applyMessageMemberMeta(target, meta)
     let tc = target.toolCalls.find((item) => item.toolCallId === toolCallId)
     if (!tc) {
       const fallbackName =
@@ -1516,6 +2196,20 @@ export function applySessionUpdate(
       }
       target.toolCalls.push(tc)
     }
+    const explicitMemberName = pickString(meta?.['codebuddy.ai/memberName'])
+    const memberEvent = pickString(meta?.['codebuddy.ai/memberEvent'])
+    if (explicitMemberName) tc.memberName = explicitMemberName
+    else if (memberEvent && !tc.memberName) tc.memberName = memberEvent
+    const subagentType = pickString(meta?.['codebuddy.ai/subagentType'])
+    if (subagentType) tc.subagentType = subagentType
+    if (typeof meta?.['codebuddy.ai/isBackground'] === 'boolean') {
+      tc.isBackground = meta['codebuddy.ai/isBackground']
+    }
+    const parentToolCallId = pickString(meta?.['codebuddy.ai/parentToolCallId'])
+    if (parentToolCallId) tc.parentToolCallId = parentToolCallId
+    const planContent = pickString(meta?.['codebuddy.ai/planContent'])
+    if (planContent) tc.planContent = planContent
+
     // ToolCallUpdate 允许携带 title/kind 覆写（OpenAPI 未强制，做兼容收敛）
     if (typeof update.title === 'string' && update.title) tc.title = update.title
     if (typeof update.kind === 'string' && update.kind) tc.kind = update.kind
@@ -1576,33 +2270,10 @@ export function applySessionUpdate(
   }
 
   if (kind === 'interruption_request') {
-    const interruptionId = typeof update.interruptionId === 'string' ? update.interruptionId : ''
-    if (!interruptionId) return
     const target =
       (options.isReplay ? undefined : resolveManagedAssistant(state)) ??
       ensureAssistantMessage(state)
-    if (target.interruptions.some((item) => item.interruptionId === interruptionId)) return
-    const rawOptions = Array.isArray(update.options) ? update.options : []
-    const validOptions = rawOptions.filter(
-      (opt): opt is AcpInterruptionItem['options'][number] =>
-        opt === 'allow' || opt === 'allowAll' || opt === 'deny' || opt === 'rejectAndExitPlan',
-    )
-    const linkedToolCallId =
-      pickString(update.toolCallId) ?? pickString(meta?.['codebuddy.ai/toolCallId'])
-    if (!isExecutionTerminal(state.executionState)) {
-      state.executionState = 'waiting_permission'
-      if (typeof update.toolName === 'string' && update.toolName) {
-        state.executionToolName = update.toolName
-      }
-    }
-    target.interruptions.push({
-      interruptionId,
-      ...(linkedToolCallId ? { toolCallId: linkedToolCallId } : {}),
-      ...(typeof update.toolName === 'string' ? { toolName: update.toolName } : {}),
-      reason: typeof update.reason === 'string' ? update.reason : '需要确认后才能继续执行',
-      options: validOptions.length > 0 ? validOptions : ['allow', 'deny'],
-      ...(update.toolInput !== undefined ? { toolInput: update.toolInput } : {}),
-    })
+    appendInterruptionFromPayload(state, target, update, meta)
     return
   }
 
@@ -1677,6 +2348,7 @@ export function applySessionUpdate(
       state.usage = undefined
       state.turnId = undefined
       state.replayingHistory = false
+      delete state.teamState
       return
     }
     if (typeof update.title === 'string' && update.title) {
@@ -1692,6 +2364,19 @@ export function applySessionUpdate(
       if (last && last.role === 'assistant' && last.status === 'streaming') {
         last.status = 'done'
       }
+    }
+    if (meta?.['codebuddy.ai/teamUpdate']) {
+      applyTeamUpdate(state, meta['codebuddy.ai/teamUpdate'])
+    }
+    const intrRequest = meta?.['codebuddy.ai/interruptionRequest']
+    if (isRecord(intrRequest)) {
+      const target =
+        (options.isReplay ? undefined : resolveManagedAssistant(state)) ??
+        ensureAssistantMessage(state)
+      appendInterruptionFromPayload(state, target, intrRequest, meta, {
+        defaultKind: 'user',
+        skipExecutionStateUpdate: isRecord(meta?.['codebuddy.ai/agentPhase']),
+      })
     }
     const phaseInfo = meta?.['codebuddy.ai/agentPhase']
     if (isRecord(phaseInfo) && typeof phaseInfo.phase === 'string') {
@@ -1737,17 +2422,34 @@ export function applySessionUpdate(
         }
       }
     }
-    // 权限已解决：优先按 toolCallId 精确匹配；仅当带 decision 时放宽到最近一条未解决审批
+    // 权限已解决：优先按 interruptionId / toolCallId 精确匹配；回写 decision 与 answers
     if (meta?.['codebuddy.ai/permissionResolved'] === true) {
+      const resolvedIntrId = pickString(meta['codebuddy.ai/interruptionId']) ?? ''
       const toolCallId =
         typeof meta['codebuddy.ai/toolCallId'] === 'string' ? meta['codebuddy.ai/toolCallId'] : ''
       const decision =
         typeof meta['codebuddy.ai/decision'] === 'string' ? meta['codebuddy.ai/decision'] : ''
+      const rawAnswers = isRecord(meta['codebuddy.ai/answers'])
+        ? meta['codebuddy.ai/answers']
+        : isRecord(meta.answers)
+          ? meta.answers
+          : undefined
+      let parsedAnswers: Record<string, string> | undefined
+      if (rawAnswers) {
+        const entries = Object.entries(rawAnswers).filter(
+          (entry): entry is [string, string] => typeof entry[1] === 'string',
+        )
+        if (entries.length > 0) parsedAnswers = Object.fromEntries(entries)
+      }
       for (const msg of state.messages) {
         for (const intr of msg.interruptions) {
-          if (!intr.resolved && (!toolCallId || intr.toolCallId === toolCallId)) {
+          const matchesId = resolvedIntrId
+            ? intr.interruptionId === resolvedIntrId
+            : !toolCallId || intr.toolCallId === toolCallId
+          if (!intr.resolved && matchesId) {
             intr.resolved = true
             if (decision && !intr.decision) intr.decision = decision
+            if (parsedAnswers && !intr.answers) intr.answers = parsedAnswers
           }
         }
       }

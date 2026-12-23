@@ -5109,3 +5109,398 @@ describe('useStoryAgentSession 删除会话 409 二次确认与活会话 400 提
     expect(agent.actionError.value).toContain('Cannot delete active session')
   })
 })
+
+describe('useStoryAgentSession AskUserQuestion 与 Teammate 集成', () => {
+  beforeEach(() => {
+    mockedRequest.mockReset()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('resolveInterruption 传递结构化 AgentAskAnswers、区分 kind 决定是否带 decision、写回 answers 并同步 submittingInterruptionState', async () => {
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/replay')) return { sessionId: 'session-ask', events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/status')) {
+        return {
+          storyId: 'story-ask',
+          sessionId: 'session-ask',
+          tracked: true,
+          turn: { turnId: 'turn-ask', state: 'waiting_answer', phase: 'waiting_for_user' },
+          pendingInteractions: [
+            {
+              kind: 'user',
+              interruptionId: 'intr-user-1',
+              toolCallId: 'call-ask-1',
+              toolName: 'AskUserQuestion',
+              reason: '请选择目标环境',
+              options: ['allow', 'deny'],
+              toolInput: {
+                questions: [
+                  {
+                    question: '请选择目标环境',
+                    header: '环境',
+                    options: [{ label: 'staging', description: '' }],
+                    multiSelect: false,
+                  },
+                ],
+              },
+            },
+            {
+              kind: 'permission',
+              interruptionId: 'intr-perm-ask',
+              toolCallId: 'call-ask-2',
+              toolName: 'AskUserQuestion',
+              reason: '请确认分支',
+              options: ['allow', 'deny'],
+              toolInput: {
+                questions: [
+                  {
+                    question: '发布分支',
+                    header: '分支',
+                    options: [{ label: 'main', description: '' }],
+                    multiSelect: false,
+                  },
+                ],
+              },
+            },
+          ],
+        }
+      }
+      return {}
+    })
+
+    let resolveFetch: (() => void) | undefined
+    const postedBodies: Array<{ url: string; body: Record<string, unknown> }> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.includes('/interactions/') && url.endsWith('/resolve')) {
+          postedBodies.push({
+            url,
+            body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+          })
+          if (url.includes('intr-user-1')) {
+            await new Promise<void>((resolve) => {
+              resolveFetch = resolve
+            })
+          }
+          return new Response(JSON.stringify({ duplicate: false }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-ask', 'session-ask')
+    await flushAsync(8)
+
+    const items = agent.conversation.value.messages.flatMap((m) => m.interruptions)
+    const userIntr = items.find((i) => i.interruptionId === 'intr-user-1')!
+    const permIntr = items.find((i) => i.interruptionId === 'intr-perm-ask')!
+    expect(userIntr.kind).toBe('user')
+    expect(permIntr.kind).toBe('permission')
+
+    // 1) kind === 'user'：decision 缺省时不传 decision，提交中状态可被追踪
+    const pendingSubmit = agent.resolveInterruption(userIntr, undefined, {
+      请选择目标环境: 'staging',
+    })
+    expect(agent.isInterruptionSubmitting('intr-user-1')).toBe(true)
+    expect(agent.interruptionSubmittingDecision('intr-user-1')).toBe('approve')
+    resolveFetch?.()
+    await pendingSubmit
+
+    expect(agent.isInterruptionSubmitting('intr-user-1')).toBe(false)
+    expect(agent.interruptionSubmittingDecision('intr-user-1')).toBeUndefined()
+    expect(userIntr.resolved).toBe(true)
+    expect(userIntr.decision).toBeUndefined()
+    expect(userIntr.answers).toEqual({ 请选择目标环境: 'staging' })
+    expect(postedBodies[0]!.body).toEqual({
+      turnId: 'turn-ask',
+      toolCallId: 'call-ask-1',
+      answers: { 请选择目标环境: 'staging' },
+    })
+    expect('decision' in postedBodies[0]!.body).toBe(false)
+
+    // 2) kind === 'permission'：未传 decision 时自动兜底为 'allow'
+    await agent.resolveInterruption(permIntr, undefined, { 发布分支: 'main' })
+    expect(permIntr.resolved).toBe(true)
+    expect(permIntr.decision).toBe('allow')
+    expect(permIntr.answers).toEqual({ 发布分支: 'main' })
+    expect(postedBodies[1]!.body).toEqual({
+      turnId: 'turn-ask',
+      decision: 'allow',
+      toolCallId: 'call-ask-2',
+      answers: { 发布分支: 'main' },
+    })
+  })
+
+  it('handlePendingInteractions 同步 kind 与 toolInput，并在新项缺失 toolInput 时从同会话 AskUserQuestion toolCalls 兜底补齐', async () => {
+    const stream = controllableSseResponse()
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/replay')) return { sessionId: 'session-sync-intr', events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/status')) {
+        return { storyId: 'story-sync-intr', sessionId: 'session-sync-intr', tracked: false }
+      }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: { body?: string }) => {
+        if (url.startsWith('/api/v1/events')) return stream.response
+        const req = parseRequestBody(init)
+        return sseResponse([{ jsonrpc: '2.0', id: req.id ?? 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-sync-intr', 'session-sync-intr')
+    agent.startConsoleEventStream()
+    await flushAsync()
+
+    // 先推送 tool_call(AskUserQuestion) 与无 questions 的旧版 interruption_request
+    stream.push([
+      {
+        type: 'session.update',
+        sequence: 1,
+        storyId: 'story-sync-intr',
+        sessionId: 'session-sync-intr',
+        turnId: 'turn-1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call-backfill',
+          toolName: 'AskUserQuestion',
+          rawInput: {
+            questions: [
+              { question: '选择数据库', header: 'DB', options: [{ label: 'PostgreSQL' }] },
+            ],
+          },
+        },
+      },
+      {
+        type: 'session.update',
+        sequence: 2,
+        storyId: 'story-sync-intr',
+        sessionId: 'session-sync-intr',
+        turnId: 'turn-1',
+        update: {
+          sessionUpdate: 'interruption_request',
+          interruptionId: 'intr-existing',
+          toolCallId: 'call-other',
+          reason: '需要确认',
+          options: ['allow', 'deny'],
+        },
+      },
+    ])
+    await flushAsync(8)
+
+    // 1) turn.interaction 同步更新已有未解决 intr 的 kind、toolName、toolInput（含 questions）
+    // 2) 新增缺失 toolInput 的 intr 时从 bucket toolCalls 按 toolCallId 兜底补齐
+    stream.push([
+      {
+        type: 'turn.interaction',
+        sequence: 3,
+        storyId: 'story-sync-intr',
+        sessionId: 'session-sync-intr',
+        turnId: 'turn-1',
+        pendingInteractions: [
+          {
+            kind: 'user',
+            interruptionId: 'intr-existing',
+            toolCallId: 'call-other',
+            toolName: 'AskUserQuestion',
+            reason: '请回答配置问题',
+            options: ['allow', 'deny'],
+            toolInput: {
+              questions: [{ question: '是否开启缓存', header: '缓存', options: [{ label: '是' }] }],
+            },
+          },
+          {
+            kind: 'permission',
+            interruptionId: 'intr-new-backfill',
+            toolCallId: 'call-backfill',
+            reason: '选择数据库',
+            options: ['allow', 'deny'],
+          },
+        ],
+      },
+    ])
+    await flushAsync(8)
+
+    const intrs = agent.conversation.value.messages.flatMap((m) => m.interruptions)
+    const updated = intrs.find((i) => i.interruptionId === 'intr-existing')!
+    const backfilled = intrs.find((i) => i.interruptionId === 'intr-new-backfill')!
+
+    expect(updated.kind).toBe('user')
+    expect(updated.toolName).toBe('AskUserQuestion')
+    expect(updated.reason).toBe('请回答配置问题')
+    expect(updated.toolInput).toEqual({
+      questions: [{ question: '是否开启缓存', header: '缓存', options: [{ label: '是' }] }],
+    })
+
+    expect(backfilled.kind).toBe('permission')
+    expect(backfilled.toolInput).toEqual({
+      questions: [{ question: '选择数据库', header: 'DB', options: [{ label: 'PostgreSQL' }] }],
+    })
+
+    // 3) interaction.resolved 同步多窗口 answers
+    stream.push([
+      {
+        type: 'interaction.resolved',
+        sequence: 4,
+        storyId: 'story-sync-intr',
+        sessionId: 'session-sync-intr',
+        turnId: 'turn-1',
+        interactionId: 'intr-existing',
+        answers: { 是否开启缓存: '是' },
+      },
+    ])
+    await flushAsync(8)
+    expect(updated.resolved).toBe(true)
+    expect(updated.answers).toEqual({ 是否开启缓存: '是' })
+  })
+
+  it('<teammate-message> 在回放与实时流中均能正确解析为 kind=teammate 并同步 teamState', async () => {
+    const replayEvents = [
+      {
+        type: 'sessionUpdate',
+        sessionId: 'session-tm',
+        update: {
+          sessionUpdate: 'user_message_chunk',
+          messageId: 'tm-replay-1',
+          content: {
+            type: 'text',
+            text: '<teammate-message teammate_id="researcher" summary="完成调研">已定位相关模块</teammate-message>',
+          },
+        },
+      },
+    ]
+    const stream = controllableSseResponse()
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/replay')) return { sessionId: 'session-tm', events: replayEvents }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/status'))
+        return { storyId: 'story-tm', sessionId: 'session-tm', tracked: false }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: { body?: string }) => {
+        if (url.startsWith('/api/v1/events')) return stream.response
+        const req = parseRequestBody(init)
+        return sseResponse([{ jsonrpc: '2.0', id: req.id ?? 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-tm', 'session-tm')
+    agent.startConsoleEventStream()
+    await flushAsync()
+
+    // 回放结果
+    expect(agent.conversation.value.messages).toHaveLength(1)
+    expect(agent.conversation.value.messages[0]).toMatchObject({
+      role: 'assistant',
+      kind: 'teammate',
+      teammateId: 'researcher',
+      teammateSummary: '完成调研',
+      content: '已定位相关模块',
+      status: 'done',
+    })
+
+    // 实时流：<teammate-message> 分片 + teamUpdate + memberEvent
+    stream.push([
+      {
+        type: 'session.update',
+        sequence: 1,
+        storyId: 'story-tm',
+        sessionId: 'session-tm',
+        turnId: 'turn-tm',
+        update: {
+          sessionUpdate: 'session_info_update',
+          _meta: {
+            'codebuddy.ai/teamUpdate': {
+              type: 'team_busy',
+              teamName: 'dev-squad',
+              members: [{ name: 'reviewer', status: 'running', toolCallCount: 2 }],
+            },
+          },
+        },
+      },
+      {
+        type: 'session.update',
+        sequence: 2,
+        storyId: 'story-tm',
+        sessionId: 'session-tm',
+        turnId: 'turn-tm',
+        update: {
+          sessionUpdate: 'user_message_chunk',
+          messageId: 'tm-stream-1',
+          content: {
+            type: 'text',
+            text: '<teammate-message teammate_id="reviewer" summary="代码检查">',
+          },
+        },
+      },
+      {
+        type: 'session.update',
+        sequence: 3,
+        storyId: 'story-tm',
+        sessionId: 'session-tm',
+        turnId: 'turn-tm',
+        update: {
+          sessionUpdate: 'user_message_chunk',
+          messageId: 'tm-stream-1',
+          content: {
+            type: 'text',
+            text: '全部检查通过</teammate-message>',
+          },
+        },
+      },
+      {
+        type: 'session.update',
+        sequence: 4,
+        storyId: 'story-tm',
+        sessionId: 'session-tm',
+        turnId: 'turn-tm',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'a-member-1',
+          content: { type: 'text', text: '汇总完成。' },
+          _meta: { 'codebuddy.ai/memberEvent': 'reviewer' },
+        },
+      },
+    ])
+    await flushAsync(8)
+
+    expect(agent.conversation.value.teamState).toEqual({
+      teamName: 'dev-squad',
+      status: 'busy',
+      members: [{ name: 'reviewer', status: 'running', toolCallCount: 2 }],
+    })
+    const streamedTm = agent.conversation.value.messages[1]!
+    expect(streamedTm).toMatchObject({
+      role: 'assistant',
+      kind: 'teammate',
+      teammateId: 'reviewer',
+      teammateSummary: '代码检查',
+      content: '全部检查通过',
+      status: 'done',
+    })
+    const memberAssistant = agent.conversation.value.messages[2]!
+    expect(memberAssistant).toMatchObject({
+      role: 'assistant',
+      memberEvent: 'reviewer',
+      content: '汇总完成。',
+    })
+  })
+})

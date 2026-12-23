@@ -218,4 +218,109 @@ describe('SessionThoughtChain 挂载', () => {
     expect(trigger.classes()).toContain('ac-thinking__trigger--error')
     expect(trigger.find('.ac-thinking__label').text()).toBe('思考遇到问题')
   })
+
+  it('正确动态绑定 data-icon-key，并为 Agent/TeamCreate/TeamDelete/AskUserQuestion/SendMessage 映射语义图标', () => {
+    const makeTool = (toolName: string, kind = 'other') =>
+      buildItem({
+        id: `id-${toolName}`,
+        thinkTitle: toolName,
+        toolCall: { ...buildItem().toolCall, toolCallId: `id-${toolName}`, toolName, kind },
+      })
+    const wrapper = mount(SessionThoughtChain, {
+      props: {
+        status: null,
+        items: [
+          makeTool('Read', 'read'),
+          makeTool('SendMessage', 'other'),
+          makeTool('AskUserQuestion', 'other'),
+          makeTool('Agent', 'other'),
+          makeTool('TeamCreate', 'other'),
+          makeTool('TeamDelete', 'other'),
+        ],
+        dotColors,
+        bare: true,
+      },
+    })
+    const iconKeys = wrapper
+      .findAll('.ac-thought-chain__kind-icon')
+      .map((node) => node.attributes('data-icon-key'))
+    expect(iconKeys).toEqual(['read', 'send', 'think', 'think', 'think', 'think'])
+    expect(iconKeys).not.toContain('resolveItemIconKey(item)')
+  })
+
+  it('为 SendMessage / TaskCreate / TaskUpdate / TaskOutput / Agent / TeamCreate / TeamDelete / AskUserQuestion 生成人类可读摘要，且跳过纯 JSON 括号行', () => {
+    const make = (
+      toolName: string,
+      rawInput: Record<string, unknown> | undefined,
+      extra: Partial<AcpThoughtChainItem['toolCall']> = {},
+    ) =>
+      buildItem({
+        id: `id-${toolName}-${Math.random()}`,
+        thinkTitle: toolName,
+        toolCall: { ...buildItem().toolCall, toolName, rawInput, ...extra },
+      })
+
+    const wrapper = mount(SessionThoughtChain, {
+      props: {
+        status: null,
+        items: [
+          make('SendMessage', {
+            recipient: 'overview',
+            summary: '确认概况渲染测试',
+            content: '详细消息内容',
+          }),
+          make('SendMessage', { summary: '仅摘要通知' }),
+          make('SendMessage', { content: '第一行内容\n第二行内容' }),
+          make('TaskCreate', { subject: '实现 ACP 解析', description: '详细描述' }),
+          make('TaskCreate', { description: '仅描述第一行\n第二行' }),
+          make('TaskUpdate', { taskId: '1', status: 'completed' }),
+          make('TaskUpdate', { taskId: '2', status: 'in_progress', subject: '联调测试' }),
+          make('TaskOutput', { task_id: 'bg-task-42' }),
+          make('Agent', { description: '调研前端架构' }),
+          make('Agent', { subagent_type: 'Explore', name: 'overview' }),
+          make('TeamCreate', { team_name: 'qa-team' }),
+          make('TeamDelete', { team_name: 'qa-team' }),
+          make('AskUserQuestion', {
+            questions: [{ header: '选择构建目标', question: '请选择要构建的应用？' }],
+          }),
+          make('AskUserQuestion', {
+            questions: [{ question: '是否继续执行发布？' }],
+          }),
+          make('CustomTool', undefined, {
+            inputText: '{\n  "target": "apps/web"\n}',
+          }),
+          make('EmptyJsonTool', undefined, {
+            inputText: '{\n}',
+            outputText: '[\n  "done"\n]',
+          }),
+          make('PureBracesTool', undefined, {
+            inputText: '{\n}',
+            outputText: '{\n}',
+          }),
+        ],
+        dotColors,
+        bare: true,
+      },
+    })
+
+    const actions = wrapper.findAll('.ac-thought-chain__action').map((n) => n.text())
+    expect(actions).toEqual([
+      '→ @overview · 确认概况渲染测试',
+      '仅摘要通知',
+      '第一行内容',
+      '实现 ACP 解析',
+      '仅描述第一行',
+      '#1 → completed',
+      '#2 → in_progress · 联调测试',
+      'bg-task-42',
+      '调研前端架构',
+      'Explore · overview',
+      'qa-team',
+      'qa-team',
+      '选择构建目标',
+      '是否继续执行发布？',
+      '"target": "apps/web"',
+      '"done"',
+    ])
+  })
 })

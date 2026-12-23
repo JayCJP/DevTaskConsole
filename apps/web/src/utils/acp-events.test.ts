@@ -9,8 +9,11 @@ import {
   createEmptyAcpSettings,
   createEmptyConversationState,
   deriveSessionExecutionMark,
+  isAskUserQuestionInterruption,
   isExecutionTerminal,
   parseConfigOptions,
+  resolveAcpInterruptionQuestions,
+  resolveAcpToolIconKey,
   resolveLocalCancelBanner,
   type AcpConversationState,
 } from './acp-events'
@@ -1190,5 +1193,374 @@ describe('会话配置项类型与非法子项', () => {
     expect(parsed.options).toHaveLength(1)
     expect(parsed.options[0]?.options).toEqual([])
     expect(parsed.options[0]?.currentValue).toBe(true)
+  })
+})
+
+describe('<teammate-message> 解析与角色隔离', () => {
+  it('单分片 <teammate-message> 转换为 assistant/teammate 并剥离首尾标签与提取属性', () => {
+    const state = buildState()
+    applySessionUpdate(
+      state,
+      userChunk(
+        '<teammate-message teammate_id="overview" summary="确认概况渲染测试">\n已完成全部校验。\n</teammate-message>',
+        'tm-1',
+      ),
+    )
+
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0]).toMatchObject({
+      role: 'assistant',
+      kind: 'teammate',
+      teammateId: 'overview',
+      teammateSummary: '确认概况渲染测试',
+      content: '已完成全部校验。',
+      status: 'done',
+      messageId: 'tm-1',
+    })
+  })
+
+  it('多分片流式 <teammate-message> 按相同 messageId 拼接，未闭合时暂隐尾标签片段，闭合后完整提取', () => {
+    const state = buildState()
+    applySessionUpdate(
+      state,
+      userChunk('<teammate-message teammate_id="qa" summary="测试进度">\n第一部分', 'tm-stream'),
+    )
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0]).toMatchObject({
+      role: 'assistant',
+      kind: 'teammate',
+      teammateId: 'qa',
+      teammateSummary: '测试进度',
+      content: '第一部分',
+      status: 'streaming',
+    })
+
+    // 尾标签被截断在 `</teammate-`：暂隐未闭合尾标签片段
+    applySessionUpdate(state, userChunk('，第二部分</teammate-', 'tm-stream'))
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0]!.content).toBe('第一部分，第二部分')
+    expect(state.messages[0]!.status).toBe('streaming')
+
+    // 尾标签补全到达：完整剥离并收敛为 done
+    applySessionUpdate(state, userChunk('message>', 'tm-stream'))
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0]!.content).toBe('第一部分，第二部分')
+    expect(state.messages[0]!.status).toBe('done')
+
+    // 重复投递完整或尾部分片不再重复拼接
+    applySessionUpdate(
+      state,
+      userChunk(
+        '<teammate-message teammate_id="qa" summary="测试进度">\n第一部分，第二部分</teammate-message>',
+        'tm-stream',
+      ),
+    )
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0]!.content).toBe('第一部分，第二部分')
+  })
+})
+
+describe('OpenAPI Team / Subagent 元数据与工具图标解析', () => {
+  it('session_info_update 解析 codebuddy.ai/teamUpdate 推进 state.teamState', () => {
+    const state = buildState()
+    applySessionUpdate(state, {
+      sessionUpdate: 'session_info_update',
+      _meta: {
+        'codebuddy.ai/teamUpdate': { type: 'team_created', teamName: 'qa-team' },
+      },
+    })
+    expect(state.teamState).toEqual({
+      teamName: 'qa-team',
+      status: 'created',
+      members: [],
+    })
+
+    applySessionUpdate(state, {
+      sessionUpdate: 'session_info_update',
+      _meta: {
+        'codebuddy.ai/teamUpdate': {
+          type: 'member_status_change',
+          teamName: 'qa-team',
+          members: [
+            {
+              name: 'overview',
+              agentType: 'Explore',
+              color: 'blue',
+              description: '概况检查',
+              status: 'running',
+              taskId: 't-1',
+              sessionId: 's-1',
+              toolCallCount: 3,
+              tokenUsage: { inputTokens: 120, outputTokens: 45 },
+            },
+          ],
+        },
+      },
+    })
+    expect(state.teamState?.members).toEqual([
+      {
+        name: 'overview',
+        agentType: 'Explore',
+        color: 'blue',
+        description: '概况检查',
+        status: 'running',
+        taskId: 't-1',
+        sessionId: 's-1',
+        toolCallCount: 3,
+        tokenUsage: { inputTokens: 120, outputTokens: 45 },
+      },
+    ])
+
+    applySessionUpdate(state, {
+      sessionUpdate: 'session_info_update',
+      _meta: { 'codebuddy.ai/teamUpdate': { type: 'team_busy', teamName: 'qa-team' } },
+    })
+    expect(state.teamState?.status).toBe('busy')
+
+    applySessionUpdate(state, {
+      sessionUpdate: 'session_info_update',
+      _meta: { 'codebuddy.ai/teamUpdate': { type: 'team_idle' } },
+    })
+    expect(state.teamState?.status).toBe('idle')
+    expect(state.teamState?.members).toHaveLength(1)
+
+    applySessionUpdate(state, {
+      sessionUpdate: 'session_info_update',
+      _meta: { 'codebuddy.ai/teamUpdate': { type: 'team_deleted' } },
+    })
+    expect(state.teamState?.status).toBe('deleted')
+  })
+
+  it('tool_call / tool_call_update / agent_message_chunk / agent_thought_chunk 解析 subagent 与 memberEvent 元数据', () => {
+    const state = buildState()
+    applySessionUpdate(state, {
+      sessionUpdate: 'agent_thought_chunk',
+      content: { type: 'text', text: '子代理思考' },
+      _meta: {
+        'codebuddy.ai/memberEvent': 'researcher',
+        'codebuddy.ai/parentToolCallId': 'parent-1',
+      },
+    })
+    applySessionUpdate(state, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-sub-1',
+      toolName: 'Agent',
+      title: 'Agent 调研',
+      kind: 'other',
+      status: 'in_progress',
+      _meta: {
+        'codebuddy.ai/isSubagent': true,
+        'codebuddy.ai/subagentType': 'Explore',
+        'codebuddy.ai/isBackground': true,
+        'codebuddy.ai/parentToolCallId': 'parent-1',
+        'codebuddy.ai/planContent': '## 计划',
+        'codebuddy.ai/memberEvent': 'researcher',
+      },
+    })
+    applySessionUpdate(state, {
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: '子代理输出' },
+      _meta: {
+        'codebuddy.ai/messageId': 'am-sub-1',
+        'codebuddy.ai/memberEvent': 'researcher',
+        'codebuddy.ai/parentToolCallId': 'parent-1',
+      },
+    })
+
+    const msg = state.messages[0]!
+    expect(msg.memberEvent).toBe('researcher')
+    expect(msg.parentToolCallId).toBe('parent-1')
+    expect(msg.toolCalls[0]).toMatchObject({
+      toolCallId: 'tc-sub-1',
+      isSubagent: true,
+      subagentType: 'Explore',
+      isBackground: true,
+      parentToolCallId: 'parent-1',
+      planContent: '## 计划',
+      memberName: 'researcher',
+    })
+  })
+
+  it('resolveAcpToolIconKey 对 AskUserQuestion / Agent / TeamCreate / TeamDelete 返回合适图标键', () => {
+    const makeTc = (toolName: string) => ({
+      toolCallId: 'id',
+      toolName,
+      title: toolName,
+      kind: 'other',
+      status: 'completed' as const,
+      diffs: [],
+      locations: [],
+    })
+    expect(resolveAcpToolIconKey(makeTc('AskUserQuestion'))).toBe('think')
+    expect(resolveAcpToolIconKey(makeTc('Agent'))).toBe('think')
+    expect(resolveAcpToolIconKey(makeTc('TeamCreate'))).toBe('think')
+    expect(resolveAcpToolIconKey(makeTc('TeamDelete'))).toBe('think')
+  })
+})
+
+describe('AskUserQuestion 中断解析与辅助提取', () => {
+  it('session_info_update._meta["codebuddy.ai/interruptionRequest"] 写入 interruptions 并从 tool_call.rawInput 补齐 questions，permissionResolved 回写 answers', () => {
+    const state = buildState()
+    applySessionUpdate(state, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-ask-1',
+      toolName: 'AskUserQuestion',
+      title: '向用户提问',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: {
+        questions: [
+          {
+            header: '部署环境',
+            question: '请选择目标环境',
+            multiSelect: false,
+            options: [
+              { label: 'staging', description: '预发环境' },
+              { label: 'prod', description: '生产环境' },
+            ],
+          },
+        ],
+      },
+    })
+    applySessionUpdate(state, {
+      sessionUpdate: 'session_info_update',
+      _meta: {
+        'codebuddy.ai/interruptionRequest': {
+          id: 'intr-ask-1',
+          toolCallId: 'tc-ask-1',
+          toolName: 'AskUserQuestion',
+          reason: '请回答问题',
+        },
+      },
+    })
+    // 重复推送同 id 去重
+    applySessionUpdate(state, {
+      sessionUpdate: 'session_info_update',
+      _meta: {
+        'codebuddy.ai/interruptionRequest': {
+          interruptionId: 'intr-ask-1',
+          toolCallId: 'tc-ask-1',
+          toolName: 'AskUserQuestion',
+          reason: '请回答问题',
+        },
+      },
+    })
+
+    const msg = state.messages[0]!
+    expect(msg.interruptions).toHaveLength(1)
+    const intr = msg.interruptions[0]!
+    expect(intr).toMatchObject({
+      interruptionId: 'intr-ask-1',
+      kind: 'user',
+      toolCallId: 'tc-ask-1',
+      toolName: 'AskUserQuestion',
+      options: ['allow', 'deny'],
+    })
+    expect(state.executionState).toBe('waiting_answer')
+    expect(isAskUserQuestionInterruption(intr)).toBe(true)
+    expect(resolveAcpInterruptionQuestions(intr, msg.toolCalls)).toEqual([
+      {
+        header: '部署环境',
+        question: '请选择目标环境',
+        multiSelect: false,
+        options: [
+          { label: 'staging', description: '预发环境' },
+          { label: 'prod', description: '生产环境' },
+        ],
+      },
+    ])
+
+    applySessionUpdate(state, {
+      sessionUpdate: 'session_info_update',
+      _meta: {
+        'codebuddy.ai/permissionResolved': true,
+        'codebuddy.ai/toolCallId': 'tc-ask-1',
+        'codebuddy.ai/decision': 'allow',
+        'codebuddy.ai/answers': { 请选择目标环境: 'staging' },
+      },
+    })
+    expect(intr.resolved).toBe(true)
+    expect(intr.decision).toBe('allow')
+    expect(intr.answers).toEqual({ 请选择目标环境: 'staging' })
+  })
+})
+
+describe('托管轮次插入 teammate/user 消息后的消息边界轮转', () => {
+  it('托管轮次中插入 teammate-message 后，新 messageId 的输出与工具调用落入新助手消息而非粘回旧消息，旧工具仍原位更新', () => {
+    const state = createEmptyConversationState()
+    state.messages.push({
+      id: 'local-assistant-team',
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      interruptions: [],
+      status: 'streaming',
+      createdAt: 1,
+    })
+    state.managedAssistantId = 'local-assistant-team'
+    state.executionState = 'running'
+
+    // 第一段：主 Agent 派发子任务
+    applySessionUpdate(state, {
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'm-lead-1',
+      content: { type: 'text', text: '正在派发子任务' },
+    })
+    applySessionUpdate(state, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-bg-1',
+      toolName: 'Agent',
+      title: '派发调研',
+      kind: 'other',
+      status: 'in_progress',
+    })
+
+    // 中途收到 teammate-message
+    applySessionUpdate(
+      state,
+      userChunk(
+        '<teammate-message teammate_id="overview" summary="调研完成">结果已整理</teammate-message>',
+        'tm-mid-1',
+      ),
+    )
+
+    // 之前发起的后台工具状态更新：仍原位更新第一条消息中的 tc-bg-1
+    applySessionUpdate(state, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-bg-1',
+      status: 'completed',
+      rawOutput: { type: 'text', text: 'ok' },
+    })
+    expect(state.messages[0]!.toolCalls[0]!.status).toBe('completed')
+
+    // 收到新的不同 messageId 助手正文与新工具：自动轮转到 teammate 之后的新助手消息
+    applySessionUpdate(state, {
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'm-lead-2',
+      content: { type: 'text', text: '汇总如下' },
+    })
+    applySessionUpdate(state, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-after-1',
+      toolName: 'TeamDelete',
+      title: '清理团队',
+      kind: 'other',
+      status: 'completed',
+    })
+
+    expect(state.messages.map((m) => [m.role, m.kind ?? 'normal', m.content])).toEqual([
+      ['assistant', 'normal', '正在派发子任务'],
+      ['assistant', 'teammate', '结果已整理'],
+      ['assistant', 'normal', '汇总如下'],
+    ])
+    expect(state.messages[0]!.status).toBe('done')
+    expect(state.messages[2]!.toolCalls.map((t) => t.toolCallId)).toEqual(['tc-after-1'])
+    expect(state.managedAssistantId).toBe(state.messages[2]!.id)
+
+    applySessionUpdate(state, { sessionUpdate: 'session_end', stopReason: 'end_turn' })
+    expect(state.messages[2]!.status).toBe('done')
+    expect(state.executionState).toBe('completed')
   })
 })

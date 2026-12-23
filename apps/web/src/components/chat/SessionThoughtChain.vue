@@ -212,6 +212,20 @@ function fileNameOf(filePath: string): string {
 }
 
 /**
+ * 从字符串中提取首个非空且非纯 JSON 括号行（如 `{`、`}`、`[`、`]`），
+ * 避免通用兜底在工具入参/出参为格式化 JSON 时只显示孤立的 `{`。
+ * @param text 原始多行文本
+ * @returns 首个有效内容行；无有效行时返回空串
+ */
+function firstMeaningfulLine(text: string): string {
+  const lines = text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !/^[{}[\],]+$/.test(line))
+  return lines[0] ?? ''
+}
+
+/**
  * 提取工具调用的「执行内容」摘要，供节点名称后展示。
  * 不同工具取不同字段（依据 docs/codebuddy-openapi.json 与真实 replay 样本）：
  * - Read/Edit：文件路径的文件名（如 HistoryOneToOne.vue）
@@ -220,7 +234,10 @@ function fileNameOf(filePath: string): string {
  * - DeferExecuteTool：rawInput.toolName（MCP 工具名）+ params 首个参数值
  * - ToolSearch：rawInput.tool_names 首项
  * - Skill：rawInput.skill
- * - 其余：locations / diffs → rawInput.description → rawInput.pattern → rawInput.command → 输出首行
+ * - SendMessage：recipient + summary，其次 summary / recipient / content 首行
+ * - TaskCreate / TaskUpdate / TaskOutput：主题 / 任务进度 / task_id
+ * - Agent / TeamCreate / TeamDelete / AskUserQuestion：任务描述 / 团队名 / 首条问题
+ * - 其余：locations / diffs → rawInput.description → rawInput.pattern → rawInput.command → 有效输入/输出首行
  * @param item 思考链节点
  * @returns 原始执行内容摘要（可能为空串）
  */
@@ -242,6 +259,64 @@ function resolveItemAction(item: AcpThoughtChainItem): string {
   if (name === 'Skill') {
     const skill = readStr(raw, 'skill') ?? readStr(raw, 'name')
     if (skill) return skill
+  }
+  if (name === 'SendMessage') {
+    const recipient = readStr(raw, 'recipient')
+    const summary = readStr(raw, 'summary')
+    if (recipient && summary) return `→ @${recipient} · ${summary}`
+    if (summary) return summary
+    if (recipient) return `→ @${recipient}`
+    const content = readStr(raw, 'content')
+    if (content) return firstLine(content)
+  }
+  if (name === 'TaskCreate') {
+    const subject = readStr(raw, 'subject')
+    if (subject) return subject
+    const desc = readStr(raw, 'description')
+    if (desc) return firstLine(desc)
+  }
+  if (name === 'TaskUpdate') {
+    const rawId = readStr(raw, 'taskId') ?? readStr(raw, 'task_id')
+    const taskId = rawId ? `#${rawId.replace(/^#/, '')}` : undefined
+    const status = readStr(raw, 'status')
+    const subject = readStr(raw, 'subject')
+    if (taskId && status && subject) return `${taskId} → ${status} · ${subject}`
+    if (taskId && status) return `${taskId} → ${status}`
+    if (taskId && subject) return `${taskId} · ${subject}`
+    if (taskId) return taskId
+    if (status) return status
+    if (subject) return subject
+  }
+  if (name === 'TaskOutput') {
+    const taskId = readStr(raw, 'task_id') ?? readStr(raw, 'taskId')
+    if (taskId) return taskId
+  }
+  if (name === 'Agent') {
+    const desc = readStr(raw, 'description')
+    if (desc) return desc
+    const subagentType =
+      readStr(raw, 'subagent_type') ?? readStr(raw, 'subagentType') ?? tc.subagentType
+    const agentName = readStr(raw, 'name')
+    if (subagentType && agentName) return `${subagentType} · ${agentName}`
+    if (subagentType) return subagentType
+    if (agentName) return agentName
+  }
+  if (name === 'TeamCreate' || name === 'TeamDelete') {
+    const teamName = readStr(raw, 'team_name') ?? readStr(raw, 'teamName')
+    if (teamName) return teamName
+  }
+  if (name === 'AskUserQuestion') {
+    const questions = raw?.questions
+    if (Array.isArray(questions) && questions.length > 0) {
+      const firstQ = questions[0]
+      if (firstQ && typeof firstQ === 'object') {
+        const qRecord = firstQ as Record<string, unknown>
+        const header = readStr(qRecord, 'header')
+        const question = readStr(qRecord, 'question')
+        if (header) return header
+        if (question) return question
+      }
+    }
   }
   if (name === 'DeferExecuteTool') {
     const toolName = readStr(raw, 'toolName')
@@ -287,9 +362,15 @@ function resolveItemAction(item: AcpThoughtChainItem): string {
   const command = readStr(raw, 'command')
   if (command) return firstLine(command)
   const input = (tc.inputText ?? '').trim()
-  if (input) return firstLine(input)
+  if (input) {
+    const line = firstMeaningfulLine(input)
+    if (line) return line
+  }
   const output = (tc.outputText ?? '').trim()
-  if (output) return firstLine(output)
+  if (output) {
+    const line = firstMeaningfulLine(output)
+    if (line) return line
+  }
   return ''
 }
 </script>
@@ -372,7 +453,7 @@ function resolveItemAction(item: AcpThoughtChainItem): string {
                       :is="resolveItemIcon(item)"
                       class="ac-thought-chain__kind-icon"
                       :size="13"
-                      data-icon-key="resolveItemIconKey(item)"
+                      :data-icon-key="resolveItemIconKey(item)"
                     />
                     <span class="ac-thought-chain__title" :title="item.thinkTitle">{{
                       truncateText(item.thinkTitle)
@@ -395,6 +476,7 @@ function resolveItemAction(item: AcpThoughtChainItem): string {
                         :is="resolveItemIcon(item)"
                         class="ac-thought-chain__kind-icon"
                         :size="13"
+                        :data-icon-key="resolveItemIconKey(item)"
                       />
                       <span class="ac-thought-chain__title" :title="item.thinkTitle">{{
                         truncateText(item.thinkTitle)

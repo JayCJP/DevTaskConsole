@@ -7,7 +7,6 @@ import { consoleSessionKey, consoleStoryKeyPrefix } from '@devtask/shared'
 import { eventByteSize } from './acp-turn-helpers.js'
 import {
   ACP_TRACE_LIMITS,
-  SNAPSHOT_LIMIT,
   type AcpCacheOverflowLog,
   type AcpTraceLimits,
   type ConsoleEvent,
@@ -26,7 +25,7 @@ export interface ConsoleEventTraceDeps {
 export class ConsoleEventTrace {
   /** 全局有序事件缓冲（序号单调递增） */
   private readonly events: ConsoleEvent[] = []
-  /** 按会话键（`consoleSessionKey`）保留的最近事件（每会话上限 SNAPSHOT_LIMIT） */
+  /** 按会话键（`consoleSessionKey`）保留的最近事件（每会话上限随 limits.maxEvents） */
   private readonly eventsBySession = new Map<string, ConsoleEvent[]>()
   /** 增量缓存当前占用字节（粗粒度估算；用于字节上限判定与淘汰） */
   private traceBytes = 0
@@ -146,7 +145,7 @@ export class ConsoleEventTrace {
     const sessionKey = consoleSessionKey(event.storyId, event.sessionId)
     const recent = this.eventsBySession.get(sessionKey) ?? []
     recent.push(event)
-    if (recent.length > SNAPSHOT_LIMIT) recent.shift()
+    if (recent.length > this.limits.maxEvents) recent.shift()
     this.eventsBySession.set(sessionKey, recent)
     this.events.push(event)
     this.traceBytes += size

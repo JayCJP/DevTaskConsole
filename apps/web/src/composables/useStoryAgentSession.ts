@@ -9,6 +9,7 @@ import {
   consoleStoryKeyPrefix,
   isConfigValue,
   parseConsoleSessionKey,
+  type AgentAskAnswers,
   type CodeBuddyLiveSession,
   type CodeBuddySession,
   type CodeBuddySessionCost,
@@ -43,6 +44,7 @@ import {
   findVisibleInterruption,
   hasAnySessionConfig,
   hasAnySessionConfigSettings,
+  hasQuestionsInput,
   isExecutionActive,
   isExecutionStateValue,
   isInterruptionDecision,
@@ -51,7 +53,9 @@ import {
   managedSendKey,
   preserveLocalConversationFacts,
   reorderInflightUserMessagesInConversation,
+  resolvePendingToolInput,
   terminalMessageStatus,
+  toStringAnswersRecord,
   type AcpRpcResult,
   type ConsoleConnectionState,
   type ConsoleEventPayload,
@@ -79,6 +83,13 @@ export interface PendingDeleteSessionConfirm {
 export interface DeleteSessionOptions {
   /** 是否显式确认删除定时任务专属会话（携带 `?confirm=true`） */
   confirm?: boolean
+}
+
+/** `resolveInterruption` 对象参数形式（兼容单传 options） */
+export interface ResolveInterruptionOptions {
+  decision?: InterruptionDecision
+  feedback?: string
+  answers?: AgentAskAnswers
 }
 /**
  * Story 实例的「Sessions 会话管理 + ACP 实时对话」组合式状态管理。
@@ -172,8 +183,38 @@ export function useStoryAgentSession() {
 
   /** 审批决策提交在途标记（`storyId\0sessionId\0interruptionId`）：重复点击 / 并发不重复发送 */
   const submittingInterruptions = new Set<string>()
+  /** 响应式审批/提问提交中状态（按 `storyId\0sessionId\0interruptionId` 记录操作方向，驱动按钮 loading） */
+  const submittingInterruptionState = ref<Record<string, 'approve' | 'reject'>>({})
   /** 本窗口已成功提交的审批决策（`storyId\0sessionId\0interruptionId`，仅内存）：重复点击 / 迟到旧引用不重复提交 */
   const submittedInterruptions = new Set<string>()
+
+  /**
+   * 判断当前会话某交互项是否正在提交中。
+   * @param interruptionId 交互 ID
+   * @returns 提交在途返回 true
+   */
+  function isInterruptionSubmitting(interruptionId: string): boolean {
+    const storyId = activeStoryId.value
+    const sessionId = activeSessionId.value
+    if (!storyId || !sessionId || !interruptionId) return false
+    const submitKey = consoleScopedKey(storyId, sessionId, interruptionId)
+    return submitKey in submittingInterruptionState.value
+  }
+
+  /**
+   * 读取当前会话某交互项在途提交的UI方向（`'approve' | 'reject'`）。
+   * @param interruptionId 交互 ID
+   * @returns 方向或 undefined
+   */
+  function interruptionSubmittingDecision(
+    interruptionId: string,
+  ): 'approve' | 'reject' | undefined {
+    const storyId = activeStoryId.value
+    const sessionId = activeSessionId.value
+    if (!storyId || !sessionId || !interruptionId) return undefined
+    const submitKey = consoleScopedKey(storyId, sessionId, interruptionId)
+    return submittingInterruptionState.value[submitKey]
+  }
 
   /**
    * 处理待处理交互（审批 / 用户提问）列表（按归属会话写入其对话桶）。
@@ -211,8 +252,26 @@ export function useStoryAgentSession() {
       if (existing) {
         // 已恢复 / 已展示：仅补齐服务端最新描述；已收起（已处理）的项不被迟到快照重新打开
         if (existing.resolved) continue
+        if (existing.kind !== kind) {
+          existing.kind = kind
+          changed = true
+        }
         if (typeof raw.reason === 'string' && raw.reason && existing.reason !== raw.reason) {
           existing.reason = raw.reason
+          changed = true
+        }
+        if (
+          raw.toolInput !== undefined &&
+          (existing.toolInput === undefined ||
+            (hasQuestionsInput(raw.toolInput) && !hasQuestionsInput(existing.toolInput)))
+        ) {
+          existing.toolInput = raw.toolInput
+          if (typeof raw.toolName === 'string' && raw.toolName) {
+            existing.toolName = raw.toolName
+          }
+          changed = true
+        } else if (typeof raw.toolName === 'string' && raw.toolName && !existing.toolName) {
+          existing.toolName = raw.toolName
           changed = true
         }
         if (Array.isArray(raw.options)) {
@@ -229,16 +288,19 @@ export function useStoryAgentSession() {
         resolveManagedAssistant(bucket) ??
         [...bucket.messages].reverse().find((msg) => msg.role === 'assistant') ??
         ensureAssistantMessage(bucket)
+      const toolCallId =
+        typeof raw.toolCallId === 'string' && raw.toolCallId ? raw.toolCallId : undefined
+      const toolName = typeof raw.toolName === 'string' && raw.toolName ? raw.toolName : undefined
+      const resolvedToolInput = resolvePendingToolInput(bucket, toolCallId, toolName, raw.toolInput)
       target.interruptions.push({
         interruptionId,
-        ...(typeof raw.toolCallId === 'string' && raw.toolCallId
-          ? { toolCallId: raw.toolCallId }
-          : {}),
-        ...(typeof raw.toolName === 'string' && raw.toolName ? { toolName: raw.toolName } : {}),
+        kind,
+        ...(toolCallId ? { toolCallId } : {}),
+        ...(toolName ? { toolName } : {}),
         reason:
           typeof raw.reason === 'string' && raw.reason ? raw.reason : '需要确认后才能继续执行',
         options: options.length > 0 ? options : (['allow', 'deny'] as InterruptionDecision[]),
-        ...(raw.toolInput !== undefined ? { toolInput: raw.toolInput } : {}),
+        ...(resolvedToolInput !== undefined ? { toolInput: resolvedToolInput } : {}),
       })
       changed = true
     }
@@ -773,10 +835,12 @@ export function useStoryAgentSession() {
     if (!bucket) return
     const toolCallId = typeof event.toolCallId === 'string' ? event.toolCallId : undefined
     const decision = isInterruptionDecision(event.decision) ? event.decision : undefined
+    const answers = toStringAnswersRecord(event.answers)
     const target = findVisibleInterruption(bucket, interactionId, toolCallId)
     if (!target) return
     target.resolved = true
     if (decision) target.decision = decision
+    if (answers) target.answers = answers
     // 等待审批 / 等待回答状态在决策已处理且轮次未落定时回到执行中（与既有 permissionResolved 语义一致）
     if (
       !isExecutionTerminal(bucket.executionState) &&
@@ -1167,7 +1231,7 @@ export function useStoryAgentSession() {
    */
   const inflightTurnUpdates = new Map<string, Record<string, unknown>[]>()
   /** 单个进行中轮次最多缓冲的更新条数（超出淘汰最旧，防止长轮次无界增长） */
-  const INFLIGHT_TURN_UPDATES_MAX = 400
+  const INFLIGHT_TURN_UPDATES_MAX = 2000
   /**
    * 已确认由 Node 跟踪、但打开时尚无缓冲内容可回填的进行中轮次（会话键 → 轮次 ID 与起始时间）：
    * 订阅晚于打开（如深链并行进入）时，快照随后才到；收到该轮次首条更新时补做恢复。
@@ -1909,6 +1973,7 @@ export function useStoryAgentSession() {
     scrollAtBottom.value = true
     // 切换 / 重置会话：清理本窗口滞留在途的审批提交标记，避免影响后续会话
     submittingInterruptions.clear()
+    submittingInterruptionState.value = {}
   }
 
   /**
@@ -3067,16 +3132,17 @@ export function useStoryAgentSession() {
    * 提交审批 / 用户提问决策：沿用既有 `interruption_request` → `_codebuddy.ai/resolveInterruption` 决策链路与枚举。
    * - 同一决策提交在途或已成功时幂等：重复点击不重复发送；
    * - 提交前校验待处理项仍有效（已处理/已失效项不再提交）；
-   * - 提交失败保留未处理，允许重试；成功即收起本窗口审批并广播「已处理」供其他窗口同步收起，
-   *   重连与窗口切换期间不自动重发任何决策。
-   * @param interruption 审批卡片项
-   * @param decision 既有决策枚举
-   * @param feedback 可选补充说明（answers.feedback）
+   * - 兼容结构化 `AgentAskAnswers` 对象与可选字符串说明（`{ feedback }`），并支持 `options` 对象传参；
+   * - `kind !== 'user'`（审批类型）未显式传入 `decision` 时自动兜底为 `'allow'`；`kind === 'user'` 缺省时不传 `decision`；
+   * - 提交失败保留未处理，允许重试；成功即收起本窗口审批并写回已提交答案，广播「已处理」供其他窗口同步收起。
+   * @param interruption 审批/提问卡片项
+   * @param decisionOrOptions 既有决策枚举或 options 对象
+   * @param feedbackOrAnswers 可选补充说明字符串或结构化答复对象
    */
   async function resolveInterruption(
     interruption: AcpInterruptionItem,
-    decision: 'allow' | 'allowAll' | 'deny' | 'rejectAndExitPlan',
-    feedback?: string,
+    decisionOrOptions?: InterruptionDecision | ResolveInterruptionOptions,
+    feedbackOrAnswers?: string | AgentAskAnswers,
   ): Promise<void> {
     const storyId = activeStoryId.value
     const sessionId = activeSessionId.value
@@ -3091,8 +3157,42 @@ export function useStoryAgentSession() {
       actionError.value = '当前审批缺少所属轮次，请刷新后重试。'
       return
     }
+    let rawDecision: InterruptionDecision | undefined
+    let rawFeedback: string | undefined
+    let rawAnswers: AgentAskAnswers | undefined
+    if (typeof decisionOrOptions === 'object' && decisionOrOptions !== null) {
+      rawDecision = decisionOrOptions.decision
+      rawFeedback = decisionOrOptions.feedback
+      rawAnswers = decisionOrOptions.answers
+    } else {
+      rawDecision = decisionOrOptions
+      if (typeof feedbackOrAnswers === 'string') {
+        rawFeedback = feedbackOrAnswers
+      } else if (
+        typeof feedbackOrAnswers === 'object' &&
+        feedbackOrAnswers !== null &&
+        !Array.isArray(feedbackOrAnswers)
+      ) {
+        rawAnswers = feedbackOrAnswers
+      }
+    }
+    const resolvedDecision: InterruptionDecision | undefined =
+      rawDecision ?? (interruption.kind !== 'user' ? 'allow' : undefined)
+    const normalizedObjAnswers = rawAnswers ? toStringAnswersRecord(rawAnswers) : undefined
+    const answersPayload: Record<string, unknown> | undefined = normalizedObjAnswers
+      ? rawAnswers
+      : rawFeedback?.trim()
+        ? { feedback: rawFeedback.trim() }
+        : undefined
+    const uiDecision: 'approve' | 'reject' =
+      resolvedDecision === 'deny' || resolvedDecision === 'rejectAndExitPlan' ? 'reject' : 'approve'
+
     actionError.value = ''
     submittingInterruptions.add(submitKey)
+    submittingInterruptionState.value = {
+      ...submittingInterruptionState.value,
+      [submitKey]: uiDecision,
+    }
     try {
       const token = readConsoleToken()
       const response = await fetch(
@@ -3105,9 +3205,9 @@ export function useStoryAgentSession() {
           },
           body: JSON.stringify({
             turnId,
-            decision,
+            ...(resolvedDecision ? { decision: resolvedDecision } : {}),
             ...(interruption.toolCallId ? { toolCallId: interruption.toolCallId } : {}),
-            ...(feedback?.trim() ? { answers: { feedback: feedback.trim() } } : {}),
+            ...(answersPayload ? { answers: answersPayload } : {}),
           }),
         },
       )
@@ -3129,13 +3229,20 @@ export function useStoryAgentSession() {
       }
       if (outcome.error?.message) throw new AcpRpcCallError(outcome.error.message)
       interruption.resolved = true
-      interruption.decision = decision
+      if (resolvedDecision) interruption.decision = resolvedDecision
+      const storedAnswers = toStringAnswersRecord(answersPayload)
+      if (storedAnswers) interruption.answers = storedAnswers
       submittedInterruptions.add(submitKey)
       stageLifecycle.ensureConsoleEventsForRestore()
     } catch (cause) {
       actionError.value = cause instanceof Error ? cause.message : '提交审批决策失败。'
     } finally {
       submittingInterruptions.delete(submitKey)
+      if (submitKey in submittingInterruptionState.value) {
+        const nextState = { ...submittingInterruptionState.value }
+        delete nextState[submitKey]
+        submittingInterruptionState.value = nextState
+      }
     }
   }
 
@@ -3266,6 +3373,8 @@ export function useStoryAgentSession() {
   function disposeAll(): void {
     deferredRuntimeResumes.clear()
     pendingDeleteConfirm.value = null
+    submittingInterruptions.clear()
+    submittingInterruptionState.value = {}
     openSequence += 1
     abortPendingOpen()
     promptAbortController?.abort()
@@ -3337,6 +3446,9 @@ export function useStoryAgentSession() {
     setMode,
     setConfigOption,
     resolveInterruption,
+    submittingInterruptionState,
+    isInterruptionSubmitting,
+    interruptionSubmittingDecision,
     renameSession,
     togglePinSession,
     deleteSession,

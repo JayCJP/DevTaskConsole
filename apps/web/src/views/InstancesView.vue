@@ -21,18 +21,26 @@ import {
   Star,
   StarFilled,
 } from '@element-plus/icons-vue'
-import { consoleSessionKey, type CodeBuddySession, type Requirement } from '@devtask/shared'
+import {
+  consoleSessionKey,
+  type AgentAskAnswers,
+  type CodeBuddySession,
+  type Requirement,
+} from '@devtask/shared'
 import { apiRequest } from '../api/client'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { useStoryAgentSession } from '../composables/useStoryAgentSession'
 import { useStoryUpload } from '../composables/useStoryUpload'
 import { extractPastedFiles } from '../utils/paste-files'
 import {
+  isAskUserQuestionInterruption,
   isBooleanConfigValue,
   mapAcpToolCallsToThoughtItems,
+  resolveAcpInterruptionQuestions,
   resolveLocalCancelBanner,
   type AcpAvailableCommand,
   type AcpChatMessage,
+  type AcpInterruptionItem,
   type AcpThinkingStatus,
 } from '../utils/acp-events'
 import {
@@ -64,6 +72,7 @@ import FileMentionMenu from '../components/chat/FileMentionMenu.vue'
 import SessionThoughtChain, {
   type AcpThoughtDotColors,
 } from '../components/chat/SessionThoughtChain.vue'
+import AgentAskQuestionPanel from '../components/AgentAskQuestionPanel.vue'
 import InstanceStoryCard from '../components/InstanceStoryCard.vue'
 
 const ctx = useConsoleContext()
@@ -374,7 +383,16 @@ const bubbleItems = computed<AcpBubbleItem[]>(() =>
       hasThought: Boolean(msg.thought),
       toolCallCount: msg.toolCalls.length,
     })),
-  ).map((item, idx) => ({ ...item, message: messages.value[idx]! })),
+  ).map((item, idx) => {
+    const message = messages.value[idx]!
+    const hasInteractiveBlocks =
+      message.interruptions.length > 0 || message.plan.length > 0 || Boolean(message.errorMessage)
+    return {
+      ...item,
+      loading: hasInteractiveBlocks ? false : item.loading,
+      message,
+    }
+  }),
 )
 
 /**
@@ -384,10 +402,87 @@ const bubbleItems = computed<AcpBubbleItem[]>(() =>
  */
 const lastAssistantMessageId = computed(() => {
   for (let i = messages.value.length - 1; i >= 0; i -= 1) {
-    if (messages.value[i]!.role === 'assistant') return messages.value[i]!.id
+    const msg = messages.value[i]!
+    if (msg.role === 'assistant' && msg.kind !== 'compact' && msg.kind !== 'teammate') {
+      return msg.id
+    }
   }
   return ''
 })
+
+/** Agent Team 状态栏：展开详情与否（默认收起，保持对话区紧凑） */
+const teamBarExpanded = ref(false)
+const teamState = computed(() => agent.conversation.value.teamState)
+const showTeamBar = computed(() =>
+  Boolean(
+    teamState.value && (teamState.value.status !== 'deleted' || teamState.value.members.length > 0),
+  ),
+)
+
+const TEAM_STATUS_LABELS: Record<string, string> = {
+  created: '已创建',
+  busy: '协作中',
+  idle: '空闲',
+  deleted: '已结束',
+}
+
+const TEAM_MEMBER_STATUS_LABELS: Record<string, string> = {
+  pending: '待启动',
+  running: '运行中',
+  completed: '已完成',
+  failed: '失败',
+  killed: '已终止',
+}
+
+/** 超过阈值长度的 `<teammate-message>` 支持展开/折叠 */
+const TEAMMATE_COLLAPSE_CHAR_THRESHOLD = 600
+const TEAMMATE_COLLAPSE_LINE_THRESHOLD = 12
+const expandedTeammateIds = ref<Record<string, boolean>>({})
+
+function teammateAvatarText(teammateId?: string): string {
+  if (!teammateId || teammateId === 'system') return 'TM'
+  const clean = teammateId.replace(/^@/, '').trim()
+  return clean ? clean.slice(0, 2).toUpperCase() : 'TM'
+}
+
+function isLongTeammateContent(content: string): boolean {
+  if (!content) return false
+  if (content.length > TEAMMATE_COLLAPSE_CHAR_THRESHOLD) return true
+  return content.split('\n').length > TEAMMATE_COLLAPSE_LINE_THRESHOLD
+}
+
+function isTeammateCollapsed(msg: AcpChatMessage): boolean {
+  return isLongTeammateContent(msg.content) && !expandedTeammateIds.value[msg.id]
+}
+
+function toggleTeammateExpand(messageId: string): void {
+  expandedTeammateIds.value = {
+    ...expandedTeammateIds.value,
+    [messageId]: !expandedTeammateIds.value[messageId],
+  }
+}
+
+function isAskInterruption(intr: AcpInterruptionItem, msg: AcpChatMessage): boolean {
+  return (
+    isAskUserQuestionInterruption(intr) ||
+    intr.kind === 'user' ||
+    resolveAcpInterruptionQuestions(intr, msg.toolCalls).length > 0
+  )
+}
+
+function hasSubmittedAnswers(answers: Record<string, string> | undefined): boolean {
+  if (!answers) return false
+  return Object.entries(answers).some(([key, value]) => !key.startsWith('_') && Boolean(value))
+}
+
+function onSubmitAskAnswers(intr: AcpInterruptionItem, answers: AgentAskAnswers): void {
+  const decision = intr.kind === 'user' ? undefined : 'allow'
+  void agent.resolveInterruption(intr, decision, answers)
+}
+
+function onRejectAsk(intr: AcpInterruptionItem, reason?: string): void {
+  void agent.resolveInterruption(intr, 'deny', reason)
+}
 
 /** ACP 思考链节点圆点颜色（session 页专用组件使用，对齐语义状态令牌） */
 const thoughtDotColors: AcpThoughtDotColors = {
@@ -1582,6 +1677,54 @@ watch(
             >
           </div>
 
+          <!-- Agent Team 状态栏 -->
+          <div
+            v-if="showTeamBar && teamState"
+            class="ac-team-bar"
+            :class="`is-${teamState.status}`"
+            role="region"
+            aria-label="Agent Team 状态"
+          >
+            <button
+              type="button"
+              class="ac-team-bar-head"
+              :aria-expanded="teamBarExpanded"
+              @click="teamBarExpanded = !teamBarExpanded"
+            >
+              <span class="ac-team-dot" :class="`is-${teamState.status}`" aria-hidden="true" />
+              <strong class="ac-team-name">{{ teamState.teamName || 'Agent Team' }}</strong>
+              <span class="ac-team-status-tag">{{
+                TEAM_STATUS_LABELS[teamState.status] ?? teamState.status
+              }}</span>
+              <span class="ac-team-member-count">成员 {{ teamState.members.length }}</span>
+              <span v-if="!teamBarExpanded && teamState.members.length" class="ac-team-inline-dots">
+                <span
+                  v-for="m in teamState.members"
+                  :key="m.name"
+                  class="ac-team-inline-member"
+                  :title="`${m.name}（${TEAM_MEMBER_STATUS_LABELS[m.status] ?? m.status}${m.toolCallCount !== undefined ? ` · ${m.toolCallCount} 工具` : ''}）`"
+                >
+                  <span class="ac-team-member-dot" :class="`is-${m.status}`" aria-hidden="true" />
+                  <span>@{{ m.name }}</span>
+                </span>
+              </span>
+              <span class="ac-team-toggle-label">{{ teamBarExpanded ? '收起' : '详情' }}</span>
+            </button>
+            <div v-if="teamBarExpanded && teamState.members.length" class="ac-team-members">
+              <div v-for="m in teamState.members" :key="m.name" class="ac-team-member-chip">
+                <span class="ac-team-member-dot" :class="`is-${m.status}`" aria-hidden="true" />
+                <span class="ac-team-member-name">@{{ m.name }}</span>
+                <span v-if="m.agentType" class="ac-team-member-type">{{ m.agentType }}</span>
+                <span class="ac-team-member-state">{{
+                  TEAM_MEMBER_STATUS_LABELS[m.status] ?? m.status
+                }}</span>
+                <span v-if="m.toolCallCount !== undefined" class="ac-team-member-tools tabular"
+                  >{{ m.toolCallCount }} 工具</span
+                >
+              </div>
+            </div>
+          </div>
+
           <!-- 对话流 -->
           <div class="ac-stream" aria-label="对话">
             <div v-if="agent.historyLoading.value" class="ac-empty">
@@ -1634,7 +1777,13 @@ watch(
             >
               <template #avatar="{ item }">
                 <span
-                  v-if="item.message.role === 'assistant' && item.message.kind !== 'compact'"
+                  v-if="item.message.kind === 'teammate'"
+                  class="job-output-avatar is-teammate"
+                  aria-hidden="true"
+                  >{{ teammateAvatarText(item.message.teammateId) }}</span
+                >
+                <span
+                  v-else-if="item.message.role === 'assistant' && item.message.kind !== 'compact'"
                   class="job-output-avatar is-assistant"
                   aria-hidden="true"
                   >CB</span
@@ -1646,6 +1795,31 @@ watch(
                   class="ac-compact-head"
                   aria-hidden="true"
                 />
+                <div
+                  v-else-if="item.message.kind === 'teammate'"
+                  class="job-output-msg-head ac-teammate-head"
+                >
+                  <span class="ac-teammate-role">{{
+                    !item.message.teammateId || item.message.teammateId === 'system'
+                      ? 'Team 系统通知'
+                      : `Team 成员 · @${item.message.teammateId}`
+                  }}</span>
+                  <span
+                    v-if="item.message.teammateSummary"
+                    class="ac-teammate-summary"
+                    :title="item.message.teammateSummary"
+                    >{{ item.message.teammateSummary }}</span
+                  >
+                  <span
+                    v-if="messageStatusLabel(item.message)"
+                    class="tag"
+                    :class="{
+                      'tag-success': item.message.status === 'streaming',
+                      'tag-danger': item.message.status === 'error',
+                    }"
+                    >{{ messageStatusLabel(item.message) }}</span
+                  >
+                </div>
                 <div v-else-if="item.message.role === 'user'" class="job-output-msg-head is-user">
                   <button
                     v-if="item.message.content"
@@ -1664,6 +1838,12 @@ watch(
                 </div>
                 <div v-else class="job-output-msg-head">
                   <span class="job-output-role">CodeBuddy</span>
+                  <span
+                    v-if="item.message.memberEvent"
+                    class="ac-member-tag"
+                    :title="`Team 成员 ${item.message.memberEvent}`"
+                    >@{{ item.message.memberEvent }}</span
+                  >
                   <span
                     v-if="item.message.id === livePhaseTagMessageId"
                     class="ac-phase-tag"
@@ -1725,6 +1905,27 @@ watch(
                   </span>
                   <span class="ac-compact-line" aria-hidden="true" />
                 </div>
+                <div v-else-if="item.message.kind === 'teammate'" class="ac-teammate-card">
+                  <!-- eslint-disable vue/no-v-html -->
+                  <div
+                    v-if="item.message.content"
+                    class="ac-teammate-body job-output-text"
+                    :class="{ 'is-collapsed': isTeammateCollapsed(item.message) }"
+                    v-html="renderMarkdown(item.message.content)"
+                  />
+                  <!-- eslint-enable vue/no-v-html -->
+                  <button
+                    v-if="isLongTeammateContent(item.message.content)"
+                    type="button"
+                    class="ac-teammate-toggle"
+                    @click="toggleTeammateExpand(item.message.id)"
+                  >
+                    {{ expandedTeammateIds[item.message.id] ? '收起内容' : '展开全部' }}
+                  </button>
+                  <p v-if="item.message.errorMessage" class="mapping-error">
+                    {{ item.message.errorMessage }}
+                  </p>
+                </div>
                 <div v-else class="ac-msg">
                   <SessionThoughtChain
                     v-if="item.message.thought"
@@ -1768,26 +1969,59 @@ watch(
                     v-for="intr in item.message.interruptions"
                     :key="intr.interruptionId"
                     class="ac-interrupt"
-                    :class="{ 'is-resolved': intr.resolved }"
+                    :class="{
+                      'is-resolved': intr.resolved,
+                      'is-ask': isAskInterruption(intr, item.message),
+                    }"
                   >
-                    <strong>{{ intr.toolName ? `${intr.toolName} 请求授权` : '需要确认' }}</strong>
-                    <p>{{ intr.reason }}</p>
-                    <div v-if="!intr.resolved" class="ac-interrupt-actions">
-                      <el-button
-                        v-for="opt in intr.options"
-                        :key="opt"
-                        size="small"
-                        :type="opt === 'deny' || opt === 'rejectAndExitPlan' ? 'danger' : 'primary'"
-                        :plain="opt !== 'allow'"
-                        @click="agent.resolveInterruption(intr, opt)"
-                        >{{ decisionLabels[opt] ?? opt }}</el-button
+                    <template v-if="isAskInterruption(intr, item.message)">
+                      <strong>{{ intr.reason || '向你提问确认' }}</strong>
+                      <AgentAskQuestionPanel
+                        :approval-id="intr.interruptionId"
+                        :questions="resolveAcpInterruptionQuestions(intr, item.message.toolCalls)"
+                        :status="intr.resolved ? 'approved' : 'awaiting_approval'"
+                        :submitted-answers="intr.answers"
+                        :submitting="agent.isInterruptionSubmitting(intr.interruptionId)"
+                        :submitting-decision="
+                          agent.interruptionSubmittingDecision(intr.interruptionId)
+                        "
+                        @submit="(answers) => onSubmitAskAnswers(intr, answers)"
+                        @reject="(reason) => onRejectAsk(intr, reason)"
+                      />
+                      <small
+                        v-if="intr.resolved && !hasSubmittedAnswers(intr.answers)"
+                        class="ac-muted"
+                        >已处理{{
+                          intr.decision ? `：${decisionLabels[intr.decision] ?? intr.decision}` : ''
+                        }}</small
                       >
-                    </div>
-                    <small v-else class="ac-muted"
-                      >已处理{{
-                        intr.decision ? `：${decisionLabels[intr.decision] ?? intr.decision}` : ''
-                      }}</small
-                    >
+                    </template>
+                    <template v-else>
+                      <strong>{{
+                        intr.toolName ? `${intr.toolName} 请求授权` : '需要确认'
+                      }}</strong>
+                      <p>{{ intr.reason }}</p>
+                      <div v-if="!intr.resolved" class="ac-interrupt-actions">
+                        <el-button
+                          v-for="opt in intr.options"
+                          :key="opt"
+                          size="small"
+                          :type="
+                            opt === 'deny' || opt === 'rejectAndExitPlan' ? 'danger' : 'primary'
+                          "
+                          :plain="opt !== 'allow'"
+                          :disabled="agent.isInterruptionSubmitting(intr.interruptionId)"
+                          :loading="agent.isInterruptionSubmitting(intr.interruptionId)"
+                          @click="agent.resolveInterruption(intr, opt)"
+                          >{{ decisionLabels[opt] ?? opt }}</el-button
+                        >
+                      </div>
+                      <small v-else class="ac-muted"
+                        >已处理{{
+                          intr.decision ? `：${decisionLabels[intr.decision] ?? intr.decision}` : ''
+                        }}</small
+                      >
+                    </template>
                   </div>
                   <p v-if="item.message.errorMessage" class="mapping-error">
                     {{ item.message.errorMessage }}
@@ -2468,6 +2702,13 @@ watch(
   background: var(--warning-soft);
   font-size: var(--text-xs);
 }
+.ac-interrupt.is-ask {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-color: color-mix(in oklch, var(--brand) 38%, transparent);
+  background: var(--bg-surface);
+}
 .ac-interrupt.is-resolved {
   border-color: var(--line-subtle);
   background: var(--bg-raised);
@@ -2476,10 +2717,194 @@ watch(
   margin: 4px 0 8px;
   color: var(--text);
 }
+.ac-interrupt.is-ask p {
+  margin: 0;
+}
 .ac-interrupt-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+/* Team 成员徽章、`<teammate-message>` 卡片与 Team 状态栏 */
+.job-output-avatar.is-teammate {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--bg-raised);
+  border: 1px solid var(--line-strong);
+  color: var(--brand);
+  font-size: var(--text-2xs);
+  font-weight: 700;
+}
+.ac-member-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in oklch, var(--brand) 35%, transparent);
+  background: var(--brand-soft);
+  color: var(--brand);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.ac-teammate-head {
+  gap: 6px;
+}
+.ac-teammate-role {
+  color: var(--text-strong);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+.ac-teammate-summary {
+  max-width: 420px;
+  overflow: hidden;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-raised);
+  color: var(--text-muted);
+  font-size: var(--text-2xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ac-teammate-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-subtle);
+  border-left: 3px solid var(--brand);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+.ac-teammate-body {
+  position: relative;
+  font-size: var(--text-xs);
+}
+.ac-teammate-body.is-collapsed {
+  max-height: 220px;
+  overflow: hidden;
+  mask-image: linear-gradient(to bottom, #000 72%, transparent 100%);
+}
+.ac-teammate-toggle {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--brand);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  cursor: pointer;
+}
+.ac-teammate-toggle:hover {
+  text-decoration: underline;
+}
+.ac-team-bar {
+  margin-bottom: 8px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  font-size: var(--text-xs);
+}
+.ac-team-bar-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  width: 100%;
+  padding: 5px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.ac-team-bar-head:hover {
+  background: var(--bg-hover);
+}
+.ac-team-dot,
+.ac-team-member-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  flex-shrink: 0;
+}
+.ac-team-dot.is-busy,
+.ac-team-member-dot.is-running {
+  background: var(--brand);
+}
+.ac-team-dot.is-idle,
+.ac-team-member-dot.is-completed {
+  background: var(--success);
+}
+.ac-team-member-dot.is-failed,
+.ac-team-member-dot.is-killed {
+  background: var(--danger);
+}
+.ac-team-name {
+  color: var(--text-strong);
+  font-weight: 600;
+}
+.ac-team-status-tag {
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-raised);
+  color: var(--text-muted);
+  font-size: var(--text-2xs);
+}
+.ac-team-member-count {
+  color: var(--text-muted);
+  font-size: var(--text-2xs);
+}
+.ac-team-inline-dots {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ac-team-inline-member {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-muted);
+  font-size: var(--text-2xs);
+}
+.ac-team-toggle-label {
+  margin-left: auto;
+  color: var(--brand);
+  font-size: var(--text-2xs);
+}
+.ac-team-members {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 10px 8px;
+  border-top: 1px solid var(--line-subtle);
+  background: var(--bg-inset);
+}
+.ac-team-member-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  font-size: var(--text-2xs);
+}
+.ac-team-member-name {
+  color: var(--text-strong);
+  font-weight: 600;
+}
+.ac-team-member-type,
+.ac-team-member-state,
+.ac-team-member-tools {
+  color: var(--text-muted);
 }
 .ac-composer {
   display: grid;

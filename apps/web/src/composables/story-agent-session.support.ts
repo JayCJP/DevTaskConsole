@@ -157,10 +157,11 @@ export interface ConsoleEventPayload {
   configId?: string
   configOptions?: unknown[]
   seq?: number
-  /** interaction.resolved 等事件携带：已处理交互 ID / 审批决策枚举 / 关联工具调用 */
+  /** interaction.resolved 等事件携带：已处理交互 ID / 审批决策枚举 / 关联工具调用 / 提交答案 */
   interactionId?: string
   toolCallId?: string
   decision?: string
+  answers?: Record<string, unknown>
   /** turn.interaction 事件携带：Node 保存的该会话待处理交互全量（空数组表示已全部收起） */
   pendingInteractions?: ConsolePendingInteraction[]
   sequence?: number
@@ -488,4 +489,93 @@ export function buildUnconfirmedExecution(
     finishedAt: now,
     lastEventAt: tracked?.lastEventAt ?? now,
   }
+}
+
+/**
+ * 将未知来源的答案对象归一化为非空 `Record<string, string>`（用于回显已提交的问答答复）。
+ * 非普通对象或无有效键值时返回 `undefined`。
+ * @param raw 原始答案对象
+ * @returns 字符串键值映射或 undefined
+ */
+export function toStringAnswersRecord(raw: unknown): Record<string, string> | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
+  const result: Record<string, string> = {}
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === 'string') {
+      if (value) result[key] = value
+    } else if (value !== undefined && value !== null) {
+      const text = String(value)
+      if (text) result[key] = text
+    }
+  }
+  return Object.keys(result).length > 0 ? result : undefined
+}
+
+/**
+ * 判断交互或工具入参中是否包含非空 `questions` 数组。
+ * @param input 工具入参
+ * @returns 含非空 questions 时返回 true
+ */
+export function hasQuestionsInput(input: unknown): boolean {
+  return (
+    typeof input === 'object' &&
+    input !== null &&
+    !Array.isArray(input) &&
+    Array.isArray((input as { questions?: unknown }).questions) &&
+    (input as { questions: unknown[] }).questions.length > 0
+  )
+}
+
+/**
+ * 当服务端待处理交互缺失 `toolInput`（或缺少 `questions`）时，
+ * 从会话桶内已有工具调用记录按 `toolCallId`（其次 `AskUserQuestion`）兜底补齐 `rawInput`。
+ * @param bucket 会话对话桶
+ * @param toolCallId 关联工具调用 ID
+ * @param toolName 关联工具名称
+ * @param rawToolInput 原始 toolInput
+ * @returns 补齐后的 toolInput
+ */
+export function resolvePendingToolInput(
+  bucket: AcpConversationState,
+  toolCallId: string | undefined,
+  toolName: string | undefined,
+  rawToolInput: unknown,
+): unknown {
+  if (hasQuestionsInput(rawToolInput)) return rawToolInput
+  let candidateRawInput: Record<string, unknown> | undefined
+  if (toolCallId) {
+    for (let i = bucket.messages.length - 1; i >= 0; i -= 1) {
+      const msg = bucket.messages[i]!
+      const hit = [...msg.toolCalls]
+        .reverse()
+        .find((tc) => tc.toolCallId === toolCallId && tc.rawInput)
+      if (hit?.rawInput) {
+        candidateRawInput = hit.rawInput
+        break
+      }
+    }
+  }
+  if (!candidateRawInput && toolName === 'AskUserQuestion') {
+    for (let i = bucket.messages.length - 1; i >= 0; i -= 1) {
+      const msg = bucket.messages[i]!
+      const hit = [...msg.toolCalls]
+        .reverse()
+        .find((tc) => tc.toolName === 'AskUserQuestion' && tc.rawInput)
+      if (hit?.rawInput) {
+        candidateRawInput = hit.rawInput
+        break
+      }
+    }
+  }
+  if (!candidateRawInput) return rawToolInput
+  if (rawToolInput === undefined) return candidateRawInput
+  if (
+    typeof rawToolInput === 'object' &&
+    rawToolInput !== null &&
+    !Array.isArray(rawToolInput) &&
+    hasQuestionsInput(candidateRawInput)
+  ) {
+    return { ...candidateRawInput, ...(rawToolInput as Record<string, unknown>) }
+  }
+  return rawToolInput
 }

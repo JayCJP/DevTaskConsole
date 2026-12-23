@@ -157,6 +157,15 @@ interface ManagedTurn {
   receivedCount?: number
   /** POST 流按 messageId + 内容记录的合法分片出现次数，供跨流对齐且不误删连续重复分片 */
   postChunkCounts?: Map<string, number>
+  /** 本轮收到的 tool_call 入参记录（按 toolCallId），用于补全后续交互的 toolInput / toolName */
+  toolCallInputsById?: Map<string, { toolName?: string; rawInput?: unknown }>
+  /** 本轮最近一次收到的 AskUserQuestion 工具调用，用于缺少 toolCallId 时的兜底关联 */
+  lastAskUserQuestionCall?: { toolCallId?: string; toolName: 'AskUserQuestion'; rawInput?: unknown }
+}
+
+/** 判断工具入参是否已包含结构化 questions 数组 */
+function hasToolInputQuestions(value: unknown): boolean {
+  return isRecord(value) && Array.isArray(value.questions)
 }
 
 /** 通知流中暂存的一条已归属更新（POST 读取期间暂存，结束/退役后按序归并） */
@@ -2386,7 +2395,7 @@ export class AcpTurnManager {
       // 归属槽尚未登记（例如通知早于 POST 握手到达）：暂存到该会话缓冲，待轮次登记后归并
       const key = consoleSessionKey(storyId ?? '', sessionId)
       const buffer = this.notifyBuffers.get(key) ?? []
-      buffer.push(entry)
+      if (buffer.length < MAX_NOTIFY_BUFFER) buffer.push(entry)
       this.notifyBuffers.set(key, buffer)
       return
     }
@@ -2506,7 +2515,11 @@ export class AcpTurnManager {
           409,
         )
       }
-      return { ...inflight, duplicate: true }
+      return {
+        ...inflight,
+        ...(inflight.answers ? { answers: { ...inflight.answers } } : {}),
+        duplicate: true,
+      }
     }
     // 2) 已处理（无论来自用户决策、上游 permissionResolved 还是轮次终态）：幂等返回原结果，不再访问上游
     const previous = this.findResolvedInteraction(key, input.interruptionId)
@@ -2524,6 +2537,7 @@ export class AcpTurnManager {
         ...(previous.turnId ? { turnId: previous.turnId } : {}),
         interruptionId: input.interruptionId,
         ...(previous.decision ? { decision: previous.decision as InteractionDecision } : {}),
+        ...(previous.answers ? { answers: { ...previous.answers } } : {}),
         duplicate: true,
         resolvedAt: previous.resolvedAt,
       }
@@ -2557,12 +2571,14 @@ export class AcpTurnManager {
         400,
       )
     }
+    const answers = input.answers ? { ...input.answers } : undefined
     const outcome: InteractionDecisionOutcome = {
       storyId,
       sessionId,
       ...(item.turnId ? { turnId: item.turnId } : {}),
       interruptionId: item.interruptionId,
       ...(input.decision ? { decision: input.decision } : {}),
+      ...(answers ? { answers } : {}),
       duplicate: false,
       pending: true,
     }
@@ -2585,7 +2601,7 @@ export class AcpTurnManager {
             sessionId,
             toolCallId,
             ...(input.decision ? { decision: input.decision } : {}),
-            ...(input.answers ? { answers: input.answers } : {}),
+            ...(answers ? { answers } : {}),
           },
         },
         {
@@ -2600,6 +2616,7 @@ export class AcpTurnManager {
         ...(item.toolCallId ? { toolCallId: item.toolCallId } : {}),
         ...(item.toolName ? { toolName: item.toolName } : {}),
         ...(input.decision ? { decision: input.decision } : {}),
+        ...(answers ? { answers } : {}),
         ...(item.turnId ? { turnId: item.turnId } : {}),
         resolvedAt: Date.now(),
         source: 'approval',
@@ -2614,7 +2631,10 @@ export class AcpTurnManager {
       // 提交成功：广播已处理事件给所有观察者（同步收起，不重发决策），并广播该会话最新待处理全量（已移除该项）
       this.emitResolved(storyId, sessionId, resolved)
       this.emitInteractions(storyId, sessionId, this.pendingInteractionsBySession.get(key) ?? [])
-      return { ...done }
+      return {
+        ...done,
+        ...(done.answers ? { answers: { ...done.answers } } : {}),
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : 'resolve interaction failed'
       // 上游调用失败：恢复为待处理（允许重试），不谎报已处理
@@ -2687,6 +2707,7 @@ export class AcpTurnManager {
       interactionId: resolved.interruptionId,
       toolCallId: resolved.toolCallId,
       decision: resolved.decision,
+      ...(resolved.answers ? { answers: { ...resolved.answers } } : {}),
       ...(resolved.turnId ? { turnId: resolved.turnId } : {}),
     })
   }
@@ -2769,6 +2790,86 @@ export class AcpTurnManager {
   }
 
   /**
+   * 为待处理交互补全缺失的 `toolInput` / `toolName`：
+   * 若自身 `toolInput` 为空或缺少 `questions` 数组，按 `toolCallId` 关联本轮已收集的 `tool_call` 入参；
+   * 当 `toolCallId` 缺省且 `toolName === 'AskUserQuestion'` 或 `phase === 'waiting_for_user'` 时，
+   * 兜底取本轮最近一个 `AskUserQuestion` 工具调用；若关联工具为 `AskUserQuestion` 且原 `toolName` 缺失则补齐。
+   */
+  private enrichInteractionToolMeta(
+    turn: ManagedTurn,
+    input: {
+      toolCallId?: string
+      toolName?: string
+      toolInput?: unknown
+      phase?: string
+    },
+  ): { toolName?: string; toolInput?: unknown } {
+    let resolvedToolName = input.toolName
+    let resolvedToolInput = input.toolInput
+    if (hasToolInputQuestions(resolvedToolInput)) {
+      return {
+        ...(resolvedToolName ? { toolName: resolvedToolName } : {}),
+        toolInput: resolvedToolInput,
+      }
+    }
+    const byId = input.toolCallId ? turn.toolCallInputsById?.get(input.toolCallId) : undefined
+    const fallbackAsk =
+      !input.toolCallId &&
+      (resolvedToolName === 'AskUserQuestion' || input.phase === 'waiting_for_user')
+        ? turn.lastAskUserQuestionCall
+        : undefined
+    const linked = byId ?? fallbackAsk
+    if (!linked) {
+      return {
+        ...(resolvedToolName ? { toolName: resolvedToolName } : {}),
+        ...(resolvedToolInput !== undefined ? { toolInput: resolvedToolInput } : {}),
+      }
+    }
+    if (!resolvedToolName && linked.toolName === 'AskUserQuestion') {
+      resolvedToolName = 'AskUserQuestion'
+    }
+    if (linked.rawInput !== undefined) {
+      if (resolvedToolInput === undefined || resolvedToolInput === null) {
+        resolvedToolInput = linked.rawInput
+      } else if (!hasToolInputQuestions(resolvedToolInput)) {
+        resolvedToolInput =
+          isRecord(resolvedToolInput) && isRecord(linked.rawInput)
+            ? { ...resolvedToolInput, ...linked.rawInput }
+            : linked.rawInput
+      }
+    }
+    return {
+      ...(resolvedToolName ? { toolName: resolvedToolName } : {}),
+      ...(resolvedToolInput !== undefined ? { toolInput: resolvedToolInput } : {}),
+    }
+  }
+
+  /**
+   * 合并已存在的待处理交互中缺失的轮次、工具名与 toolInput（避免重复登记，但允许补全后广播）。
+   */
+  private mergeExistingPendingInteraction(
+    existing: PendingInteraction,
+    turnId: string,
+    enriched: { toolName?: string; toolInput?: unknown },
+  ): boolean {
+    if (!existing.turnId) existing.turnId = turnId
+    let updated = false
+    if (!existing.toolName && enriched.toolName) {
+      existing.toolName = enriched.toolName
+      updated = true
+    }
+    if (
+      !hasToolInputQuestions(existing.toolInput) &&
+      enriched.toolInput !== undefined &&
+      enriched.toolInput !== existing.toolInput
+    ) {
+      existing.toolInput = enriched.toolInput
+      updated = true
+    }
+    return updated
+  }
+
+  /**
    * 处理一条有归属的 session/update 对应的待处理交互新增（审批 `interruption_request` 或携带
    * `codebuddy.ai/interruptionRequest` 扩展的用户提问）：
    * - 记录所属轮次（提交决策时校验轮次匹配）与原始载荷（用户提问的 toolInput）；
@@ -2782,32 +2883,43 @@ export class AcpTurnManager {
     const key = consoleSessionKey(storyId, sessionId)
     const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
     const meta = isRecord(update._meta) ? update._meta : undefined
+    const phaseInfo =
+      meta && isRecord(meta['codebuddy.ai/agentPhase'])
+        ? meta['codebuddy.ai/agentPhase']
+        : undefined
+    const currentPhase =
+      phaseInfo && typeof phaseInfo.phase === 'string' ? phaseInfo.phase : turn.execution.phase
+
     if (kind === 'interruption_request') {
       const interruptionId = typeof update.interruptionId === 'string' ? update.interruptionId : ''
       if (!interruptionId) return false
+      const toolCallId =
+        typeof update.toolCallId === 'string' && update.toolCallId ? update.toolCallId : undefined
+      const toolName =
+        typeof update.toolName === 'string' && update.toolName ? update.toolName : undefined
+      const enriched = this.enrichInteractionToolMeta(turn, {
+        toolCallId,
+        toolName,
+        toolInput: update.toolInput,
+        phase: currentPhase,
+      })
       const list = this.pendingInteractionsBySession.get(key) ?? []
       const existing = list.find((item) => item.interruptionId === interruptionId)
       if (existing) {
-        // 同一待处理项再次到达：补齐轮次与最新载荷，不重复登记
-        if (!existing.turnId) existing.turnId = turn.turnId
-        return false
+        return this.mergeExistingPendingInteraction(existing, turn.turnId, enriched)
       }
       list.push({
         kind: 'permission',
         interruptionId,
-        ...(typeof update.toolCallId === 'string' && update.toolCallId
-          ? { toolCallId: update.toolCallId }
-          : {}),
-        ...(typeof update.toolName === 'string' && update.toolName
-          ? { toolName: update.toolName }
-          : {}),
+        ...(toolCallId ? { toolCallId } : {}),
+        ...(enriched.toolName ? { toolName: enriched.toolName } : {}),
         ...(typeof update.reason === 'string' && update.reason ? { reason: update.reason } : {}),
         ...(Array.isArray(update.options)
           ? {
               options: update.options.filter((item): item is string => typeof item === 'string'),
             }
           : {}),
-        ...(update.toolInput !== undefined ? { toolInput: update.toolInput } : {}),
+        ...(enriched.toolInput !== undefined ? { toolInput: enriched.toolInput } : {}),
         turnId: turn.turnId,
         receivedAt: Date.now(),
       })
@@ -2820,14 +2932,16 @@ export class AcpTurnManager {
       meta['codebuddy.ai/interruptionRequest'] !== null
     ) {
       const broadcast = meta['codebuddy.ai/interruptionRequest']
-      const toolCallId: string | undefined =
-        typeof meta['codebuddy.ai/toolCallId'] === 'string' && meta['codebuddy.ai/toolCallId']
-          ? meta['codebuddy.ai/toolCallId']
-          : undefined
+      const pickNonEmptyString = (value: unknown): string | undefined =>
+        typeof value === 'string' && value ? value : undefined
+      const toolCallId =
+        pickNonEmptyString(meta['codebuddy.ai/toolCallId']) ??
+        (isRecord(broadcast) ? pickNonEmptyString(broadcast.toolCallId) : undefined) ??
+        (phaseInfo ? pickNonEmptyString(phaseInfo.toolCallId) : undefined)
       const toolName =
-        typeof meta['codebuddy.ai/toolName'] === 'string'
-          ? meta['codebuddy.ai/toolName']
-          : undefined
+        pickNonEmptyString(meta['codebuddy.ai/toolName']) ??
+        (isRecord(broadcast) ? pickNonEmptyString(broadcast.toolName) : undefined) ??
+        (phaseInfo ? pickNonEmptyString(phaseInfo.toolName) : undefined)
       const reason =
         isRecord(broadcast) && typeof broadcast.reason === 'string' ? broadcast.reason : undefined
       const options =
@@ -2842,17 +2956,25 @@ export class AcpTurnManager {
             : undefined
         : undefined
       const interruptionId = broadcastId ?? toolCallId ?? `${kind}:${turn.turnId}:user`
+      const enriched = this.enrichInteractionToolMeta(turn, {
+        toolCallId,
+        toolName,
+        toolInput: isRecord(broadcast) ? broadcast : undefined,
+        phase: currentPhase,
+      })
       const list = this.pendingInteractionsBySession.get(key) ?? []
       const existing = list.find((item) => item.interruptionId === interruptionId)
-      if (existing) return false
+      if (existing) {
+        return this.mergeExistingPendingInteraction(existing, turn.turnId, enriched)
+      }
       list.push({
         kind: 'user',
         interruptionId,
         ...(toolCallId ? { toolCallId } : {}),
-        ...(toolName ? { toolName } : {}),
+        ...(enriched.toolName ? { toolName: enriched.toolName } : {}),
         ...(reason ? { reason } : {}),
         ...(options && options.length ? { options } : {}),
-        ...(isRecord(broadcast) ? { toolInput: broadcast } : {}),
+        ...(enriched.toolInput !== undefined ? { toolInput: enriched.toolInput } : {}),
         turnId: turn.turnId,
         receivedAt: Date.now(),
       })
@@ -2897,14 +3019,7 @@ export class AcpTurnManager {
       this.recordResolved(key, resolved)
       const parsedKey = parseConsoleSessionKey(key)
       if (parsedKey) {
-        const { storyId, sessionId } = parsedKey
-        const turnId = this.sessionSlots.get(key)?.active?.turnId ?? ''
-        this.emit('interaction.resolved', storyId, sessionId, turnId, {
-          interactionId: resolved.interruptionId,
-          toolCallId: resolved.toolCallId,
-          decision: resolved.decision,
-          ...(resolved.turnId ? { turnId: resolved.turnId } : {}),
-        })
+        this.emitResolved(parsedKey.storyId, parsedKey.sessionId, resolved)
       }
     }
     return true
@@ -3109,6 +3224,33 @@ export class AcpTurnManager {
           : typeof update.title === 'string' && update.title
             ? update.title
             : undefined
+      const rawInput =
+        update.rawInput !== undefined && update.rawInput !== null
+          ? update.rawInput
+          : update.input !== undefined && update.input !== null
+            ? update.input
+            : undefined
+      if (toolCallId || toolName === 'AskUserQuestion' || rawInput !== undefined) {
+        let resolvedToolName = toolName
+        let resolvedRawInput = rawInput
+        if (toolCallId) {
+          const map = (turn.toolCallInputsById ??= new Map())
+          const previous = map.get(toolCallId)
+          resolvedToolName = toolName ?? previous?.toolName
+          resolvedRawInput = rawInput !== undefined ? rawInput : previous?.rawInput
+          map.set(toolCallId, {
+            ...(resolvedToolName ? { toolName: resolvedToolName } : {}),
+            ...(resolvedRawInput !== undefined ? { rawInput: resolvedRawInput } : {}),
+          })
+        }
+        if (resolvedToolName === 'AskUserQuestion') {
+          turn.lastAskUserQuestionCall = {
+            ...(toolCallId ? { toolCallId } : {}),
+            toolName: 'AskUserQuestion',
+            ...(resolvedRawInput !== undefined ? { rawInput: resolvedRawInput } : {}),
+          }
+        }
+      }
       const startedAt =
         typeof update.startedAt === 'number' && Number.isFinite(update.startedAt)
           ? update.startedAt
