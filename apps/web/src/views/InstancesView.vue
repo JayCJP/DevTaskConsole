@@ -1245,15 +1245,17 @@ watch(
                             session.id,
                         }"
                       />
-                      <span class="ac-session-name">{{ session.name }}</span>
-                      <span
-                        v-if="sessionMarkOf(requirement.storyId, session.id)"
-                        class="ac-session-exec-mark"
-                        :class="`ac-session-exec-mark--${sessionMarkOf(requirement.storyId, session.id)!.kind}`"
-                        role="status"
-                        :title="sessionMarkOf(requirement.storyId, session.id)!.label"
-                        >{{ sessionMarkOf(requirement.storyId, session.id)!.label }}</span
-                      >
+                      <span class="ac-session-title">
+                        <span class="ac-session-name">{{ session.name }}</span>
+                        <span
+                          v-if="sessionMarkOf(requirement.storyId, session.id)"
+                          class="ac-session-exec-mark"
+                          :class="`ac-session-exec-mark--${sessionMarkOf(requirement.storyId, session.id)!.kind}`"
+                          role="status"
+                          :title="sessionMarkOf(requirement.storyId, session.id)!.label"
+                          >{{ sessionMarkOf(requirement.storyId, session.id)!.label }}</span
+                        >
+                      </span>
                       <small class="ac-session-meta tabular">
                         <span
                           v-if="isCronOwner(session.id, session.name)"
@@ -2022,8 +2024,15 @@ watch(
 .ac-session-select .status-dot {
   grid-area: dot;
 }
-.ac-session-name {
+.ac-session-title {
+  display: flex;
   grid-area: name;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ac-session-name {
+  min-width: 0;
   overflow: hidden;
   font-size: var(--text-sm);
   text-overflow: ellipsis;

@@ -4101,8 +4101,11 @@
   line-height: 1.55;
 }
 
-/* 发射控制条：环境与操作同屏，不拆成向导 */
+/* 发射控制条：环境与操作同屏，不拆成向导；吸顶以便滚动时随时切换环境 */
 .release-control {
+  position: sticky;
+  top: 0;
+  z-index: 5;
   padding: 18px 20px;
 }
 .release-control-row {
@@ -4205,13 +4208,14 @@
   border: 1px solid var(--line-subtle);
   border-radius: var(--radius-md);
   background: var(--surface);
+  box-shadow: var(--shadow-sm);
   transition:
-    border-color 150ms ease,
-    background-color 150ms ease;
+    border-color 0.18s ease,
+    background 0.18s ease,
+    box-shadow 0.18s ease;
 }
 .release-workspace:hover {
-  border-color: var(--line);
-  background: var(--bg-hover);
+  border-color: var(--line-strong);
 }
 .release-workspace-head {
   display: flex;
