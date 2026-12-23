@@ -208,6 +208,24 @@ export interface TurnExecutionSnapshot {
 }
 
 /** 页面级事件负载：带需求、会话、轮次与单调事件序号。 */
+/**
+ * 判断浏览器携带的续传游标是否仍可按增量续传（页面 SSE 订阅与轮次管理器共用同一口径）：
+ * 代次一致（未携带代次视为一致）、游标不领先于当前边界、且不早于缓冲起点。
+ * @param after 浏览器携带的续传游标
+ * @param stream 当前流状态：代次 / 边界序号 / 缓冲内最早事件序号（无缓冲时为边界 + 1）
+ * @returns 可增量续传返回 true；否则应发 `resync.required` 并重新同步
+ */
+export function isResumableCursor(
+  after: { sequence: number; generation?: number },
+  stream: { generation: number; boundary: number; oldest: number },
+): boolean {
+  const generationMatches = after.generation === undefined || after.generation === stream.generation
+  // 游标不能领先于当前边界（伪造或来自其它实例）：按过期处理，强制快照重新同步
+  const sequenceValid = after.sequence >= 0 && after.sequence <= stream.boundary
+  return generationMatches && sequenceValid && after.sequence >= stream.oldest - 1
+}
+
+/** 页面级事件负载：带需求、会话、轮次与单调事件序号。 */
 export interface ConsoleEvent {
   type: ConsoleEventType
   /** 流内事件种类：普通轮次事件缺省；`snapshot` / `resync.required` 为订阅控制事件，不占会话序号 */
@@ -290,6 +308,11 @@ export interface TurnManagerDeps {
   logSubscriber?: (entry: AcpSubscriberLog) => void
   /** 可选：轮次管理器自己的代次（缺省用 Date.now()；测试可注入固定值区分「旧进程」与「新进程」） */
   generation?: number
+  /**
+   * 可选：托管轮次改变会话（受理新轮次使新会话进入列表；轮次落定刷新名称/消息数/更新时间）时通知，
+   * 由调用方按与定时任务一致的口径失效该 Story 的会话列表缓存（口径见 server.ts 的 onSessionMutated）。
+   */
+  onSessionMutated?: (input: { storyId: string; sessionId: string }) => void
   /** 可选：被跳过的配置子项记录器（只含配置标识与原因，不含对话正文） */
   logConfigSkip?: (entry: {
     storyId: string
@@ -1000,12 +1023,12 @@ export class AcpTurnManager {
       }
     }
     if (after) {
-      const generationMatches =
-        after.generation === undefined || after.generation === this.getStreamGeneration()
-      // 游标不能领先于当前边界（伪造或来自其它实例）：按过期处理，强制快照重新同步
-      const sequenceValid = after.sequence >= 0 && after.sequence <= boundary
-      const oldest = this.recentEvents[0]?.sequence ?? boundary + 1
-      if (generationMatches && sequenceValid && after.sequence >= oldest - 1) {
+      const resumable = isResumableCursor(after, {
+        generation: this.getStreamGeneration(),
+        boundary,
+        oldest: this.recentEvents[0]?.sequence ?? boundary + 1,
+      })
+      if (resumable) {
         for (const event of this.recentEvents) {
           if (event.sequence > after.sequence) deliverBoundary(event)
         }
@@ -1536,6 +1559,8 @@ export class AcpTurnManager {
     // 同一主会话同时只允许一个主动轮次；GET 通知按当前活动轮次归属，绝不写入未登记会话。
     slot.active = turn
     slot.retiredAt = undefined
+    // 受理新轮次：该会话即将产生消息（新会话也会随之进入上游列表），通知调用方失效会话列表缓存
+    this.notifySessionMutated(turn)
     this.emit('turn.accepted', storyId, sessionId, turnId, {
       status: 'accepted',
       execution: { ...turn.execution },
@@ -1749,7 +1774,7 @@ export class AcpTurnManager {
    * @returns 归一化后的配置项列表与被跳过的非法子项配置标识（无回执时为空）
    */
   private readConfigOptionsReply(
-    scope: { storyId: string; sessionId: string; configId?: string },
+    scope: Pick<ManagedSettingScope, 'storyId' | 'sessionId' | 'configId'>,
     result: unknown,
   ): Partial<ManagedSettingResult> {
     if (!isRecord(result) || !Array.isArray(result.configOptions)) return {}
@@ -3906,6 +3931,8 @@ export class AcpTurnManager {
     }
     const now = Date.now()
     turn.settled = true
+    // 轮次落定：会话的消息数/更新时间等列表字段随之变化，通知调用方失效会话列表缓存
+    this.notifySessionMutated(turn)
     // 轮次已落定：唤醒等待它收敛的新消息受理流程（取消确认后的短暂等待）。
     this.resolveSettleWaiters(turn.turnId, true)
     const next: TurnExecutionSnapshot = {
@@ -3942,6 +3969,21 @@ export class AcpTurnManager {
       ...(next.stopReason ? { stopReason: next.stopReason } : {}),
       ...(next.errorMessage ? { message: next.errorMessage } : {}),
     })
+  }
+
+  /**
+   * 通知调用方该轮次所属会话已发生变更（受理新轮次 / 轮次落定）；未注入回调时为 no-op。
+   * 回调异常不中断轮次主流程。
+   * @param turn 发生变更的托管轮次
+   * @returns 无返回值
+   */
+  private notifySessionMutated(turn: ManagedTurn): void {
+    const { storyId, sessionId } = turn.key
+    try {
+      this.deps.onSessionMutated?.({ storyId, sessionId })
+    } catch {
+      // 缓存失效回调异常不影响轮次受理/落定
+    }
   }
 
   /**

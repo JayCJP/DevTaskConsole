@@ -33,6 +33,7 @@ import {
 import {
   invalidateLiveSession,
   invalidateSessionCost,
+  invalidateSessionList,
   invalidateSessionReplay,
   invalidateSessionsCache,
   invalidateStorySessionDetails,
@@ -848,6 +849,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     logReconnect: logAcpReconnect,
     // 被单独跳过的配置子项：只记录配置标识与原因，不含配置值或正文
     logConfigSkip: (entry) => app.log.warn(entry, 'ACP config sub-option skipped'),
+    // 托管轮次（受理 / 落定）改变会话列表内容：只清该 Story 的列表缓存让下次读取重新拉取；
+    // 不用 invalidateSessionsCache（会连同回放增量 / 待合并队列一起清，丢失页面正在观看的当前轮次回放）
+    onSessionMutated: ({ storyId }) => invalidateSessionList(storyId),
     // 增量缓存/订阅者溢出日志（脱敏）
     logOverflow: (entry) => {
       try {
