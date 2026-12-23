@@ -955,8 +955,22 @@ async function commitRename(storyId: string, session: CodeBuddySession): Promise
 }
 
 async function confirmDelete(storyId: string, sessionId: string): Promise<void> {
+  const deleted = await agent.deleteSession(storyId, sessionId)
+  if (deleted || agent.pendingDeleteConfirm.value?.sessionId !== sessionId) {
+    confirmingDeleteId.value = null
+  }
+}
+
+async function confirmPendingDelete(): Promise<void> {
+  const deleted = await agent.confirmPendingDeleteSession()
+  if (deleted || !agent.pendingDeleteConfirm.value) {
+    confirmingDeleteId.value = null
+  }
+}
+
+function cancelDeleteConfirm(): void {
   confirmingDeleteId.value = null
-  await agent.deleteSession(storyId, sessionId)
+  agent.cancelPendingDeleteSession()
 }
 
 async function copyMessage(msg: AcpChatMessage): Promise<void> {
@@ -1024,6 +1038,7 @@ const decisionLabels: Record<string, string> = {
 watch(selectedStoryId, () => {
   renamingSessionId.value = null
   confirmingDeleteId.value = null
+  agent.cancelPendingDeleteSession()
 })
 
 /** 轮次执行中每秒刷新已用时间；空闲时停止计时器，避免无意义重渲染 */
@@ -1263,23 +1278,48 @@ watch(
                     </div>
                   </template>
                   <div
-                    v-if="confirmingDeleteId === session.id"
+                    v-if="
+                      confirmingDeleteId === session.id ||
+                      (agent.pendingDeleteConfirm.value?.storyId === requirement.storyId &&
+                        agent.pendingDeleteConfirm.value?.sessionId === session.id)
+                    "
                     class="ac-delete-confirm"
                     role="alert"
                   >
-                    <span v-if="isCronOwner(session.id, session.name)"
-                      >该会话是
-                      {{ cronTasksOfSession(session.id).length || 1 }}
-                      个定时任务的专属会话，删除后任务将在下次操作自动重建专属会话；仍删除？</span
+                    <template
+                      v-if="
+                        agent.pendingDeleteConfirm.value?.storyId === requirement.storyId &&
+                        agent.pendingDeleteConfirm.value?.sessionId === session.id
+                      "
                     >
-                    <span v-else>删除该会话及其记录？</span>
-                    <el-button
-                      size="small"
-                      type="danger"
-                      @click="confirmDelete(requirement.storyId, session.id)"
-                      >删除</el-button
-                    >
-                    <el-button size="small" @click="confirmingDeleteId = null">取消</el-button>
+                      <span>
+                        {{ agent.pendingDeleteConfirm.value.message }}
+                        <template v-if="agent.pendingDeleteConfirm.value.affectedTasks.length">
+                          （受影响任务：{{
+                            agent.pendingDeleteConfirm.value.affectedTasks.join('、')
+                          }}）
+                        </template>
+                      </span>
+                      <el-button size="small" type="danger" @click="confirmPendingDelete"
+                        >仍要删除</el-button
+                      >
+                      <el-button size="small" @click="cancelDeleteConfirm">取消</el-button>
+                    </template>
+                    <template v-else>
+                      <span v-if="isCronOwner(session.id, session.name)"
+                        >该会话是
+                        {{ cronTasksOfSession(session.id).length || 1 }}
+                        个定时任务的专属会话，删除后任务将在下次操作自动重建专属会话；仍删除？</span
+                      >
+                      <span v-else>删除该会话及其记录？</span>
+                      <el-button
+                        size="small"
+                        type="danger"
+                        @click="confirmDelete(requirement.storyId, session.id)"
+                        >删除</el-button
+                      >
+                      <el-button size="small" @click="cancelDeleteConfirm">取消</el-button>
+                    </template>
                   </div>
                 </div>
               </div>

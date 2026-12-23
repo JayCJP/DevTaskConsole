@@ -69,6 +69,7 @@ function snapshot(): Snapshot {
 function stubSupervisor(
   overrides: {
     inspect?: (storyId?: string) => Promise<unknown>
+    ensureRunning?: (storyId?: string) => Promise<unknown>
     stop?: () => Promise<unknown>
     remove?: () => Promise<unknown>
   } = {},
@@ -87,6 +88,9 @@ function stubSupervisor(
         status: 'running',
         updatedAt: '2026-01-01T00:00:00.000Z',
       })),
+  )
+  const ensureRunning = vi.fn(
+    overrides.ensureRunning ?? (async (storyId?: string) => inspect(storyId)),
   )
   const stop = vi.fn(
     overrides.stop ??
@@ -113,7 +117,7 @@ function stubSupervisor(
     stop,
     remove,
     list: vi.fn(async () => []),
-    ensureRunning: vi.fn(),
+    ensureRunning,
   } as unknown as StoryServiceSupervisor
   return { supervisor, inspect, stop, remove }
 }
@@ -506,13 +510,16 @@ describe('cron control API', () => {
     expect(body.warnings.join('')).toContain('已忽略')
     // 不再解析当前活会话/最近会话
     expect(client.resolveSessionId).not.toHaveBeenCalled()
-    // ACP 通道：connect → initialize → session/new（带 cwd 与 mcpServers: []）→ DELETE 断开；
-    // 随后再 connect → initialize → session/resume → session/prompt 写初始化消息 → DELETE 断开
-    expect(api.request).toHaveBeenCalledWith(servicePort, '/api/v1/acp/connect', 'POST', {})
+    // ACP 通道统一复用 AcpConnectionOwner：仅建连/initialize 一次，随后在同一连接上完成 session/new 与初始化 prompt，
+    // 不自行调用 DELETE /api/v1/acp（连接与回收由 AcpConnectionOwner 统一管理）
+    expect(
+      api.request.mock.calls.filter(
+        ([, path, method]) => path === '/api/v1/acp/connect' && method === 'POST',
+      ),
+    ).toHaveLength(1)
     expect(acpPosts.map((post) => post.method)).toEqual([
       'initialize',
       'session/new',
-      'initialize',
       'session/resume',
       'session/prompt',
     ])
@@ -520,10 +527,7 @@ describe('cron control API', () => {
       method: 'session/new',
       params: { cwd: 'C:/workspaces/work-one/repo-a', mcpServers: [] },
     })
-    expect(disconnects).toEqual([
-      { path: '/api/v1/acp', method: 'DELETE' },
-      { path: '/api/v1/acp', method: 'DELETE' },
-    ])
+    expect(disconnects).toEqual([])
     // 上游创建任务用专属会话作为 owner
     expect(client.create).toHaveBeenCalledWith(
       servicePort,
@@ -1981,5 +1985,148 @@ describe('cron owner 写路径其余入口（删除任务 / 派发 / 执行记�
       rebuilt: true,
       ownerSessionId: 'owner-session-rebuilt',
     })
+  })
+
+  it('同 Story 有交互式 ACP 轮次在途时，创建与派发定时任务返回 409 CRON_OWNER_BUSY 且不打断在途流；unconfirmed 落定后恢复可用', async () => {
+    let releasePromptStream: (() => void) | undefined
+    const acpMethods: string[] = []
+    const api = {
+      request: vi.fn(
+        async (_port: number, path: string, method: string, body?: unknown): Promise<unknown> => {
+          if (path === '/api/v1/acp/connect' && method === 'POST') {
+            return { connectionId: 'conn-shared', sessionToken: 'token-shared' }
+          }
+          if (path === '/api/v1/acp' && method === 'POST') {
+            const record = body as Record<string, unknown>
+            acpMethods.push(String(record.method))
+            return acpStreamBody(
+              String(record.method),
+              String(record.id),
+              'owner-after-unconfirmed',
+            )
+          }
+          if (path === '/api/v1/sessions/live' && method === 'GET') {
+            return { data: { sessionId: 'session-main', writerOccupied: false } }
+          }
+          return {}
+        },
+      ),
+      openStream: vi.fn(
+        async (
+          _port: number,
+          path: string,
+          signal: AbortSignal,
+          init?: { method?: string; body?: unknown },
+        ) => {
+          if (path === '/api/v1/acp' && (!init?.method || init.method === 'GET')) {
+            return new Response(
+              new ReadableStream({
+                start(controller) {
+                  signal.addEventListener('abort', () => {
+                    try {
+                      controller.close()
+                    } catch {
+                      // ignore
+                    }
+                  })
+                },
+              }),
+              {
+                status: 200,
+                headers: { 'content-type': 'text/event-stream' },
+              },
+            )
+          }
+          const record = (
+            typeof init?.body === 'string' ? JSON.parse(init.body) : (init?.body ?? {})
+          ) as { method?: string }
+          acpMethods.push(String(record.method ?? ''))
+          // 挂起无 stopReason 的 POST 流，模拟交互式在途轮次，随后以 EOF 落定为 unconfirmed（settled=true）
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              releasePromptStream = () => {
+                controller.close()
+              }
+            },
+          })
+          return new Response(stream, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          })
+        },
+      ),
+    } as unknown as CodeBuddyApi
+    const client = stubClient({
+      create: vi.fn().mockResolvedValue({ id: 'task-after' }),
+      renameSession: vi.fn().mockResolvedValue(undefined),
+      deleteSession: vi.fn().mockResolvedValue(undefined),
+    })
+    const { app } = await buildApp({ client, api })
+
+    // 1) 在 STORY-1 下启动一个交互式 ACP 轮次
+    const promptRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/sessions/session-main/prompt',
+      headers,
+      payload: { sendId: 'send-active-1', prompt: [{ type: 'text', text: '在途提问' }] },
+    })
+    expect(promptRes.statusCode).toBe(202)
+    await vi.waitFor(() => {
+      expect(acpMethods).toContain('session/prompt')
+    })
+
+    // 2) 同 Story 存在未落定轮次：派发与新建定时任务立即返回 409 CRON_OWNER_BUSY，不抢占连接也不新开 connect
+    const busyDispatch = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crons/task-1/dispatch',
+      headers,
+      payload: {},
+    })
+    expect(busyDispatch.statusCode).toBe(409)
+    expect(busyDispatch.json()).toMatchObject({ error: { code: 'CRON_OWNER_BUSY' } })
+
+    const busyCreate = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crons',
+      headers,
+      payload: {
+        storyId: 'STORY-1',
+        cron: '15 * * * *',
+        prompt: '巡检',
+        mode: 'query_only',
+      },
+    })
+    expect(busyCreate.statusCode).toBe(409)
+    expect(busyCreate.json()).toMatchObject({ error: { code: 'CRON_OWNER_BUSY' } })
+    expect(acpMethods).not.toContain('session/new')
+
+    // 3) 交互轮次 POST 流无终态 EOF 落定为 unconfirmed（settled=true）：不再阻塞定时任务复用共享连接
+    releasePromptStream?.()
+    await vi.waitFor(async () => {
+      const statusRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/stories/STORY-1/sessions/session-main/status',
+        headers,
+      })
+      expect(statusRes.json<{ turn?: { state?: string } }>().turn?.state).toBe('unconfirmed')
+    })
+
+    const unblockedCreate = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crons',
+      headers,
+      payload: {
+        storyId: 'STORY-1',
+        cron: '15 * * * *',
+        prompt: '巡检',
+        mode: 'query_only',
+      },
+    })
+    expect(unblockedCreate.statusCode).toBe(201)
+    expect(unblockedCreate.json()).toMatchObject({
+      taskId: 'task-after',
+      ownerSessionId: 'owner-after-unconfirmed',
+    })
+    expect(acpMethods).toContain('session/new')
   })
 })

@@ -2988,6 +2988,23 @@ export class AcpTurnManager {
   }
 
   /**
+   * 判断指定 Story 当前是否存在尚未落定的活动 ACP 轮次（只读内存状态，不发起上游请求）。
+   * 仅检查 `!turn.settled`，已进入 `unconfirmed`（`settled=true`）的轮次不视为活跃占用，
+   * 避免长期阻塞该 Story 后续创建/绑定或恢复定时任务。
+   * @param storyId 需求 ID
+   * @returns 存在未落定轮次时返回 true
+   */
+  hasActiveStoryTurn(storyId: string): boolean {
+    if (this.closed) return false
+    for (const slot of this.sessionSlots.values()) {
+      const turn = slot.active
+      if (!turn || turn.key.storyId !== storyId || turn.invalidated) continue
+      if (!turn.settled) return true
+    }
+    return false
+  }
+
+  /**
    * 将一条 session/update 应用到轮次的执行状态，并在变化时广播 turn.status / turn.finished。
    * @param turn 轮次
    * @param update 归一化后的 SessionUpdate 体

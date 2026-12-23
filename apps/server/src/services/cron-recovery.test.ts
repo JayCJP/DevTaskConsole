@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { CronMappingStore, CronTaskMapping } from '../aggregator/cron-data.js'
+import { AcpConnectionOwner } from './acp-connection-owner.js'
 import type { CodeBuddyApi } from './codebuddy-api.js'
 import type { ScheduledTaskClient } from './scheduled-tasks.js'
 import type { StoryServiceSupervisor } from './story-service-supervisor.js'
@@ -225,5 +226,56 @@ describe('restoreCronOwners owner 重建与恢复', () => {
     const result = await restoreCronOwners(deps)
     expect(result).toEqual({ restored: [], skipped: [], failed: [] })
     expect(stubs.update).not.toHaveBeenCalled()
+  })
+
+  it('注入 connectionOwner 时重建缺失 owner 复用共享连接；isStoryAcpBusy 为 true 时不抢占并记入 failed', async () => {
+    const { deps, stubs } = buildWorld({
+      sessions: ['session-main'],
+      mappings: [
+        {
+          taskId: 'task-1',
+          storyId: 'STORY-1',
+          ownerSessionId: 'session-owner-deleted',
+          mode: 'query_only',
+          pausedByServiceStop: true,
+        },
+      ],
+    })
+    const connectionOwner = new AcpConnectionOwner({
+      ensureStoryService: vi.fn().mockResolvedValue({
+        storyId: 'STORY-1',
+        port: 60299,
+        cwd: 'C:/workspaces/work-one/repo-a',
+        status: 'running',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      }),
+      api: deps.api!,
+      idleReleaseMs: 0,
+    })
+
+    // 在途忙时让路并保持任务暂停
+    const busyRes = await restoreCronOwners({
+      ...deps,
+      connectionOwner,
+      isStoryAcpBusy: () => true,
+    })
+    expect(busyRes).toEqual({ restored: [], skipped: [], failed: ['task-1'] })
+    expect(stubs.request).not.toHaveBeenCalled()
+
+    // 空闲时复用共享连接重建，不自行 DELETE /api/v1/acp
+    const okRes = await restoreCronOwners({
+      ...deps,
+      connectionOwner,
+      isStoryAcpBusy: () => false,
+    })
+    expect(okRes).toEqual({ restored: ['task-1'], skipped: [], failed: [] })
+    expect(stubs.request).not.toHaveBeenCalledWith(
+      60299,
+      '/api/v1/acp',
+      'DELETE',
+      undefined,
+      expect.anything(),
+    )
+    connectionOwner.releaseAll()
   })
 })

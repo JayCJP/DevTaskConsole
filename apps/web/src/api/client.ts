@@ -2,14 +2,15 @@ const tokenStorageKey = 'devtask-console-token'
 
 export class ApiError extends Error {
   readonly status: number
+  readonly code?: string
+  readonly payload?: unknown
 
-  constructor(
-    message: string,
-    status: number,
-  ) {
+  constructor(message: string, status: number, options?: { code?: string; payload?: unknown }) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    if (options?.code !== undefined) this.code = options.code
+    if (options?.payload !== undefined) this.payload = options.payload
   }
 }
 
@@ -80,12 +81,34 @@ export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T
   const response = await fetch(path, { ...init, headers })
   const payload: unknown = await response.json().catch(() => undefined)
   if (!response.ok) {
+    const code = errorCodeOf(payload)
     throw new ApiError(
-      errorMessageOf(payload, response.statusText || `Request failed with status ${response.status}.`),
+      errorMessageOf(
+        payload,
+        response.statusText || `Request failed with status ${response.status}.`,
+      ),
       response.status,
+      { ...(code ? { code } : {}), ...(payload !== undefined ? { payload } : {}) },
     )
   }
   return payload as T
+}
+
+/**
+ * 从错误响应中提取机器可读错误码。
+ * @param payload 响应 JSON
+ * @returns 错误码（存在时）
+ */
+function errorCodeOf(payload: unknown): string | undefined {
+  if (typeof payload !== 'object' || payload === null) return undefined
+  const record = payload as Record<string, unknown>
+  const nested = record.error
+  if (typeof nested === 'object' && nested !== null) {
+    const code = (nested as Record<string, unknown>).code
+    if (typeof code === 'string' && code) return code
+  }
+  if (typeof record.code === 'string' && record.code) return record.code
+  return undefined
 }
 
 /**

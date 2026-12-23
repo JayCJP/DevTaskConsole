@@ -174,6 +174,8 @@ export interface ServerOptions {
   acpGeneration?: number
   /** 注入 Node 侧 ACP 连接所有者（测试可替换） */
   acpConnectionOwner?: AcpConnectionOwner
+  /** 内部/生命周期回调：ACP 连接所有者与轮次管理器就绪后通知（供启动恢复复用共享连接） */
+  onAcpReady?: (acp: { connectionOwner: AcpConnectionOwner; turnManager: AcpTurnManager }) => void
   /** 可选的 ACP 断线恢复日志回调（测试可捕获；缺省写入应用日志器，不含正文/审批内容/凭据） */
   logAcpReconnect?: (entry: UpstreamReconnectLog) => void
   /**
@@ -663,6 +665,94 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   }
   const cronExecutions =
     options.cronExecutionReader ?? new CronExecutionReader(workspacesRoot, scheduledTasks)
+  // 控制台侧脱敏日志（只含元信息，不含正文、审批内容或凭据）
+  const logAcpReconnect = (entry: UpstreamReconnectLog): void => {
+    try {
+      if (options.logAcpReconnect) options.logAcpReconnect(entry)
+      else app.log.warn(entry, 'ACP upstream reconnect')
+    } catch {
+      // 日志输出异常不影响恢复流程
+    }
+  }
+  /** 轮次管理器引用：连接所有者的释放回调在装配完成后才会被触发（闭包延迟读取） */
+  const acpTurnRef: { manager?: AcpTurnManager } = {}
+  const acpConnectionOwner =
+    options.acpConnectionOwner ??
+    new AcpConnectionOwner({
+      ensureStoryService,
+      api: codeBuddyApi,
+      ...(options.acpIdleReleaseMs !== undefined
+        ? { idleReleaseMs: options.acpIdleReleaseMs }
+        : {}),
+      // 连接释放（空闲/停止/替换/关闭）按归属清理轮次管理器的订阅、计时器与缓冲
+      onReleased: (storyId, info) => {
+        try {
+          if (info.reason === 'idle' || info.reason === 'replaced') {
+            // 空闲/替换：只清理旧代次的缓冲与订阅（不停止通知流，通知流按退避自行重连）
+            // 不在此主动停止，让通知流在连接重新建立后继续
+            return
+          }
+          acpTurnRef.manager?.cleanupStory(storyId)
+        } catch {
+          // 清理异常不影响关闭/释放主流程
+        }
+      },
+      log: (entry) => {
+        try {
+          app.log.info(entry, 'ACP connection lifecycle')
+        } catch {
+          // 日志异常不影响连接流程
+        }
+      },
+    })
+  const turnManagerOptions = {
+    ...(options.acpTrace !== undefined
+      ? {
+          trace: {
+            maxEvents: options.acpTrace.maxEvents,
+            maxBytes: options.acpTrace.maxBytes,
+            retentionMs: options.acpTrace.retentionMs,
+          },
+        }
+      : {}),
+    ...(options.acpGeneration !== undefined ? { generation: options.acpGeneration } : {}),
+  }
+  const acpTurnManager = new AcpTurnManager({
+    ensureStoryService,
+    api: codeBuddyApi,
+    connectionOwner: acpConnectionOwner,
+    // 断线恢复结构化日志：只记录方向、原因码、重连结果、补齐数量与终态来源，不含正文/审批内容/凭据
+    logReconnect: logAcpReconnect,
+    // 被单独跳过的配置子项：只记录配置标识与原因，不含配置值或正文
+    logConfigSkip: (entry) => app.log.warn(entry, 'ACP config sub-option skipped'),
+    // 托管轮次（受理 / 落定）改变会话列表内容：只清该 Story 的列表缓存让下次读取重新拉取；
+    // 不用 invalidateSessionsCache（会连同回放增量 / 待合并队列一起清，丢失页面正在观看的当前轮次回放）
+    onSessionMutated: ({ storyId }) => invalidateSessionList(storyId),
+    // 增量缓存/订阅者溢出日志（脱敏）
+    logOverflow: (entry) => {
+      try {
+        app.log.warn(entry, 'ACP trace cache overflow')
+      } catch {
+        // 日志异常不影响主流程
+      }
+    },
+    // 页面级 SSE 订阅者诊断日志（慢订阅者/写背压/断开，脱敏）
+    logSubscriber: (entry) => {
+      try {
+        app.log.warn(entry, 'ACP event subscriber')
+      } catch {
+        // 日志异常不影响主流程
+      }
+    },
+    ...turnManagerOptions,
+  })
+  acpTurnRef.manager = acpTurnManager
+  options.onAcpReady?.({ connectionOwner: acpConnectionOwner, turnManager: acpTurnManager })
+  app.addHook('onClose', async () => {
+    // 关闭顺序（ADR-0014）：先停止接收并等待后台任务与轮次收敛，再释放连接句柄与运行权（不发上游请求）
+    await acpTurnManager.close()
+    acpConnectionOwner.releaseAll()
+  })
   // 定时巡检用例服务：HTTP 路由与 MCP 工具共用同一实例
   const cronService = new CronService({
     cronFacts: cronFactsProvider,
@@ -677,6 +767,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     api: codeBuddyApi,
     executions: cronExecutions,
     mappings: cronMappings,
+    connectionOwner: acpConnectionOwner,
+    isStoryAcpBusy: (storyId) => acpTurnManager.hasActiveStoryTurn(storyId),
     log: options.cronLog ?? ((message) => app.log.warn(message)),
     // 后台 ACP（派发 / 专属会话重建）改变会话回放/用量或新增会话时失效会话缓存
     onSessionMutated: ({ storyId, sessionId, created }) => {
@@ -803,93 +895,6 @@ export function buildServer(options: ServerOptions): FastifyInstance {
 
   // 定时巡检路由与 MCP 工具共用同一用例服务
   registerCronRoutes(app, { cronService, onCronsChanged: notifier.cronChanged })
-  // 控制台侧脱敏日志（只含元信息，不含正文、审批内容或凭据）
-  const logAcpReconnect = (entry: UpstreamReconnectLog): void => {
-    try {
-      if (options.logAcpReconnect) options.logAcpReconnect(entry)
-      else app.log.warn(entry, 'ACP upstream reconnect')
-    } catch {
-      // 日志输出异常不影响恢复流程
-    }
-  }
-  /** 轮次管理器引用：连接所有者的释放回调在装配完成后才会被触发（闭包延迟读取） */
-  const acpTurnRef: { manager?: AcpTurnManager } = {}
-  const acpConnectionOwner =
-    options.acpConnectionOwner ??
-    new AcpConnectionOwner({
-      ensureStoryService,
-      api: codeBuddyApi,
-      ...(options.acpIdleReleaseMs !== undefined
-        ? { idleReleaseMs: options.acpIdleReleaseMs }
-        : {}),
-      // 连接释放（空闲/停止/替换/关闭）按归属清理轮次管理器的订阅、计时器与缓冲
-      onReleased: (storyId, info) => {
-        try {
-          if (info.reason === 'idle' || info.reason === 'replaced') {
-            // 空闲/替换：只清理旧代次的缓冲与订阅（不停止通知流，通知流按退避自行重连）
-            // 不在此主动停止，让通知流在连接重新建立后继续
-            return
-          }
-          acpTurnRef.manager?.cleanupStory(storyId)
-        } catch {
-          // 清理异常不影响关闭/释放主流程
-        }
-      },
-      log: (entry) => {
-        try {
-          app.log.info(entry, 'ACP connection lifecycle')
-        } catch {
-          // 日志异常不影响连接流程
-        }
-      },
-    })
-  const turnManagerOptions = {
-    ...(options.acpTrace !== undefined
-      ? {
-          trace: {
-            maxEvents: options.acpTrace.maxEvents,
-            maxBytes: options.acpTrace.maxBytes,
-            retentionMs: options.acpTrace.retentionMs,
-          },
-        }
-      : {}),
-    ...(options.acpGeneration !== undefined ? { generation: options.acpGeneration } : {}),
-  }
-  const acpTurnManager = new AcpTurnManager({
-    ensureStoryService,
-    api: codeBuddyApi,
-    connectionOwner: acpConnectionOwner,
-    // 断线恢复结构化日志：只记录方向、原因码、重连结果、补齐数量与终态来源，不含正文/审批内容/凭据
-    logReconnect: logAcpReconnect,
-    // 被单独跳过的配置子项：只记录配置标识与原因，不含配置值或正文
-    logConfigSkip: (entry) => app.log.warn(entry, 'ACP config sub-option skipped'),
-    // 托管轮次（受理 / 落定）改变会话列表内容：只清该 Story 的列表缓存让下次读取重新拉取；
-    // 不用 invalidateSessionsCache（会连同回放增量 / 待合并队列一起清，丢失页面正在观看的当前轮次回放）
-    onSessionMutated: ({ storyId }) => invalidateSessionList(storyId),
-    // 增量缓存/订阅者溢出日志（脱敏）
-    logOverflow: (entry) => {
-      try {
-        app.log.warn(entry, 'ACP trace cache overflow')
-      } catch {
-        // 日志异常不影响主流程
-      }
-    },
-    // 页面级 SSE 订阅者诊断日志（慢订阅者/写背压/断开，脱敏）
-    logSubscriber: (entry) => {
-      try {
-        app.log.warn(entry, 'ACP event subscriber')
-      } catch {
-        // 日志异常不影响主流程
-      }
-    },
-    ...turnManagerOptions,
-  })
-  acpTurnRef.manager = acpTurnManager
-  app.addHook('onClose', async () => {
-    // 关闭顺序（ADR-0014）：先停止接收并等待后台任务与轮次收敛，再释放连接句柄与运行权（不发上游请求）
-    await acpTurnManager.close()
-    acpConnectionOwner.releaseAll()
-  })
   registerStoryServiceRoutes(app, {
     supervisor: storyServiceSupervisor,
     onServiceReleased: (storyId) => {
@@ -1214,6 +1219,7 @@ export async function startConsoleServer(
       new ServiceMonitor({ supervisor: storyServiceSupervisor, workspacesRoot })
     const agentSessions = options.agentSessionStore ?? new AgentSessionStore(dataDirectory)
     let pageNotifier: PageChangeNotifier | undefined
+    let acpRuntime: { connectionOwner: AcpConnectionOwner; turnManager: AcpTurnManager } | undefined
 
     app = buildServer({
       ...options,
@@ -1231,6 +1237,10 @@ export async function startConsoleServer(
       onPageChangeReady: (notifier) => {
         pageNotifier = notifier
         options.onPageChangeReady?.(notifier)
+      },
+      onAcpReady: (acp) => {
+        acpRuntime = acp
+        options.onAcpReady?.(acp)
       },
     })
     const runningApp = app
@@ -1286,6 +1296,13 @@ export async function startConsoleServer(
             supervisor: storyServiceSupervisor,
             client: scheduledTasks,
             api: codeBuddyApi,
+            ...(acpRuntime
+              ? {
+                  connectionOwner: acpRuntime.connectionOwner,
+                  isStoryAcpBusy: (storyId: string) =>
+                    acpRuntime!.turnManager.hasActiveStoryTurn(storyId),
+                }
+              : {}),
             log: (message) => runningApp.log.info({ code: 'CRON_OWNER_RECOVERY' }, message),
             onSessionMutated: ({ storyId, sessionId, created }) => {
               pageNotifier?.cronChanged()

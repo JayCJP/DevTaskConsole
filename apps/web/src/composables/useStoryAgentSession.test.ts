@@ -4722,3 +4722,390 @@ describe('useStoryAgentSession Web QA 修复回归（BUG-01 / BUG-03 / OBS-03）
     agent.stopConsoleEventStream({ reset: true })
   })
 })
+
+describe('useStoryAgentSession 同 Story 在途守卫与延后恢复（任务 A）', () => {
+  function createSsePushStream() {
+    const encoder = new TextEncoder()
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller
+      },
+    })
+    return {
+      response: (init?: { signal?: AbortSignal }) => {
+        init?.signal?.addEventListener('abort', () => {
+          try {
+            streamController?.error(new DOMException('aborted', 'AbortError'))
+          } catch {
+            // 已关闭
+          }
+        })
+        return new Response(body, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        })
+      },
+      push(event: Record<string, unknown>) {
+        streamController?.enqueue(
+          encoder.encode(`event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`),
+        )
+      },
+    }
+  }
+
+  beforeEach(() => {
+    mockedRequest.mockReset()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('同 Story 会话 A 在途时切到空闲历史会话 B：跳过 session/resume(B) 且不置 settingsUnavailable，A 结束后自动补做并可正常发送', async () => {
+    const storyId = 'story-defer'
+    const sse = createSsePushStream()
+    const rpcCalls: Array<{ storyId: string; method: string; sessionId?: string }> = []
+    const promptCalls: Array<{ url: string; body: string }> = []
+
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) {
+        return {
+          sessions: [
+            { id: 'session-a', name: '会话 A', createdAt: 1, updatedAt: 1 },
+            { id: 'session-b', name: '会话 B', createdAt: 2, updatedAt: 2 },
+          ],
+          pinned: [],
+        }
+      }
+      if (path.includes('/sessions/session-b/replay')) {
+        return {
+          sessionId: 'session-b',
+          cwd: '/ws/story-defer',
+          events: [
+            {
+              sessionUpdate: 'agent_message_chunk',
+              messageId: 'hist-b',
+              content: { type: 'text', text: 'B 历史消息' },
+              _meta: { 'codebuddy.ai/messageId': 'hist-b' },
+            },
+          ],
+        }
+      }
+      if (path.includes('/replay'))
+        return { sessionId: 'session-a', cwd: '/ws/story-defer', events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      if (path.endsWith('/status')) return { storyId, tracked: false, pendingInteractions: [] }
+      return {}
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init: RequestInit = {}) => {
+        const url = String(input)
+        if (url.startsWith('/api/v1/events')) {
+          return sse.response({ signal: init.signal ?? undefined })
+        }
+        if (url.includes('/sessions/') && url.endsWith('/prompt')) {
+          promptCalls.push({ url, body: String(init.body ?? '') })
+          const turnId = url.includes('session-b') ? 'turn-b' : 'turn-a'
+          return new Response(JSON.stringify({ turnId, status: 'accepted', duplicate: false }), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        if (url.endsWith('/acp')) {
+          const body = JSON.parse(String(init.body ?? '{}')) as {
+            id?: number
+            method?: string
+            params?: { sessionId?: string }
+          }
+          const match = url.match(/\/stories\/([^/]+)\/acp/)
+          rpcCalls.push({
+            storyId: match?.[1] ?? '',
+            method: String(body.method ?? ''),
+            sessionId: body.params?.sessionId,
+          })
+          return sseResponse([
+            {
+              jsonrpc: '2.0',
+              id: body.id ?? 1,
+              result: {
+                models: {
+                  currentModelId: body.params?.sessionId === 'session-b' ? 'model-b' : 'model-a',
+                  availableModels: [{ modelId: 'model-b', name: 'Model B' }],
+                },
+              },
+            },
+          ])
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession()
+    // 1) 空闲状态下打开 A：正常执行 session/resume(A)
+    await agent.openSession(storyId, 'session-a')
+    await flushAsync()
+    expect(
+      rpcCalls.filter((c) => c.method === 'session/resume' && c.sessionId === 'session-a'),
+    ).toHaveLength(1)
+
+    // 2) 在 A 上启动在途轮次
+    expect(await agent.sendPrompt('A 的问题')).toBe(true)
+    sse.push({
+      type: 'turn.accepted',
+      sequence: 1,
+      sessionSequence: 1,
+      generation: 7,
+      storyId,
+      sessionId: 'session-a',
+      turnId: 'turn-a',
+      status: 'accepted',
+      execution: { turnId: 'turn-a', state: 'running', phase: 'preparing' },
+    })
+    await flushAsync()
+
+    // 3) A 在途期间切换到 B：只读回放展示成功，不得发出 session/resume(B) 或 session/load(B)，且不标 settingsUnavailable
+    await agent.openSession(storyId, 'session-b')
+    await flushAsync()
+    expect(agent.activeSessionId.value).toBe('session-b')
+    expect(agent.conversation.value.messages.some((m) => m.content.includes('B 历史消息'))).toBe(
+      true,
+    )
+    expect(agent.settingsUnavailable.value).toBe(false)
+    expect(
+      rpcCalls.some(
+        (c) =>
+          (c.method === 'session/resume' || c.method === 'session/load') &&
+          c.sessionId === 'session-b',
+      ),
+    ).toBe(false)
+
+    // 4) A 落定终态（completed）：因用户仍停留在 (storyId, session-b)，自动触发一次 session/resume(B) 恢复配置
+    sse.push({
+      type: 'turn.finished',
+      sequence: 2,
+      sessionSequence: 2,
+      generation: 7,
+      storyId,
+      sessionId: 'session-a',
+      turnId: 'turn-a',
+      status: 'completed',
+      execution: { turnId: 'turn-a', state: 'completed' },
+    })
+    await flushAsync()
+    expect(
+      rpcCalls.filter((c) => c.method === 'session/resume' && c.sessionId === 'session-b'),
+    ).toHaveLength(1)
+    expect(agent.conversation.value.settings.currentModelId).toBe('model-b')
+
+    // 5) 随后在 B 发送消息正常受理
+    expect(await agent.sendPrompt('B 的追问')).toBe(true)
+    expect(promptCalls.some((c) => c.url.includes('/sessions/session-b/prompt'))).toBe(true)
+  })
+
+  it('在途轮次以 sendPrompt 失败或取消收尾时也能自动补做延后恢复；离开目标会话则不再补做', async () => {
+    const storyId = 'story-defer-leave'
+    const rpcCalls: Array<{ method: string; sessionId?: string }> = []
+    let rejectPrompt: ((reason?: unknown) => void) | undefined
+
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/replay')) return { sessionId: 'any', events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      if (path.endsWith('/status')) return { storyId, tracked: false, pendingInteractions: [] }
+      return {}
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init: RequestInit = {}) => {
+        const url = String(input)
+        if (url.startsWith('/api/v1/events')) {
+          return new Response(new ReadableStream({ start() {} }), {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          })
+        }
+        if (url.includes('/sessions/session-a/prompt')) {
+          return new Promise<Response>((_resolve, reject) => {
+            rejectPrompt = reject
+          })
+        }
+        if (url.endsWith('/acp')) {
+          const body = JSON.parse(String(init.body ?? '{}')) as {
+            id?: number
+            method?: string
+            params?: { sessionId?: string }
+          }
+          rpcCalls.push({ method: String(body.method ?? ''), sessionId: body.params?.sessionId })
+          return sseResponse([{ jsonrpc: '2.0', id: body.id ?? 1, result: {} }])
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession()
+    await agent.openSession(storyId, 'session-a')
+    await flushAsync()
+
+    // 发起 A 的在途 sendPrompt（尚未返回）
+    const pendingSend = agent.sendPrompt('在途发送')
+    await flushAsync()
+
+    // 切到 B：延后恢复 B
+    await agent.openSession(storyId, 'session-b')
+    await flushAsync()
+    expect(
+      rpcCalls.filter((c) => c.method === 'session/resume' && c.sessionId === 'session-b'),
+    ).toHaveLength(0)
+
+    // 再切到 C：B 的延后登记被 C 覆盖
+    await agent.openSession(storyId, 'session-c')
+    await flushAsync()
+
+    // A 的 sendPrompt 异常失败收尾：只补做当前停留的 C，不再恢复已离开的 B
+    rejectPrompt?.(new Error('network boom'))
+    expect(await pendingSend).toBe(false)
+    await flushAsync()
+    expect(
+      rpcCalls.filter((c) => c.method === 'session/resume' && c.sessionId === 'session-b'),
+    ).toHaveLength(0)
+    expect(
+      rpcCalls.filter((c) => c.method === 'session/resume' && c.sessionId === 'session-c'),
+    ).toHaveLength(1)
+
+    // 离开会话（focusStoryWorkspace）也会清理延后恢复，不会误触发
+    agent.focusStoryWorkspace(storyId)
+    expect(agent.activeSessionId.value).toBeNull()
+  })
+
+  it('不同 Story 之间互不影响：story-2 有在途轮次时打开 story-1 的会话仍立即执行 session/resume', async () => {
+    const sse = createSsePushStream()
+    const rpcCalls: Array<{ storyId: string; method: string; sessionId?: string }> = []
+
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/replay')) return { sessionId: 's', events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      if (path.endsWith('/status')) return { tracked: false, pendingInteractions: [] }
+      return {}
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init: RequestInit = {}) => {
+        const url = String(input)
+        if (url.startsWith('/api/v1/events'))
+          return sse.response({ signal: init.signal ?? undefined })
+        if (url.includes('/sessions/') && url.endsWith('/prompt')) {
+          return new Response(JSON.stringify({ turnId: 'turn-s2', status: 'accepted' }), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        if (url.endsWith('/acp')) {
+          const body = JSON.parse(String(init.body ?? '{}')) as {
+            id?: number
+            method?: string
+            params?: { sessionId?: string }
+          }
+          const match = url.match(/\/stories\/([^/]+)\/acp/)
+          rpcCalls.push({
+            storyId: match?.[1] ?? '',
+            method: String(body.method ?? ''),
+            sessionId: body.params?.sessionId,
+          })
+          return sseResponse([{ jsonrpc: '2.0', id: body.id ?? 1, result: {} }])
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-2', 'session-2a')
+    await flushAsync()
+    expect(await agent.sendPrompt('story-2 问题')).toBe(true)
+    await flushAsync()
+
+    // 切换到不同 Story（story-1）的会话：不因 story-2 在途而跳过 resume
+    await agent.openSession('story-1', 'session-1a')
+    await flushAsync()
+    expect(
+      rpcCalls.filter(
+        (c) =>
+          c.storyId === 'story-1' && c.method === 'session/resume' && c.sessionId === 'session-1a',
+      ),
+    ).toHaveLength(1)
+  })
+})
+
+describe('useStoryAgentSession 删除会话 409 二次确认与活会话 400 提示（任务 C）', () => {
+  beforeEach(() => {
+    mockedRequest.mockReset()
+  })
+
+  it('命中定时任务专属会话返回 409 时暴露 pendingDeleteConfirm，并在确认后带 ?confirm=true 重试删除', async () => {
+    const err409 = Object.assign(new Error('该会话是 2 个定时任务的专属会话'), {
+      status: 409,
+      code: 'CRON_OWNER_SESSION_DELETE_CONFIRM_REQUIRED',
+      payload: {
+        error: {
+          code: 'CRON_OWNER_SESSION_DELETE_CONFIRM_REQUIRED',
+          message:
+            '该会话是 2 个定时任务的专属会话，删除后这些任务将在下次操作时自动重建专属会话。',
+        },
+        affectedTasks: ['task-1', 'task-2'],
+        requiresConfirm: true,
+      },
+    })
+    mockedRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (init?.method === 'DELETE' && !path.includes('confirm=true')) {
+        throw err409
+      }
+      if (init?.method === 'DELETE' && path.includes('confirm=true')) {
+        return { deleted: true, sessionId: 'session-cron', affectedTasks: ['task-1', 'task-2'] }
+      }
+      if (path.endsWith('/sessions')) {
+        return { sessions: [], pinned: [] }
+      }
+      return {}
+    })
+
+    const agent = useStoryAgentSession()
+    const first = await agent.deleteSession('story-1', 'session-cron')
+    expect(first).toBe(false)
+    expect(agent.actionError.value).toBe('')
+    expect(agent.pendingDeleteConfirm.value).toEqual({
+      storyId: 'story-1',
+      sessionId: 'session-cron',
+      affectedTasks: ['task-1', 'task-2'],
+      message: '该会话是 2 个定时任务的专属会话，删除后这些任务将在下次操作时自动重建专属会话。',
+    })
+
+    const confirmed = await agent.confirmPendingDeleteSession()
+    expect(confirmed).toBe(true)
+    expect(agent.pendingDeleteConfirm.value).toBeNull()
+    expect(mockedRequest).toHaveBeenCalledWith(
+      '/api/v1/stories/story-1/sessions/session-cron?confirm=true',
+      { method: 'DELETE' },
+    )
+  })
+
+  it('取消待确认或删除当前活会话返回 400 时给出明确提示', async () => {
+    const err400 = Object.assign(new Error('Cannot delete active session'), {
+      status: 400,
+      code: 'CODEBUDDY_CLIENT_ERROR',
+    })
+    mockedRequest.mockRejectedValueOnce(err400)
+
+    const agent = useStoryAgentSession()
+    const ok = await agent.deleteSession('story-1', 'session-live')
+    expect(ok).toBe(false)
+    expect(agent.pendingDeleteConfirm.value).toBeNull()
+    expect(agent.actionError.value).toContain('无法删除当前活会话')
+    expect(agent.actionError.value).toContain('Cannot delete active session')
+  })
+})

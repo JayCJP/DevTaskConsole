@@ -197,7 +197,11 @@ export class AcpConnectionOwner {
    * @param storyId 需求 ID
    * @returns 带 connectionId 的连接快照
    */
-  async ensure(storyId: string, readOnly = false): Promise<{ connectionId: string }> {
+  async ensure(
+    storyId: string,
+    readOnly = false,
+    knownService?: Pick<StoryService, 'port'>,
+  ): Promise<{ connectionId: string }> {
     // 实例已停止：不发起 connect/initialize（避免唤醒或对已停止实例重试）
     if (this.stoppedSignals.has(storyId)) {
       throw new StoryServiceStoppedError(storyId)
@@ -219,7 +223,7 @@ export class AcpConnectionOwner {
       return { connectionId: connection.connectionId }
     }
 
-    const connectPromise = this.connect(storyId, readOnly)
+    const connectPromise = this.connect(storyId, readOnly, knownService)
     this.pending.set(storyId, connectPromise)
     try {
       const connection = await connectPromise
@@ -364,8 +368,9 @@ export class AcpConnectionOwner {
   async withConnection<T>(
     storyId: string,
     operation: (connectionId: string) => Promise<T>,
+    knownService?: Pick<StoryService, 'port'>,
   ): Promise<T> {
-    const { connectionId } = await this.ensure(storyId)
+    const { connectionId } = await this.ensure(storyId, false, knownService)
     const release = this.beginUse(storyId)
     try {
       return await operation(connectionId)
@@ -380,13 +385,15 @@ export class AcpConnectionOwner {
    * 其它错误原样抛出（由调用方按退避重试）。并发调用共享同一次重建（`ensure` 单飞）。
    * @param storyId 需求 ID
    * @param operation 使用 connectionId 执行的上游调用
+   * @param knownService 可选已解析服务端口（供定时任务避免重复触发快照解析）
    * @returns 调用结果
    */
   async runWithConnection<T>(
     storyId: string,
     operation: (connectionId: string) => Promise<T>,
+    knownService?: Pick<StoryService, 'port'>,
   ): Promise<T> {
-    const { connectionId } = await this.ensure(storyId)
+    const { connectionId } = await this.ensure(storyId, false, knownService)
     const runWithUse = async (id: string): Promise<T> => {
       const release = this.beginUse(storyId)
       try {
@@ -401,7 +408,7 @@ export class AcpConnectionOwner {
       if (!isAcpConnectionInvalidError(error)) throw error
       // 连接已失效：丢弃本次使用的连接并重新握手；并发失败只重建一次
       this.releaseIfCurrent(storyId, connectionId)
-      const reconnected = await this.ensure(storyId)
+      const reconnected = await this.ensure(storyId, false, knownService)
       return runWithUse(reconnected.connectionId)
     }
   }
@@ -409,14 +416,19 @@ export class AcpConnectionOwner {
   /**
    * 建立并初始化连接；失败时抛出，上层按既有 ACP 错误映射响应。
    * @param storyId 需求 ID
+   * @param readOnly 是否只读校验停止态
+   * @param knownService 可选已解析服务端口
    * @returns 初始化后的连接
    */
-  private async connect(storyId: string, readOnly = false): Promise<ManagedAcpConnection> {
+  private async connect(
+    storyId: string,
+    readOnly = false,
+    knownService?: Pick<StoryService, 'port'>,
+  ): Promise<ManagedAcpConnection> {
     const instanceGeneration = this.getInstanceGeneration(storyId)
-    const service = await this.deps.ensureStoryService(
-      storyId,
-      readOnly ? { allowStopped: false } : undefined,
-    )
+    const service =
+      knownService ??
+      (await this.deps.ensureStoryService(storyId, readOnly ? { allowStopped: false } : undefined))
     const payload = await this.deps.api.request(service.port, '/api/v1/acp/connect', 'POST', {})
     const connectionId = readConnectionId(payload)
     if (!connectionId) {

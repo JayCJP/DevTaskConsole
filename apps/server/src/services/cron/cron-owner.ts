@@ -1,9 +1,44 @@
 import { randomUUID } from 'node:crypto'
 import type { Cron } from '@devtask/shared'
 import type { CronTaskMapping } from '../../aggregator/cron-data.js'
+import type { AcpConnectionOwner } from '../acp-connection-owner.js'
 import type { CodeBuddyApi } from '../codebuddy-api.js'
 import type { ScheduledTaskClient } from '../scheduled-tasks.js'
 import type { StoryService } from '../story-service-supervisor.js'
+
+/**
+ * 定时巡检领域错误。
+ * HTTP 路由与 MCP 工具各自映射一次即可，业务层不再直接依赖 RouteError/McpToolDomainError。
+ */
+export class CronError extends Error {
+  /**
+   * @param code 机器可读错误码
+   * @param message 可读错误文案
+   * @param status 建议的 HTTP 状态码
+   */
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly status = 409,
+  ) {
+    super(message)
+    this.name = 'CronError'
+  }
+}
+
+/**
+ * 定时任务共享 ACP 执行通道配置（可选注入）。
+ * 注入 `connectionOwner` 后统一复用 Story 级共享长连接，不再自行 connect/initialize/DELETE；
+ * 注入 `isStoryBusy` 后，若同 Story 正有交互式 ACP 在途轮次，立即以 `CRON_OWNER_BUSY`（409）让路。
+ */
+export interface CronAcpChannel {
+  /** Story 级共享 ACP 连接所有者 */
+  connectionOwner?: Pick<AcpConnectionOwner, 'withConnection' | 'runWithConnection'>
+  /** 判断目标 Story 当前是否存在交互式 ACP 在途轮次 */
+  isStoryBusy?: (storyId: string) => boolean
+  /** 目标 Story ID（缺省回退 service.storyId） */
+  storyId?: string
+}
 
 /** 控制台创建专属会话时的临时名前缀（任务与映射写入成功前使用） */
 export const CRON_OWNER_TEMP_PREFIX = '_creating-'
@@ -38,18 +73,43 @@ export function cronOwnerSessionName(taskId: string): string {
 /**
  * 通过 Story 服务的 ACP 通道新建一个会话（控制台专属会话的唯一来源）。
  *
- * 流程严格按协议顺序：`POST /api/v1/acp/connect` 取连接凭证 → `initialize` →
- * `session/new`（带 cwd 与 `mcpServers: []`）→ `DELETE /api/v1/acp` 断开临时连接。
- * 无论成功还是失败，临时连接都会在 finally 中断开，避免占用 writer。
+ * 注入 `acpChannel.connectionOwner` 时，先检查 `isStoryBusy` 避免与交互式在途轮次冲突，
+ * 再复用 `connectionOwner.runWithConnection` 执行 `session/new`（不再自行建连/拆连）；
+ * 未注入时保留原有 `POST /api/v1/acp/connect` → `initialize` → `session/new` → `DELETE /api/v1/acp`
+ * 临时连接语义（兼容孤立单测）。
  * @param api CodeBuddy 原始 API 客户端
- * @param service 运行中的 Story 服务（提供端口与 cwd）
+ * @param service 运行中的 Story 服务（提供端口、cwd 与可选 storyId）
+ * @param acpChannel 可选共享 ACP 通道与忙守卫
  * @returns 新会话 ID
- * @throws Error ACP 连接或 session/new 未能返回 sessionId 时抛出
+ * @throws Error | CronError ACP 连接/session/new 失败或同 Story 在途忙时抛出
  */
 export async function createSessionViaAcp(
   api: Pick<CodeBuddyApi, 'request'>,
-  service: Pick<StoryService, 'port' | 'cwd'>,
+  service: Pick<StoryService, 'port' | 'cwd'> & { storyId?: string },
+  acpChannel?: CronAcpChannel,
 ): Promise<string> {
+  const storyId = resolveStoryId(service, acpChannel)
+  assertStoryAcpAvailable(storyId, acpChannel)
+  if (acpChannel?.connectionOwner) {
+    if (!storyId) {
+      throw new Error('使用共享 ACP 连接创建专属会话时缺少 storyId。')
+    }
+    const result = await acpChannel.connectionOwner.runWithConnection(
+      storyId,
+      (connectionId) =>
+        acpJsonRpc(api, service.port, connectionId, 'session/new', {
+          cwd: service.cwd,
+          mcpServers: [],
+        }),
+      service,
+    )
+    const sessionId = extractAcpSessionId(result)
+    if (!sessionId) {
+      throw new Error('ACP session/new 未返回会话 ID，无法创建专属会话。')
+    }
+    return sessionId
+  }
+
   // 1) 建立轻量连接，拿到后续请求必须携带的 acp-connection-id
   const connectPayload = await api.request(service.port, '/api/v1/acp/connect', 'POST', {})
   const connectionId = extractAcpConnectionId(connectPayload)
@@ -93,14 +153,16 @@ export async function createSessionViaAcp(
  * @param api CodeBuddy 原始 API 客户端
  * @param service 运行中的 Story 服务
  * @param client 定时任务客户端（负责会话重命名）
+ * @param acpChannel 可选共享 ACP 通道与忙守卫
  * @returns 新会话 ID 与临时名
  */
 export async function ensureCronOwnerSession(
   api: Pick<CodeBuddyApi, 'request'>,
-  service: Pick<StoryService, 'port' | 'cwd'>,
+  service: Pick<StoryService, 'port' | 'cwd'> & { storyId?: string },
   client: Pick<ScheduledTaskClient, 'renameSession'>,
+  acpChannel?: CronAcpChannel,
 ): Promise<{ ownerSessionId: string; tempName: string }> {
-  const ownerSessionId = await createSessionViaAcp(api, service)
+  const ownerSessionId = await createSessionViaAcp(api, service, acpChannel)
   const tempName = creatingOwnerSessionName()
   try {
     await client.renameSession(service.port, ownerSessionId, tempName)
@@ -240,19 +302,49 @@ export const CRON_OWNER_PRIME_PROMPT =
 
 /**
  * 给刚创建的空白定时专属会话发一条初始化 prompt，使其进入 CodeBuddy 会话列表。
- * 流程：connect → initialize → session/resume → session/prompt → disconnect；
- * 临时连接无论成功失败都在 finally 中断开，避免占用 writer。
+ * 注入 `acpChannel.connectionOwner` 时，先检查 `isStoryBusy`，再通过 `withConnection`（不自动重放
+ * `session/prompt`）复用共享连接执行 `session/resume` → `session/prompt`；
+ * 未注入时保留原有 `connect → initialize → session/resume → session/prompt → DELETE` 临时连接语义。
  * @param api CodeBuddy 原始 API 客户端
  * @param service 运行中的 Story 服务
  * @param ownerSessionId 刚创建的专属会话 ID
+ * @param acpChannel 可选共享 ACP 通道与忙守卫
  * @returns 初始化 prompt 的 JSON-RPC result
- * @throws Error ACP 连接或 prompt 失败时抛出（由调用方决定是否忽略）
+ * @throws Error | CronError ACP 连接/prompt 失败或同 Story 在途忙时抛出
  */
 export async function primeCronOwnerSession(
   api: Pick<CodeBuddyApi, 'request'>,
-  service: Pick<StoryService, 'port' | 'cwd'>,
+  service: Pick<StoryService, 'port' | 'cwd'> & { storyId?: string },
   ownerSessionId: string,
+  acpChannel?: CronAcpChannel,
 ): Promise<Record<string, unknown>> {
+  const storyId = resolveStoryId(service, acpChannel)
+  assertStoryAcpAvailable(storyId, acpChannel)
+  if (acpChannel?.connectionOwner) {
+    if (!storyId) {
+      throw new Error('使用共享 ACP 连接初始化专属会话时缺少 storyId。')
+    }
+    return acpChannel.connectionOwner.withConnection(
+      storyId,
+      async (connectionId) => {
+        await acpJsonRpc(api, service.port, connectionId, 'session/resume', {
+          sessionId: ownerSessionId,
+          cwd: service.cwd,
+        })
+        return acpJsonRpc(
+          api,
+          service.port,
+          connectionId,
+          'session/prompt',
+          { sessionId: ownerSessionId, prompt: [{ type: 'text', text: CRON_OWNER_PRIME_PROMPT }] },
+          randomUUID(),
+          ACP_DISPATCH_TIMEOUT_MS,
+        )
+      },
+      service,
+    )
+  }
+
   const connectPayload = await api.request(service.port, '/api/v1/acp/connect', 'POST', {})
   const connectionId = extractAcpConnectionId(connectPayload)
   if (!connectionId) {
@@ -396,22 +488,58 @@ export const CRON_OWNER_BUSY_CODE = 'CRON_OWNER_BUSY'
 /**
  * 通过 ACP 异步直发一条提示词到专属会话（session/resume + session/prompt）。
  *
- * 协议顺序：`POST /api/v1/acp/connect` 取连接凭证 → `initialize` → `session/resume`（带 sessionId 与 cwd）
- * → `session/prompt`（带 sessionId 与 text prompt）。无论成功失败都在 finally 中 `DELETE /api/v1/acp` 释放 writer。
+ * 注入 `acpChannel.connectionOwner` 时，先检查 `isStoryBusy` 让路给在途交互轮次，再复用
+ * `connectionOwner.withConnection`（`session/prompt` 不可自动重放）发送 `session/resume` → `session/prompt`，
+ * 不再自行 `POST /acp/connect`、`initialize` 或 `DELETE /acp`；
+ * 未注入时保留原有临时连接流程（兼容孤立单测）。
  * 不取消其它会话的生成、不创建 Job、不兜底主会话。
  * @param api CodeBuddy 原始 API 客户端
- * @param service 运行中的 Story 服务（端口与 cwd）
+ * @param service 运行中的 Story 服务（端口、cwd 与可选 storyId）
  * @param ownerSessionId 专属归属会话 ID
  * @param prompt 提示词文本
+ * @param acpChannel 可选共享 ACP 通道与忙守卫
  * @returns 直发完成后的 session/prompt result
- * @throws Error ACP 连接/初始化/恢复/发送失败时抛出
+ * @throws Error | CronError ACP 失败或同 Story 在途忙时抛出
  */
 export async function dispatchPromptViaAcp(
   api: Pick<CodeBuddyApi, 'request'>,
-  service: Pick<StoryService, 'port' | 'cwd'>,
+  service: Pick<StoryService, 'port' | 'cwd'> & { storyId?: string },
   ownerSessionId: string,
   prompt: string,
+  acpChannel?: CronAcpChannel,
 ): Promise<Record<string, unknown>> {
+  const storyId = resolveStoryId(service, acpChannel)
+  assertStoryAcpAvailable(storyId, acpChannel)
+  if (acpChannel?.connectionOwner) {
+    if (!storyId) {
+      throw new Error('使用共享 ACP 连接直发专属会话时缺少 storyId。')
+    }
+    return acpChannel.connectionOwner.withConnection(
+      storyId,
+      async (connectionId) => {
+        await acpJsonRpc(
+          api,
+          service.port,
+          connectionId,
+          'session/resume',
+          { sessionId: ownerSessionId, cwd: service.cwd },
+          undefined,
+          ACP_DISPATCH_TIMEOUT_MS,
+        )
+        return acpJsonRpc(
+          api,
+          service.port,
+          connectionId,
+          'session/prompt',
+          { sessionId: ownerSessionId, prompt: [{ type: 'text', text: prompt }] },
+          undefined,
+          ACP_DISPATCH_TIMEOUT_MS,
+        )
+      },
+      service,
+    )
+  }
+
   const connectPayload = await api.request(service.port, '/api/v1/acp/connect', 'POST', {})
   const connectionId = extractAcpConnectionId(connectPayload)
   if (!connectionId) {
@@ -465,6 +593,29 @@ export async function dispatchPromptViaAcp(
     }
   }
   return promptResult
+}
+
+/**
+ * 解析定时任务 ACP 操作所属的 storyId（显式配置优先，其次服务对象自带）。
+ */
+function resolveStoryId(
+  service: { storyId?: string },
+  acpChannel?: CronAcpChannel,
+): string | undefined {
+  return acpChannel?.storyId ?? service.storyId
+}
+
+/**
+ * 校验指定 Story 当前无交互式 ACP 在途轮次；存在在途轮次时抛出 409 `CRON_OWNER_BUSY`。
+ */
+function assertStoryAcpAvailable(storyId: string | undefined, acpChannel?: CronAcpChannel): void {
+  if (storyId && acpChannel?.isStoryBusy?.(storyId)) {
+    throw new CronError(
+      CRON_OWNER_BUSY_CODE,
+      '专属会话正忙（该 Story 当前有交互式 ACP 对话在途），请稍后重试。',
+      409,
+    )
+  }
 }
 
 /**

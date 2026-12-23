@@ -1,4 +1,5 @@
 import type { CronMappingStore } from '../aggregator/cron-data.js'
+import type { AcpConnectionOwner } from './acp-connection-owner.js'
 import type { CodeBuddyApi } from './codebuddy-api.js'
 import type { ScheduledTaskClient } from './scheduled-tasks.js'
 import type { StoryServiceSupervisor } from './story-service-supervisor.js'
@@ -6,6 +7,7 @@ import {
   cronOwnerSessionName,
   ensureCronOwnerSession,
   renameCronOwnerSession,
+  type CronAcpChannel,
 } from './cron/cron-owner.js'
 
 /** 恢复流程依赖 */
@@ -18,6 +20,10 @@ export interface CronRecoveryDeps {
   client: ScheduledTaskClient
   /** CodeBuddy 原始 API，用于 owner 缺失时经 ACP 重建专属会话 */
   api?: Pick<CodeBuddyApi, 'request'>
+  /** 可选：Story 级共享 ACP 连接所有者（注入后重建专属会话复用共享连接） */
+  connectionOwner?: Pick<AcpConnectionOwner, 'withConnection' | 'runWithConnection'>
+  /** 可选：判断某 Story 当前是否有交互式 ACP 在途轮次（true 时跳过抢占并记入 failed） */
+  isStoryAcpBusy?: (storyId: string) => boolean
   /** 可注入的日志回调，默认静默 */
   log?: (message: string) => void
   /** 重建专属会话（新建 + 改名）成功后的回调：用于失效该 Story 的会话缓存 */
@@ -67,7 +73,15 @@ export async function restoreCronOwners(deps: CronRecoveryDeps): Promise<CronRec
           )
           continue
         }
-        ownerSessionId = (await ensureCronOwnerSession(deps.api, service, deps.client))
+        const acpChannel: CronAcpChannel | undefined =
+          deps.connectionOwner || deps.isStoryAcpBusy
+            ? {
+                storyId: mapping.storyId,
+                ...(deps.connectionOwner ? { connectionOwner: deps.connectionOwner } : {}),
+                ...(deps.isStoryAcpBusy ? { isStoryBusy: deps.isStoryAcpBusy } : {}),
+              }
+            : undefined
+        ownerSessionId = (await ensureCronOwnerSession(deps.api, service, deps.client, acpChannel))
           .ownerSessionId
         rebuilt = true
         // 先改绑上游任务与映射，再启用（确保启用后调度落在新专属会话上）

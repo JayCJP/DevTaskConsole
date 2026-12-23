@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from 'vitest'
+import { AcpConnectionOwner } from '../acp-connection-owner.js'
 import { CodeBuddyApiError, type CodeBuddyApi } from '../codebuddy-api.js'
 import type { ScheduledTaskClient } from '../scheduled-tasks.js'
 import {
   createSessionViaAcp,
   creatingOwnerSessionName,
   CRON_OWNER_BUSY_CODE,
+  CronError,
   cronOwnerSessionName,
   deleteCronOwnerSession,
   dispatchPromptViaAcp,
@@ -12,6 +14,7 @@ import {
   findCronOwnerTasksForSession,
   isCronOwnerSessionBusy,
   ownerSessionIdOf,
+  primeCronOwnerSession,
   renameCronOwnerSession,
 } from './cron-owner.js'
 
@@ -37,7 +40,7 @@ function stubApi(
       path: string,
       method: string,
       body?: unknown,
-      reqOptions?: { headers?: Record<string, string> },
+      reqOptions?: { headers?: Record<string, string>; accept?: string },
     ): Promise<unknown> => {
       calls.push(
         reqOptions === undefined
@@ -55,10 +58,11 @@ function stubApi(
           'CodeBuddy request failed with HTTP 400: Missing acp-connection-id header',
         )
       }
+      const acceptHeader = headers?.accept ?? reqOptions?.accept ?? ''
       if (
         path === '/api/v1/acp' &&
         method === 'POST' &&
-        !(headers?.accept || '').includes('text/event-stream')
+        !acceptHeader.includes('text/event-stream')
       ) {
         throw new CodeBuddyApiError(
           406,
@@ -393,5 +397,138 @@ describe('dispatchPromptViaAcp / isCronOwnerSessionBusy', () => {
     } as unknown as CodeBuddyApi
     await expect(isCronOwnerSessionBusy(failing, runningService, 'owner-1')).resolves.toBe(false)
     expect(CRON_OWNER_BUSY_CODE).toBe('CRON_OWNER_BUSY')
+  })
+})
+
+describe('cron-owner 共享 AcpConnectionOwner 通道与在途守卫', () => {
+  it('注入 connectionOwner 时复用单一共享连接完成 session/new、prime 与 dispatch，不自行 connect/initialize/DELETE', async () => {
+    const { api, calls } = stubApi({ sessionId: 'shared-owner-1' })
+    const storyService = { ...runningService, storyId: 'STORY-1' }
+    const connectionOwner = new AcpConnectionOwner({
+      ensureStoryService: vi.fn().mockResolvedValue(storyService),
+      api,
+      idleReleaseMs: 0,
+    })
+
+    const sessionId = await createSessionViaAcp(api, storyService, {
+      connectionOwner,
+      isStoryBusy: () => false,
+    })
+    expect(sessionId).toBe('shared-owner-1')
+
+    await primeCronOwnerSession(api, storyService, sessionId, {
+      connectionOwner,
+      isStoryBusy: () => false,
+    })
+    const dispatchRes = await dispatchPromptViaAcp(api, storyService, sessionId, '执行巡检', {
+      connectionOwner,
+      isStoryBusy: () => false,
+    })
+    expect(dispatchRes).toEqual({ protocolVersion: 1 })
+
+    // 只通过 AcpConnectionOwner 建立与 initialize 过一次连接，未自行调用 DELETE /api/v1/acp
+    const connectCalls = calls.filter(
+      (call) => call[1] === '/api/v1/acp/connect' && call[2] === 'POST',
+    )
+    const initializeCalls = calls.filter(
+      (call) =>
+        call[1] === '/api/v1/acp' &&
+        call[2] === 'POST' &&
+        (call[3] as Record<string, unknown>).method === 'initialize',
+    )
+    const deleteCalls = calls.filter((call) => call[1] === '/api/v1/acp' && call[2] === 'DELETE')
+    expect(connectCalls).toHaveLength(1)
+    expect(initializeCalls).toHaveLength(1)
+    expect(deleteCalls).toHaveLength(0)
+
+    const methods = calls
+      .filter((call) => call[1] === '/api/v1/acp' && call[2] === 'POST')
+      .map((call) => (call[3] as Record<string, unknown>).method)
+    expect(methods).toEqual([
+      'initialize',
+      'session/new',
+      'session/resume',
+      'session/prompt',
+      'session/resume',
+      'session/prompt',
+    ])
+    connectionOwner.releaseAll()
+  })
+
+  it('createSessionViaAcp 通过 runWithConnection 遇到连接失效（404）会自动重建一次；dispatchPromptViaAcp 走 withConnection 绝不自动重放', async () => {
+    let connectCount = 0
+    let failFirstNew = true
+    const methods: string[] = []
+    const api = {
+      request: vi.fn(async (_port: number, path: string, method: string, body?: unknown) => {
+        if (path === '/api/v1/acp/connect' && method === 'POST') {
+          connectCount += 1
+          return { connectionId: `conn-${connectCount}` }
+        }
+        if (path === '/api/v1/acp' && method === 'POST') {
+          const record = body as { id: unknown; method: string }
+          methods.push(record.method)
+          if (record.method === 'session/new' && failFirstNew) {
+            failFirstNew = false
+            throw new CodeBuddyApiError(404, 'connection expired')
+          }
+          if (record.method === 'session/prompt') {
+            throw new CodeBuddyApiError(404, 'connection expired mid prompt')
+          }
+          return {
+            jsonrpc: '2.0',
+            id: record.id,
+            result:
+              record.method === 'session/new'
+                ? { sessionId: 'recovered-owner' }
+                : { protocolVersion: 1 },
+          }
+        }
+        return undefined
+      }),
+    } as unknown as CodeBuddyApi
+    const storyService = { ...runningService, storyId: 'STORY-1' }
+    const connectionOwner = new AcpConnectionOwner({
+      ensureStoryService: vi.fn().mockResolvedValue(storyService),
+      api,
+      idleReleaseMs: 0,
+    })
+
+    const created = await createSessionViaAcp(api, storyService, { connectionOwner })
+    expect(created).toBe('recovered-owner')
+
+    // dispatchPromptViaAcp 使用 withConnection：session/prompt 失败直接抛出，不自动重放
+    await expect(
+      dispatchPromptViaAcp(api, storyService, 'recovered-owner', '巡检', { connectionOwner }),
+    ).rejects.toThrow('connection expired mid prompt')
+    expect(methods.filter((m) => m === 'session/prompt')).toHaveLength(1)
+    connectionOwner.releaseAll()
+  })
+
+  it('同 Story 存在在途轮次（isStoryBusy=true）时立即抛出 409 CRON_OWNER_BUSY，不抢占连接', async () => {
+    const { api, request } = stubApi()
+    const storyService = { ...runningService, storyId: 'STORY-1' }
+    const connectionOwner = new AcpConnectionOwner({
+      ensureStoryService: vi.fn().mockResolvedValue(storyService),
+      api,
+      idleReleaseMs: 0,
+    })
+    const channel = { connectionOwner, isStoryBusy: () => true }
+
+    await expect(createSessionViaAcp(api, storyService, channel)).rejects.toMatchObject({
+      name: 'CronError',
+      code: CRON_OWNER_BUSY_CODE,
+      status: 409,
+    })
+    await expect(
+      primeCronOwnerSession(api, storyService, 'owner-1', channel),
+    ).rejects.toBeInstanceOf(CronError)
+    await expect(
+      dispatchPromptViaAcp(api, storyService, 'owner-1', '检查缺陷', channel),
+    ).rejects.toMatchObject({
+      code: CRON_OWNER_BUSY_CODE,
+      status: 409,
+    })
+    expect(request).not.toHaveBeenCalled()
   })
 })

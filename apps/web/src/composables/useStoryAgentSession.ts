@@ -66,6 +66,20 @@ import {
 import { useConsoleEventStream } from './useConsoleEventStream'
 
 export type { ConsoleConnectionState, TrackedSessionExecution, TurnExecutionView }
+
+/** 删除定时任务专属会话需要二次确认时暴露给视图层的待确认信息 */
+export interface PendingDeleteSessionConfirm {
+  storyId: string
+  sessionId: string
+  affectedTasks: string[]
+  message: string
+}
+
+/** 删除会话的可选参数 */
+export interface DeleteSessionOptions {
+  /** 是否显式确认删除定时任务专属会话（携带 `?confirm=true`） */
+  confirm?: boolean
+}
 /**
  * Story 实例的「Sessions 会话管理 + ACP 实时对话」组合式状态管理。
  * 替代过去基于 `AgentJobs`（1 秒轮询 JSONL + 退出后需 respawn）的非实时交互。
@@ -487,6 +501,13 @@ export function useStoryAgentSession() {
     settingSeqBySession.delete(key)
     receivedSettingSeqBySession.delete(key)
     clearSessionSendRecords(key)
+    clearDeferredRuntimeResume(storyId, sessionId)
+    if (
+      pendingDeleteConfirm.value?.storyId === storyId &&
+      pendingDeleteConfirm.value?.sessionId === sessionId
+    ) {
+      pendingDeleteConfirm.value = null
+    }
     if (streamingSessionKey.value === key) streamingSessionKey.value = null
   }
 
@@ -523,6 +544,8 @@ export function useStoryAgentSession() {
       if (key.startsWith(prefix)) receivedSettingSeqBySession.delete(key)
     }
     clearStorySendRecords(storyId)
+    clearDeferredRuntimeResume(storyId)
+    if (pendingDeleteConfirm.value?.storyId === storyId) pendingDeleteConfirm.value = null
     if (streamingSessionKey.value?.startsWith(prefix)) streamingSessionKey.value = null
     if (inFlightSendKey.value?.startsWith(prefix)) inFlightSendKey.value = null
   }
@@ -590,6 +613,7 @@ export function useStoryAgentSession() {
       holdPendingSendAfterUnconfirmed(key)
     }
     if (streamingSessionKey.value === key) streamingSessionKey.value = null
+    flushDeferredRuntimeResume(storyId)
   }
 
   function handleExecutionEvent(event: ConsoleEventPayload): void {
@@ -1031,6 +1055,7 @@ export function useStoryAgentSession() {
       applyExecutionUnconfirmed(bucket)
       bucket.executionFinishedAt = now
     }
+    flushDeferredRuntimeResume(storyId)
   }
 
   /**
@@ -1344,6 +1369,13 @@ export function useStoryAgentSession() {
   const settingsUnavailable = computed(() =>
     Boolean(activeSessionKey.value && settingsUnavailableKeys.value[activeSessionKey.value]),
   )
+  /** 删除定时任务专属会话遇 409 需二次确认时保存的待确认详情 */
+  const pendingDeleteConfirm = ref<PendingDeleteSessionConfirm | null>(null)
+  /** 因同 Story 存在在途轮次而延后执行 `resumeSessionRuntime` 的目标会话（按 storyId 仅保留最新视图目标） */
+  const deferredRuntimeResumes = new Map<
+    string,
+    { storyId: string; sessionId: string; cwd: string }
+  >()
   const connecting = ref(false)
   /** 本窗口在途托管发送（受理请求尚未返回）：全局只允许一个主动生成轮次 */
   const sending = ref(false)
@@ -1862,6 +1894,8 @@ export function useStoryAgentSession() {
   }
 
   function resetActiveConversation(): void {
+    const leavingStoryId = activeStoryId.value
+    if (leavingStoryId) clearDeferredRuntimeResume(leavingStoryId)
     openSequence += 1
     abortPendingOpen()
     promptAbortController?.abort()
@@ -1882,6 +1916,8 @@ export function useStoryAgentSession() {
    * 不销毁其它会话的状态桶，只切换当前视图。
    */
   function focusStoryWorkspace(storyId: string, cwd = ''): void {
+    clearDeferredRuntimeResume(storyId)
+    if (pendingDeleteConfirm.value?.storyId === storyId) pendingDeleteConfirm.value = null
     openSequence += 1
     abortPendingOpen()
     activeStoryId.value = storyId
@@ -1896,6 +1932,7 @@ export function useStoryAgentSession() {
    * 创建全新的 ACP 会话并直接激活，适合手动点「+ 新建会话」。
    */
   async function createNewSession(storyId: string, cwd = ''): Promise<string | null> {
+    clearDeferredRuntimeResume(storyId)
     openSequence += 1
     abortPendingOpen()
     activeStoryId.value = storyId
@@ -1935,7 +1972,107 @@ export function useStoryAgentSession() {
    *    其他错误保留已显示历史并提示，不切换路径、不清空当前内容。
    * 切换只改变当前展示的会话桶：不中断原会话在途轮次、不清空任一草稿、不影响其它桶的执行状态。
    */
+  /**
+   * 判断指定 Story 下是否存在其它会话的在途活动轮次（运行中 / 等待审批 / 等待回答 / 在途发送）。
+   * 不同 Story 各自独立进程与连接，互不影响。
+   * @param storyId 需求 ID
+   * @param excludeSessionId 可选排除的会话 ID（通常为正准备打开的目标会话）
+   * @returns 存在其它会话在途轮次返回 true
+   */
+  function hasActiveStoryTurn(storyId: string, excludeSessionId?: string): boolean {
+    if (!storyId) return false
+    if (inFlightSendKey.value) {
+      const parsed = parseSessionExecKey(inFlightSendKey.value)
+      if (
+        parsed &&
+        parsed.storyId === storyId &&
+        (excludeSessionId === undefined || parsed.sessionId !== excludeSessionId)
+      ) {
+        return true
+      }
+    }
+    if (streamingSessionKey.value) {
+      const parsed = parseSessionExecKey(streamingSessionKey.value)
+      if (
+        parsed &&
+        parsed.storyId === storyId &&
+        (excludeSessionId === undefined || parsed.sessionId !== excludeSessionId)
+      ) {
+        return true
+      }
+    }
+    for (const tracked of Object.values(turnExecutionBySession.value)) {
+      if (tracked.storyId !== storyId) continue
+      if (excludeSessionId !== undefined && tracked.sessionId === excludeSessionId) continue
+      if (isExecutionActive(tracked.state)) return true
+    }
+    for (const status of serverSessionStatus.value) {
+      if (status.storyId !== storyId) continue
+      if (excludeSessionId !== undefined && status.sessionId === excludeSessionId) continue
+      const key = sessionExecKey(status.storyId, status.sessionId)
+      // 本地 SSE 已写入该会话执行状态时以 turnExecutionBySession 为准，避免陈旧快照误判
+      if (turnExecutionBySession.value[key]) continue
+      const state = isExecutionStateValue(status.turn?.state) ? status.turn.state : undefined
+      if (isExecutionActive(state)) return true
+      if (
+        status.pendingInteractions?.some(
+          (item) => item.kind === 'permission' || item.kind === 'user',
+        )
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /**
+   * 清理指定 Story（或匹配指定 sessionId）的延后运行态恢复登记。
+   * @param storyId 需求 ID
+   * @param sessionId 可选：仅当登记的目标会话匹配时才清理
+   */
+  function clearDeferredRuntimeResume(storyId: string, sessionId?: string): void {
+    const deferred = deferredRuntimeResumes.get(storyId)
+    if (!deferred) return
+    if (sessionId !== undefined && deferred.sessionId !== sessionId) return
+    deferredRuntimeResumes.delete(storyId)
+  }
+
+  /**
+   * 在途轮次落定后按需补做之前延后的运行态恢复：仅当用户仍停留在同一 Story 的同一目标会话、
+   * 且该 Story 已无其它活动轮次时触发，全程受 `openSequence` 保护。
+   * @param storyId 需求 ID
+   */
+  function flushDeferredRuntimeResume(storyId: string): void {
+    const deferred = deferredRuntimeResumes.get(storyId)
+    if (!deferred) return
+    if (activeStoryId.value !== storyId || activeSessionId.value !== deferred.sessionId) {
+      deferredRuntimeResumes.delete(storyId)
+      return
+    }
+    if (
+      hasActiveStoryTurn(storyId, deferred.sessionId) ||
+      isSessionGenerating(storyId, deferred.sessionId)
+    ) {
+      return
+    }
+    deferredRuntimeResumes.delete(storyId)
+    const resumeController = new AbortController()
+    if (!openAbortController) {
+      openAbortController = resumeController
+    }
+    void resumeSessionRuntime(
+      storyId,
+      deferred.sessionId,
+      openSequence,
+      resumeController.signal,
+      deferred.cwd,
+    ).finally(() => {
+      if (openAbortController === resumeController) openAbortController = null
+    })
+  }
+
   async function openSession(storyId: string, sessionId: string, cwd = ''): Promise<void> {
+    clearDeferredRuntimeResume(storyId)
     const seq = ++openSequence
     abortPendingOpen()
     const openController = new AbortController()
@@ -2045,6 +2182,17 @@ export function useStoryAgentSession() {
         void restorePendingInteractions(storyId, sessionId, seq, signal)
       }
 
+      // 同一 Story 下有其它会话在途轮次时，跳过会打断共享 ACP 连接上在途 POST 的 session/resume / session/load，
+      // 保留当前只读回放与状态展示，并把运行态恢复延后到在途轮次落定后自动补做；延后期间不标记设置不可用。
+      if (hasActiveStoryTurn(storyId, sessionId)) {
+        deferredRuntimeResumes.set(storyId, {
+          storyId,
+          sessionId,
+          cwd: cwd || activeCwd.value,
+        })
+        return
+      }
+
       // 接管 ACP 运行态以支持流式追问与模型/模式切换
       await resumeSessionRuntime(storyId, sessionId, seq, signal)
     } catch (cause) {
@@ -2073,10 +2221,12 @@ export function useStoryAgentSession() {
     sessionId: string,
     seq: number,
     signal?: AbortSignal,
+    cwdOverride = '',
   ): Promise<void> {
     if (seq !== openSequence || signal?.aborted) return
+    const targetCwd = cwdOverride || activeCwd.value
     const resumeParams: Record<string, unknown> = { sessionId }
-    if (activeCwd.value) resumeParams.cwd = activeCwd.value
+    if (targetCwd) resumeParams.cwd = targetCwd
     try {
       const { result } = await callAcpRpc(storyId, 'session/resume', resumeParams, {
         sessionId,
@@ -2106,7 +2256,7 @@ export function useStoryAgentSession() {
       // 若远端仅支持 session/load，则用 load 接管并覆盖回放结果；load 失败时回滚到已回放的快照
       const replaySnapshot = getConversation(storyId, sessionId) ?? createEmptyConversationState()
       const loadParams: Record<string, unknown> = { sessionId, mcpServers: [] }
-      if (activeCwd.value) loadParams.cwd = activeCwd.value
+      if (targetCwd) loadParams.cwd = targetCwd
       // 保留已显示历史：先以现有快照为底，只清理临时 streaming 占位状态，不用空态覆盖
       const fresh = createEmptyConversationState()
       fresh.messages = replaySnapshot.messages.map((msg) =>
@@ -2465,6 +2615,7 @@ export function useStoryAgentSession() {
       sending.value = false
       if (inFlightSendKey.value === pendingSendKey) inFlightSendKey.value = null
       cancelling.value = false
+      flushDeferredRuntimeResume(storyId)
     }
   }
 
@@ -3025,11 +3176,26 @@ export function useStoryAgentSession() {
     }
   }
 
-  async function deleteSession(storyId: string, sessionId: string): Promise<boolean> {
+  /**
+   * 删除指定会话；支持 `?confirm=true` 二次确认删除定时任务专属会话。
+   * - 命中后端 `409 CRON_OWNER_SESSION_DELETE_CONFIRM_REQUIRED` 时写入 `pendingDeleteConfirm` 并返回 `false`；
+   * - 命中后端 `400`（如删除当前活会话）时给出明确切换/新建后再删除的提示并返回 `false`。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param options 删除选项（`confirm: true` 跳过定时任务专属会话守卫）
+   * @returns 删除成功返回 `true`，需确认或失败返回 `false`
+   */
+  async function deleteSession(
+    storyId: string,
+    sessionId: string,
+    options?: DeleteSessionOptions,
+  ): Promise<boolean> {
     actionError.value = ''
+    pendingDeleteConfirm.value = null
+    const query = options?.confirm ? '?confirm=true' : ''
     try {
       await apiRequest(
-        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}`,
+        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}${query}`,
         { method: 'DELETE' },
       )
       // 删除会话只清该会话自己的状态（消息、草稿、用量、执行标记），不影响其它会话
@@ -3040,12 +3206,66 @@ export function useStoryAgentSession() {
       await loadStorySessions(storyId, { includeLive: false })
       return true
     } catch (cause) {
+      const apiErr = cause as {
+        status?: number
+        code?: string
+        message?: string
+        payload?: {
+          error?: { code?: string; message?: string }
+          affectedTasks?: unknown
+          requiresConfirm?: unknown
+        }
+      }
+      const errorCode = apiErr?.code ?? apiErr?.payload?.error?.code
+      if (apiErr?.status === 409 && errorCode === 'CRON_OWNER_SESSION_DELETE_CONFIRM_REQUIRED') {
+        const affectedTasks = Array.isArray(apiErr.payload?.affectedTasks)
+          ? apiErr.payload.affectedTasks.filter((id): id is string => typeof id === 'string')
+          : []
+        const message =
+          apiErr.payload?.error?.message ??
+          (cause instanceof Error && cause.message
+            ? cause.message
+            : `该会话是 ${affectedTasks.length || 1} 个定时任务的专属会话，删除后这些任务将在下次操作时自动重建专属会话。`)
+        pendingDeleteConfirm.value = {
+          storyId,
+          sessionId,
+          affectedTasks,
+          message,
+        }
+        return false
+      }
+      if (apiErr?.status === 400) {
+        const detail = cause instanceof Error && cause.message ? cause.message : ''
+        actionError.value = detail
+          ? `无法删除当前活会话，请先切换或新建其他会话后再试。（${detail}）`
+          : '无法删除当前活会话，请先切换或新建其他会话后再试。'
+        return false
+      }
       actionError.value = cause instanceof Error ? cause.message : '删除会话失败。'
       return false
     }
   }
 
+  /**
+   * 确认执行因 `409 CRON_OWNER_SESSION_DELETE_CONFIRM_REQUIRED` 挂起的定时任务专属会话删除。
+   * @returns 删除成功返回 `true`
+   */
+  async function confirmPendingDeleteSession(): Promise<boolean> {
+    const pending = pendingDeleteConfirm.value
+    if (!pending) return false
+    return deleteSession(pending.storyId, pending.sessionId, { confirm: true })
+  }
+
+  /**
+   * 取消待确认的定时任务专属会话删除提示。
+   */
+  function cancelPendingDeleteSession(): void {
+    pendingDeleteConfirm.value = null
+  }
+
   function disposeAll(): void {
+    deferredRuntimeResumes.clear()
+    pendingDeleteConfirm.value = null
     openSequence += 1
     abortPendingOpen()
     promptAbortController?.abort()
@@ -3120,6 +3340,10 @@ export function useStoryAgentSession() {
     renameSession,
     togglePinSession,
     deleteSession,
+    pendingDeleteConfirm,
+    confirmPendingDeleteSession,
+    cancelPendingDeleteSession,
+    hasActiveStoryTurn,
     resetActiveConversation,
     disposeAll,
     conversationsBySession,

@@ -4,6 +4,7 @@ import type { CronFacts } from '../../aggregator/snapshot.js'
 import type { CronMappingStore, CronTaskMapping } from '../../aggregator/cron-data.js'
 import { CronError, CronService, type CronServiceDeps } from './cron-service.js'
 import { CRON_OWNER_PRIME_PROMPT } from './cron-owner.js'
+import { AcpConnectionOwner } from '../acp-connection-owner.js'
 import type { ScheduledTaskClient } from '../scheduled-tasks.js'
 import type { StoryServiceSupervisor } from '../story-service-supervisor.js'
 import type { CronExecutionReader } from '../cron-executions.js'
@@ -74,6 +75,8 @@ function buildService(
     logSnapshotError?: CronServiceDeps['logSnapshotError']
     executions?: Partial<CronExecutionReader>
     api?: Partial<CodeBuddyApi>
+    connectionOwner?: CronServiceDeps['connectionOwner']
+    isStoryAcpBusy?: CronServiceDeps['isStoryAcpBusy']
     onSessionMutated?: CronServiceDeps['onSessionMutated']
   } = {},
 ) {
@@ -158,6 +161,8 @@ function buildService(
     mappings,
     ...(overrides.snapshotProvider ? { snapshotProvider: overrides.snapshotProvider } : {}),
     ...(overrides.logSnapshotError ? { logSnapshotError: overrides.logSnapshotError } : {}),
+    ...(overrides.connectionOwner ? { connectionOwner: overrides.connectionOwner } : {}),
+    ...(overrides.isStoryAcpBusy ? { isStoryAcpBusy: overrides.isStoryAcpBusy } : {}),
     onSessionMutated: overrides.onSessionMutated ?? vi.fn(),
   })
   return { service, supervisor, client, mappings, facts, executions, api }
@@ -966,5 +971,100 @@ describe('CronError', () => {
     expect(error.status).toBe(409)
     expect(error.name).toBe('CronError')
     expect(error).toBeInstanceOf(Error)
+  })
+})
+
+describe('CronService 共享 AcpConnectionOwner 与在途互斥守卫', () => {
+  it('注入 connectionOwner 后 createTask 与 dispatchTask 复用单一共享连接且不自行 DELETE /acp', async () => {
+    const calls: Array<{ path: string; method: string; rpcMethod?: string }> = []
+    const api = {
+      request: vi.fn(async (_port: number, path: string, method: string, body?: unknown) => {
+        const rpcMethod =
+          path === '/api/v1/acp' && method === 'POST' && typeof body === 'object' && body !== null
+            ? String((body as { method?: unknown }).method ?? '')
+            : undefined
+        calls.push({ path, method, ...(rpcMethod ? { rpcMethod } : {}) })
+        if (path === '/api/v1/acp/connect' && method === 'POST') {
+          return { connectionId: 'shared-conn-1' }
+        }
+        if (path === '/api/v1/acp' && method === 'POST') {
+          const record = body as { id: unknown; method: string }
+          return {
+            jsonrpc: '2.0',
+            id: record.id,
+            result:
+              record.method === 'session/new'
+                ? { sessionId: 'owner-shared-1' }
+                : { stopReason: 'end_turn' },
+          }
+        }
+        if (path === '/api/v1/sessions/live' && method === 'GET') {
+          return { data: { sessionId: 'session-a', writerOccupied: false } }
+        }
+        return {}
+      }),
+    } as unknown as CodeBuddyApi
+    const connectionOwner = new AcpConnectionOwner({
+      ensureStoryService: vi.fn().mockResolvedValue(runningService),
+      api,
+      idleReleaseMs: 0,
+    })
+    const { service } = buildService({
+      api,
+      connectionOwner,
+      isStoryAcpBusy: () => false,
+    })
+
+    const created = await service.createTask({
+      storyId: 'STORY-1',
+      cron: '15 * * * *',
+      prompt: '检查缺陷',
+      mode: 'query_only',
+    })
+    expect(created.ownerSessionId).toBe('owner-shared-1')
+    expect(created.warnings).toEqual([])
+
+    await service.dispatchTask('task-1', '触发巡检')
+    await vi.waitFor(() => {
+      expect(calls.filter((c) => c.rpcMethod === 'session/prompt')).toHaveLength(2)
+    })
+
+    expect(calls.filter((c) => c.path === '/api/v1/acp/connect')).toHaveLength(1)
+    expect(calls.filter((c) => c.rpcMethod === 'initialize')).toHaveLength(1)
+    expect(calls.filter((c) => c.path === '/api/v1/acp' && c.method === 'DELETE')).toHaveLength(0)
+    connectionOwner.releaseAll()
+  })
+
+  it('isStoryAcpBusy 为 true 时 dispatchTask 同步抛出 409 CRON_OWNER_BUSY，createTask 同样立即让路', async () => {
+    const request = vi.fn()
+    const api = { request } as unknown as CodeBuddyApi
+    const connectionOwner = new AcpConnectionOwner({
+      ensureStoryService: vi.fn().mockResolvedValue(runningService),
+      api,
+      idleReleaseMs: 0,
+    })
+    const { service, client } = buildService({
+      api,
+      connectionOwner,
+      isStoryAcpBusy: (storyId) => storyId === 'STORY-1',
+    })
+
+    await expect(service.dispatchTask('task-1')).rejects.toMatchObject({
+      code: 'CRON_OWNER_BUSY',
+      status: 409,
+    })
+    await expect(
+      service.createTask({
+        storyId: 'STORY-1',
+        cron: '15 * * * *',
+        prompt: '检查缺陷',
+        mode: 'query_only',
+      }),
+    ).rejects.toMatchObject({
+      code: 'CRON_OWNER_BUSY',
+      status: 409,
+    })
+    expect(request).not.toHaveBeenCalled()
+    expect(client.create).not.toHaveBeenCalled()
   })
 })
