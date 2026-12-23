@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 vi.mock('../api/client', () => ({ apiRequest: vi.fn(), readConsoleToken: vi.fn() }))
 
 import { apiRequest } from '../api/client'
-import { deriveSessionExecutionMark } from '../utils/acp-events'
+import { deriveSessionExecutionMark, resolveLocalCancelBanner } from '../utils/acp-events'
 import { formatElapsed, resolveTurnPhaseLabel } from '../utils/acp-stream'
 import { useStoryAgentSession } from './useStoryAgentSession'
 
@@ -3564,5 +3564,677 @@ describe('useStoryAgentSession code-review 修复：SSE 断开校准 / 轮次打
     await agent.cancelTurn()
     expect(cancelCalls).toHaveLength(2)
     expect(agent.conversation.value.executionState).toBe('locally_cancelled')
+  })
+})
+
+describe('useStoryAgentSession QA-ACP 修复：刷新/重开进行中轮次的恢复', () => {
+  const storyId = 'story-reload'
+  const sessionId = 'session-reload'
+  const turnId = 'turn-reload-1'
+
+  /**
+   * 构造页面级 SSE 首包快照：当前进行中轮次（Node 跟踪中）在缓冲区内的轮次事件与上游更新。
+   * @param turnId 进行中的轮次 ID
+   * @returns 快照事件数组
+   */
+  function inflightSnapshotEvents(turnId: string): Array<Record<string, unknown>> {
+    const scope = { storyId, sessionId, turnId }
+    return [
+      { type: 'turn.accepted', sequence: 11, sessionSequence: 1, ...scope, status: 'accepted' },
+      {
+        type: 'turn.status',
+        sequence: 12,
+        sessionSequence: 2,
+        ...scope,
+        status: 'running',
+        phase: 'tool_executing',
+        toolName: 'Read',
+      },
+      {
+        type: 'session.update',
+        sequence: 13,
+        sessionSequence: 3,
+        ...scope,
+        update: {
+          sessionUpdate: 'user_message_chunk',
+          messageId: 'user-reload-1',
+          content: { type: 'text', text: '刷新校验：请总结 README' },
+        },
+      },
+      {
+        type: 'session.update',
+        sequence: 14,
+        sessionSequence: 4,
+        ...scope,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tool-reload-1',
+          toolName: 'Read',
+          title: '读取 README.md',
+          kind: 'read',
+          status: 'completed',
+        },
+      },
+      {
+        type: 'session.update',
+        sequence: 15,
+        sessionSequence: 5,
+        ...scope,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'README 的用途是' },
+        },
+      },
+      {
+        // 其他会话的缓冲事件：不得写入当前会话
+        type: 'session.update',
+        sequence: 16,
+        sessionSequence: 1,
+        storyId,
+        sessionId: 'session-other',
+        turnId: 'turn-other',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: '别的会话的内容' },
+        },
+      },
+    ]
+  }
+
+  /**
+   * 构造托管场景的 HTTP mock：Node 跟踪当前轮次，/replay 只含上一轮历史。
+   * @param state Node 报告的轮次状态
+   * @returns 请求 mock
+   */
+  function mockReloadApi(state: string) {
+    return vi.fn(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/acp/connect')) return { connectionId: 'conn-reload', managed: true }
+      if (path === '/api/v1/console/session-status')
+        return {
+          sessions: [
+            {
+              storyId,
+              sessionId,
+              tracked: true,
+              turn: { turnId, state, phase: 'tool_executing' },
+              pendingInteractions: [],
+            },
+          ],
+        }
+      if (path.endsWith('/status'))
+        return {
+          storyId,
+          sessionId,
+          tracked: true,
+          turn: { turnId, state, phase: 'tool_executing', live: true },
+          pendingInteractions: [],
+        }
+      if (path.endsWith('/replay'))
+        return {
+          sessionId,
+          events: [
+            {
+              type: 'sessionUpdate',
+              sessionId,
+              update: {
+                sessionUpdate: 'user_message_chunk',
+                messageId: 'user-history-1',
+                content: { type: 'text', text: '上一轮的问题' },
+              },
+            },
+            {
+              type: 'sessionUpdate',
+              sessionId,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                messageId: 'assistant-history-1',
+                content: { type: 'text', text: '上一轮的回答' },
+              },
+            },
+          ],
+        }
+      return {}
+    })
+  }
+
+  /**
+   * 构造 fetch mock：页面级 SSE 首包为快照，其后由测试推送增量；/prompt 调用会被记录。
+   * 每次订阅（含取消 / 断线后的重连）都建立独立的流，并共用同一个推送句柄：
+   * 重连后的新订阅同样能收到后续推送，避免复用已消费的流导致事件丢失。
+   * @param snapshotEvents 首包快照事件
+   * @returns fetch mock、增量推送句柄与 /prompt 调用记录
+   */
+  function mockReloadFetch(snapshotEvents: Array<Record<string, unknown>>) {
+    const encoder = new TextEncoder()
+    const streams: ReadableStreamDefaultController<Uint8Array>[] = []
+    const promptCalls: string[] = []
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.startsWith('/api/v1/events')) {
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              if (snapshotEvents.length > 0) {
+                controller.enqueue(encoder.encode(consoleEventsPayload(snapshotEvents)))
+              }
+              streams.push(controller)
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        )
+      }
+      if (String(url).endsWith(`/sessions/${sessionId}/prompt`)) {
+        promptCalls.push(String(init?.body ?? ''))
+        return new Response(
+          JSON.stringify({ turnId, status: 'accepted', duplicate: false }),
+          { status: 202, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/acp/connect'))
+        return new Response(JSON.stringify({ connectionId: 'conn-reload', managed: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+    })
+    return {
+      fetchMock,
+      promptCalls,
+      push: (events: Array<Record<string, unknown>>) => {
+        const frame = encoder.encode(consoleEventsPayload(events))
+        for (const controller of streams) {
+          try {
+            controller.enqueue(frame)
+          } catch {
+            // 已关闭的流跳过
+          }
+        }
+      },
+    }
+  }
+
+  /**
+   * 轮询等待某个前端状态条件成立（最多 3 秒）：SSE 事件经帧合并后异步落定，不依赖固定刷新轮数。
+   * @param predicate 条件判定
+   */
+  async function waitForReloadState(predicate: () => boolean): Promise<void> {
+    const deadline = Date.now() + 3000
+    while (Date.now() < deadline) {
+      if (predicate()) return
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    throw new Error('waitForReloadState timeout')
+  }
+
+  beforeEach(() => {
+    mockedRequest.mockReset()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('打开早于快照到达（深链并行进入）：首条轮次更新到达后补做恢复，用户消息晚到仍位于助手占位之前', async () => {
+    mockedRequest.mockImplementation(mockReloadApi('running'))
+    // 快照延迟到会话打开之后才送达：先打开，再推送首包
+    const { fetchMock, push, promptCalls } = mockReloadFetch([])
+    vi.stubGlobal('fetch', fetchMock)
+    const agent = useStoryAgentSession()
+    agent.startConsoleEventStream()
+    await flushAsync(12)
+    await agent.openSession(storyId, sessionId)
+    await flushAsync(12)
+    // 打开时快照未到：仍至少重建本轮助手占位（执行中可停止），缓冲内容随后补齐
+    expect(agent.conversation.value.messages.map((m) => [m.role, m.content])).toEqual([
+      ['user', '上一轮的问题'],
+      ['assistant', '上一轮的回答'],
+      ['assistant', ''],
+    ])
+    expect(agent.conversation.value.messages[2]!.status).toBe('streaming')
+    expect(agent.isSessionStreaming(storyId, sessionId)).toBe(true)
+
+    // 快照随后到达：上游先推正文，后回显用户消息
+    const scope = { storyId, sessionId, turnId }
+    push([
+      { type: 'turn.accepted', sequence: 41, sessionSequence: 1, ...scope, status: 'accepted' },
+      {
+        type: 'session.update',
+        sequence: 42,
+        sessionSequence: 2,
+        ...scope,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'README 的用途是' },
+        },
+      },
+    ])
+    // 首条轮次更新到达：补做恢复，正文落入占位
+    await waitForReloadState(() => agent.conversation.value.messages[2]?.content === 'README 的用途是')
+    push([
+      {
+        type: 'session.update',
+        sequence: 43,
+        sessionSequence: 3,
+        ...scope,
+        update: {
+          sessionUpdate: 'user_message_chunk',
+          messageId: 'user-reload-1',
+          content: { type: 'text', text: '刷新校验：请总结 README' },
+        },
+      },
+    ])
+    await waitForReloadState(
+      () => agent.conversation.value.messages.some((m) => m.content === '刷新校验：请总结 README'),
+    )
+
+    const messages = agent.conversation.value.messages
+    expect(messages.map((m) => [m.role, m.content])).toEqual([
+      ['user', '上一轮的问题'],
+      ['assistant', '上一轮的回答'],
+      ['user', '刷新校验：请总结 README'],
+      ['assistant', 'README 的用途是'],
+    ])
+    expect(messages[3]!.status).toBe('streaming')
+    expect(agent.conversation.value.managedAssistantId).toBe(messages[3]!.id)
+    expect(agent.conversation.value.executionState).toBe('running')
+    expect(promptCalls).toHaveLength(0)
+    agent.stopConsoleEventStream({ reset: true })
+  })
+
+  it('恢复出的进行中轮次点击停止：远端确认 cancelled 后横幅收敛为「已中断」，本地中断标记保留、不重启动画', async () => {
+    mockedRequest.mockImplementation(mockReloadApi('running'))
+    const { fetchMock, push, promptCalls } = mockReloadFetch(inflightSnapshotEvents(turnId))
+    vi.stubGlobal('fetch', fetchMock)
+    const agent = useStoryAgentSession()
+    agent.startConsoleEventStream()
+    await flushAsync(12)
+    await agent.openSession(storyId, sessionId)
+    // 等快照缓冲内容落入占位（轮次已由 Node 跟踪登记），再点击停止，确保取消作用于原 turnId
+    await waitForReloadState(
+      () => agent.conversation.value.messages.some((m) => m.content === 'README 的用途是'),
+    )
+    await agent.cancelTurn()
+    await flushAsync()
+    // 本地中断：立即结束动画，等待远端确认
+    expect(agent.conversation.value.executionState).toBe('locally_cancelled')
+    expect(agent.isSessionStreaming(storyId, sessionId)).toBe(false)
+    expect(resolveLocalCancelBanner(agent.conversation.value).text).toBe('已中断 · 等待远端确认')
+
+    // 远端确认取消（页面 SSE 终态）
+    push([
+      {
+        type: 'turn.finished',
+        sequence: 30,
+        sessionSequence: 8,
+        storyId,
+        sessionId,
+        turnId,
+        status: 'cancelled',
+        execution: { turnId, state: 'cancelled', finishedAt: 3000 },
+      },
+    ])
+    await waitForReloadState(() => agent.conversation.value.remoteStopReason === 'cancelled')
+    // 横幅与远端事实一致，不再停留在「等待远端确认」
+    expect(resolveLocalCancelBanner(agent.conversation.value).text).toBe('已中断')
+    // 本地中断标记保留，动画不重启
+    expect(agent.conversation.value.executionState).toBe('locally_cancelled')
+    expect(agent.isSessionStreaming(storyId, sessionId)).toBe(false)
+    expect(agent.conversation.value.messages[3]!.status).toBe('cancelled')
+    expect(promptCalls).toHaveLength(0)
+    agent.stopConsoleEventStream({ reset: true })
+  })
+
+  it('刷新后打开 Node 正在跟踪的活动轮次：恢复本轮用户消息与助手占位、应用缓冲事件，不重发 /prompt', async () => {
+    mockedRequest.mockImplementation(mockReloadApi('running'))
+    const { fetchMock, promptCalls } = mockReloadFetch(inflightSnapshotEvents(turnId))
+    vi.stubGlobal('fetch', fetchMock)
+    const agent = useStoryAgentSession()
+
+    // 页面刷新后的真实顺序：宿主先建立页面级订阅（首包快照），用户再从侧栏打开会话
+    agent.startConsoleEventStream()
+    await flushAsync(12)
+    await agent.openSession(storyId, sessionId)
+    await waitForReloadState(() => Boolean(agent.conversation.value.managedAssistantId))
+    await flushAsync(12)
+
+    const messages = agent.conversation.value.messages
+    // 历史保留，且本轮用户消息与助手占位均可见（占位承载缓冲内的工具与正文）
+    expect(messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user', 'assistant'])
+    expect(messages[2]!.content).toBe('刷新校验：请总结 README')
+    const current = messages[3]!
+    expect(current.status).toBe('streaming')
+    expect(current.content).toBe('README 的用途是')
+    expect(current.toolCalls.map((tc) => tc.toolName)).toEqual(['Read'])
+    // 其他会话的缓冲事件未写入当前会话
+    expect(JSON.stringify(messages)).not.toContain('别的会话的内容')
+    // 执行事实以 Node 为准：执行中、可停止；未误报完成
+    expect(agent.conversation.value.executionState).toBe('running')
+    expect(agent.isSessionStreaming(storyId, sessionId)).toBe(true)
+    expect(promptCalls).toHaveLength(0)
+  })
+
+  it('恢复后继续接收新增事件直到终态并正常收敛', async () => {
+    mockedRequest.mockImplementation(mockReloadApi('running'))
+    const { fetchMock, push, promptCalls } = mockReloadFetch(inflightSnapshotEvents(turnId))
+    vi.stubGlobal('fetch', fetchMock)
+    const agent = useStoryAgentSession()
+    agent.startConsoleEventStream()
+    await flushAsync(12)
+    await agent.openSession(storyId, sessionId)
+    await waitForReloadState(() => Boolean(agent.conversation.value.managedAssistantId))
+    // 快照内容已落入占位后才推送增量（并行套件下不依赖固定刷新轮数）
+    await waitForReloadState(
+      () => agent.conversation.value.messages[3]?.content === 'README 的用途是',
+    )
+
+    push([
+      {
+        type: 'session.update',
+        sequence: 21,
+        sessionSequence: 6,
+        storyId,
+        sessionId,
+        turnId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: '：客服系统前端' },
+        },
+      },
+    ])
+    await waitForReloadState(
+      () => agent.conversation.value.messages[3]?.content === 'README 的用途是：客服系统前端',
+    )
+    push([
+      {
+        type: 'turn.finished',
+        sequence: 22,
+        sessionSequence: 7,
+        storyId,
+        sessionId,
+        turnId,
+        status: 'completed',
+      },
+    ])
+    await flushAsync(12)
+
+    const current = agent.conversation.value.messages[3]!
+    expect(current.content).toBe('README 的用途是：客服系统前端')
+    expect(current.status).toBe('done')
+    expect(agent.conversation.value.executionState).toBe('completed')
+    expect(agent.isSessionStreaming(storyId, sessionId)).toBe(false)
+    expect(promptCalls).toHaveLength(0)
+    agent.stopConsoleEventStream({ reset: true })
+  })
+})
+
+describe('useStoryAgentSession QA-ACP 修复：深链打开会话补齐 cwd（OBS-01）', () => {
+  const storyId = 'story-deeplink'
+  const sessionId = 'session-deeplink'
+  const cwd = 'd://test-blanch//深链项目'
+
+  beforeEach(() => {
+    mockedRequest.mockReset()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  /**
+   * 构造「实例服务尚未加载、无 cwd」场景的 mock：模拟深链进入时 loadInstances 未完成。
+   */
+  function mockDeepLinkApi() {
+    return vi.fn(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/acp/connect')) return { connectionId: 'conn-deeplink', managed: true }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      if (path.endsWith('/status'))
+        return { storyId, sessionId, tracked: false, pendingInteractions: [] }
+      if (path.endsWith('/replay'))
+        return {
+          sessionId,
+          cwd,
+          events: [
+            {
+              type: 'sessionUpdate',
+              sessionId,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: '历史回答' },
+              },
+            },
+          ],
+        }
+      return {}
+    })
+  }
+
+  it('深链进入（cwd 未知）时 session/resume 从 /replay 的 cwd 补齐入参，不报 Invalid params', async () => {
+    const resumeParams: Array<Record<string, unknown>> = []
+    mockedRequest.mockImplementation(mockDeepLinkApi())
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.startsWith('/api/v1/events'))
+        return new Response('', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      if (url.endsWith('/acp/connect'))
+        return new Response(JSON.stringify({ connectionId: 'conn-deeplink', managed: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      if (url.endsWith('/acp')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          id?: number
+          method?: string
+          params?: Record<string, unknown>
+        }
+        if (body.method === 'session/resume' && body.params) resumeParams.push(body.params)
+        return sseResponse([
+          {
+            jsonrpc: '2.0',
+            id: body.id ?? 1,
+            result: { models: { availableModels: [], currentModelId: 'm1' } },
+          },
+        ])
+      }
+      return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const agent = useStoryAgentSession()
+    // 深链：视图层此时拿不到实例 cwd（服务列表尚未加载）
+    await agent.openSession(storyId, sessionId)
+    await flushAsync()
+
+    expect(resumeParams).toHaveLength(1)
+    expect(resumeParams[0]).toEqual({ sessionId, cwd })
+    expect(agent.actionError.value).toBe('')
+    // 历史内容仍可读
+    expect(agent.conversation.value.messages.map((m) => m.content)).toEqual(['历史回答'])
+  })
+})
+
+describe('useStoryAgentSession QA-ACP 修复：会话设置加载的可见回退（OBS-04）', () => {
+  const storyId = 'story-settings'
+  const sessionId = 'session-settings'
+  const cwd = 'd://test-blanch//设置项目'
+
+  beforeEach(() => {
+    mockedRequest.mockReset()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  /**
+   * 构造历史会话场景的 HTTP mock（未被 Node 跟踪，需要 resume）。
+   */
+  function mockHistoryApi() {
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/acp/connect')) return { connectionId: 'conn-settings', managed: true }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      if (path.endsWith('/status'))
+        return { storyId, sessionId, tracked: false, pendingInteractions: [] }
+      if (path.endsWith('/replay'))
+        return {
+          sessionId,
+          cwd,
+          events: [
+            {
+              type: 'sessionUpdate',
+              sessionId,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: '历史回答' },
+              },
+            },
+          ],
+        }
+      return {}
+    })
+  }
+
+  /**
+   * 构造 fetch mock：session/resume 返回指定的 result。
+   * @param resumeResult resume 的 result 载荷
+   */
+  function mockResumeResult(resumeResult: Record<string, unknown>) {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.startsWith('/api/v1/events'))
+        return new Response('', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      if (url.endsWith('/acp/connect'))
+        return new Response(JSON.stringify({ connectionId: 'conn-settings', managed: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      if (url.endsWith('/acp')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id?: number }
+        return sseResponse([{ jsonrpc: '2.0', id: body.id ?? 1, result: resumeResult }])
+      }
+      return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  it('resume 成功但未返回任何配置时标记设置不可用（供页面提示），历史内容保留且不报错', async () => {
+    mockHistoryApi()
+    mockResumeResult({})
+    const agent = useStoryAgentSession()
+    await agent.openSession(storyId, sessionId)
+    await flushAsync()
+
+    expect(agent.conversation.value.messages.map((m) => m.content)).toEqual(['历史回答'])
+    expect(agent.actionError.value).toBe('')
+    // 设置区无内容：必须有可见信号，而不是静默空白
+    expect(agent.settingsUnavailable.value).toBe(true)
+  })
+
+  it('resume 返回模型 / 配置项时设置正常可用，不提示', async () => {
+    mockHistoryApi()
+    const fetchMock = mockResumeResult({
+      models: { availableModels: [{ modelId: 'm1', name: '模型一' }], currentModelId: 'm1' },
+      configOptions: [{ type: 'select', id: 'mode', name: '模式', currentValue: 'a', options: [] }],
+    })
+    const agent = useStoryAgentSession()
+    await agent.openSession(storyId, sessionId)
+    await flushAsync()
+
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/acp'))).toBe(true)
+    expect(agent.conversation.value.settings.availableModels).toHaveLength(1)
+    expect(agent.settingsUnavailable.value).toBe(false)
+  })
+})
+
+describe('useStoryAgentSession 托管发送 409 按 error.code 给出明确提示（review-2 第 8 项）', () => {
+  const sessionId = 'session-conflict'
+
+  beforeEach(() => {
+    mockedRequest.mockReset()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  /**
+   * 构造 /prompt 返回指定 409 错误体的 fetch mock。
+   * @param errorBody 409 响应体（`{ error: { code?, message } }`）
+   */
+  function mockPromptConflict(errorBody: { error: { code?: string; message: string } }) {
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.endsWith('/replay')) return { sessionId, events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/acp/connect')) return { connectionId: 'conn-conflict', managed: true }
+      if (path === '/api/v1/console-capabilities') return { managedPrompts: true }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      if (path.endsWith('/status'))
+        return { storyId: 'story-exec', sessionId, tracked: false, pendingInteractions: [] }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.startsWith('/api/v1/events'))
+          return new Response('', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+        if (url.includes('/prompt'))
+          return new Response(JSON.stringify(errorBody), {
+            status: 409,
+            headers: { 'content-type': 'application/json' },
+          })
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+  }
+
+  /**
+   * 打开会话并发送，返回 actionError 文案。
+   */
+  async function sendAndReadError(text: string): Promise<string> {
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-exec', sessionId)
+    await flushAsync()
+    expect(await agent.sendPrompt(text)).toBe(false)
+    await flushAsync()
+    return agent.actionError.value
+  }
+
+  it('PROMPT_CONTENT_CONFLICT：提示同一发送标识已用于不同内容', async () => {
+    mockPromptConflict({
+      error: {
+        code: 'PROMPT_CONTENT_CONFLICT',
+        message: 'sendId was already used with different content.',
+      },
+    })
+    const message = await sendAndReadError('内容冲突')
+    expect(message).toContain('同一发送标识已用于不同内容')
+    expect(message).toContain('重新发送')
+  })
+
+  it('PROMPT_TURN_OVERLAP：提示会话仍有未结束的轮次', async () => {
+    mockPromptConflict({
+      error: { code: 'PROMPT_TURN_OVERLAP', message: 'session is still cancelling turn x' },
+    })
+    const message = await sendAndReadError('轮次重叠')
+    expect(message).toContain('上一轮次')
+    expect(message).toContain('稍后再试')
+  })
+
+  it('PROMPT_INSTANCE_STOPPED：提示实例已停止', async () => {
+    mockPromptConflict({
+      error: { code: 'PROMPT_INSTANCE_STOPPED', message: 'instance stopped' },
+    })
+    const message = await sendAndReadError('实例已停')
+    expect(message).toContain('实例已停止')
+    expect(message).toContain('启动')
+  })
+
+  it('未分类 409：回退展示服务端 message', async () => {
+    mockPromptConflict({ error: { message: 'Prompt rejected.' } })
+    const message = await sendAndReadError('未分类冲突')
+    expect(message).toContain('Prompt rejected.')
   })
 })

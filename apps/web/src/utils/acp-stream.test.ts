@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   ACP_AGENT_PHASES,
   createFrameCoalescer,
-  extractUsageInfo,
   formatElapsed,
   formatUsagePercent,
   isActiveAgentPhase,
@@ -290,13 +289,7 @@ describe('流式阶段判定与 usage 解析', () => {
     expect(isActiveAgentPhase('unknown')).toBe(false)
   })
 
-  it('extractUsageInfo 提取 used/size 并过滤非法值', () => {
-    expect(extractUsageInfo({ used: 78015, size: 1000000 })).toEqual({
-      used: 78015,
-      size: 1000000,
-    })
-    expect(extractUsageInfo({ used: 'x', size: 1 })).toBeNull()
-    expect(extractUsageInfo({ used: 1, size: 0 })).toBeNull()
+  it('formatUsagePercent 输出上下文用量百分比', () => {
     expect(formatUsagePercent({ used: 78015, size: 1000000 })).toBe('上下文 8%')
   })
 

@@ -213,18 +213,6 @@ export interface AcpUsageInfo {
 }
 
 /**
- * 将 usage_update 事件解析为用量信息；字段非法时返回 null。
- * @param update SessionUpdate 原始对象（应为 usage_update）
- * @returns 用量信息或 null
- */
-export function extractUsageInfo(update: Record<string, unknown>): AcpUsageInfo | null {
-  const used = typeof update.used === 'number' && Number.isFinite(update.used) ? update.used : null
-  const size = typeof update.size === 'number' && Number.isFinite(update.size) ? update.size : null
-  if (used === null || size === null || size <= 0) return null
-  return { used, size }
-}
-
-/**
  * 格式化上下文用量百分比文案，如「上下文 8%」。
  * @param usage 用量信息
  * @returns 百分比文案；无效时返回 null
