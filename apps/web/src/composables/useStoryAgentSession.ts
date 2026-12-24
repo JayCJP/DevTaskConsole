@@ -9,6 +9,7 @@ import {
   consoleStoryKeyPrefix,
   isConfigValue,
   parseConsoleSessionKey,
+  type AcpSessionMetadataSnapshot,
   type AgentAskAnswers,
   type CodeBuddyLiveSession,
   type CodeBuddySession,
@@ -24,7 +25,6 @@ import {
   applySessionUpdate,
   buildConversationFromReplay,
   consumeAcpSseStream,
-  createEmptyAcpSettings,
   createEmptyConversationState,
   deriveSessionExecutionMark,
   ensureAssistantMessage,
@@ -69,6 +69,7 @@ import {
   type ConsoleSessionsStatusPayload,
   type InterruptionDecision,
   type ManagedSettingReply,
+  type SessionNodeInstanceBusy,
   type SessionNodeStatusPayload,
   type TrackedSessionExecution,
   type TurnExecutionView,
@@ -588,12 +589,12 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     delete nextExec[key]
     turnExecutionBySession.value = nextExec
     openSessionFreshKeys.delete(key)
+    syncedSessions.delete(key)
     managedTurnsBySession.delete(key)
     forgetManagedTurn(key)
     settingSeqBySession.delete(key)
     receivedSettingSeqBySession.delete(key)
     clearSessionSendRecords(key)
-    clearDeferredRuntimeResume(storyId, sessionId)
     lastTurnActivityBySession.delete(key)
     if (
       pendingDeleteConfirm.value?.storyId === storyId &&
@@ -630,6 +631,19 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     for (const key of [...openSessionFreshKeys]) {
       if (key.startsWith(prefix)) openSessionFreshKeys.delete(key)
     }
+    for (const key of [...syncedSessions]) {
+      if (key.startsWith(prefix)) syncedSessions.delete(key)
+    }
+    if (storyId in instanceActiveSessionByStory.value) {
+      const nextActive = { ...instanceActiveSessionByStory.value }
+      delete nextActive[storyId]
+      instanceActiveSessionByStory.value = nextActive
+    }
+    if (storyId in instanceBusyByStory.value) {
+      const nextBusy = { ...instanceBusyByStory.value }
+      delete nextBusy[storyId]
+      instanceBusyByStory.value = nextBusy
+    }
     for (const key of [...settingSeqBySession.keys()]) {
       if (key.startsWith(prefix)) settingSeqBySession.delete(key)
     }
@@ -637,7 +651,6 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       if (key.startsWith(prefix)) receivedSettingSeqBySession.delete(key)
     }
     clearStorySendRecords(storyId)
-    clearDeferredRuntimeResume(storyId)
     for (const key of [...lastTurnActivityBySession.keys()]) {
       if (key.startsWith(prefix)) lastTurnActivityBySession.delete(key)
     }
@@ -717,7 +730,6 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       holdPendingSendAfterUnconfirmed(key)
     }
     if (streamingSessionKey.value === key) streamingSessionKey.value = null
-    flushDeferredRuntimeResume(storyId)
   }
 
   function handleExecutionEvent(event: ConsoleEventPayload): void {
@@ -799,6 +811,11 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
             : {}),
     }
     setSessionExecution(storyId, sessionId, next)
+    if (isExecutionActive(state)) {
+      setInstanceActiveSession(storyId, sessionId)
+    } else if (isTerminal && instanceBusyByStory.value[storyId]?.sessionId === sessionId) {
+      setInstanceBusy(storyId, null)
+    }
 
     // 同步进该会话自己的对话桶（无论是否为当前视图）：切回时直接看到最新执行事实
     const bucket = getConversation(storyId, sessionId)
@@ -1185,7 +1202,6 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       applyExecutionUnconfirmed(bucket)
       bucket.executionFinishedAt = now
     }
-    flushDeferredRuntimeResume(storyId)
   }
 
   /**
@@ -1951,11 +1967,12 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
   )
   /** 删除定时任务专属会话遇 409 需二次确认时保存的待确认详情 */
   const pendingDeleteConfirm = ref<PendingDeleteSessionConfirm | null>(null)
-  /** 因同 Story 存在在途轮次而延后执行 `resumeSessionRuntime` 的目标会话（按 storyId 仅保留最新视图目标） */
-  const deferredRuntimeResumes = new Map<
-    string,
-    { storyId: string; sessionId: string; cwd: string }
-  >()
+  /** 每个 Story 当前在 Node 连接上激活的唯一会话 ID（区别于界面正在预览的 activeSessionId） */
+  const instanceActiveSessionByStory = ref<Record<string, string | null>>({})
+  /** 每个 Story 当前由服务端报告的忙锁占用信息（主会话轮次或定时巡检在途） */
+  const instanceBusyByStory = ref<Record<string, SessionNodeInstanceBusy | null>>({})
+  /** 本窗口已通过 live ACP（new/resume/load/activate/settings）同步过实时配置的会话键 */
+  const syncedSessions = new Set<string>()
   const connecting = ref(false)
   /** 新建会话（session/new）进行中：防止未拿到新 sessionId 前发送导致双重建会话竞态 */
   const creatingSession = ref(false)
@@ -2120,6 +2137,101 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
   /** 当前会话可用的斜杠命令清单（由 ACP `available_commands_update` 下发，含 Skill） */
   const availableCommands = computed(() => conversation.value.availableCommands)
 
+  /** 更新某 Story 当前唯一激活会话 ID（不改变当前浏览器正在预览的 activeSessionId） */
+  function setInstanceActiveSession(storyId: string, sessionId: string | null): void {
+    if (!storyId) return
+    if ((instanceActiveSessionByStory.value[storyId] ?? null) === sessionId) return
+    instanceActiveSessionByStory.value = {
+      ...instanceActiveSessionByStory.value,
+      [storyId]: sessionId,
+    }
+  }
+
+  /** 更新某 Story 当前实例忙锁占位信息 */
+  function setInstanceBusy(storyId: string, busy: SessionNodeInstanceBusy | null): void {
+    if (!storyId) return
+    instanceBusyByStory.value = {
+      ...instanceBusyByStory.value,
+      [storyId]: busy,
+    }
+  }
+
+  /**
+   * 把 Node `/status` 或 `/activate` 返回的能力元数据缓存合并到会话桶，
+   * 确保未发 `session/resume` 的只读预览会话也能完整渲染设置栏与 `/` 斜杠菜单。
+   */
+  function applyMetadataSnapshotToBucket(
+    bucket: AcpConversationState,
+    metadata: AcpSessionMetadataSnapshot | undefined,
+    sessionSynced: boolean,
+  ): void {
+    if (!metadata) return
+    if (
+      metadata.availableModels.length > 0 &&
+      (bucket.settings.availableModels.length === 0 || !sessionSynced)
+    ) {
+      bucket.settings.availableModels = metadata.availableModels.map((m) => ({ ...m }))
+    }
+    if (
+      metadata.availableModes.length > 0 &&
+      (bucket.settings.availableModes.length === 0 || !sessionSynced)
+    ) {
+      bucket.settings.availableModes = metadata.availableModes.map((m) => ({ ...m }))
+    }
+    if (
+      metadata.configOptions.length > 0 &&
+      (bucket.settings.configOptions.length === 0 || !sessionSynced)
+    ) {
+      bucket.settings.configOptions = metadata.configOptions.map((opt) => ({
+        ...opt,
+        options: opt.options.map((sub) => ({ ...sub })),
+      }))
+    }
+    if (
+      metadata.currentModelId &&
+      (!bucket.settings.currentModelId || (metadata.source === 'session' && !sessionSynced))
+    ) {
+      bucket.settings.currentModelId = metadata.currentModelId
+    }
+    if (
+      metadata.currentModeId &&
+      (!bucket.settings.currentModeId || (metadata.source === 'session' && !sessionSynced))
+    ) {
+      bucket.settings.currentModeId = metadata.currentModeId
+    }
+    if (
+      metadata.availableCommands.length > 0 &&
+      (bucket.availableCommands.length === 0 || !sessionSynced)
+    ) {
+      bucket.availableCommands = metadata.availableCommands.map((cmd) => ({ ...cmd }))
+    }
+  }
+
+  /** 当前选中的 Story 在 Node 侧持有的唯一激活会话 ID */
+  const activeInstanceSessionId = computed<string | null>(() =>
+    activeStoryId.value ? (instanceActiveSessionByStory.value[activeStoryId.value] ?? null) : null,
+  )
+
+  /** 当前选中的 Story 的忙锁占位信息 */
+  const instanceBusy = computed<SessionNodeInstanceBusy | null>(() =>
+    activeStoryId.value ? (instanceBusyByStory.value[activeStoryId.value] ?? null) : null,
+  )
+
+  /**
+   * 当前正在查看的会话是否处于「只读回放预览态」（非该实例当前的唯一激活会话）。
+   */
+  const isPreviewingSession = computed<boolean>(() => {
+    const storyId = activeStoryId.value
+    const sessionId = activeSessionId.value
+    if (!storyId || !sessionId) return false
+    const activeOnInstance = instanceActiveSessionByStory.value[storyId] ?? null
+    if (activeOnInstance === sessionId) return false
+    if (activeOnInstance !== null) return true
+    if (syncedSessions.has(sessionExecKey(storyId, sessionId))) return false
+    if (isSessionGenerating(storyId, sessionId)) return false
+    return true
+  })
+
   /**
    * 会话列表执行标记：优先使用 SSE 已跟踪的轮次状态；未收到时退回服务端已跟踪会话快照。
    * 活会话 / 写入占用只作辅助信息，不派生执行中或已完成标记。
@@ -2272,6 +2384,14 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
         : {}),
     }
     setSessionExecution(storyId, sessionId, next)
+    if (isExecutionActive(next.state)) {
+      setInstanceActiveSession(storyId, sessionId)
+    } else if (
+      isExecutionTerminal(next.state) &&
+      instanceBusyByStory.value[storyId]?.sessionId === sessionId
+    ) {
+      setInstanceBusy(storyId, null)
+    }
     if (next.turnId) turnIdBySession.set(sessionExecKey(storyId, sessionId), next.turnId)
     const bucket = getConversation(storyId, sessionId)
     if (!bucket) return
@@ -2355,8 +2475,24 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
 
     let rpcResult: AcpRpcResult = {}
     let sawReplayBoundary = false
+    let streamSessionId = options.sessionId ?? ''
+    const pendingUpdates: Array<{ update: Record<string, unknown>; isReplayUpdate: boolean }> = []
     // 帧级合并：SSE 一帧内到达的多条 session/update 合并为一次状态写入，减少重渲染
     const frame = createFrameCoalescer()
+    const enqueueUpdate = (
+      targetSession: string,
+      update: Record<string, unknown>,
+      isReplayUpdate: boolean,
+    ): void => {
+      frame.push(() => {
+        syncSessionResetId(update, storyId, targetSession)
+        // POST /acp 响应流为有序主数据源，标记 source 供前端优先采用其分片序列
+        applySessionUpdate(ensureConversation(storyId, targetSession), update, {
+          isReplay: isReplayUpdate,
+          source: 'post',
+        })
+      })
+    }
     try {
       await consumeAcpSseStream(
         response,
@@ -2367,6 +2503,7 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
             msg.params !== null
           ) {
             const p = msg.params as { sessionId?: string; update?: Record<string, unknown> }
+            if (p.sessionId && !streamSessionId) streamSessionId = p.sessionId
             if (
               p.update &&
               typeof p.update.sessionUpdate === 'string' &&
@@ -2380,22 +2517,13 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
                 }
               }
               const update = p.update
-              // 归属到目标会话桶（sendPrompt 可能已切换 activeSessionId，或 session/new 由服务端事件自带 sessionId）
-              const targetStory = storyId
               const targetSession =
-                (options as { sessionId?: string }).sessionId ??
-                p.sessionId ??
-                activeSessionId.value ??
-                ''
-              frame.push(() => {
-                if (!targetSession) return
-                syncSessionResetId(update, targetStory, targetSession)
-                // POST /acp 响应流为有序主数据源，标记 source 供前端优先采用其分片序列
-                applySessionUpdate(ensureConversation(targetStory, targetSession), update, {
-                  isReplay: isReplayUpdate,
-                  source: 'post',
-                })
-              })
+                options.sessionId ?? p.sessionId ?? streamSessionId ?? activeSessionId.value ?? ''
+              if (targetSession) {
+                enqueueUpdate(targetSession, update, isReplayUpdate)
+              } else {
+                pendingUpdates.push({ update, isReplayUpdate })
+              }
             }
             return
           }
@@ -2404,6 +2532,18 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
               rpcResult = { error: msg.error as AcpRpcResult['error'] }
             } else {
               rpcResult = { result: msg.result }
+              const resultObj =
+                msg.result && typeof msg.result === 'object'
+                  ? (msg.result as { sessionId?: unknown })
+                  : undefined
+              if (typeof resultObj?.sessionId === 'string' && resultObj.sessionId) {
+                streamSessionId = resultObj.sessionId
+                if (pendingUpdates.length > 0) {
+                  for (const pending of pendingUpdates.splice(0)) {
+                    enqueueUpdate(streamSessionId, pending.update, pending.isReplayUpdate)
+                  }
+                }
+              }
             }
           }
         },
@@ -2519,8 +2659,6 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
   }
 
   function resetActiveConversation(): void {
-    const leavingStoryId = activeStoryId.value
-    if (leavingStoryId) clearDeferredRuntimeResume(leavingStoryId)
     openSequence += 1
     abortPendingOpen()
     pendingCreateSession = null
@@ -2544,7 +2682,6 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
    * 不销毁其它会话的状态桶，只切换当前视图。
    */
   function focusStoryWorkspace(storyId: string, cwd = ''): void {
-    clearDeferredRuntimeResume(storyId)
     if (pendingDeleteConfirm.value?.storyId === storyId) pendingDeleteConfirm.value = null
     openSequence += 1
     abortPendingOpen()
@@ -2572,7 +2709,6 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     ) {
       return pendingCreateSession.promise
     }
-    clearDeferredRuntimeResume(storyId)
     const seq = ++openSequence
     abortPendingOpen()
     const createController = new AbortController()
@@ -2596,10 +2732,10 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
             : ''
         if (!sessionId) throw new AcpRpcCallError('ACP session/new did not return a sessionId.')
         activeSessionId.value = sessionId
-        ensureConversation(storyId, sessionId).settings = applySessionInitResult(
-          createEmptyAcpSettings(),
-          result,
-        )
+        setInstanceActiveSession(storyId, sessionId)
+        syncedSessions.add(sessionExecKey(storyId, sessionId))
+        const createdBucket = ensureConversation(storyId, sessionId)
+        createdBucket.settings = applySessionInitResult(createdBucket.settings, result)
         await loadStorySessions(storyId, { includeLive: false })
         return sessionId
       } catch (cause) {
@@ -2683,52 +2819,6 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
   }
 
   /**
-   * 清理指定 Story（或匹配指定 sessionId）的延后运行态恢复登记。
-   * @param storyId 需求 ID
-   * @param sessionId 可选：仅当登记的目标会话匹配时才清理
-   */
-  function clearDeferredRuntimeResume(storyId: string, sessionId?: string): void {
-    const deferred = deferredRuntimeResumes.get(storyId)
-    if (!deferred) return
-    if (sessionId !== undefined && deferred.sessionId !== sessionId) return
-    deferredRuntimeResumes.delete(storyId)
-  }
-
-  /**
-   * 在途轮次落定后按需补做之前延后的运行态恢复：仅当用户仍停留在同一 Story 的同一目标会话、
-   * 且该 Story 已无其它活动轮次时触发，全程受 `openSequence` 保护。
-   * @param storyId 需求 ID
-   */
-  function flushDeferredRuntimeResume(storyId: string): void {
-    const deferred = deferredRuntimeResumes.get(storyId)
-    if (!deferred) return
-    if (activeStoryId.value !== storyId || activeSessionId.value !== deferred.sessionId) {
-      deferredRuntimeResumes.delete(storyId)
-      return
-    }
-    if (
-      hasActiveStoryTurn(storyId, deferred.sessionId) ||
-      isSessionGenerating(storyId, deferred.sessionId)
-    ) {
-      return
-    }
-    deferredRuntimeResumes.delete(storyId)
-    const resumeController = new AbortController()
-    if (!openAbortController) {
-      openAbortController = resumeController
-    }
-    void resumeSessionRuntime(
-      storyId,
-      deferred.sessionId,
-      openSequence,
-      resumeController.signal,
-      deferred.cwd,
-    ).finally(() => {
-      if (openAbortController === resumeController) openAbortController = null
-    })
-  }
-
-  /**
    * 当后端明确返回 `tracked: false` 且无本窗口在途首次发送时，清除本地缓存中遗留的流式/运行中标记，
    * 确保后续基于权威 `/replay` 重建对话视图时不会把已过期的 `running` / `streaming` 状态回写到界面。
    */
@@ -2791,7 +2881,6 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
   }
 
   async function openSession(storyId: string, sessionId: string, cwd = ''): Promise<void> {
-    clearDeferredRuntimeResume(storyId)
     const seq = ++openSequence
     const key = sessionExecKey(storyId, sessionId)
     // 打开会话期间挂起静默对账计时器并刷新活动时间戳，避免置位 activeSessionId 后在同一微任务/渲染周期以 0ms 并发双发
@@ -2828,9 +2917,23 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       .catch(() => undefined)
 
     try {
-      // 先查询 Node 已跟踪状态（只读内存，不访问上游），用于判断是否可直接复用活动轮次
+      // 先查询 Node 已跟踪状态（只读内存，不访问上游），用于判断是否可直接复用活动轮次与读取实例能力元数据缓存
       const nodeStatus = await fetchSessionNodeStatus(storyId, sessionId, signal)
       if (seq !== openSequence || signal.aborted) return
+
+      const serverActiveSessionId =
+        typeof nodeStatus?.activeSessionId === 'string' && nodeStatus.activeSessionId
+          ? nodeStatus.activeSessionId
+          : typeof nodeStatus?.connection?.activeSessionId === 'string' &&
+              nodeStatus.connection.activeSessionId
+            ? nodeStatus.connection.activeSessionId
+            : undefined
+      if (serverActiveSessionId) {
+        setInstanceActiveSession(storyId, serverActiveSessionId)
+      } else if (nodeStatus?.connection && !nodeStatus.connection.activeSessionId) {
+        setInstanceActiveSession(storyId, null)
+      }
+      setInstanceBusy(storyId, nodeStatus?.instanceBusy ?? null)
 
       const trackedBefore = getTrackedExecution(storyId, sessionId)
       const trackedTurn = nodeStatus?.turn
@@ -2912,10 +3015,12 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
         setConversation(storyId, sessionId, { ...bucket })
       }
       openSessionFreshKeys.add(key)
+      const finalBucket = ensureConversation(storyId, sessionId)
+      applyMetadataSnapshotToBucket(finalBucket, nodeStatus?.metadata, syncedSessions.has(key))
+      const hasCachedMetadata = Boolean(nodeStatus?.metadata)
       historyLoading.value = false
 
-      // 由本控制台持续跟踪的活动 / 待确认 / 待交互轮次直接复用 Node 状态：不重复 session/resume 或 session/load；
-      // 若轮次已明确落定且无待处理交互，仍继续运行态恢复以补齐模型/模式/配置/命令。
+      // 由本控制台持续跟踪的活动 / 待确认 / 待交互轮次直接复用 Node 状态：不重复 session/resume 或 session/load
       const shouldReuseTrackedOnly =
         Boolean(nodeStatus?.tracked) &&
         (isExecutionActive(trackedState) ||
@@ -2954,14 +3059,20 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       }
       lastTurnActivityBySession.set(sessionExecKey(storyId, sessionId), Date.now())
 
-      // 同一 Story 下有其它会话在途轮次时，跳过会打断共享 ACP 连接上在途 POST 的 session/resume / session/load，
-      // 保留当前只读回放与状态展示，并把运行态恢复延后到在途轮次落定后自动补做；延后期间不标记设置不可用。
-      if (hasActiveStoryTurn(storyId, sessionId)) {
-        deferredRuntimeResumes.set(storyId, {
-          storyId,
-          sessionId,
-          cwd: cwd || activeCwd.value,
-        })
+      // 切换查看其它主会话默认为只读回放预览（不发 session/resume，且不登记任何轮次结束后的被动接管）；
+      // 仅在实例完全空闲、尚无其它激活会话、且本窗口尚未同步且未从 /status 取得缓存元数据时执行一次轻量初始化校准。
+      const knownActiveSession =
+        serverActiveSessionId ?? instanceActiveSessionByStory.value[storyId] ?? null
+      const instanceIdle =
+        !hasActiveStoryTurn(storyId, sessionId) &&
+        !nodeStatus?.instanceBusy &&
+        !writerOccupiedByCron.value
+      const shouldInitialIdleSync =
+        instanceIdle &&
+        (!knownActiveSession || knownActiveSession === sessionId) &&
+        !syncedSessions.has(key) &&
+        !hasCachedMetadata
+      if (!shouldInitialIdleSync) {
         return
       }
 
@@ -3016,6 +3127,8 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       // 写入旧引用会让设置区静默为空（刷新后打开历史会话偶发设置区空白）
       const current = ensureConversation(storyId, sessionId)
       current.settings = applySessionInitResult(current.settings, result)
+      setInstanceActiveSession(storyId, sessionId)
+      syncedSessions.add(sessionExecKey(storyId, sessionId))
       // resume 成功但未返回任何配置且会话原本也没有配置：标记为不可用，供页面给出可见提示而非静默空白
       setSettingsUnavailable(
         storyId,
@@ -3058,6 +3171,8 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
         if (seq !== openSequence || signal?.aborted) return
         const loaded = ensureConversation(storyId, sessionId)
         loaded.settings = applySessionInitResult(loaded.settings, result)
+        setInstanceActiveSession(storyId, sessionId)
+        syncedSessions.add(sessionExecKey(storyId, sessionId))
         // 历史回放区间内事件不作为实时部分展示：已由 /replay 展示的历史保留且不重复
         for (const msg of loaded.messages) {
           if (msg.role === 'assistant' && msg.status === 'streaming') msg.status = 'done'
@@ -3232,6 +3347,7 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       pendingManagedSends.delete(sendKey)
     }
     acceptedManagedSends.set(sessionKey, { sendId, prompt, sessionId })
+    setInstanceActiveSession(storyId, sessionId)
     bucket.managedAssistantId = assistantId
     if (acceptance.turnId) {
       registerManagedTurn(sessionKey, acceptance.turnId, assistantId)
@@ -3317,10 +3433,10 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
         if (!createdId) throw new AcpRpcCallError('ACP session/new did not return a sessionId.')
         targetSessionId = createdId
         activeSessionId.value = createdId
-        ensureConversation(storyId, createdId).settings = applySessionInitResult(
-          createEmptyAcpSettings(),
-          result,
-        )
+        setInstanceActiveSession(storyId, createdId)
+        syncedSessions.add(sessionExecKey(storyId, createdId))
+        const createdBucket = ensureConversation(storyId, createdId)
+        createdBucket.settings = applySessionInitResult(createdBucket.settings, result)
         void loadStorySessions(storyId, { includeLive: false })
       }
       const session = targetSessionId
@@ -3407,7 +3523,6 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       sending.value = false
       if (inFlightSendKey.value === pendingSendKey) inFlightSendKey.value = null
       cancelling.value = false
-      flushDeferredRuntimeResume(storyId)
     }
   }
 
@@ -3746,6 +3861,9 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     if (!payload.ok) {
       throw new AcpRpcCallError(payload?.message ?? payload?.error?.message ?? '设置失败，已回滚。')
     }
+    setInstanceActiveSession(storyId, payload.activeSessionId ?? sessionId)
+    syncedSessions.add(sessionExecKey(storyId, sessionId))
+    setSettingsUnavailable(storyId, sessionId, false)
     return payload
   }
 
@@ -3783,10 +3901,27 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
         actionError.value = errBody.error?.message ?? `激活会话失败（HTTP ${response.status}）`
         return false
       }
-      const payload = (await response.json().catch(() => ({}))) as { result?: unknown }
+      const payload = (await response.json().catch(() => ({}))) as {
+        activeSessionId?: string
+        result?: unknown
+        metadata?: AcpSessionMetadataSnapshot
+      }
+      const resolvedActiveId =
+        typeof payload.activeSessionId === 'string' && payload.activeSessionId
+          ? payload.activeSessionId
+          : sessionId
+      setInstanceActiveSession(storyId, resolvedActiveId)
+      const key = sessionExecKey(storyId, sessionId)
+      syncedSessions.add(key)
+      const current = ensureConversation(storyId, sessionId)
       if (payload.result && typeof payload.result === 'object') {
-        const current = ensureConversation(storyId, sessionId)
         current.settings = applySessionInitResult(current.settings, payload.result)
+      }
+      if (payload.metadata) {
+        applyMetadataSnapshotToBucket(current, payload.metadata, true)
+      }
+      if (hasAnySessionConfigSettings(current.settings) || current.availableCommands.length > 0) {
+        setSettingsUnavailable(storyId, sessionId, false)
       }
       return true
     } catch (cause) {
@@ -4171,7 +4306,9 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     disposed = true
     clearSilentReconcileTimer()
     lastTurnActivityBySession.clear()
-    deferredRuntimeResumes.clear()
+    syncedSessions.clear()
+    instanceActiveSessionByStory.value = {}
+    instanceBusyByStory.value = {}
     pendingDeleteConfirm.value = null
     submittingInterruptions.clear()
     submittingInterruptionState.value = {}
@@ -4225,6 +4362,9 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     activeSessions,
     activeSessionMeta,
     activeLiveSession,
+    activeInstanceSessionId,
+    isPreviewingSession,
+    instanceBusy,
     conversation,
     sessionCost,
     historyLoading,

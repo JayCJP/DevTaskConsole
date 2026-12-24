@@ -137,28 +137,53 @@ export function cloneCancelOutcome(outcome: TurnCancelOutcome): TurnCancelOutcom
   return rest
 }
 
+/** 从文本 SSE / NDJSON 响应提取到的 `session/update` 帧 */
+export interface AcpReplyStreamUpdate {
+  sessionId?: string
+  update: Record<string, unknown>
+}
+
 /**
- * 从 SSE / NDJSON 字符串响应中解析最后一条带 `result` 或 `error` 的 JSON-RPC 包络。
+ * 从 SSE / NDJSON 字符串响应中解析最后一条带 `result` 或 `error` 的 JSON-RPC 包络，
+ * 同时采集流内的 `session/update` 通知（如 `available_commands_update` / `config_option_update`）。
  * @param text 原始 SSE / NDJSON 响应文本
- * @returns 命中的 JSON-RPC 响应对象；未命中返回 undefined
+ * @returns 命中的 JSON-RPC 响应对象与流内更新列表
  */
-function parseJsonRpcFromTextStream(text: string): Record<string, unknown> | undefined {
+function parseJsonRpcFromTextStream(text: string): {
+  reply?: Record<string, unknown>
+  updates: AcpReplyStreamUpdate[]
+} {
   let matched: Record<string, unknown> | undefined
+  const updates: AcpReplyStreamUpdate[] = []
+  const collectFrame = (parsed: unknown): void => {
+    if (!isRecord(parsed)) return
+    if (parsed.method === 'session/update' && isRecord(parsed.params)) {
+      const update = isRecord(parsed.params.update) ? parsed.params.update : undefined
+      if (update) {
+        const sessionId =
+          typeof parsed.params.sessionId === 'string' && parsed.params.sessionId
+            ? parsed.params.sessionId
+            : undefined
+        updates.push({ ...(sessionId ? { sessionId } : {}), update })
+      }
+    }
+    if ('error' in parsed || 'result' in parsed) {
+      matched = parsed
+    }
+  }
+
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim()
     if (!line || line.startsWith(':') || line === 'data: [DONE]' || line === '[DONE]') continue
     const payload = line.startsWith('data:') ? line.slice('data:'.length).trimStart() : line
     if (!payload || payload === '[DONE]') continue
     try {
-      const parsed = JSON.parse(payload) as unknown
-      if (isRecord(parsed) && ('error' in parsed || 'result' in parsed)) {
-        matched = parsed
-      }
+      collectFrame(JSON.parse(payload) as unknown)
     } catch {
       // 忽略 SSE 注释/控制行与跨行分片无法独立解析的文本
     }
   }
-  if (matched) return matched
+  if (matched) return { reply: matched, updates }
   for (const block of text.split(/\r?\n\r?\n/)) {
     const data = block
       .split(/\r?\n/)
@@ -168,42 +193,46 @@ function parseJsonRpcFromTextStream(text: string): Record<string, unknown> | und
       .trim()
     if (!data || data === '[DONE]') continue
     try {
-      const parsed = JSON.parse(data) as unknown
-      if (isRecord(parsed) && ('error' in parsed || 'result' in parsed)) {
-        matched = parsed
-      }
+      collectFrame(JSON.parse(data) as unknown)
     } catch {
       // 忽略非 JSON SSE 块
     }
   }
-  return matched
+  return { ...(matched ? { reply: matched } : {}), updates }
 }
 
 /**
- * 解析上游 ACP JSON-RPC 响应：兼容 data 包装、JSON-RPC 包络、SSE/NDJSON 文本与裸 result；提取 error 文本与 result。
+ * 解析上游 ACP JSON-RPC 响应：兼容 data 包装、JSON-RPC 包络、SSE/NDJSON 文本与裸 result；
+ * 提取 error 文本、result 与流内 `session/update` 通知。
  * @param raw 上游响应（`CodeBuddyApi.request` 的返回）
- * @returns 解析出的 JSON-RPC 错误消息与 result
+ * @returns 解析出的 JSON-RPC 错误消息、result 与可选 updates
  */
 export function readAcpRpcReply(raw: unknown): {
   result?: unknown
   error?: string
   errorCode?: number
+  updates?: AcpReplyStreamUpdate[]
 } {
-  const fromStream = typeof raw === 'string' ? parseJsonRpcFromTextStream(raw) : undefined
-  const source = fromStream ?? raw
+  const streamed = typeof raw === 'string' ? parseJsonRpcFromTextStream(raw) : undefined
+  const source = streamed?.reply ?? raw
+  const updates = streamed?.updates.length ? streamed.updates : undefined
   const root = isRecord(source) && isRecord(source.data) ? source.data : source
-  if (!isRecord(root)) return { result: raw }
+  if (!isRecord(root)) return { result: raw, ...(updates ? { updates } : {}) }
   const hasRpcShape = root.jsonrpc === '2.0' || 'result' in root || 'error' in root
-  if (!hasRpcShape) return { result: root }
+  if (!hasRpcShape) return { result: root, ...(updates ? { updates } : {}) }
   if (isRecord(root.error)) {
     const message =
       typeof root.error.message === 'string' && root.error.message
         ? root.error.message
         : 'ACP request failed'
     const errorCode = typeof root.error.code === 'number' ? root.error.code : undefined
-    return { error: message, ...(errorCode !== undefined ? { errorCode } : {}) }
+    return {
+      error: message,
+      ...(errorCode !== undefined ? { errorCode } : {}),
+      ...(updates ? { updates } : {}),
+    }
   }
-  return { result: root.result }
+  return { result: root.result, ...(updates ? { updates } : {}) }
 }
 
 /**

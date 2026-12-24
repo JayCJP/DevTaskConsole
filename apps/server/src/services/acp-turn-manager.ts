@@ -7,6 +7,8 @@ import {
   isRecord,
   parseConfigOptions,
   parseConsoleSessionKey,
+  type AcpConfigOption,
+  type AcpConfigValue,
 } from '@devtask/shared'
 import { appendSessionReplayEvents, peekSessionReplayEvents } from '../aggregator/sessions-cache.js'
 import { isAcpConnectionInvalidError, type AcpConnectionOwner } from './acp-connection-owner.js'
@@ -39,6 +41,7 @@ import {
   type CollectedTurnUpdate,
   type ConsoleEvent,
   type ConsoleEventType,
+  type InstanceBusyOwner,
   type InteractionDecision,
   type InteractionDecisionOutcome,
   type ManagedSettingAction,
@@ -1193,26 +1196,34 @@ export class AcpTurnManager {
   }
 
   /**
+   * 读取某实例当前忙锁归属或活动轮次占位信息（纯只读内存，供 `/status` 展示忙态冲突详情）。
+   * @param storyId 需求 ID
+   * @returns 当前占用方；空闲返回 undefined
+   */
+  getActiveStoryBusyInfo(storyId: string): InstanceBusyOwner | undefined {
+    const busy = this.deps.connectionOwner.getBusyOwner(storyId)
+    if (busy) return busy
+    if (!this.hasActiveStoryTurn(storyId)) return undefined
+    const activeSlot = [...this.sessionSlots.values()].find(
+      (slot) => slot.active && slot.active.key.storyId === storyId && !slot.active.settled,
+    )
+    if (!activeSlot?.active) return undefined
+    return {
+      kind: 'turn',
+      storyId,
+      sessionId: activeSlot.active.key.sessionId,
+      turnId: activeSlot.active.turnId,
+      startedAt: activeSlot.active.acceptedAt,
+    }
+  }
+
+  /**
    * 校验实例当前空闲（既无在途主会话轮次也无定时巡检占用）；若被占用则抛出 `409 STORY_TURN_BUSY`。
    * @param storyId 需求 ID
    */
   private assertInstanceIdle(storyId: string): void {
-    const busy = this.deps.connectionOwner.getBusyOwner(storyId)
+    const busy = this.getActiveStoryBusyInfo(storyId)
     if (busy) throw buildStoryTurnBusyError(busy)
-    if (this.hasActiveStoryTurn(storyId)) {
-      const activeSlot = [...this.sessionSlots.values()].find(
-        (slot) => slot.active && slot.active.key.storyId === storyId && !slot.active.settled,
-      )
-      if (activeSlot?.active) {
-        throw buildStoryTurnBusyError({
-          kind: 'turn',
-          storyId,
-          sessionId: activeSlot.active.key.sessionId,
-          turnId: activeSlot.active.turnId,
-          startedAt: activeSlot.active.acceptedAt,
-        })
-      }
-    }
   }
 
   /**
@@ -1245,6 +1256,10 @@ export class AcpTurnManager {
         beforeRun: () => this.assertInstanceIdle(storyId),
       },
     )
+    for (const entry of outcome.updates ?? []) {
+      this.broadcastSettingUpdate('post', storyId, entry.sessionId ?? sessionId, entry.update)
+    }
+    const metadata = this.deps.connectionOwner.getSessionMetadata(storyId, sessionId)
     return {
       ok: true,
       storyId,
@@ -1252,6 +1267,7 @@ export class AcpTurnManager {
       activeSessionId: sessionId,
       resumed: outcome.resumed,
       ...(isRecord(outcome.result) ? { result: outcome.result } : {}),
+      ...(metadata ? { metadata } : {}),
     }
   }
 
@@ -1305,7 +1321,22 @@ export class AcpTurnManager {
         { beforeRun: () => this.assertInstanceIdle(storyId) },
       )
       const extra = readResult(result)
-      const outcome: ManagedSettingResult = { ...scope, ok: true, ...extra }
+      this.deps.connectionOwner.recordSessionSettingSelection(storyId, sessionId, {
+        ...(extra.modelId ? { modelId: extra.modelId } : {}),
+        ...(extra.modeId ? { modeId: extra.modeId } : {}),
+        ...(Array.isArray(extra.configOptions)
+          ? { configOptions: extra.configOptions as AcpConfigOption[] }
+          : scope.action === 'set_config_option' && scope.configId && isConfigValue(params.value)
+            ? {
+                configSelection: {
+                  configId: scope.configId,
+                  value: params.value as AcpConfigValue,
+                },
+              }
+            : {}),
+      })
+      const activeSessionId = this.deps.connectionOwner.getActiveSessionId(storyId) ?? sessionId
+      const outcome: ManagedSettingResult = { ...scope, ok: true, activeSessionId, ...extra }
       // 成功结果只广播到请求自身的需求与会话：迟到回调不会写入其他会话。
       // 同时携带顶层字段（action / modelId / modeId / configId）与对应 sessionUpdate 负载，供前端实时同步。
       const broadcastPayload: Record<string, unknown> = { ...outcome }
@@ -3613,6 +3644,7 @@ export class AcpTurnManager {
     if (!storyId || !sessionId) return false
     const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
     if (!SETTING_UPDATE_KINDS.has(kind)) return false
+    this.deps.connectionOwner.recordSessionUpdateMetadata(storyId, sessionId, update)
     this.emit('session.update', storyId, sessionId, '', {
       update,
       source,

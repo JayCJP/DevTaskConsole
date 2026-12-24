@@ -148,3 +148,114 @@ export function parseConfigOptions(rawList: unknown[]): AcpConfigOptionsParseRes
 export function isBooleanConfigValue(value: unknown): value is boolean {
   return typeof value === 'boolean'
 }
+
+/** ACP 模型候选项 */
+export interface AcpModelOption {
+  modelId: string
+  name: string
+}
+
+/** ACP 权限模式候选项 */
+export interface AcpModeOption {
+  id: string
+  name: string
+}
+
+/** ACP 下发的可用斜杠命令（含 Skill），来自 `available_commands_update` */
+export interface AcpAvailableCommand {
+  /** 命令名，不含前导 `/`（可含连字符、冒号、中文） */
+  name: string
+  /** 命令说明，缺失时为空串 */
+  description: string
+  /** 参数输入提示（如 `[prompt]`） */
+  inputHint?: string
+}
+
+/** 服务端缓存并暴露给只读预览的实例/会话能力元数据快照 */
+export interface AcpSessionMetadataSnapshot {
+  availableModels: AcpModelOption[]
+  availableModes: AcpModeOption[]
+  configOptions: AcpConfigOption[]
+  availableCommands: AcpAvailableCommand[]
+  currentModelId?: string
+  currentModeId?: string
+  source: 'session' | 'instance'
+  updatedAt: number
+}
+
+/**
+ * 解析 `available_commands_update` 中的 availableCommands 列表（容错丢弃非法条目）。
+ * @param rawList 原始 availableCommands 数组（未知类型时视为空）
+ * @returns 归一化后的命令清单，保持服务端顺序
+ */
+export function parseAvailableCommands(rawList: unknown): AcpAvailableCommand[] {
+  if (!Array.isArray(rawList)) return []
+  const result: AcpAvailableCommand[] = []
+  for (const item of rawList) {
+    if (!isRecord(item)) continue
+    const name = isStringValue(item.name) ? item.name.trim() : ''
+    if (!name) continue
+    const input = isRecord(item.input) ? item.input : undefined
+    const inputHint = input && isStringValue(input.hint) ? input.hint.trim() : ''
+    result.push({
+      name,
+      description: typeof item.description === 'string' ? item.description : '',
+      ...(inputHint ? { inputHint } : {}),
+    })
+  }
+  return result
+}
+
+/**
+ * 从 `models` 对象提取可用模型列表与当前模型 ID。
+ * @param rawModels 上游 `models` 字段
+ * @returns 解析出的模型列表与当前模型 ID
+ */
+export function parseAcpModels(rawModels: unknown): {
+  availableModels?: AcpModelOption[]
+  currentModelId?: string
+} {
+  if (!isRecord(rawModels)) return {}
+  const availableModels = Array.isArray(rawModels.availableModels)
+    ? rawModels.availableModels.flatMap((m) =>
+        isRecord(m) && isStringValue(m.modelId) && m.modelId
+          ? [{ modelId: m.modelId, name: isStringValue(m.name) && m.name ? m.name : m.modelId }]
+          : [],
+      )
+    : undefined
+  const currentModelId =
+    isStringValue(rawModels.currentModelId) && rawModels.currentModelId
+      ? rawModels.currentModelId
+      : undefined
+  return {
+    ...(availableModels ? { availableModels } : {}),
+    ...(currentModelId ? { currentModelId } : {}),
+  }
+}
+
+/**
+ * 从 `modes` 对象提取可用权限模式列表与当前模式 ID。
+ * @param rawModes 上游 `modes` 字段
+ * @returns 解析出的模式列表与当前模式 ID
+ */
+export function parseAcpModes(rawModes: unknown): {
+  availableModes?: AcpModeOption[]
+  currentModeId?: string
+} {
+  if (!isRecord(rawModes)) return {}
+  const availableModes = Array.isArray(rawModes.availableModes)
+    ? rawModes.availableModes.flatMap((m) =>
+        isRecord(m) && isStringValue(m.id) && m.id
+          ? [{ id: m.id, name: isStringValue(m.name) && m.name ? m.name : m.id }]
+          : [],
+      )
+    : undefined
+  const currentModeId =
+    isStringValue(rawModes.currentModeId) && rawModes.currentModeId
+      ? rawModes.currentModeId
+      : undefined
+  return {
+    ...(availableModes ? { availableModes } : {}),
+    ...(currentModeId ? { currentModeId } : {}),
+  }
+}

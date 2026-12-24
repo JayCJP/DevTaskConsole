@@ -2616,4 +2616,327 @@ describe('实例单连接串行调度、激活会话跟踪与懒 session/resume'
       rpcOrder.filter((entry) => entry.method === 'session/resume' && entry.sessionId === 'sess-b'),
     ).toHaveLength(2)
   })
+
+  it('缓存实例能力元数据与每会话最近已知设置：session/new 采集命令并广播，只读预览 /status 非空且不触发 resume', async () => {
+    const resumeCalls: string[] = []
+    upstream = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const url = request.url ?? ''
+        const text = Buffer.concat(chunks).toString('utf8')
+        const body = text ? (JSON.parse(text) as Record<string, unknown>) : {}
+        if (url === '/api/v1/acp/connect') {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ data: { connectionId: 'conn-meta-1' } }))
+          return
+        }
+        if (request.method === 'POST' && url === '/api/v1/acp') {
+          const method = String(body.method ?? '')
+          const params = (body.params ?? {}) as Record<string, unknown>
+          if (method === 'session/new') {
+            const frames = [
+              {
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: 'sess-new-1',
+                  update: {
+                    sessionUpdate: 'available_commands_update',
+                    availableCommands: [
+                      { name: 'plan', description: '规划方案', input: { hint: '目标' } },
+                      { name: 'review', description: '代码审查' },
+                    ],
+                  },
+                },
+              },
+              {
+                jsonrpc: '2.0',
+                id: body.id,
+                result: {
+                  sessionId: 'sess-new-1',
+                  models: {
+                    availableModels: [
+                      { modelId: 'model-a', name: 'Model A' },
+                      { modelId: 'model-b', name: 'Model B' },
+                    ],
+                    currentModelId: 'model-a',
+                  },
+                  modes: {
+                    availableModes: [
+                      { id: 'default', name: '默认' },
+                      { id: 'plan', name: '规划' },
+                    ],
+                    currentModeId: 'default',
+                  },
+                  configOptions: [
+                    {
+                      type: 'select',
+                      id: 'thought_level',
+                      name: 'Deep Thinking',
+                      currentValue: 'medium',
+                      options: [
+                        { value: 'low', name: 'Low' },
+                        { value: 'medium', name: 'Medium' },
+                      ],
+                    },
+                  ],
+                },
+              },
+            ]
+            response.writeHead(200, { 'content-type': 'text/event-stream' })
+            response.end(frames.map((f) => `data: ${JSON.stringify(f)}\n\n`).join(''))
+            return
+          }
+          if (method === 'session/resume') {
+            const sid = String(params.sessionId ?? '')
+            resumeCalls.push(sid)
+            const frames = [
+              {
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: sid,
+                  update: {
+                    sessionUpdate: 'available_commands_update',
+                    availableCommands: [
+                      { name: 'plan', description: '规划方案', input: { hint: '目标' } },
+                      { name: 'review', description: '代码审查' },
+                      { name: 'ship', description: '发布上线' },
+                    ],
+                  },
+                },
+              },
+              {
+                jsonrpc: '2.0',
+                id: body.id,
+                result: {
+                  models: {
+                    availableModels: [
+                      { modelId: 'model-a', name: 'Model A' },
+                      { modelId: 'model-b', name: 'Model B' },
+                    ],
+                    currentModelId: 'model-b',
+                  },
+                  modes: {
+                    availableModes: [
+                      { id: 'default', name: '默认' },
+                      { id: 'plan', name: '规划' },
+                    ],
+                    currentModeId: 'plan',
+                  },
+                },
+              },
+            ]
+            response.writeHead(200, { 'content-type': 'text/event-stream' })
+            response.end(frames.map((f) => `data: ${JSON.stringify(f)}\n\n`).join(''))
+            return
+          }
+          if (method === 'session/set_model') {
+            response.writeHead(200, { 'content-type': 'application/json' })
+            response.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: body.id,
+                result: { modelId: params.modelId },
+              }),
+            )
+            return
+          }
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(
+            JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: 1 } }),
+          )
+          return
+        }
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ data: {} }))
+      })
+    })
+    await listen(upstream)
+    const port = (upstream.address() as AddressInfo).port
+    const supervisor = new StoryServiceSupervisor({
+      dataDirectory: 'C:\\devtask-test-metadata-cache',
+    })
+    supervisor.inspect = async (storyId) => ({
+      storyId,
+      port,
+      cwd: workspace,
+      status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    supervisor.ensureRunning = async (storyId) => ({
+      storyId,
+      port,
+      cwd: workspace,
+      status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    app = buildServer({
+      token: accessToken,
+      logger: false,
+      workspacesRoot: 'C:\\workspaces',
+      storyServiceSupervisor: supervisor,
+      snapshotProvider: async () => ({
+        snapshotAt: '2026-01-01T00:00:00.000Z',
+        channels: {},
+        requirements: [
+          { storyId: 'STORY-1', title: 'Requirement', workspacePath: 'story-one\\repo' },
+        ],
+        bugs: [],
+        harnessBugs: [],
+        openQuestions: [],
+        harnessActive: [],
+        inbox: [],
+        jobs: [],
+        crons: [],
+      }),
+    })
+    await app.listen({ port: 0, host: '127.0.0.1' })
+    const serverPort = (app.server.address() as AddressInfo).port
+    const headers = { 'x-devtask-token': accessToken, 'content-type': 'application/json' }
+
+    // 订阅页面级 SSE，验证 session/new 流中的 available_commands_update 也会广播到页面
+    const sseController = new AbortController()
+    const sseEvents: Array<Record<string, any>> = []
+    const sseDone = fetch(`http://127.0.0.1:${serverPort}/api/v1/events`, {
+      headers: { 'x-devtask-token': accessToken },
+      signal: sseController.signal,
+    }).then(async (res) => {
+      const reader = res.body?.getReader()
+      if (!reader) return
+      const decoder = new TextDecoder()
+      let buffer = ''
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        const boundary = buffer.lastIndexOf('\n\n')
+        if (boundary < 0) continue
+        for (const block of buffer.slice(0, boundary).split(/\r?\n\r?\n/)) {
+          const line = block.split(/\r?\n/).find((l) => l.startsWith('data:'))
+          if (!line) continue
+          try {
+            sseEvents.push(JSON.parse(line.slice(5).trim()) as Record<string, any>)
+          } catch {
+            // ignore
+          }
+        }
+        buffer = buffer.slice(boundary + 2)
+      }
+    })
+
+    try {
+      // 1) 通过 POST /acp 执行 session/new：采集模型/模式/配置与 available_commands_update
+      const newRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/stories/STORY-1/acp',
+        headers,
+        payload: { jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: workspace } },
+      })
+      expect(newRes.statusCode).toBe(200)
+
+      await vi.waitFor(() => {
+        expect(
+          sseEvents.some(
+            (ev) =>
+              ev.type === 'session.update' &&
+              ev.sessionId === 'sess-new-1' &&
+              ev.update?.sessionUpdate === 'available_commands_update',
+          ),
+        ).toBe(true)
+      })
+
+      // 2) 只读预览另一个未激活会话 sess-preview：/status 直接返回缓存能力元数据与 activeSessionId，不触发 session/resume
+      const previewStatus = await app.inject({
+        method: 'GET',
+        url: '/api/v1/stories/STORY-1/sessions/sess-preview/status',
+        headers: { 'x-devtask-token': accessToken },
+      })
+      expect(previewStatus.statusCode).toBe(200)
+      expect(resumeCalls).toHaveLength(0)
+      expect(previewStatus.json()).toMatchObject({
+        activeSessionId: 'sess-new-1',
+        metadata: {
+          availableModels: [
+            { modelId: 'model-a', name: 'Model A' },
+            { modelId: 'model-b', name: 'Model B' },
+          ],
+          availableModes: [
+            { id: 'default', name: '默认' },
+            { id: 'plan', name: '规划' },
+          ],
+          availableCommands: [
+            { name: 'plan', description: '规划方案', inputHint: '目标' },
+            { name: 'review', description: '代码审查' },
+          ],
+          source: 'instance',
+        },
+      })
+      const previewMeta = previewStatus.json<{
+        metadata?: { configOptions?: Array<Record<string, unknown>> }
+      }>().metadata
+      expect(previewMeta?.configOptions?.[0]).toMatchObject({
+        id: 'thought_level',
+        currentValue: 'medium',
+      })
+
+      // 3) 显式激活 sess-preview 并修改设置：分别记忆 sess-new-1 与 sess-preview 的最近已知配置，且更新命令清单
+      const actRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/stories/STORY-1/sessions/sess-preview/activate',
+        headers,
+        payload: {},
+      })
+      expect(actRes.statusCode).toBe(200)
+      expect(resumeCalls).toEqual(['sess-preview'])
+
+      await app.inject({
+        method: 'POST',
+        url: '/api/v1/stories/STORY-1/sessions/sess-preview/settings',
+        headers,
+        payload: { action: 'set_model', modelId: 'model-a' },
+      })
+
+      // 切回只读查询 sess-new-1 的 /status：activeSessionId 为 sess-preview，sess-new-1 保留自己的选型且不发 session/resume
+      const sess1Status = await app.inject({
+        method: 'GET',
+        url: '/api/v1/stories/STORY-1/sessions/sess-new-1/status',
+        headers: { 'x-devtask-token': accessToken },
+      })
+      expect(sess1Status.statusCode).toBe(200)
+      expect(resumeCalls).toEqual(['sess-preview'])
+      expect(sess1Status.json()).toMatchObject({
+        activeSessionId: 'sess-preview',
+        metadata: {
+          currentModelId: 'model-a',
+          currentModeId: 'default',
+          source: 'session',
+          availableCommands: [
+            { name: 'plan', description: '规划方案', inputHint: '目标' },
+            { name: 'review', description: '代码审查' },
+            { name: 'ship', description: '发布上线' },
+          ],
+        },
+      })
+
+      // 只读查询 sess-preview 的 /status：返回其最新覆盖后的 model-a 与 mode plan
+      const sess2Status = await app.inject({
+        method: 'GET',
+        url: '/api/v1/stories/STORY-1/sessions/sess-preview/status',
+        headers: { 'x-devtask-token': accessToken },
+      })
+      expect(sess2Status.json()).toMatchObject({
+        activeSessionId: 'sess-preview',
+        metadata: {
+          currentModelId: 'model-a',
+          currentModeId: 'plan',
+          source: 'session',
+        },
+      })
+    } finally {
+      sseController.abort()
+      await sseDone.catch(() => undefined)
+    }
+  })
 })

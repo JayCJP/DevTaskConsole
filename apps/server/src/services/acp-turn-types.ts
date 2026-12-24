@@ -3,6 +3,8 @@
  * 只放跨模块共享的公开形状与纯字面量定义；不引入任何运行时依赖，供入口文件 re-export 保持导出兼容。
  */
 
+import type { AcpSessionMetadataSnapshot } from '@devtask/shared'
+
 /** 页面级 SSE 事件类型；状态、终态、取消、待处理交互、恢复、设置同步与心跳共用一条会话事件流 */
 export type ConsoleEventType =
   | 'session.update'
@@ -39,6 +41,8 @@ export interface ManagedSettingResult {
   configOptions?: unknown[]
   /** 本次解析时被单独跳过的非法子项配置标识（仅记录，不丢弃整个配置） */
   skippedSubItems?: string[]
+  /** 操作后当前实例的激活会话 ID */
+  activeSessionId?: string
 }
 
 /** 设置操作的目标范围：需求 + 会话 + 操作类型（+ 可选配置项 ID），替代散落的对象字面量参数 */
@@ -264,6 +268,12 @@ export interface SessionExecutionStatus {
   gapNotice?: string
   /** 当前轮次的取消观察结果（远端是否已确认停止；无则省略） */
   cancel?: TurnCancelOutcome
+  /** 当前实例的唯一激活会话 ID */
+  activeSessionId?: string
+  /** 当前实例的忙锁占用方（主会话轮次或定时巡检在途时返回） */
+  instanceBusy?: InstanceBusyOwner
+  /** 服务端缓存的实例级能力元数据与该会话最近已知选型 */
+  metadata?: AcpSessionMetadataSnapshot
 }
 
 /** 增量缓存上限（三者均可注入短值用于测试） */
@@ -349,6 +359,7 @@ export interface SessionActivationResult {
   activeSessionId: string
   resumed: boolean
   result?: Record<string, unknown>
+  metadata?: AcpSessionMetadataSnapshot
 }
 
 /** 取消失败但已写入本地远端未确认事实：调用方仍返回 200，不谎报远端已停止 */

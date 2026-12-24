@@ -4975,7 +4975,7 @@ describe('useStoryAgentSession Web QA 修复回归（BUG-01 / BUG-03 / OBS-03）
   })
 })
 
-describe('useStoryAgentSession 同 Story 在途守卫与延后恢复（任务 A）', () => {
+describe('useStoryAgentSession 单实例只读回放预览与无被动抢占激活（Ticket 06）', () => {
   function createSsePushStream() {
     const encoder = new TextEncoder()
     let streamController: ReadableStreamDefaultController<Uint8Array> | null = null
@@ -5014,11 +5014,12 @@ describe('useStoryAgentSession 同 Story 在途守卫与延后恢复（任务 A�
     vi.unstubAllGlobals()
   })
 
-  it('同 Story 会话 A 在途时切到空闲历史会话 B：跳过 session/resume(B) 且不置 settingsUnavailable，A 结束后自动补做并可正常发送', async () => {
+  it('同 Story 会话 A 在途时切到历史会话 B：只读回放预览并从缓存元数据填充设置，A 结束后不被动抢占激活，发送或显式激活才切活', async () => {
     const storyId = 'story-defer'
     const sse = createSsePushStream()
     const rpcCalls: Array<{ storyId: string; method: string; sessionId?: string }> = []
     const promptCalls: Array<{ url: string; body: string }> = []
+    let activeOnNode: string | undefined
 
     mockedRequest.mockImplementation(async (path: string) => {
       if (path.endsWith('/sessions')) {
@@ -5048,7 +5049,28 @@ describe('useStoryAgentSession 同 Story 在途守卫与延后恢复（任务 A�
         return { sessionId: 'session-a', cwd: '/ws/story-defer', events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
       if (path === '/api/v1/console/session-status') return { sessions: [] }
-      if (path.endsWith('/status')) return { storyId, tracked: false, pendingInteractions: [] }
+      if (path.endsWith('/status')) {
+        return {
+          storyId,
+          tracked: false,
+          pendingInteractions: [],
+          ...(activeOnNode
+            ? {
+                activeSessionId: activeOnNode,
+                metadata: {
+                  availableModels: [{ modelId: 'model-b', name: 'Model B' }],
+                  availableModes: [{ id: 'default', name: '默认' }],
+                  configOptions: [],
+                  availableCommands: [{ name: 'plan', description: '规划' }],
+                  currentModelId: 'model-b',
+                  currentModeId: 'default',
+                  source: 'session',
+                  updatedAt: 100,
+                },
+              }
+            : {}),
+        }
+      }
       return {}
     })
 
@@ -5062,6 +5084,7 @@ describe('useStoryAgentSession 同 Story 在途守卫与延后恢复（任务 A�
         if (url.includes('/sessions/') && url.endsWith('/prompt')) {
           promptCalls.push({ url, body: String(init.body ?? '') })
           const turnId = url.includes('session-b') ? 'turn-b' : 'turn-a'
+          activeOnNode = url.includes('session-b') ? 'session-b' : 'session-a'
           return new Response(JSON.stringify({ turnId, status: 'accepted', duplicate: false }), {
             status: 202,
             headers: { 'content-type': 'application/json' },
@@ -5079,6 +5102,9 @@ describe('useStoryAgentSession 同 Story 在途守卫与延后恢复（任务 A�
             method: String(body.method ?? ''),
             sessionId: body.params?.sessionId,
           })
+          if (body.method === 'session/resume' && body.params?.sessionId) {
+            activeOnNode = body.params.sessionId
+          }
           return sseResponse([
             {
               jsonrpc: '2.0',
@@ -5097,12 +5123,13 @@ describe('useStoryAgentSession 同 Story 在途守卫与延后恢复（任务 A�
     )
 
     const agent = useStoryAgentSession()
-    // 1) 空闲状态下打开 A：正常执行 session/resume(A)
+    // 1) 尚无激活会话且空闲时打开 A：执行一次初始 session/resume(A)
     await agent.openSession(storyId, 'session-a')
     await flushAsync()
     expect(
       rpcCalls.filter((c) => c.method === 'session/resume' && c.sessionId === 'session-a'),
     ).toHaveLength(1)
+    expect(agent.activeInstanceSessionId.value).toBe('session-a')
 
     // 2) 在 A 上启动在途轮次
     expect(await agent.sendPrompt('A 的问题')).toBe(true)
@@ -5119,13 +5146,16 @@ describe('useStoryAgentSession 同 Story 在途守卫与延后恢复（任务 A�
     })
     await flushAsync()
 
-    // 3) A 在途期间切换到 B：只读回放展示成功，不得发出 session/resume(B) 或 session/load(B)，且不标 settingsUnavailable
+    // 3) A 在途期间切换到 B：只读回放展示成功且从缓存元数据填充设置与斜杠命令，不得发出 session/resume(B)
     await agent.openSession(storyId, 'session-b')
     await flushAsync()
     expect(agent.activeSessionId.value).toBe('session-b')
+    expect(agent.isPreviewingSession.value).toBe(true)
     expect(agent.conversation.value.messages.some((m) => m.content.includes('B 历史消息'))).toBe(
       true,
     )
+    expect(agent.conversation.value.settings.currentModelId).toBe('model-b')
+    expect(agent.availableCommands.value.map((c) => c.name)).toContain('plan')
     expect(agent.settingsUnavailable.value).toBe(false)
     expect(
       rpcCalls.some(
@@ -5135,7 +5165,7 @@ describe('useStoryAgentSession 同 Story 在途守卫与延后恢复（任务 A�
       ),
     ).toBe(false)
 
-    // 4) A 落定终态（completed）：因用户仍停留在 (storyId, session-b)，自动触发一次 session/resume(B) 恢复配置
+    // 4) A 落定终态（completed）：绝不替预览会话 B 发起后台 session/resume(B) 被动接管
     sse.push({
       type: 'turn.finished',
       sequence: 2,
@@ -5150,15 +5180,18 @@ describe('useStoryAgentSession 同 Story 在途守卫与延后恢复（任务 A�
     await flushAsync()
     expect(
       rpcCalls.filter((c) => c.method === 'session/resume' && c.sessionId === 'session-b'),
-    ).toHaveLength(1)
-    expect(agent.conversation.value.settings.currentModelId).toBe('model-b')
+    ).toHaveLength(0)
+    expect(agent.activeInstanceSessionId.value).toBe('session-a')
+    expect(agent.isPreviewingSession.value).toBe(true)
 
-    // 5) 随后在 B 发送消息正常受理
+    // 5) 随后在 B 发送消息由服务端懒切活并正常受理
     expect(await agent.sendPrompt('B 的追问')).toBe(true)
     expect(promptCalls.some((c) => c.url.includes('/sessions/session-b/prompt'))).toBe(true)
+    expect(agent.activeInstanceSessionId.value).toBe('session-b')
+    expect(agent.isPreviewingSession.value).toBe(false)
   })
 
-  it('在途轮次以 sendPrompt 失败或取消收尾时也能自动补做延后恢复；离开目标会话则不再补做', async () => {
+  it('在途发送失败收尾后也不自动抢占激活预览会话；空闲切换已有激活会话的其它会话保持只读预览', async () => {
     const storyId = 'story-defer-leave'
     const rpcCalls: Array<{ method: string; sessionId?: string }> = []
     let rejectPrompt: ((reason?: unknown) => void) | undefined
@@ -5207,18 +5240,18 @@ describe('useStoryAgentSession 同 Story 在途守卫与延后恢复（任务 A�
     const pendingSend = agent.sendPrompt('在途发送')
     await flushAsync()
 
-    // 切到 B：延后恢复 B
+    // 切到 B：只读预览
     await agent.openSession(storyId, 'session-b')
     await flushAsync()
     expect(
       rpcCalls.filter((c) => c.method === 'session/resume' && c.sessionId === 'session-b'),
     ).toHaveLength(0)
 
-    // 再切到 C：B 的延后登记被 C 覆盖
+    // 再切到 C：只读预览
     await agent.openSession(storyId, 'session-c')
     await flushAsync()
 
-    // A 的 sendPrompt 异常失败收尾：只补做当前停留的 C，不再恢复已离开的 B
+    // A 的 sendPrompt 异常失败收尾：不自动对 B 或 C 发 session/resume
     rejectPrompt?.(new Error('network boom'))
     expect(await pendingSend).toBe(false)
     await flushAsync()
@@ -5227,11 +5260,57 @@ describe('useStoryAgentSession 同 Story 在途守卫与延后恢复（任务 A�
     ).toHaveLength(0)
     expect(
       rpcCalls.filter((c) => c.method === 'session/resume' && c.sessionId === 'session-c'),
-    ).toHaveLength(1)
+    ).toHaveLength(0)
+    expect(agent.activeInstanceSessionId.value).toBe('session-a')
+    expect(agent.isPreviewingSession.value).toBe(true)
 
-    // 离开会话（focusStoryWorkspace）也会清理延后恢复，不会误触发
+    // 离开会话（focusStoryWorkspace）也会保持 clean
     agent.focusStoryWorkspace(storyId)
     expect(agent.activeSessionId.value).toBeNull()
+  })
+
+  it('session/new 响应流在 result 之前下发且未带 params.sessionId 的 available_commands_update 仍写入新建会话命令列表', async () => {
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return { sessions: [], pinned: [] }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init: RequestInit = {}) => {
+        if (url.startsWith('/api/v1/events')) {
+          return new Response('', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+        }
+        if (url.endsWith('/acp')) {
+          const parsed = JSON.parse(String(init.body ?? '{}')) as { id?: number; method?: string }
+          if (parsed.method === 'session/new') {
+            return sseResponse([
+              {
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  update: {
+                    sessionUpdate: 'available_commands_update',
+                    availableCommands: [{ name: 'ship', description: '发布' }],
+                  },
+                },
+              },
+              { jsonrpc: '2.0', id: parsed.id ?? 1, result: { sessionId: 'sess-new-no-param' } },
+            ])
+          }
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession()
+    agent.focusStoryWorkspace('story-cmd-buf', '/tmp/ws')
+    const created = await agent.createNewSession('story-cmd-buf', '/tmp/ws')
+    await flushAsync()
+
+    expect(created).toBe('sess-new-no-param')
+    expect(agent.activeInstanceSessionId.value).toBe('sess-new-no-param')
+    expect(agent.isPreviewingSession.value).toBe(false)
+    expect(agent.availableCommands.value.map((c) => c.name)).toContain('ship')
   })
 
   it('不同 Story 之间互不影响：story-2 有在途轮次时打开 story-1 的会话仍立即执行 session/resume', async () => {
