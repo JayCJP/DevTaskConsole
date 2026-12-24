@@ -374,6 +374,7 @@ describe('长连接资源治理与异常保护', () => {
     behavior.onNotify = (response) => response.write(': keepalive\n\n')
     const sessionId = 'sess-idle'
     await acceptPrompt(baseUrl, sessionId, 'send-idle')
+    await waitFor(() => Boolean(finishPost), 5000)
     // 有在途活动轮次：远超宽限期也不得释放（轮次未结束时上游不会收到断开）
     await settle(260)
     finishPost?.()
@@ -446,7 +447,7 @@ describe('长连接资源治理与异常保护', () => {
     behavior.onNotify = (response) => response.write(': keepalive\n\n')
     await acceptPrompt(baseUrl, sessionId, 'send-trace-limit')
     // 容量不足时服务端应发出明确的重新同步提示事件（日志可观察）
-    await waitFor(() => logsOf('ACP_CACHE_OVERFLOW').length >= 1)
+    await waitFor(() => logsOf('ACP_CACHE_OVERFLOW').length >= 1, 8000)
     const overflow = logsOf('ACP_CACHE_OVERFLOW')
     expect(overflow.length).toBeGreaterThanOrEqual(1)
     expect(overflow[0]!.reason).toBe('count_limit')
@@ -610,7 +611,7 @@ describe('长连接资源治理与异常保护', () => {
       setTimeout(() => response.end(endFrame('end_turn', sessionId)), 30_000).unref()
     }
     await acceptPrompt(baseUrl, sessionId, 'send-stop-cleanup')
-    await waitFor(() => requestCounts(calls).notify >= 1)
+    await waitFor(() => requestCounts(calls).notify >= 1 && requestCounts(calls).prompt >= 1)
     const stopRes = await app!.inject({
       method: 'POST',
       url: '/api/v1/stories/STORY-1/service/stop',
@@ -737,7 +738,7 @@ describe('长连接资源治理与异常保护', () => {
   }, 20000)
 
   it('会话删除：按归属清理该会话的订阅、计时器和缓冲，不向其它会话串话', async () => {
-    const { baseUrl, behavior, calls } = await startEnvironment()
+    const { baseUrl, behavior } = await startEnvironment()
     const sessionA = 'sess-delete-a'
     const sessionB = 'sess-delete-b'
     const promptBySession: Record<string, ServerResponse> = {}
@@ -749,17 +750,23 @@ describe('长连接资源治理与异常保护', () => {
     }
     behavior.onNotify = (response) => response.write(': keepalive\n\n')
     await acceptPrompt(baseUrl, sessionA, 'send-del-a')
-    await settle(80)
-    await acceptPrompt(baseUrl, sessionB, 'send-del-b')
-    await settle(80)
-    const notifyBefore = requestCounts(calls).notify
+    await waitFor(() => Boolean(promptBySession[sessionA]))
+    // ADR-0016：A 在途期间，同实例另一会话 B 并发发送返回 409 STORY_TURN_BUSY
+    const busyB = await fetch(`${baseUrl}/api/v1/stories/STORY-1/sessions/${sessionB}/prompt`, {
+      method: 'POST',
+      headers: { 'x-devtask-token': accessToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ sendId: 'send-del-b-busy', prompt: [{ type: 'text', text: '执行' }] }),
+    })
+    expect(busyB.status).toBe(409)
+    expect(await busyB.json()).toMatchObject({ error: { code: 'STORY_TURN_BUSY' } })
+
     const deleteRes = await app!.inject({
       method: 'DELETE',
       url: `/api/v1/stories/STORY-1/sessions/${sessionA}`,
       headers: { 'x-devtask-token': accessToken },
     })
     expect(deleteRes.statusCode).toBe(200)
-    // 会话 A 的跟踪状态被清理；B 不受影响
+    // 会话 A 的跟踪状态被清理并释放实例忙锁；随后可正常启动会话 B
     const statusA = await app!.inject({
       method: 'GET',
       url: `/api/v1/stories/STORY-1/sessions/${sessionA}/status`,
@@ -767,20 +774,21 @@ describe('长连接资源治理与异常保护', () => {
     })
     expect(statusA.json().tracked).toBe(false)
     expect(statusA.json().turn).toBeUndefined()
+
+    await acceptPrompt(baseUrl, sessionB, 'send-del-b')
+    await waitFor(() => Boolean(promptBySession[sessionB]))
     const statusB = await app!.inject({
       method: 'GET',
       url: `/api/v1/stories/STORY-1/sessions/${sessionB}/status`,
       headers: { 'x-devtask-token': accessToken },
     })
     expect(statusB.json().tracked).toBe(true)
-    // 同一需求仍有活动会话 B：通知流保留；删除后延迟推 A 的更新不再写入/广播
+    // 删除后延迟推 A 的更新不再写入/广播，B 仍能正常推进
     const stream = openEventStream(baseUrl)
     await waitFor(() => stream.events.some((event) => event.stream === 'snapshot'))
     promptBySession[sessionA]?.write(chunkFrame('A-删除后写入', sessionA, 'm-a-late'))
     await settle(120)
     expect(stream.events.some((event) => event.update?.messageId === 'm-a-late')).toBe(false)
-    // 没有因删除而产生新的通知流重建
-    expect(requestCounts(calls).notify).toBe(notifyBefore)
     // B 仍能正常推进
     promptBySession[sessionB]?.write(chunkFrame('B-继续', sessionB, 'm-b-next'))
     await waitFor(() => stream.events.some((event) => event.update?.messageId === 'm-b-next'))
@@ -895,7 +903,15 @@ describe('长连接资源治理与异常保护', () => {
     }
     behavior.onNotify = (response) => response.write(': keepalive\n\n')
     await acceptPrompt(baseUrl, 'sess-timer-clean', 'send-timer-clean')
-    await waitFor(() => requestCounts(calls).notify >= 1)
+    await waitFor(() => requestCounts(calls).notify >= 1 && requestCounts(calls).prompt >= 1)
+    await waitFor(async () => {
+      const status = await app!.inject({
+        method: 'GET',
+        url: '/api/v1/stories/STORY-1/sessions/sess-timer-clean/status',
+        headers: { 'x-devtask-token': accessToken },
+      })
+      return status.json<{ turn?: { state?: string } }>().turn?.state === 'completed'
+    })
     const stopRes = await app!.inject({
       method: 'POST',
       url: '/api/v1/stories/STORY-1/service/stop',

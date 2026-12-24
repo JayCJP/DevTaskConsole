@@ -8,6 +8,7 @@ import {
   ACP_RECONNECT_BACKOFF_MS,
   AGENT_PHASES,
   type ConsoleEvent,
+  type ReplayBaseline,
   type TurnAgentPhase,
   type TurnCancelOutcome,
   type TurnExecutionSnapshot,
@@ -423,11 +424,12 @@ export function evaluateIdleSnapshotTail(input: {
   replayEvents: Array<Record<string, unknown>>
   promptText: string
   userMessageId?: string
-  baselineLength?: number
-  baselineTailKey?: string
-  priorUserMessageIds?: ReadonlySet<string>
+  baseline?: ReplayBaseline
 }): { seenTurnUserMessage: boolean; hasAssistantOutput: boolean } {
-  const { replayEvents, promptText, userMessageId, baselineLength, baselineTailKey } = input
+  const { replayEvents, promptText, userMessageId, baseline } = input
+  const baselineLength = baseline?.length
+  const baselineTailKey = baseline?.tailKey
+  const priorUserMessageIds = baseline?.priorUserMessageIds
   let minStart = 0
   for (let i = replayEvents.length - 1; i >= 0; i -= 1) {
     if (replayEvents[i]!.sessionUpdate === 'session_end') {
@@ -494,7 +496,7 @@ export function evaluateIdleSnapshotTail(input: {
     const normalizedPrompt = promptText.trim()
     for (let i = userGroups.length - 1; i >= 0; i -= 1) {
       const group = userGroups[i]!
-      if (group.messageId && input.priorUserMessageIds?.has(group.messageId)) continue
+      if (group.messageId && priorUserMessageIds?.has(group.messageId)) continue
       if (!normalizedPrompt || group.text.trim() === normalizedPrompt) {
         matchedGroup = group
         break

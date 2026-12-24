@@ -375,11 +375,14 @@ const sendBlockedHint = computed(() => {
   if (agent.sessionSendingBlocked.value)
     return '其他会话正在生成，当前会话暂不可发送或修改设置（同一时间只允许一个生成轮次）'
   const busy = agent.instanceBusy?.value
-  if (busy && busy.sessionId && busy.sessionId !== agent.activeSessionId.value) {
+  if (busy) {
     if (busy.kind === 'cron') {
-      return `定时巡检任务（${busy.taskId ?? busy.sessionId.slice(0, 8)}）正在占用当前实例，暂不可发送或修改设置`
+      const label = busy.taskId ?? (busy.sessionId ? busy.sessionId.slice(0, 8) : '专属会话')
+      return `定时巡检任务（${label}）正在占用当前实例，暂不可发送或修改设置`
     }
-    return `会话 ${busy.sessionId.slice(0, 8)} 正在执行轮次，当前会话暂不可发送或修改设置`
+    if (busy.sessionId && busy.sessionId !== agent.activeSessionId.value) {
+      return `会话 ${busy.sessionId.slice(0, 8)} 正在执行轮次，当前会话暂不可发送或修改设置`
+    }
   }
   return ''
 })

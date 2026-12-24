@@ -1036,7 +1036,7 @@ function managedPromptMocks(
         { status: 202, headers: { 'content-type': 'application/json' } },
       )
     }
-    if (url.endsWith('/status')) {
+    if (/\/status(?:\?|$)/.test(url)) {
       return new Response(
         JSON.stringify({
           storyId: 'story-exec',
@@ -1440,7 +1440,7 @@ function managedCancelMocks(
       cancelCalls.push(body)
       return onCancel(body)
     }
-    if (url.endsWith(`/sessions/${sessionId}/status`)) {
+    if (new RegExp(`/sessions/${sessionId}/status(?:\\?|$)`).test(url)) {
       return new Response(
         JSON.stringify({
           storyId: 'story-exec',
@@ -2587,7 +2587,7 @@ describe('useStoryAgentSession 权限审批与用户提问恢复', () => {
       if (path.endsWith('/sessions/live'))
         return { sessionId: 'session-exec', writerOccupied: false }
       if (path === '/api/v1/console/session-status') return { sessions: [] }
-      if (path.endsWith('/status'))
+      if (/\/status(?:\?|$)/.test(path))
         return {
           storyId: 'story-exec',
           sessionId: 'session-exec',
@@ -3097,7 +3097,7 @@ describe('useStoryAgentSession code-review 修复：SSE 断开校准 / 轮次打
       if (path.endsWith('/cost')) return { totalCost: 0 }
       if (path.endsWith('/sessions/live')) return { sessionId, writerOccupied: false }
       if (path === '/api/v1/console/session-status') return { sessions: [] }
-      if (path.endsWith('/status'))
+      if (/\/status(?:\?|$)/.test(path))
         return { storyId: 'story-exec', sessionId, tracked: false, pendingInteractions: [] }
       return {}
     })
@@ -3221,7 +3221,7 @@ describe('useStoryAgentSession code-review 修复：SSE 断开校准 / 轮次打
       if (path.endsWith('/cost')) return { totalCost: 0 }
       if (path === '/api/v1/console/session-status') return { sessions: [] }
       // Node 已清理（tracked=false，无 turn）
-      if (path.endsWith('/status'))
+      if (/\/status(?:\?|$)/.test(path))
         return { storyId: 'story-exec', sessionId, tracked: false, pendingInteractions: [] }
       return {}
     })
@@ -3294,7 +3294,7 @@ describe('useStoryAgentSession code-review 修复：SSE 断开校准 / 轮次打
             },
           ],
         }
-      if (path.endsWith('/status'))
+      if (/\/status(?:\?|$)/.test(path))
         return {
           storyId: 'story-exec',
           sessionId: sessionB,
@@ -3433,7 +3433,7 @@ describe('useStoryAgentSession code-review 修复：SSE 断开校准 / 轮次打
       if (path.endsWith('/replay')) return { sessionId, events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
       if (path === '/api/v1/console/session-status') return { sessions: [] }
-      if (path.endsWith('/status'))
+      if (/\/status(?:\?|$)/.test(path))
         return {
           storyId: 'story-exec',
           sessionId,
@@ -3613,7 +3613,7 @@ describe('useStoryAgentSession QA-ACP 修复：刷新/重开进行中轮次的�
             },
           ],
         }
-      if (path.endsWith('/status'))
+      if (/\/status(?:\?|$)/.test(path))
         return {
           storyId,
           sessionId,
@@ -3793,7 +3793,7 @@ describe('useStoryAgentSession QA-ACP 修复：刷新/重开进行中轮次的�
     const api = mockReloadApi('running')
     mockedRequest.mockImplementation(async (path: string) => {
       const result = await api(path)
-      if (path.endsWith('/status')) return { ...result, prompt: '刷新校验：请只回复 DONE' }
+      if (/\/status(?:\?|$)/.test(path)) return { ...result, prompt: '刷新校验：请只回复 DONE' }
       return result
     })
     const { fetchMock, promptCalls } = mockReloadFetch([])
@@ -3966,7 +3966,7 @@ describe('useStoryAgentSession QA-ACP 修复：深链打开会话补齐 cwd（OB
       if (path.endsWith('/sessions')) return sessionListPayload()
       if (path.endsWith('/cost')) return { totalCost: 0 }
       if (path === '/api/v1/console/session-status') return { sessions: [] }
-      if (path.endsWith('/status'))
+      if (/\/status(?:\?|$)/.test(path))
         return { storyId, sessionId, tracked: false, pendingInteractions: [] }
       if (path.endsWith('/replay'))
         return {
@@ -4045,7 +4045,7 @@ describe('useStoryAgentSession QA-ACP 修复：会话设置加载的可见回退
       if (path.endsWith('/sessions')) return sessionListPayload()
       if (path.endsWith('/cost')) return { totalCost: 0 }
       if (path === '/api/v1/console/session-status') return { sessions: [] }
-      if (path.endsWith('/status'))
+      if (/\/status(?:\?|$)/.test(path))
         return { storyId, sessionId, tracked: false, pendingInteractions: [] }
       if (path.endsWith('/replay'))
         return {
@@ -4134,7 +4134,7 @@ describe('useStoryAgentSession 托管发送 409 按 error.code 给出明确提�
       if (path.endsWith('/replay')) return { sessionId, events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
       if (path === '/api/v1/console/session-status') return { sessions: [] }
-      if (path.endsWith('/status'))
+      if (/\/status(?:\?|$)/.test(path))
         return { storyId: 'story-exec', sessionId, tracked: false, pendingInteractions: [] }
       return {}
     })
@@ -4213,7 +4213,7 @@ describe('useStoryAgentSession review 修复回归用例', () => {
       if (path.endsWith('/replay')) return { sessionId: 'session-snap', events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
       if (path === '/api/v1/console/session-status') return { sessions: [] }
-      if (path.endsWith('/status'))
+      if (/\/status(?:\?|$)/.test(path))
         return { storyId: 'story-snap', sessionId: 'session-snap', tracked: false }
       return {}
     })
@@ -4299,7 +4299,7 @@ describe('useStoryAgentSession review 修复回归用例', () => {
       }
       if (path.endsWith('/replay')) return { sessionId: 'sess-1', events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status'))
+      if (/\/status(?:\?|$)/.test(path))
         return { storyId: 'story-1', sessionId: 'sess-1', tracked: false }
       if (path === '/api/v1/console/session-status') return { sessions: [] }
       return {}
@@ -4353,7 +4353,7 @@ describe('useStoryAgentSession review 修复回归用例', () => {
       if (path.endsWith('/sessions')) return { sessions: [], pinned: [] }
       if (path.endsWith('/replay')) return { sessionId: 'sess-direct', events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status'))
+      if (/\/status(?:\?|$)/.test(path))
         return { storyId: 'story-direct', sessionId: 'sess-direct', tracked: false }
       if (path === '/api/v1/console/session-status') return { sessions: [] }
       return {}
@@ -4418,7 +4418,7 @@ describe('useStoryAgentSession review 修复回归用例', () => {
       if (path.endsWith('/sessions')) return { sessions: [], pinned: [] }
       if (path.endsWith('/replay')) return { sessionId: 'sess-direct', events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status')) {
+      if (/\/status(?:\?|$)/.test(path)) {
         return { storyId: 'story-direct', sessionId: 'sess-direct', tracked: false }
       }
       if (path === '/api/v1/console/session-status') return { sessions: [] }
@@ -4488,7 +4488,7 @@ describe('useStoryAgentSession Web QA 修复回归（BUG-01 / BUG-03 / OBS-03）
       if (path.endsWith('/sessions')) return sessionListPayload()
       if (path.endsWith('/replay')) return { sessionId, events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status'))
+      if (/\/status(?:\?|$)/.test(path))
         return { storyId, sessionId, tracked: false, pendingInteractions: [] }
       return {}
     })
@@ -4639,7 +4639,7 @@ describe('useStoryAgentSession Web QA 修复回归（BUG-01 / BUG-03 / OBS-03）
         }
       }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status')) {
+      if (/\/status(?:\?|$)/.test(path)) {
         return { storyId, sessionId, tracked: false, pendingInteractions: [] }
       }
       return {}
@@ -4786,7 +4786,7 @@ describe('useStoryAgentSession Web QA 修复回归（BUG-01 / BUG-03 / OBS-03）
         }
       }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status')) {
+      if (/\/status(?:\?|$)/.test(path)) {
         return { storyId, sessionId, tracked: false, pendingInteractions: [] }
       }
       if (path.endsWith('/reply')) return { delivered: true }
@@ -4872,7 +4872,7 @@ describe('useStoryAgentSession Web QA 修复回归（BUG-01 / BUG-03 / OBS-03）
       }
       if (path.endsWith('/replay')) return { sessionId, events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status'))
+      if (/\/status(?:\?|$)/.test(path))
         return { storyId, sessionId, tracked: false, pendingInteractions: [] }
       return {}
     })
@@ -4910,7 +4910,7 @@ describe('useStoryAgentSession Web QA 修复回归（BUG-01 / BUG-03 / OBS-03）
       if (path.endsWith('/replay')) return { sessionId, events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
       if (path === '/api/v1/console/session-status') return { sessions: [] }
-      if (path.endsWith('/status')) {
+      if (/\/status(?:\?|$)/.test(path)) {
         return {
           storyId,
           sessionId,
@@ -4963,7 +4963,7 @@ describe('useStoryAgentSession Web QA 修复回归（BUG-01 / BUG-03 / OBS-03）
     await flushAsync()
 
     const statusCalls = mockedRequest.mock.calls.filter(([path]) =>
-      String(path).endsWith(`/stories/${storyId}/sessions/${sessionId}/status`),
+      new RegExp(`/stories/${storyId}/sessions/${sessionId}/status(?:\\?|$)`).test(String(path)),
     )
     expect(statusCalls).toHaveLength(1)
     expect(
@@ -5049,7 +5049,7 @@ describe('useStoryAgentSession 单实例只读回放预览与无被动抢占激�
         return { sessionId: 'session-a', cwd: '/ws/story-defer', events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
       if (path === '/api/v1/console/session-status') return { sessions: [] }
-      if (path.endsWith('/status')) {
+      if (/\/status(?:\?|$)/.test(path)) {
         return {
           storyId,
           tracked: false,
@@ -5200,7 +5200,7 @@ describe('useStoryAgentSession 单实例只读回放预览与无被动抢占激�
       if (path.endsWith('/replay')) return { sessionId: 'any', events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
       if (path === '/api/v1/console/session-status') return { sessions: [] }
-      if (path.endsWith('/status')) return { storyId, tracked: false, pendingInteractions: [] }
+      if (/\/status(?:\?|$)/.test(path)) return { storyId, tracked: false, pendingInteractions: [] }
       return {}
     })
 
@@ -5321,7 +5321,7 @@ describe('useStoryAgentSession 单实例只读回放预览与无被动抢占激�
       if (path.endsWith('/replay')) return { sessionId: 's', events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
       if (path === '/api/v1/console/session-status') return { sessions: [] }
-      if (path.endsWith('/status')) return { tracked: false, pendingInteractions: [] }
+      if (/\/status(?:\?|$)/.test(path)) return { tracked: false, pendingInteractions: [] }
       return {}
     })
 
@@ -5455,7 +5455,7 @@ describe('useStoryAgentSession AskUserQuestion 与 Teammate 集成', () => {
       if (path.endsWith('/sessions')) return sessionListPayload()
       if (path.endsWith('/replay')) return { sessionId: 'session-ask', events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status')) {
+      if (/\/status(?:\?|$)/.test(path)) {
         return {
           storyId: 'story-ask',
           sessionId: 'session-ask',
@@ -5578,7 +5578,7 @@ describe('useStoryAgentSession AskUserQuestion 与 Teammate 集成', () => {
       if (path.endsWith('/sessions')) return sessionListPayload()
       if (path.endsWith('/replay')) return { sessionId: 'session-sync-intr', events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status')) {
+      if (/\/status(?:\?|$)/.test(path)) {
         return { storyId: 'story-sync-intr', sessionId: 'session-sync-intr', tracked: false }
       }
       return {}
@@ -5719,7 +5719,7 @@ describe('useStoryAgentSession AskUserQuestion 与 Teammate 集成', () => {
       if (path.endsWith('/sessions')) return sessionListPayload()
       if (path.endsWith('/replay')) return { sessionId: 'session-tm', events: replayEvents }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status'))
+      if (/\/status(?:\?|$)/.test(path))
         return { storyId: 'story-tm', sessionId: 'session-tm', tracked: false }
       return {}
     })
@@ -5902,7 +5902,7 @@ describe('useStoryAgentSession SSE 看门狗重连、静默兜底对账与手动
       }
       if (path.endsWith('/replay')) return { sessionId: 'sess-wd', events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status'))
+      if (/\/status(?:\?|$)/.test(path))
         return { storyId: 'story-wd', sessionId: 'sess-wd', tracked: true }
       if (path === '/api/v1/console/session-status') return { sessions: [] }
       return {}
@@ -5975,7 +5975,7 @@ describe('useStoryAgentSession SSE 看门狗重连、静默兜底对账与手动
       if (/\/replay(?:\?|$)/.test(path)) return { sessionId: 'sess-silent', events: replayEvents }
       if (path.endsWith('/cost')) return { totalCost: 0 }
       if (path.endsWith('/console-capabilities')) return { generation: serverGeneration }
-      if (path.endsWith('/status')) {
+      if (/\/status(?:\?|$)/.test(path)) {
         return trackedOnServer
           ? {
               storyId: 'story-silent',
@@ -6079,7 +6079,7 @@ describe('useStoryAgentSession SSE 看门狗重连、静默兜底对账与手动
         }
       }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status')) {
+      if (/\/status(?:\?|$)/.test(path)) {
         return {
           storyId: 'story-sync',
           sessionId: 'sess-sync',
@@ -6128,7 +6128,7 @@ describe('useStoryAgentSession SSE 看门狗重连、静默兜底对账与手动
         return { sessionId: 'sess-active-sync', events: replayEvents }
       }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status')) {
+      if (/\/status(?:\?|$)/.test(path)) {
         return trackedOnServer
           ? {
               storyId: 'story-active-sync',
@@ -6268,7 +6268,7 @@ describe('useStoryAgentSession SSE 看门狗重连、静默兜底对账与手动
       }
       if (path.endsWith('/cost')) return { totalCost: 0 }
       if (path === '/api/v1/console-capabilities') return { generation: 10 }
-      if (path.endsWith('/status')) {
+      if (/\/status(?:\?|$)/.test(path)) {
         return {
           storyId: 'story-drift',
           sessionId: 'sess-drift',
@@ -6323,7 +6323,7 @@ describe('useStoryAgentSession SSE 看门狗重连、静默兜底对账与手动
       }
       if (path.endsWith('/replay')) return { sessionId: 'sess-existing', events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status'))
+      if (/\/status(?:\?|$)/.test(path))
         return { storyId: 'story-race', sessionId: 'sess-existing', tracked: false }
       return {}
     })
@@ -6621,7 +6621,7 @@ describe('useStoryAgentSession SSE 看门狗重连、静默兜底对账与手动
         return replayPayload
       }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status')) {
+      if (/\/status(?:\?|$)/.test(path)) {
         return {
           storyId: 'story-snap',
           sessionId: 'sess-snap-ui',
@@ -6731,7 +6731,7 @@ describe('useStoryAgentSession SSE 看门狗重连、静默兜底对账与手动
       }
       if (/\/replay(?:\?|$)/.test(path)) return { sessionId: 'sess-err-retry', events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status')) {
+      if (/\/status(?:\?|$)/.test(path)) {
         return { storyId: 'story-err', sessionId: 'sess-err-retry', tracked: false }
       }
       return {}
@@ -6835,7 +6835,7 @@ describe('useStoryAgentSession SSE 看门狗重连、静默兜底对账与手动
         return { sessionId: 'sess-b', events: [] }
       }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status')) {
+      if (/\/status(?:\?|$)/.test(path)) {
         if (path.includes('sess-a')) {
           return sessionATracked
             ? {
@@ -6930,7 +6930,7 @@ describe('写入归属裁决与轻量投递隔离', () => {
       if (path.endsWith('/sessions/live')) return livePayload
       if (/\/replay(?:\?|$)/.test(path)) return { sessionId, events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status')) return { storyId, sessionId, tracked: false }
+      if (/\/status(?:\?|$)/.test(path)) return { storyId, sessionId, tracked: false }
       return {}
     })
     vi.stubGlobal(
@@ -6982,7 +6982,7 @@ describe('写入归属裁决与轻量投递隔离', () => {
         return { sessionId, writerOccupied: true, writerOwner: 'external' }
       if (/\/replay(?:\?|$)/.test(path)) return { sessionId, events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status')) return { storyId, sessionId, tracked: false }
+      if (/\/status(?:\?|$)/.test(path)) return { storyId, sessionId, tracked: false }
       if (path.endsWith('/reply')) return { delivered: true }
       if (path === '/api/v1/console/session-status') return { sessions: [] }
       return {}
@@ -7046,7 +7046,7 @@ describe('单连接串行互斥、409 忙态反馈与多窗口视图独立性', 
         }
       }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status')) return { storyId, sessionId, tracked: false }
+      if (/\/status(?:\?|$)/.test(path)) return { storyId, sessionId, tracked: false }
       return {}
     })
 
@@ -7116,7 +7116,7 @@ describe('单连接串行互斥、409 忙态反馈与多窗口视图独立性', 
         return { sessionId: sid, events: [] }
       }
       if (path.endsWith('/cost')) return { totalCost: 0 }
-      if (path.endsWith('/status')) return { storyId, sessionId: 'sess-tab-b', tracked: false }
+      if (/\/status(?:\?|$)/.test(path)) return { storyId, sessionId: 'sess-tab-b', tracked: false }
       return {}
     })
 
@@ -7158,6 +7158,148 @@ describe('单连接串行互斥、409 忙态反馈与多窗口视图独立性', 
 
     tab1.disposeAll()
     tab2.disposeAll()
+    vi.unstubAllGlobals()
+  })
+
+  it('openSession 请求 /status?includeLive=1 更新 liveSessionByStory，无额外 /sessions/live 请求且在 activeSessionId 已匹配有效连接时跳过 session/resume', async () => {
+    const storyId = 'story-open-live'
+    const sessionId = 'sess-live-1'
+    const requestedPaths: string[] = []
+    let statusPayload: Record<string, unknown> = {
+      storyId,
+      sessionId,
+      tracked: false,
+      activeSessionId: sessionId,
+      connection: { connected: true, activeSessionId: sessionId, instanceGeneration: 1 },
+      liveSession: { sessionId, writerOccupied: true, writerOwner: 'external' },
+    }
+    mockedRequest.mockImplementation(async (path: string) => {
+      requestedPaths.push(path)
+      if (/\/status(?:\?|$)/.test(path)) return statusPayload
+      if (/\/replay(?:\?|$)/.test(path)) return { sessionId, events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      return {}
+    })
+    const fetchMock = vi.fn(async (_url: string, _init?: { body?: string }) =>
+      sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }]),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const agent = useStoryAgentSession()
+    await agent.openSession(storyId, sessionId)
+
+    expect(
+      requestedPaths.some((p) => p.includes(`/sessions/${sessionId}/status?includeLive=1`)),
+    ).toBe(true)
+    expect(requestedPaths.some((p) => p.endsWith('/sessions/live'))).toBe(false)
+    expect(agent.liveSessionByStory.value[storyId]).toEqual({
+      sessionId,
+      writerOccupied: true,
+      writerOwner: 'external',
+    })
+    expect(agent.writerOccupiedByExternal.value).toBe(true)
+    // nodeStatus.activeSessionId === sessionId（连接有效）：跳过重复 session/resume
+    expect(
+      fetchMock.mock.calls.some(([, init]) => String(init?.body ?? '').includes('session/resume')),
+    ).toBe(false)
+
+    // 切到 cron 占用场景：writerOccupiedByCron 立即激活
+    statusPayload = {
+      storyId,
+      sessionId: 'sess-other',
+      tracked: false,
+      activeSessionId: sessionId,
+      connection: { connected: true, activeSessionId: sessionId, instanceGeneration: 1 },
+      liveSession: { sessionId: 'cron-sess-1', writerOccupied: true, writerOwner: 'cron' },
+    }
+    await agent.openSession(storyId, 'sess-other')
+    expect(agent.writerOccupiedByCron.value).toBe(true)
+    expect(agent.writerOccupiedByExternal.value).toBe(false)
+
+    agent.disposeAll()
+    vi.unstubAllGlobals()
+  })
+
+  it('无回复无回显失败或本地中断后，再次发送同文本仍追加新用户消息而不被遗留 local-user 吞掉', async () => {
+    const storyId = 'story-resend-noreply'
+    const sessionId = 'sess-resend-1'
+    const statusState: Record<string, unknown> = { storyId, sessionId, tracked: false }
+    let acceptBehavior: 'fail' | 'accept' = 'fail'
+    const stream = controllableSseResponse()
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (/\/status(?:\?|$)/.test(path)) return statusState
+      if (/\/replay(?:\?|$)/.test(path)) return { sessionId, events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.startsWith('/api/v1/events')) return stream.response
+        if (url.includes('/prompt')) {
+          if (acceptBehavior === 'fail') {
+            return new Response(JSON.stringify({ error: { message: 'upstream failed' } }), {
+              status: 500,
+              headers: { 'content-type': 'application/json' },
+            })
+          }
+          return new Response(JSON.stringify({ turnId: 'turn-retry-ok', status: 'accepted' }), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession({ sseHeartbeatTimeoutMs: 0, silentReconcileMs: 0 })
+    await agent.openSession(storyId, sessionId)
+
+    // 1) 失败轮次（无回复无回显）：把尾部仅留下一条未绑定 local-user 且处于 error 终态
+    expect(await agent.sendPrompt('重复提问')).toBe(false)
+    agent.conversation.value.messages = agent.conversation.value.messages.filter(
+      (m) => m.role === 'user',
+    )
+    expect(agent.conversation.value.messages).toHaveLength(1)
+    expect(agent.conversation.value.executionState).toBe('error')
+
+    // 再次发送相同文本：不得被上一失败轮遗留的 local-user-* 抑制，必须再追加一条新用户气泡
+    acceptBehavior = 'accept'
+    expect(await agent.sendPrompt('重复提问')).toBe(true)
+    const userMsgsAfterError = agent.conversation.value.messages.filter((m) => m.role === 'user')
+    expect(userMsgsAfterError).toHaveLength(2)
+
+    // 2) 本地中断（locally_cancelled）且无回复无回显后重发相同文本：同样不抑制
+    stream.push([
+      {
+        type: 'turn.finished',
+        sequence: 1,
+        storyId,
+        sessionId,
+        turnId: 'turn-retry-ok',
+        status: 'completed',
+        execution: { turnId: 'turn-retry-ok', state: 'completed' },
+      },
+    ])
+    await flushAsync()
+    agent.conversation.value.messages = [
+      {
+        id: 'local-user-cancelled',
+        role: 'user',
+        content: '取消后重发',
+        thought: '',
+        toolCalls: [],
+        plan: [],
+        interruptions: [],
+        status: 'done',
+        createdAt: Date.now(),
+      },
+    ]
+    agent.conversation.value.executionState = 'locally_cancelled'
+    expect(await agent.sendPrompt('取消后重发')).toBe(true)
+    expect(agent.conversation.value.messages.filter((m) => m.role === 'user')).toHaveLength(2)
+
+    agent.disposeAll()
     vi.unstubAllGlobals()
   })
 })

@@ -482,16 +482,7 @@ export class CronService {
     const storyId = this.requireStory(located)
     const service = await this.requireService(storyId)
     // 同 Story 正有交互式 ACP 在途轮次或其他巡检占锁时，同步直接让路（409 CRON_OWNER_BUSY）
-    if (
-      this.deps.isStoryAcpBusy?.(storyId) ||
-      this.deps.connectionOwner?.isInstanceBusy?.(storyId)
-    ) {
-      throw new CronError(
-        CRON_OWNER_BUSY_CODE,
-        '专属会话正忙（该 Story 当前有在途 ACP 操作），请稍后重试。',
-        409,
-      )
-    }
+    this.assertStoryAcpIdle(storyId)
     const mapping = await this.deps.mappings.find(taskId)
     const { ownerSessionId } = await this.resolveOwnerForWrite({
       service,
@@ -513,16 +504,7 @@ export class CronService {
     const storyId = this.requireStory(located)
     const service = await this.requireService(storyId)
     // 同 Story 正有交互式 ACP 在途轮次或其他巡检占锁时，同步直接让路（409 CRON_OWNER_BUSY）
-    if (
-      this.deps.isStoryAcpBusy?.(storyId) ||
-      this.deps.connectionOwner?.isInstanceBusy?.(storyId)
-    ) {
-      throw new CronError(
-        CRON_OWNER_BUSY_CODE,
-        '专属会话正忙（该 Story 当前有在途 ACP 操作），请稍后重试。',
-        409,
-      )
-    }
+    this.assertStoryAcpIdle(storyId)
     const mapping = await this.deps.mappings.find(taskId)
     const { ownerSessionId, rebuilt } = await this.resolveOwnerForWrite({
       service,
@@ -945,6 +927,26 @@ export class CronService {
     return service
   }
 
+  /**
+   * 校验目标 Story 当前未被交互式 ACP 轮次或其它在途操作占用；忙时抛出 `409 CRON_OWNER_BUSY`。
+   */
+  private assertStoryAcpIdle(storyId: string): void {
+    if (this.deps.isStoryAcpBusy?.(storyId)) {
+      throw new CronError(
+        CRON_OWNER_BUSY_CODE,
+        '专属会话正忙（该 Story 当前有交互式 ACP 对话在途），请稍后重试。',
+        409,
+      )
+    }
+    if (this.deps.connectionOwner?.isInstanceBusy?.(storyId)) {
+      throw new CronError(
+        CRON_OWNER_BUSY_CODE,
+        '专属会话正忙（该 Story 当前有在途 ACP 操作），请稍后重试。',
+        409,
+      )
+    }
+  }
+
   private acquireCronBusy(
     storyId: string,
     input: {
@@ -953,13 +955,7 @@ export class CronService {
       operation: 'create' | 'prime' | 'dispatch' | 'rebuild'
     },
   ): { leaseId?: string; release: () => void; setSessionId: (sessionId: string) => void } {
-    if (this.deps.isStoryAcpBusy?.(storyId)) {
-      throw new CronError(
-        CRON_OWNER_BUSY_CODE,
-        '专属会话正忙（该 Story 当前有交互式 ACP 对话在途），请稍后重试。',
-        409,
-      )
-    }
+    this.assertStoryAcpIdle(storyId)
     if (!this.deps.connectionOwner?.tryAcquireBusyOwner) {
       return { release: () => undefined, setSessionId: () => undefined }
     }

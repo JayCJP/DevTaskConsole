@@ -1,9 +1,15 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { Readable, Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { acpConnectResponseSchema, acpJsonRpcRequestSchema, isRecord } from '@devtask/shared'
+import {
+  acpConnectResponseSchema,
+  acpJsonRpcRequestSchema,
+  isRecord,
+  type CodeBuddyLiveSession,
+} from '@devtask/shared'
 import { CodeBuddyApi, CodeBuddyApiError, unwrapCodeBuddyData } from '../services/codebuddy-api.js'
-import { AcpConnectionOwner } from '../services/acp-connection-owner.js'
+import { AcpConnectionOwner, type BusyLockAcquireResult } from '../services/acp-connection-owner.js'
+import { probeLiveSessionWithOwner } from '../services/live-writer-owner.js'
 import { consumeNotifyLine, type NotifyLineState } from '../services/acp-notify-frame.js'
 import {
   AcpPromptConflictError,
@@ -16,9 +22,10 @@ import {
 } from '../services/acp-turn-manager.js'
 import { SETTING_UPDATE_KINDS } from '../services/acp-turn-types.js'
 import { buildStoryTurnBusyError } from '../services/acp-turn-errors.js'
-import type { StoryService } from '../services/story-service-supervisor.js'
+import type { StoryService, StoryServiceSupervisor } from '../services/story-service-supervisor.js'
 import {
   appendSessionReplayEvents,
+  loadLiveSession,
   peekSessionReplayEvents,
   type ReplayAppendResult,
 } from '../aggregator/sessions-cache.js'
@@ -193,6 +200,8 @@ export type AcpReplaySourceResolver = (input: AcpReplaySourceInput) => string
 
 /** ACP 路由依赖 */
 export interface AcpRouteDeps {
+  /** 服务登记表（可选；提供时只读探测 `/sessions/live` 前先确认服务为运行中，绝不唤醒未启动/已停止实例） */
+  supervisor?: Pick<StoryServiceSupervisor, 'inspect'>
   /** 确保某 Story 的 CodeBuddy 服务在运行并返回 */
   ensureStoryService: (
     storyId: string,
@@ -1092,6 +1101,38 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
     // 在途轮次的提示词原文仅由 `/status` 按需返回（内存态，不写入会话列表标记或日志），
     // 供浏览器刷新 / 重开后恢复当前轮次的用户消息，不重发提示词。
     const prompt = deps.turnManager.getTrackedTurnPrompt(params.data.storyId, sessionId)
+    // 可选 `?includeLive=1`：实例运行中时按需探测 `/sessions/live` 并合并 `writerOwner`，失败静默降级且绝不唤醒已停止实例
+    const includeLive =
+      query.includeLive === '1' || query.includeLive === 1 || query.includeLive === 'true'
+    let liveSession: CodeBuddyLiveSession | undefined
+    if (includeLive && !deps.connectionOwner?.isStopped(params.data.storyId)) {
+      try {
+        const runningService = deps.supervisor
+          ? await deps.supervisor.inspect(params.data.storyId)
+          : await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
+        if (
+          runningService &&
+          (deps.supervisor
+            ? runningService.status === 'running'
+            : runningService.status !== 'stopped')
+        ) {
+          liveSession = await loadLiveSession(params.data.storyId, () =>
+            probeLiveSessionWithOwner(
+              {
+                api: deps.api,
+                ...(deps.connectionOwner ? { connectionOwner: deps.connectionOwner } : {}),
+                ...(deps.turnManager ? { turnManager: deps.turnManager } : {}),
+              },
+              params.data.storyId,
+              runningService,
+              8_000,
+            ),
+          )
+        }
+      } catch {
+        // 上游 live 探活失败或实例不可用时优雅降级，不破坏 `/status` 主体返回
+      }
+    }
     return {
       ...status,
       ...(prompt ? { prompt } : {}),
@@ -1100,6 +1141,7 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
       ...(activeSessionId ? { activeSessionId } : {}),
       ...(instanceBusy ? { instanceBusy } : {}),
       ...(metadata ? { metadata } : {}),
+      ...(liveSession ? { liveSession } : {}),
       ...(history ? { history } : {}),
     }
   })
@@ -1591,7 +1633,6 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
     try {
       checkManagedBusy()
       const openUpstreamPost = async (): Promise<{ upstream: Response; managed: boolean }> => {
-        checkManagedBusy()
         const { connectionId, managed } = await resolveConnection(storyId, explicitConnectionId)
         const service = await deps.ensureStoryService(storyId)
         releaseUse = managed ? deps.connectionOwner?.beginUse(storyId) : undefined
@@ -1698,10 +1739,33 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
 
       if (!explicitConnectionId && deps.connectionOwner && MANAGED_ACP_SERIAL_METHODS.has(method)) {
         if (method === 'session/prompt') {
-          const opened = await deps.connectionOwner.runSerialized(storyId, openUpstreamPost)
-          await pipeAndFinalize(opened.upstream, opened.managed)
+          let busyLease: Extract<BusyLockAcquireResult, { acquired: true }> | undefined
+          try {
+            const opened = await deps.connectionOwner.runSerialized(storyId, async () => {
+              checkManagedBusy()
+              const lease = deps.connectionOwner!.tryAcquireBusyOwner({
+                kind: 'turn',
+                storyId,
+                sessionId: requestSessionId ?? '',
+                turnId: '',
+              })
+              if (!lease.acquired) throw buildStoryTurnBusyError(lease.owner)
+              busyLease = lease
+              try {
+                return await openUpstreamPost()
+              } catch (err) {
+                lease.release()
+                busyLease = undefined
+                throw err
+              }
+            })
+            await pipeAndFinalize(opened.upstream, opened.managed)
+          } finally {
+            busyLease?.release()
+          }
         } else {
           await deps.connectionOwner.runSerialized(storyId, async () => {
+            checkManagedBusy()
             const opened = await openUpstreamPost()
             await pipeAndFinalize(opened.upstream, opened.managed)
           })

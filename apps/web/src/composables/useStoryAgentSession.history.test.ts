@@ -52,7 +52,7 @@ describe('useStoryAgentSession ticket 12 历史恢复与回放一致性', () => 
     mockedRequest.mockImplementation(async (path: string) => {
       calls.push(path)
       if (path.endsWith('/sessions')) return sessionListPayload()
-      if (path.endsWith('/sessions/session-a/status')) {
+      if (/\/sessions\/session-a\/status(?:\?|$)/.test(path)) {
         return {
           storyId: 'story-1',
           sessionId: 'session-a',
@@ -97,7 +97,7 @@ describe('useStoryAgentSession ticket 12 历史恢复与回放一致性', () => 
     expect(agent.conversation.value.messages.map((m) => m.content)).toContain('A 历史')
     expect(agent.historyLoading.value).toBe(false)
     expect(calls.some((path) => path.endsWith('/sessions/session-a/cost'))).toBe(true)
-    expect(calls.some((path) => path.endsWith('/sessions/session-a/status'))).toBe(true)
+    expect(calls.some((path) => /\/sessions\/session-a\/status(?:\?|$)/.test(path))).toBe(true)
     expect(agent.turnExecution.value.state).toBe('running')
     expect(agent.turnExecution.value.phase).toBe('model_streaming')
     // 活动轮次复用 Node 状态：不调用任何 resume/load RPC
@@ -114,8 +114,8 @@ describe('useStoryAgentSession ticket 12 历史恢复与回放一致性', () => 
     mockedRequest.mockImplementation(async (path: string) => {
       if (path.endsWith('/sessions')) return sessionListPayload()
       if (
-        path.endsWith('/sessions/session-a/status') ||
-        path.endsWith('/sessions/session-b/status')
+        /\/sessions\/session-a\/status(?:\?|$)/.test(path) ||
+        /\/sessions\/session-b\/status(?:\?|$)/.test(path)
       ) {
         return { storyId: 'story-1', sessionId: 'session-a', tracked: false }
       }
@@ -130,8 +130,13 @@ describe('useStoryAgentSession ticket 12 历史恢复与回放一致性', () => 
     })
 
     const methods: string[] = []
-    let resumeCalls = 0
-    const fetchMock = vi.fn(async (_url: string, init: { body?: string } = {}) => {
+    const fetchMock = vi.fn(async (url: string, init: { body?: string } = {}) => {
+      if (url.endsWith('/sessions/session-b/activate')) {
+        return new Response(JSON.stringify({ error: { message: 'resume failed' } }), {
+          status: 502,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
       const request = (() => {
         try {
           return JSON.parse(init.body ?? '{}') as { id?: number; method?: string }
@@ -141,9 +146,9 @@ describe('useStoryAgentSession ticket 12 历史恢复与回放一致性', () => 
       })()
       if (request.method) methods.push(request.method)
       if (request.method === 'session/resume') {
-        // 第一次会话 A 返回 -32601 触发回退；会话 B 返回其他错误不得回退
-        resumeCalls += 1
-        const isA = resumeCalls === 1
+        const sid = (JSON.parse(init.body ?? '{}') as { params?: { sessionId?: string } }).params
+          ?.sessionId
+        const isA = sid === 'session-a'
         const message = isA
           ? { jsonrpc: '2.0', id: request.id, error: { code: -32601, message: 'Method not found' } }
           : { jsonrpc: '2.0', id: request.id, error: { code: -32000, message: 'resume failed' } }
@@ -171,22 +176,37 @@ describe('useStoryAgentSession ticket 12 历史恢复与回放一致性', () => 
     expect(methods.filter((m) => m === 'session/load')).toHaveLength(1)
     expect(agent.conversation.value.messages.map((m) => m.content)).toContain('A 历史')
 
+    // ADR-0016：session-a 已激活时切到 session-b 保持只读预览（不自动 session/resume）
     methods.length = 0
     await agent.openSession('story-1', 'session-b')
-    expect(methods.filter((m) => m === 'session/resume')).toHaveLength(1)
+    expect(methods.filter((m) => m === 'session/resume')).toHaveLength(0)
     expect(methods.filter((m) => m === 'session/load')).toHaveLength(0)
     expect(agent.conversation.value.messages.map((m) => m.content)).toContain('B 历史')
+    expect(agent.isPreviewingSession.value).toBe(true)
+
+    // 显式激活 session-b 失败（非 -32601）：保留历史并展示错误
+    expect(await agent.activateSession('story-1', 'session-b')).toBe(false)
+    expect(agent.conversation.value.messages.map((m) => m.content)).toContain('B 历史')
     expect(agent.actionError.value).toContain('resume failed')
+
+    // 全新实例（尚无激活会话）打开 session-b 遇到 -32000：不回退 session/load，保留历史并提示
+    const freshAgent = useStoryAgentSession()
+    methods.length = 0
+    await freshAgent.openSession('story-1', 'session-b')
+    expect(methods.filter((m) => m === 'session/resume')).toHaveLength(1)
+    expect(methods.filter((m) => m === 'session/load')).toHaveLength(0)
+    expect(freshAgent.conversation.value.messages.map((m) => m.content)).toContain('B 历史')
+    expect(freshAgent.actionError.value).toContain('resume failed')
   })
 
   it('快速切换会话时迟到 replay 不覆盖新会话', async () => {
     let resolveA: ((value: unknown) => void) | undefined
     mockedRequest.mockImplementation(async (path: string) => {
       if (path.endsWith('/sessions')) return sessionListPayload()
-      if (path.endsWith('/sessions/session-a/status')) {
+      if (/\/sessions\/session-a\/status(?:\?|$)/.test(path)) {
         return { storyId: 'story-1', sessionId: 'session-a', tracked: true }
       }
-      if (path.endsWith('/sessions/session-b/status')) {
+      if (/\/sessions\/session-b\/status(?:\?|$)/.test(path)) {
         return { storyId: 'story-1', sessionId: 'session-b', tracked: true }
       }
       if (path.endsWith('/sessions/session-a/replay')) {
@@ -221,7 +241,7 @@ describe('useStoryAgentSession ticket 12 历史恢复与回放一致性', () => 
   it('历史回放区间内事件不当作实时部分展示，回放与实时增量不重复', async () => {
     mockedRequest.mockImplementation(async (path: string) => {
       if (path.endsWith('/sessions')) return sessionListPayload()
-      if (path.endsWith('/sessions/session-a/status')) {
+      if (/\/sessions\/session-a\/status(?:\?|$)/.test(path)) {
         return { storyId: 'story-1', sessionId: 'session-a', tracked: true }
       }
       if (path.endsWith('/sessions/session-a/replay')) {
@@ -250,7 +270,7 @@ describe('useStoryAgentSession ticket 12 历史恢复与回放一致性', () => 
     const capturedSignals: Array<{ path: string; signal?: AbortSignal }> = []
     mockedRequest.mockImplementation(async (path: string, init?: RequestInit) => {
       capturedSignals.push({ path, ...(init?.signal ? { signal: init.signal } : {}) })
-      if (path.endsWith('/sessions/session-a/status')) {
+      if (/\/sessions\/session-a\/status(?:\?|$)/.test(path)) {
         return { storyId: 'story-1', sessionId: 'session-a', tracked: false }
       }
       if (path.endsWith('/sessions/session-a/replay')) {
@@ -260,7 +280,7 @@ describe('useStoryAgentSession ticket 12 历史恢复与回放一致性', () => 
           })
         })
       }
-      if (path.endsWith('/sessions/session-b/status')) {
+      if (/\/sessions\/session-b\/status(?:\?|$)/.test(path)) {
         return { storyId: 'story-1', sessionId: 'session-b', tracked: true }
       }
       if (path.endsWith('/sessions/session-b/replay')) {
@@ -291,7 +311,7 @@ describe('useStoryAgentSession ticket 12 历史恢复与回放一致性', () => 
   it('tracked=true 但轮次已落定（completed）且无待处理交互时仍调用 session/resume 恢复模型与配置', async () => {
     mockedRequest.mockImplementation(async (path: string) => {
       if (path.endsWith('/sessions')) return sessionListPayload()
-      if (path.endsWith('/sessions/session-a/status')) {
+      if (/\/sessions\/session-a\/status(?:\?|$)/.test(path)) {
         return {
           storyId: 'story-1',
           sessionId: 'session-a',
