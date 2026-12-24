@@ -328,40 +328,23 @@ async function scanProjectDirectories(workspacePath: string): Promise<string[]> 
 }
 
 /**
- * 根据一个工作区配置文件生成工作区摘要。
- * @param workspacesRoot 扫描根目录（用于生成去重后的工作区名）
+ * 根据已解析的工作区声明构造摘要：只读取该工作区自己声明的项目目录元数据。
+ * @param workspacesRoot 扫描根目录（用于生成相对路径）
  * @param workspaceFile 配置文件绝对路径
- * @param usedNames 已占用的工作区名，用于处理同名配置文件
- * @returns 成功时返回 `summary`；声明无效、读取或解析失败、读取项目元数据异常时返回 `failure`（含阶段与相对路径）
+ * @param name 已确定的工作区名（同名冲突时可由调用方传入去重后的名称）
+ * @param declaration 已解析的声明信息
+ * @returns 成功时返回 `summary`；读取项目元数据异常时返回 `failure`
  */
-async function describeWorkspaceFile(
+async function summarizeWorkspace(
   workspacesRoot: string,
   workspaceFile: string,
-  usedNames: Set<string>,
+  name: string,
+  declaration: WorkspaceFileDeclaration,
 ): Promise<{ summary?: WorkspaceSummary; failure?: WorkspaceScanFailure }> {
   const relativePath = toRelativeScanPath(workspacesRoot, workspaceFile)
-  const parsed = await readWorkspaceDeclaration(workspaceFile)
-  if (!parsed.ok) {
-    return { failure: { stage: parsed.stage, path: relativePath, message: parsed.message } }
-  }
   try {
-    const declaration = parsed.declaration
     const workspacePath = dirname(workspaceFile)
     const fileInfo = await statOptional(workspaceFile)
-
-    let name = declaration.name
-    if (usedNames.has(name)) {
-      // 不同目录下的同名配置文件：用相对目录前缀保证名称唯一
-      const relativeDirectory = relative(workspacesRoot, workspacePath)
-        .replaceAll('\\', '/')
-        .replaceAll('/', '-')
-      name =
-        relativeDirectory && relativeDirectory !== '.'
-          ? `${relativeDirectory}-${declaration.name}`
-          : name
-    }
-    usedNames.add(name)
-
     const declaredPaths = declaration.folders.map((folder) =>
       isAbsolute(folder) ? resolve(folder) : resolve(workspacePath, folder),
     )
@@ -407,6 +390,170 @@ async function describeWorkspaceFile(
   } catch (error) {
     return { failure: { stage: 'read', path: relativePath, message: messageOf(error) } }
   }
+}
+
+/**
+ * 根据一个工作区配置文件生成工作区摘要（全量扫描用，处理同名工作区改名）。
+ * @param workspacesRoot 扫描根目录（用于生成去重后的工作区名）
+ * @param workspaceFile 配置文件绝对路径
+ * @param usedNames 已占用的工作区名，用于处理同名配置文件
+ * @returns 成功时返回 `summary`；声明无效、读取或解析失败、读取项目元数据异常时返回 `failure`（含阶段与相对路径）
+ */
+async function describeWorkspaceFile(
+  workspacesRoot: string,
+  workspaceFile: string,
+  usedNames: Set<string>,
+): Promise<{ summary?: WorkspaceSummary; failure?: WorkspaceScanFailure }> {
+  const relativePath = toRelativeScanPath(workspacesRoot, workspaceFile)
+  const parsed = await readWorkspaceDeclaration(workspaceFile)
+  if (!parsed.ok) {
+    return { failure: { stage: parsed.stage, path: relativePath, message: parsed.message } }
+  }
+  const declaration = parsed.declaration
+  let name = declaration.name
+  if (usedNames.has(name)) {
+    // 不同目录下的同名配置文件：用相对目录前缀保证名称唯一
+    const workspacePath = dirname(workspaceFile)
+    const relativeDirectory = relative(workspacesRoot, workspacePath)
+      .replaceAll('\\', '/')
+      .replaceAll('/', '-')
+    name =
+      relativeDirectory && relativeDirectory !== '.'
+        ? `${relativeDirectory}-${declaration.name}`
+        : name
+  }
+  usedNames.add(name)
+  return summarizeWorkspace(workspacesRoot, workspaceFile, name, declaration)
+}
+
+/**
+ * 读取单个工作区配置文件并生成最新摘要（增量刷新用）：只解析这一个文件与其声明的项目目录，
+ * 不遍历、不解析其它工作区。
+ * @param workspacesRoot 工作区根目录
+ * @param workspaceFile 目标工作区配置文件绝对路径
+ * @param preferredName 期望保留的工作区名（来自既有派生记录，避免同名冲突改名导致绑定丢失）；缺省取声明名
+ * @param entryLabel 触发入口描述（用于不完整错误消息）
+ * @returns 最新工作区摘要
+ * @throws WorkspaceScanIncompleteError 声明无法读取/解析或项目元数据读取失败
+ */
+export async function scanWorkspaceFile(
+  workspacesRoot: string,
+  workspaceFile: string,
+  preferredName?: string,
+  entryLabel = '工作区增量刷新',
+): Promise<WorkspaceSummary> {
+  const parsed = await readWorkspaceDeclaration(workspaceFile)
+  if (!parsed.ok) {
+    throw new WorkspaceScanIncompleteError(entryLabel, [
+      {
+        stage: parsed.stage,
+        path: toRelativeScanPath(workspacesRoot, workspaceFile),
+        message: parsed.message,
+      },
+    ])
+  }
+  const name = preferredName ?? parsed.declaration.name
+  const result = await summarizeWorkspace(workspacesRoot, workspaceFile, name, parsed.declaration)
+  if (result.failure) throw new WorkspaceScanIncompleteError(entryLabel, [result.failure])
+  if (!result.summary) {
+    throw new WorkspaceScanIncompleteError(entryLabel, [
+      {
+        stage: 'read',
+        path: toRelativeScanPath(workspacesRoot, workspaceFile),
+        message: '无法生成工作区摘要。',
+      },
+    ])
+  }
+  return result.summary
+}
+
+/**
+ * 判断目标路径是否位于工作区根目录内（含根目录本身）。
+ * @param root 规范化后的根目录绝对路径
+ * @param target 待检查的绝对路径
+ * @returns 是否位于根目录内
+ */
+function isWithinRoot(root: string, target: string): boolean {
+  const relativePath = relative(root, target)
+  return relativePath === '' || (!relativePath.startsWith('..') && !isAbsolute(relativePath))
+}
+
+/**
+ * 在一个目录内定位目标工作区的配置文件：优先同名文件，其次按声明名匹配，唯一候选时直接采用。
+ * @param directory 工作区目录绝对路径
+ * @param workspaceName 目标工作区名
+ * @returns 配置文件绝对路径；无法确定时返回 undefined
+ */
+async function findWorkspaceFileInDirectory(
+  directory: string,
+  workspaceName: string,
+): Promise<string | undefined> {
+  const direct = join(directory, `${workspaceName}${workspaceFileSuffix}`)
+  if ((await statOptional(direct))?.isFile()) return direct
+  let entries
+  try {
+    entries = await readdir(directory, { withFileTypes: true })
+  } catch {
+    return undefined
+  }
+  const candidates = entries
+    .filter((entry) => entry.isFile() && isWorkspaceFile(entry.name))
+    .map((entry) => join(directory, entry.name))
+    .sort((left, right) => left.localeCompare(right))
+  if (!candidates.length) return undefined
+  for (const candidate of candidates) {
+    const parsed = await readWorkspaceDeclaration(candidate)
+    if (parsed.ok && parsed.declaration.name === workspaceName) return candidate
+  }
+  return candidates.length === 1 ? candidates[0] : undefined
+}
+
+/**
+ * 定位某个工作区的配置文件（增量刷新用）。
+ * 优先用既有派生记录里的 workspaceFile / path 直接定位，避免递归遍历整个根目录；
+ * 缺少记录时才回退到根目录内递归查找同名 `*.code-workspace`。
+ * @param workspacesRoot 工作区根目录
+ * @param workspaceName 目标工作区名
+ * @param known 既有派生记录里的路径信息（可选）
+ * @returns 配置文件绝对路径；找不到时返回 undefined
+ */
+export async function locateWorkspaceFile(
+  workspacesRoot: string,
+  workspaceName: string,
+  known?: { path?: string; workspaceFile?: string },
+): Promise<string | undefined> {
+  const root = resolve(workspacesRoot)
+  if (known?.workspaceFile) {
+    const knownFile = resolve(known.workspaceFile)
+    if (isWithinRoot(root, knownFile) && (await statOptional(knownFile))?.isFile()) {
+      return knownFile
+    }
+  }
+  if (known?.path) {
+    const workspacePath = resolve(known.path)
+    if (isWithinRoot(root, workspacePath)) {
+      const info = await statOptional(workspacePath)
+      if (info?.isDirectory()) {
+        const found = await findWorkspaceFileInDirectory(workspacePath, workspaceName)
+        if (found) return found
+      }
+    }
+  }
+  const workspaceFiles: string[] = []
+  const failures: WorkspaceScanFailure[] = []
+  await collectWorkspaceFiles(root, root, 0, workspaceFiles, failures)
+  workspaceFiles.sort((left, right) => left.localeCompare(right))
+  const expectedFileName = `${workspaceName}${workspaceFileSuffix}`.toLowerCase()
+  const byFileName = workspaceFiles.find(
+    (file) => basename(file).toLowerCase() === expectedFileName,
+  )
+  if (byFileName) return byFileName
+  // 同名工作区被加了目录前缀时文件名与工作区名不一致：逐个读取声明按原始声明名匹配
+  for (const file of workspaceFiles) {
+    const parsed = await readWorkspaceDeclaration(file)
+    if (parsed.ok && parsed.declaration.name === workspaceName) return file
+  }
+  return undefined
 }
 
 /**

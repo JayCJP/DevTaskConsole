@@ -5,10 +5,11 @@ import type { FastifyInstance } from 'fastify'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { resetDatabaseForTests } from '../storage/database.js'
 import { WorkspaceBindingStore } from './bindings.js'
-import { syncWorkspaceRegistry } from './scan-sync.js'
+import { refreshWorkspaceIncremental, syncWorkspaceRegistry } from './scan-sync.js'
 import { syncWorkspaceScanOnStartup } from './bootstrap.js'
 import {
   scanWorkspaces,
+  WorkspaceNotFoundError,
   WorkspaceScanIncompleteError,
   type WorkspaceScanResult,
 } from './registry.js'
@@ -328,4 +329,148 @@ describe('workspace scan completeness', () => {
       syncScanRowsSpy.mockRestore()
     }
   }, 5_000)
+})
+
+describe('incremental workspace refresh', () => {
+  it('updates only the target workspace row, keeping other rows and bindings', async () => {
+    const root = await createRoot()
+    const { bindings } = await createBindings()
+    await createWorkspace(root, 'alpha')
+    await createWorkspace(root, 'beta')
+    await syncWorkspaceRegistry(root, bindings, undefined, { entryLabel: '启动扫描' })
+    await bindings.upsert({ tapdStoryId: 'T-alpha', workspaceName: 'alpha' })
+    const beforeRows = await bindings.listWorkspaces()
+    const betaBefore = beforeRows.find((row) => row.name === 'beta')
+
+    // alpha 项目变更：声明改为 repo-b（分支 feat），beta 也改磁盘但不应被本轮扫描
+    await mkdir(join(root, 'alpha', 'repo-b', '.git'), { recursive: true })
+    await writeFile(join(root, 'alpha', 'repo-b', '.git', 'HEAD'), 'ref: refs/heads/feat\n', 'utf8')
+    await writeFile(
+      join(root, 'alpha', 'alpha.code-workspace'),
+      JSON.stringify({ folders: [{ path: 'repo-b' }] }),
+      'utf8',
+    )
+    await mkdir(join(root, 'beta', 'repo-c', '.git'), { recursive: true })
+    await writeFile(
+      join(root, 'beta', 'beta.code-workspace'),
+      JSON.stringify({ folders: [{ path: 'repo-c' }] }),
+      'utf8',
+    )
+    const onChanged = vi.fn()
+    const upsertSpy = vi.spyOn(bindings, 'upsertScan')
+
+    const summary = await refreshWorkspaceIncremental(root, bindings, 'alpha', undefined, {
+      entryLabel: 'HTTP 工作区增量刷新',
+      onChanged,
+    })
+
+    expect(summary.name).toBe('alpha')
+    expect(summary.projects.map((project) => project.name)).toEqual(['repo-b'])
+    expect(summary.projects[0]?.branch).toBe('feat')
+    expect(onChanged).toHaveBeenCalledTimes(1)
+    expect(upsertSpy).toHaveBeenCalledTimes(1)
+
+    const rows = await bindings.listWorkspaces()
+    const alpha = rows.find((row) => row.name === 'alpha')
+    const beta = rows.find((row) => row.name === 'beta')
+    expect(alpha?.tapdStoryId).toBe('T-alpha')
+    expect(JSON.parse(alpha?.projectsJson ?? '[]')).toEqual(
+      expect.arrayContaining([expect.objectContaining({ name: 'repo-b', branch: 'feat' })]),
+    )
+    expect(JSON.parse(beta?.projectsJson ?? '[]')).toEqual(
+      expect.arrayContaining([expect.objectContaining({ name: 'repo-a' })]),
+    )
+    // 其它工作区行保持原样（未写库、未被本轮扫盘覆盖）
+    expect(beta).toEqual(betaBefore)
+  })
+
+  it('does not write or notify when the target workspace content is unchanged', async () => {
+    const root = await createRoot()
+    const { bindings } = await createBindings()
+    await createWorkspace(root, 'alpha')
+    await syncWorkspaceRegistry(root, bindings, undefined, { entryLabel: '启动扫描' })
+    const onChanged = vi.fn()
+    const upsertSpy = vi.spyOn(bindings, 'upsertScan')
+    const snapshot = await bindings.listWorkspaces()
+
+    await refreshWorkspaceIncremental(root, bindings, 'alpha', undefined, { onChanged })
+    expect(onChanged).not.toHaveBeenCalled()
+    expect(upsertSpy).not.toHaveBeenCalled()
+    expect(await bindings.listWorkspaces()).toEqual(snapshot)
+  })
+
+  it('rejects when the target workspace file is missing or invalid without touching rows', async () => {
+    const root = await createRoot()
+    const { bindings } = await createBindings()
+    await createWorkspace(root, 'alpha')
+    await syncWorkspaceRegistry(root, bindings, undefined, { entryLabel: '启动扫描' })
+    const beforeRows = await bindings.listWorkspaces()
+    const onChanged = vi.fn()
+
+    await expect(
+      refreshWorkspaceIncremental(root, bindings, 'missing-ws', undefined, { onChanged }),
+    ).rejects.toBeInstanceOf(WorkspaceNotFoundError)
+
+    await writeFile(join(root, 'alpha', 'alpha.code-workspace'), '{"folders":"broken"}', 'utf8')
+    await expect(
+      refreshWorkspaceIncremental(root, bindings, 'alpha', undefined, {
+        entryLabel: 'HTTP 工作区增量刷新',
+        onChanged,
+      }),
+    ).rejects.toBeInstanceOf(WorkspaceScanIncompleteError)
+    expect(onChanged).not.toHaveBeenCalled()
+    expect(await bindings.listWorkspaces()).toEqual(beforeRows)
+  })
+
+  it('serializes incremental refresh with a full registry sync', async () => {
+    const root = await createRoot()
+    const { bindings } = await createBindings()
+    await createWorkspace(root, 'alpha')
+    await syncWorkspaceRegistry(root, bindings, undefined, { entryLabel: '启动扫描' })
+    await mkdir(join(root, 'alpha', 'repo-b', '.git'), { recursive: true })
+    await writeFile(join(root, 'alpha', 'repo-b', '.git', 'HEAD'), 'ref: refs/heads/next\n', 'utf8')
+    await writeFile(
+      join(root, 'alpha', 'alpha.code-workspace'),
+      JSON.stringify({ folders: [{ path: 'repo-b' }] }),
+      'utf8',
+    )
+
+    // 先施加一个慢的全量同步阻塞队列，再发起增量刷新：增量需等待串行队列排空前不会先写
+    let releaseGate: () => void = () => {}
+    const gate = new Promise<void>((resolveGate) => {
+      releaseGate = resolveGate
+    })
+    const originalListWorkspaces = bindings.listWorkspaces.bind(bindings)
+    let firstCall = true
+    const listSpy = vi.spyOn(bindings, 'listWorkspaces').mockImplementation(async () => {
+      if (firstCall) {
+        firstCall = false
+        await gate
+      }
+      return originalListWorkspaces()
+    })
+    try {
+      const fullSync = syncWorkspaceRegistry(root, bindings, undefined, {
+        entryLabel: '启动扫描',
+      })
+      // 增量刷新排在后面：在当前全量同步释放前不得完成
+      let incrementalDone = false
+      const incremental = refreshWorkspaceIncremental(root, bindings, 'alpha').then((summary) => {
+        incrementalDone = true
+        return summary
+      })
+      await new Promise((resolveTick) => setTimeout(resolveTick, 30))
+      expect(incrementalDone).toBe(false)
+      releaseGate()
+      const [, summary] = await Promise.all([fullSync, incremental])
+      expect(summary.projects.map((project) => project.name)).toEqual(['repo-b'])
+      const rows = await bindings.listWorkspaces()
+      expect(rows.map((row) => row.name)).toEqual(['alpha'])
+      expect(JSON.parse(rows[0]?.projectsJson ?? '[]')).toEqual(
+        expect.arrayContaining([expect.objectContaining({ name: 'repo-b', branch: 'next' })]),
+      )
+    } finally {
+      listSpy.mockRestore()
+    }
+  })
 })

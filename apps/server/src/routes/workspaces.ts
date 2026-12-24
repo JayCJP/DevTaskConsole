@@ -29,7 +29,7 @@ import {
   type WorkspaceActionDeps,
 } from '../workspaces/workspace-service.js'
 import { resolveSourceRoot } from '../workspaces/repository-candidates.js'
-import { syncWorkspaceRegistry } from '../workspaces/scan-sync.js'
+import { refreshWorkspaceIncremental, syncWorkspaceRegistry } from '../workspaces/scan-sync.js'
 import { invalidParameters } from './support.js'
 
 /** 工作区路由依赖 */
@@ -187,6 +187,38 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: WorkspaceRou
       return reply.code(202).send(job)
     } catch (error) {
       return workspaceInitializationError(request, reply, error)
+    }
+  })
+
+  // 增量刷新单个工作区：只重读目标工作区的配置文件与项目信息并只更新派生表对应行，
+  // 不遍历/改写其它工作区；供移除项目后前端定向刷新抽屉详情与列表，避免清空整个工作区缓存
+  app.post('/api/v1/workspaces/:name/refresh', async (request, reply) => {
+    const params = workspaceNameParamsSchema.safeParse(request.params)
+    if (!params.success) return invalidParameters(reply)
+    try {
+      return await refreshWorkspaceIncremental(
+        deps.workspacesRoot,
+        deps.bindings,
+        params.data.name,
+        (message) => request.log.warn(message),
+        {
+          entryLabel: 'HTTP 工作区增量刷新',
+          ...(deps.onWorkspaceChanged ? { onChanged: deps.onWorkspaceChanged } : {}),
+        },
+      )
+    } catch (error) {
+      if (error instanceof WorkspaceNotFoundError) {
+        return reply
+          .code(404)
+          .send({ error: { code: 'WORKSPACE_NOT_FOUND', message: error.message } })
+      }
+      request.log.error({ code: 'WORKSPACE_REFRESH_FAILED' }, 'Unable to refresh workspace')
+      return reply.code(503).send({
+        error: {
+          code: 'WORKSPACE_REFRESH_UNAVAILABLE',
+          message: error instanceof Error ? error.message : 'Unable to refresh workspace.',
+        },
+      })
     }
   })
 

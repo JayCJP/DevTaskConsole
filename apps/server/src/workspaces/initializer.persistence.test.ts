@@ -337,6 +337,28 @@ describe('workspace initialization sync callback', () => {
     expect(syncWorkspacesAfterInit).not.toHaveBeenCalled()
   })
 
+  it('passes workspace name and Remove mode to the sync callback', async () => {
+    const syncWorkspacesAfterInit = vi.fn(async () => undefined)
+    const initializer = new WorkspaceInitializer({ dataDirectory, syncWorkspacesAfterInit })
+    const job = makeRunningJob('e243f7b8-5cc0-444e-9ca0-708dc19324b2')
+    job.request = {
+      workspaceName: 'feature-sync',
+      repositoryNames: ['repo-a'],
+      mode: 'Remove',
+      skipInstall: false,
+      skipGraphify: false,
+    }
+
+    finishJob(initializer, job, 'succeeded', 0)
+    await initializer.flush()
+
+    expect(syncWorkspacesAfterInit).toHaveBeenCalledTimes(1)
+    expect(syncWorkspacesAfterInit).toHaveBeenCalledWith({
+      workspaceName: 'feature-sync',
+      mode: 'Remove',
+    })
+  })
+
   it('keeps the job succeeded and logs the failure when the sync callback rejects', async () => {
     const syncWorkspacesAfterInit = vi.fn(async () => {
       throw new Error('db down')

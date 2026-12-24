@@ -48,6 +48,14 @@ async function resolveScriptPath(): Promise<string> {
   )
 }
 
+/** 初始化任务成功后的派生同步上下文（供区分模式做全量或单工作区增量刷新） */
+export interface WorkspaceInitSyncContext {
+  /** 任务所属工作区名 */
+  workspaceName: string
+  /** 任务模式；旧任务缺少原始参数时按 Create 处理 */
+  mode: NonNullable<WorkspaceInitializationRequest['mode']>
+}
+
 interface WorkspaceInitializerOptions {
   dataDirectory?: string
   /** 控制台配置存储；用于解析源仓库根目录，未注入时使用环境变量/默认值 */
@@ -56,8 +64,8 @@ interface WorkspaceInitializerOptions {
   listWorkspacesForVerification?: () => Promise<Array<{ name: string }>>
   /** 工作区列表读取器（常规走 DB）；未注入时回退扫盘，兼容既有测试 */
   listWorkspaces?: () => Promise<WorkspaceSummary[]>
-  /** job 成功后扫盘并把结果写入工作区派生表的回调；失败只记录日志，不改变 job 终态 */
-  syncWorkspacesAfterInit?: () => Promise<void>
+  /** job 成功后同步派生数据的回调；失败只记录日志，不改变 job 终态 */
+  syncWorkspacesAfterInit?: (context: WorkspaceInitSyncContext) => Promise<void>
 }
 
 export interface WorkspacePreview {
@@ -89,8 +97,8 @@ export class WorkspaceInitializer {
   private readonly settings?: ConsoleSettingsView
   private readonly listWorkspacesForVerification?: () => Promise<Array<{ name: string }>>
   private readonly listWorkspacesReader?: () => Promise<WorkspaceSummary[]>
-  /** 初始化成功后同步磁盘扫描结果到工作区派生表的回调 */
-  private readonly syncWorkspacesAfterInit?: () => Promise<void>
+  /** 初始化成功后同步派生数据的回调 */
+  private readonly syncWorkspacesAfterInit?: (context: WorkspaceInitSyncContext) => Promise<void>
   private readonly ready: Promise<void>
   /** 所有文件写操作的串行队列，兼作高频日志写入的批处理载体 */
   private queue: Promise<void> = Promise.resolve()
@@ -592,9 +600,13 @@ export class WorkspaceInitializer {
     job.exitCode = exitCode
     job.updatedAt = new Date().toISOString()
     this.persistJob(job)
-    // 派生写不能改变 job 终态：异步触发扫盘写库，失败只追加日志并落盘。
+    // 派生写不能改变 job 终态：异步触发同步，失败只追加日志并落盘。
     if (status === 'succeeded' && this.syncWorkspacesAfterInit) {
-      void this.syncWorkspacesAfterInit().catch((error: unknown) => {
+      const context: WorkspaceInitSyncContext = {
+        workspaceName: job.workspaceName,
+        mode: job.request?.mode ?? 'Create',
+      }
+      void this.syncWorkspacesAfterInit(context).catch((error: unknown) => {
         addLog(
           job,
           `同步工作区扫描结果失败：${error instanceof Error ? error.message : String(error)}`,

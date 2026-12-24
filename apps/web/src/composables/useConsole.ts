@@ -104,17 +104,19 @@ export function useConsole() {
   /**
    * 刷新当前路由页面的数据——「来自哪里就刷新哪里」。
    * 各页都重新调用自己的页面级接口（force=1），tools 页仍走全量快照以重测连通性。
+   * @param options.workspaceRescan 是否允许重扫工作区磁盘（默认 true）；移除项目等场景传 false，只读 DB 避免整库重扫
    * @returns Promise<void>
    */
-  async function refreshCurrentPage(): Promise<void> {
+  async function refreshCurrentPage(options: { workspaceRescan?: boolean } = {}): Promise<void> {
     const current = page.value
+    const workspaceRescan = options.workspaceRescan ?? true
     // 刷新本页数据后补一次通道状态加载：后端页面接口的 refresh=1 不再一律重测外部通道，
     // 顶栏连接状态需由前端显式刷新，保证刷新后仍是最新（release-gate/tools 自身已重测通道，无需重复）。
     const refreshChannels = (): Promise<void> => channelStatus.load().catch(() => undefined)
     if (current === 'inbox') {
       await Promise.all([
         pageData.loadInbox(true),
-        refreshWorkspacesAndBoard(true),
+        refreshWorkspacesAndBoard(workspaceRescan),
         refreshChannels(),
       ])
       return
@@ -131,7 +133,7 @@ export function useConsole() {
     }
     if (current === 'workspaces') {
       await Promise.all([
-        refreshWorkspacesAndBoard(true),
+        refreshWorkspacesAndBoard(workspaceRescan),
         refreshRepositoryCandidates(),
         refreshChannels(),
       ])
@@ -1432,6 +1434,9 @@ export function useConsole() {
     }
   }
 
+  /** 工作区任务轮询用途：初始化与移除项目在终态后的刷新策略不同 */
+  type WorkspacePollPurpose = { kind: 'initialize' } | { kind: 'remove'; workspaceName: string }
+
   /**
    * 轮询工作区初始化任务，直至进入终态。
    * 通过 generation 令牌保证只有最新一轮轮询的回调能写入状态并触发刷新：
@@ -1439,8 +1444,13 @@ export function useConsole() {
    *
    * @param jobId 初始化任务 ID
    * @param generation 发起本轮轮询时的代际令牌
+   * @param purpose 轮询用途；移除项目进入终态后按单工作区增量刷新
    */
-  function pollWorkspaceJob(jobId: string, generation: number): void {
+  function pollWorkspaceJob(
+    jobId: string,
+    generation: number,
+    purpose: WorkspacePollPurpose = { kind: 'initialize' },
+  ): void {
     if (workspacePollTimer) clearTimeout(workspacePollTimer)
     workspacePollTimer = setTimeout(async () => {
       // 令牌校验：代际不一致说明已被新一轮/关闭/卸载作废，直接丢弃
@@ -1453,8 +1463,17 @@ export function useConsole() {
         if (generation !== workspacePollGeneration) return
         workspaceJob.value = next
         if (next.status === 'running') {
-          // 递归沿用同一令牌
-          pollWorkspaceJob(jobId, generation)
+          // 递归沿用同一令牌与用途
+          pollWorkspaceJob(jobId, generation, purpose)
+        } else if (purpose.kind === 'remove') {
+          // 移除任务进入终态：无论成功或失败都可能已改动磁盘，按单工作区增量刷新最新项目信息
+          await refreshAfterWorkspaceRemove(purpose.workspaceName)
+          if (next.status !== 'succeeded') {
+            actionToasts.notify(
+              `移除项目未成功（${next.status}，退出码 ${next.exitCode ?? '未知'}）`,
+              'error',
+            )
+          }
         } else if (next.status === 'succeeded') {
           // 统一走唯一入口：内部顺序保证「先写库 → 再绑定 → 后读库」，
           // 不能在此处提前 applyPendingWorkspaceBinding，否则 DB 未命中必现 404。
@@ -1557,11 +1576,74 @@ export function useConsole() {
   }
 
   /**
+   * 增量刷新单个工作区（移除项目等只影响单个工作区的场景）。
+   *
+   * 调用后端增量刷新接口：只重读目标工作区的配置文件与项目信息并更新派生表对应行，
+   * 不清空/重扫其它工作区；成功后同步发布页列表、详情抽屉与看板下拉缓存。
+   * 增量接口不可用时回退为读 DB 列表（不触发全量扫盘）。
+   * @param workspaceName 目标工作区名
+   * @returns Promise<boolean> 是否刷新成功
+   */
+  async function refreshWorkspaceIncremental(workspaceName: string): Promise<boolean> {
+    try {
+      const updated = workspaceSummarySchema.parse(
+        await apiRequest<unknown>(
+          `/api/v1/workspaces/${encodeURIComponent(workspaceName)}/refresh`,
+          { method: 'POST' },
+        ),
+      )
+      const exists = workspaces.value.some((item) => item.name === updated.name)
+      // 列表中存在则原位替换，避免整表重建；不存在时补入最新摘要
+      workspaces.value = exists
+        ? workspaces.value.map((item) => (item.name === updated.name ? updated : item))
+        : [...workspaces.value, updated]
+      // 抽屉打开时同步刷新详情，避免移除项目后仍展示旧项目列表
+      if (selectedWorkspace.value?.name === updated.name) {
+        selectedWorkspace.value = updated
+      }
+      // 同步看板工作区下拉缓存，避免其它页仍显示旧项目信息
+      board.setWorkspaces(workspaces.value)
+      return true
+    } catch {
+      // 回退到读 DB 列表（force=false 不触发全量扫盘），失败信息由 refreshWorkspaces 写入
+      return refreshWorkspaces(false)
+    }
+  }
+
+  /**
+   * 移除项目后的定向刷新：只增量刷新受影响工作区，并刷新看板下拉、当前页与映射数据。
+   * @param workspaceName 被移除项目所在的工作区名
+   * @returns Promise<void>，永不 reject
+   */
+  async function refreshAfterWorkspaceRemove(workspaceName: string): Promise<void> {
+    const ok = await refreshWorkspaceIncremental(workspaceName)
+    if (!ok) return
+    const results = await Promise.allSettled([
+      board.load(true),
+      // 移除项目只改动单个工作区，当前页刷新不得再触发 refresh=1 全量重扫工作区
+      refreshCurrentPage({ workspaceRescan: false }),
+      loadApplicationMappings(),
+    ])
+    const failed = results.filter(
+      (item): item is PromiseRejectedResult => item.status === 'rejected',
+    )
+    if (failed.length) {
+      const reasons = failed.map((item) =>
+        item.reason instanceof Error ? item.reason.message : '未知错误',
+      )
+      actionToasts.notify(`已移除项目，但部分数据刷新失败：${reasons.join('；')}`, 'error')
+    }
+  }
+
+  /**
    * 打开工作区详情抽屉。
+   * 先展示缓存摘要，再对该工作区做一次增量检查（只重读这一个工作区）更新最新项目信息，
+   * 不触发整库全量扫盘；接口失败时回退读 DB 列表。
    * @param workspace 列表中被点击的工作区
    */
   function openWorkspaceDetail(workspace: WorkspaceSummary): void {
     selectedWorkspace.value = workspace
+    void refreshWorkspaceIncremental(workspace.name)
   }
 
   /** 重置新建表单并打开新建弹窗。 */
@@ -1737,7 +1819,10 @@ export function useConsole() {
           },
         ),
       )
-      pollWorkspaceJob(workspaceJob.value.id, workspacePollGeneration)
+      pollWorkspaceJob(workspaceJob.value.id, workspacePollGeneration, {
+        kind: 'remove',
+        workspaceName: workspace.name,
+      })
       removeDialogOpen.value = false
       removeTarget.value = null
       removeRepositoryNames.value = []
@@ -2473,6 +2558,8 @@ ${bugFixPromptSuffix.value}`
     resumeWorkspaceJob,
     refreshWorkspaces,
     refreshWorkspacesAndBoard,
+    refreshWorkspaceIncremental,
+    refreshAfterWorkspaceRemove,
     openWorkspaceDetail,
     openCreateDialog,
     openAddDialog,

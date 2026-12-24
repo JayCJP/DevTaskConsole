@@ -190,6 +190,64 @@ describe('workspace listing read path', () => {
     expect(response.statusCode).toBe(200)
     expect((await bindings.listWorkspaceSummaries()).map((item) => item.name)).toEqual(['ghost'])
   })
+
+  it('incrementally refreshes a single workspace without scanning or deleting other rows', async () => {
+    // 磁盘上新增工作区不在 DB 中：增量刷新只处理目标工作区，不应顺带扫入或清理其它行
+    await createWorkspaceOnDisk('feature-y')
+
+    const response = await server.inject({
+      method: 'POST',
+      url: '/api/v1/workspaces/feature-x/refresh',
+      headers,
+    })
+
+    expect(response.statusCode).toBe(200)
+    const body = response.json() as {
+      name: string
+      workspaceFile?: string
+      projects: Array<{ name: string }>
+    }
+    expect(body.name).toBe('feature-x')
+    expect(body.workspaceFile).toContain('feature-x.code-workspace')
+    expect(body.projects.map((project) => project.name)).toEqual(['repo-a'])
+    const rows = await bindings.listWorkspaceSummaries()
+    expect(rows.map((item) => item.name).sort()).toEqual(['feature-x', 'ghost'])
+    expect(rows.some((item) => item.name === 'feature-y')).toBe(false)
+  })
+
+  it('returns 404 when incrementally refreshing a workspace that does not exist', async () => {
+    const response = await server.inject({
+      method: 'POST',
+      url: '/api/v1/workspaces/ghost/refresh',
+      headers,
+    })
+
+    expect(response.statusCode).toBe(404)
+    expect((response.json() as { error?: { code?: string } }).error?.code).toBe(
+      'WORKSPACE_NOT_FOUND',
+    )
+  })
+
+  it('returns 503 without touching rows when the target workspace file is invalid', async () => {
+    await writeFile(
+      join(workspacesRoot, 'feature-x', 'feature-x.code-workspace'),
+      '{"folders":"broken"}',
+      'utf8',
+    )
+    const beforeRows = await bindings.listWorkspaces()
+
+    const response = await server.inject({
+      method: 'POST',
+      url: '/api/v1/workspaces/feature-x/refresh',
+      headers,
+    })
+
+    expect(response.statusCode).toBe(503)
+    expect((response.json() as { error?: { code?: string } }).error?.code).toBe(
+      'WORKSPACE_REFRESH_UNAVAILABLE',
+    )
+    expect(await bindings.listWorkspaces()).toEqual(beforeRows)
+  })
 })
 
 /**

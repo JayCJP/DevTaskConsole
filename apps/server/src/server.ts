@@ -70,7 +70,7 @@ import { listRepositoryCandidates } from './workspaces/repository-candidates.js'
 import { WorkspaceInitializer } from './workspaces/initializer.js'
 import { WorkspaceBindingStore } from './workspaces/bindings.js'
 import { syncWorkspaceScanOnStartup } from './workspaces/bootstrap.js'
-import { syncWorkspaceRegistry } from './workspaces/scan-sync.js'
+import { refreshWorkspaceIncremental, syncWorkspaceRegistry } from './workspaces/scan-sync.js'
 import {
   StoryServiceStoppedError,
   StoryServiceSupervisor,
@@ -503,9 +503,23 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       settingsStore: settings,
       dataDirectory,
       listWorkspaces: () => workspaceBindings.listWorkspaceSummaries(),
-      // job 成功后扫盘写库：让所有读 DB 的绑定校验立即看到新工作区；
-      // 仅在派生数据真实变化并提交后触发页面失效（202/终态不提前失效）
-      syncWorkspacesAfterInit: async () => {
+      // job 成功后同步派生数据：让所有读 DB 的绑定校验立即看到最新结果；
+      // 仅在派生数据真实变化并提交后触发页面失效（202/终态不提前失效）。
+      // Remove 只影响被移除项目所在的工作区：增量重读该工作区并只更新对应行，不清空全部工作区缓存。
+      syncWorkspacesAfterInit: async ({ workspaceName, mode }) => {
+        if (mode === 'Remove') {
+          await refreshWorkspaceIncremental(
+            workspacesRoot,
+            workspaceBindings,
+            workspaceName,
+            (msg) => console.warn(msg),
+            {
+              entryLabel: '工作区移除增量同步',
+              onChanged: () => pageChangeState.notifier?.workspaceChanged(),
+            },
+          )
+          return
+        }
         await syncWorkspaceRegistry(workspacesRoot, workspaceBindings, (msg) => console.warn(msg), {
           entryLabel: '工作区初始化同步',
           onChanged: () => pageChangeState.notifier?.workspaceChanged(),
