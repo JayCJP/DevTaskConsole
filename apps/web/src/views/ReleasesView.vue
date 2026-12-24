@@ -52,6 +52,9 @@ const {
   releaseMrCreating,
   releaseMrDialogOpen,
   releaseMrDialogItems,
+  releaseMrBlockedCount,
+  releaseMrOpenableUrls,
+  openAllReleaseMrs,
   releaseMrStatusLabel,
   releaseMrStatusClass,
   createReleaseMr,
@@ -954,7 +957,16 @@ async function copySummarizedProjects(): Promise<void> {
 
   <!-- 创建 MR 结果 -->
   <el-dialog v-model="releaseMrDialogOpen" title="合并请求已处理" width="min(560px, 94vw)">
-    <p class="release-mr-intro">下列项目的合并请求已处理完成，点击链接在新窗口打开。</p>
+    <p class="release-mr-intro">
+      下列项目的合并请求已处理完成，可点击单个链接或在浏览器中打开全部。
+    </p>
+    <p v-if="releaseMrBlockedCount > 0" class="release-mr-blocked" role="status">
+      浏览器拦截了
+      {{
+        releaseMrBlockedCount
+      }}
+      个新标签页，请允许本站点弹出窗口后点击「在浏览器中打开全部」，或逐个点击下方链接。
+    </p>
     <div class="release-mr-list">
       <div v-for="item in releaseMrDialogItems" :key="item.project" class="release-mr-row">
         <div class="release-mr-target">
@@ -976,7 +988,13 @@ async function copySummarizedProjects(): Promise<void> {
       </div>
     </div>
     <template #footer>
-      <el-button type="primary" @click="releaseMrDialogOpen = false">关闭</el-button>
+      <el-button @click="releaseMrDialogOpen = false">关闭</el-button>
+      <el-button
+        type="primary"
+        :disabled="!releaseMrOpenableUrls.length"
+        @click="openAllReleaseMrs()"
+        >在浏览器中打开全部</el-button
+      >
     </template>
   </el-dialog>
 

@@ -1,12 +1,14 @@
-import { ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, type VueWrapper } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
 import {
   buildEnvironmentSpecs,
   type BuildEnvironment,
+  type WorkspaceMergeRequestCreateItem,
   type WorkspaceSummary,
 } from '@devtask/shared'
+import { collectOpenableUrls } from '../utils/open-urls'
 import ReleasesView from './ReleasesView.vue'
 
 const selectedBuildEnvRef = ref<BuildEnvironment>('dev')
@@ -15,6 +17,11 @@ const buildBlockReasonRef = ref('')
 const buildingAppsRef = ref<string[]>([])
 const workspacesRef = ref<WorkspaceSummary[]>([])
 const requestWorkspacesBuildMock = vi.fn(() => true)
+const releaseMrDialogOpenRef = ref(false)
+const releaseMrDialogItemsRef = ref<WorkspaceMergeRequestCreateItem[]>([])
+const releaseMrBlockedCountRef = ref(0)
+const releaseMrOpenableUrlsRef = computed(() => collectOpenableUrls(releaseMrDialogItemsRef.value))
+const openAllReleaseMrsMock = vi.fn()
 const notifyMock = vi.fn()
 
 vi.mock('../utils/clipboard', () => ({
@@ -67,8 +74,11 @@ vi.mock('../composables/useConsoleContext', () => ({
     submitBuilds: vi.fn(async () => undefined),
     releaseMrError: ref(''),
     releaseMrCreating: ref([]),
-    releaseMrDialogOpen: ref(false),
-    releaseMrDialogItems: ref([]),
+    releaseMrDialogOpen: releaseMrDialogOpenRef,
+    releaseMrDialogItems: releaseMrDialogItemsRef,
+    releaseMrBlockedCount: releaseMrBlockedCountRef,
+    releaseMrOpenableUrls: releaseMrOpenableUrlsRef,
+    openAllReleaseMrs: openAllReleaseMrsMock,
     releaseMrStatusLabel: () => '',
     releaseMrStatusClass: () => '',
     createReleaseMr: vi.fn(),
@@ -178,6 +188,10 @@ describe('ReleasesView 汇总项目弹窗批量构建', () => {
       makeWorkspace('yx-opt', ['livepage', 'userlive', 'vzanlive', 'vzanlivemobile']),
     ]
     requestWorkspacesBuildMock.mockReset().mockReturnValue(true)
+    releaseMrDialogOpenRef.value = false
+    releaseMrDialogItemsRef.value = []
+    releaseMrBlockedCountRef.value = 0
+    openAllReleaseMrsMock.mockReset()
     notifyMock.mockReset()
   })
 
@@ -260,5 +274,61 @@ describe('ReleasesView 汇总项目弹窗批量构建', () => {
 
     expect(buildBtn?.attributes('disabled')).toBeDefined()
     expect(copyBtn?.attributes('disabled')).toBeUndefined()
+  })
+
+  it('合并请求已处理弹窗提供「在浏览器中打开全部」按钮并在有链接时触发打开', async () => {
+    releaseMrDialogItemsRef.value = [
+      {
+        project: 'CustomerServiceSystem',
+        sourceBranch: 'feat/supply-cs',
+        targetBranch: 'pre',
+        status: 'created',
+        webUrl: 'https://gitlab.example.com/a/-/merge_requests/1',
+      },
+      {
+        project: 'supply_admin',
+        sourceBranch: 'feat/supply-cs',
+        targetBranch: 'pre',
+        status: 'created',
+        webUrl: 'https://gitlab.example.com/b/-/merge_requests/2',
+      },
+    ]
+    const view = mountReleases()
+    releaseMrDialogOpenRef.value = true
+    await nextTick()
+
+    const openAllBtn = view
+      .findAll('button')
+      .find((btn) => btn.text().trim() === '在浏览器中打开全部')
+    expect(openAllBtn).toBeDefined()
+    expect(openAllBtn?.attributes('disabled')).toBeUndefined()
+
+    await openAllBtn!.trigger('click')
+    expect(openAllReleaseMrsMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('没有可打开的 MR 链接时禁用「在浏览器中打开全部」，被弹窗拦截时展示提示', async () => {
+    releaseMrDialogItemsRef.value = [
+      {
+        project: 'CustomerServiceSystem',
+        sourceBranch: 'feat/supply-cs',
+        targetBranch: 'pre',
+        status: 'created',
+      },
+    ]
+    releaseMrBlockedCountRef.value = 2
+    const view = mountReleases()
+    releaseMrDialogOpenRef.value = true
+    await nextTick()
+
+    const openAllBtn = view
+      .findAll('button')
+      .find((btn) => btn.text().trim() === '在浏览器中打开全部')
+    expect(openAllBtn).toBeDefined()
+    expect(openAllBtn?.attributes('disabled')).toBeDefined()
+
+    const blockedNotice = view.find('.release-mr-blocked')
+    expect(blockedNotice.exists()).toBe(true)
+    expect(blockedNotice.text()).toContain('2')
   })
 })

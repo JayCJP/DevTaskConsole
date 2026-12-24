@@ -57,6 +57,7 @@ import { copyToClipboard } from '../utils/clipboard'
 import { formatTime } from '../utils/format-time'
 import { buildInstanceGroups, type InstanceGroup } from '../utils/instance-groups'
 import { mrStatusClass, mrStatusLabel } from '../utils/mr-status'
+import { collectOpenableUrls, openUrlsInBrowser, type OpenUrlsResult } from '../utils/open-urls'
 import { collectSummarizedBuildItems, type BuildConfirmItem } from '../utils/release-summary'
 
 export function useConsole() {
@@ -2109,6 +2110,29 @@ export function useConsole() {
   const releaseMrDialogOpen = ref(false)
   /** 创建 MR 结果弹窗展示的项（含可打开的 MR 链接） */
   const releaseMrDialogItems = ref<WorkspaceMergeRequestCreateItem[]>([])
+  /** 最近一次批量打开 MR 时被浏览器弹窗拦截的数量 */
+  const releaseMrBlockedCount = ref(0)
+  /** 当前弹窗中可在浏览器打开的 MR 链接列表 */
+  const releaseMrOpenableUrls = computed(() => collectOpenableUrls(releaseMrDialogItems.value))
+
+  watch(releaseMrDialogOpen, (open) => {
+    if (!open) releaseMrBlockedCount.value = 0
+  })
+
+  /**
+   * 在浏览器新标签页中打开当前弹窗里的全部 MR 链接，并记录被弹窗拦截的数量。
+   * @returns 打开与被拦截数量统计
+   */
+  function openAllReleaseMrs(): OpenUrlsResult {
+    const urls = releaseMrOpenableUrls.value
+    if (!urls.length) {
+      releaseMrBlockedCount.value = 0
+      return { total: 0, opened: 0, blocked: 0 }
+    }
+    const outcome = openUrlsInBrowser(urls)
+    releaseMrBlockedCount.value = outcome.blocked
+    return outcome
+  }
 
   /**
    * 生成一项 MR 结果的键。
@@ -2138,6 +2162,7 @@ export function useConsole() {
       []
     if (!names.length) return
     releaseMrError.value = ''
+    releaseMrBlockedCount.value = 0
     releaseMrCreating.value.push(...names.map((name) => mrKey(workspace, name)))
     try {
       const result: unknown = await apiRequest(
@@ -2161,6 +2186,7 @@ export function useConsole() {
       if (succeeded.length) {
         releaseMrDialogItems.value = succeeded
         releaseMrDialogOpen.value = true
+        openAllReleaseMrs()
       }
       actionToasts.notify(
         failed.length
@@ -2495,6 +2521,9 @@ ${bugFixPromptSuffix.value}`
     releaseMrError,
     releaseMrDialogOpen,
     releaseMrDialogItems,
+    releaseMrBlockedCount,
+    releaseMrOpenableUrls,
+    openAllReleaseMrs,
     mrKey,
     createReleaseMr,
     releaseMrStatusLabel,
