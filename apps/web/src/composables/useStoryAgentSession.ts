@@ -28,7 +28,10 @@ import {
   createEmptyConversationState,
   deriveSessionExecutionMark,
   ensureAssistantMessage,
+  findLastNonStreamingAssistantIndex,
   isExecutionTerminal,
+  isLightSyntheticMessageId,
+  isLocalUserMessageId,
   parseConfigOptions,
   resolveManagedAssistant,
   type AcpChatMessage,
@@ -1788,7 +1791,11 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
           ? bucket.messages[placeholderIndex - 1]
           : bucket.messages[bucket.messages.length - 1]
       const alreadyRestored =
-        preceding?.role === 'user' && preceding.content.trim() === promptText.trim()
+        preceding?.role === 'user' &&
+        preceding.content.trim() === promptText.trim() &&
+        (placeholderIndex > 0 ||
+          (isLocalUserMessageId(preceding.id) &&
+            (!preceding.messageId || isLightSyntheticMessageId(preceding.messageId))))
       if (!alreadyRestored) {
         bucket.messages.push(createLocalUserMessage(promptText, startedAt))
       }
@@ -3161,17 +3168,18 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       const bucket = ensureConversation(storyId, session)
       const now = Date.now()
       const messages = bucket.messages
-      // 仅检查最近轮次尾部（上一条已结束的助手消息之后），避免跨越历史轮次吞掉同文提示词
-      let lastFinishedAssistantIndex = -1
-      for (let i = messages.length - 1; i >= 0; i -= 1) {
-        const msg = messages[i]!
-        if (msg.role === 'assistant' && msg.status !== 'streaming') {
-          lastFinishedAssistantIndex = i
-          break
-        }
-      }
-      const tailMessages = messages.slice(lastFinishedAssistantIndex + 1)
-      if (!tailMessages.some((msg) => msg.role === 'user' && msg.content.trim() === text)) {
+      // 仅检查最近轮次未落定尾部（上一条非流式助手消息之后）中尚未绑定真实标识的本地乐观气泡，
+      // 不再因历史或「无助手回复已结束的上一轮」存在同文用户消息而误吞新发送
+      const tailMessages = messages.slice(findLastNonStreamingAssistantIndex(messages) + 1)
+      if (
+        !tailMessages.some(
+          (msg) =>
+            msg.role === 'user' &&
+            msg.content.trim() === text &&
+            isLocalUserMessageId(msg.id) &&
+            (!msg.messageId || isLightSyntheticMessageId(msg.messageId)),
+        )
+      ) {
         messages.push(createLocalUserMessage(text, now))
       }
       const existingPlaceholder = messages.find(
@@ -3473,6 +3481,23 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
   }
 
   /**
+   * 统计未落定尾部（上一条非流式助手消息之后）中同正文用户消息的数量，
+   * 用于在轻量投递等待返回期间识别是否已由 SSE 提前回显本条新消息。
+   */
+  function countUnsettledTailUserMessages(
+    messages: readonly AcpChatMessage[],
+    trimmedText: string,
+  ): number {
+    const tailStart = findLastNonStreamingAssistantIndex(messages) + 1
+    let count = 0
+    for (let i = tailStart; i < messages.length; i += 1) {
+      const msg = messages[i]!
+      if (msg.role === 'user' && msg.content.trim() === trimmedText) count += 1
+    }
+    return count
+  }
+
+  /**
    * 轻量向活会话投递回复（不占用 ACP writer，适合外部窗口占用写锁时）。
    */
   async function sendLightReply(
@@ -3483,6 +3508,11 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     const trimmed = text.trim()
     if (!trimmed) return false
     actionError.value = ''
+    const isTargetActiveBefore =
+      activeStoryId.value === storyId && activeSessionId.value === sessionId
+    const tailUserCountBefore = isTargetActiveBefore
+      ? countUnsettledTailUserMessages(conversation.value.messages, trimmed)
+      : 0
     try {
       await apiRequest(
         `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/reply`,
@@ -3492,13 +3522,11 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
         },
       )
       // 仅在当前仍停留在目标会话时补充本地用户气泡；不额外造空助手占位，避免多余消息。
-      // 通知流已先回显同正文的用户消息（任意 id 形态）时直接复用，不重复推本地气泡。
+      // 仅当本次投递等待期间通知流已在该尾部新增回显时复用，不再跨历史或无回复前轮吞掉同文新发送。
       if (
         activeStoryId.value === storyId &&
         activeSessionId.value === sessionId &&
-        !conversation.value.messages.some(
-          (msg) => msg.role === 'user' && msg.content.trim() === trimmed,
-        )
+        countUnsettledTailUserMessages(conversation.value.messages, trimmed) <= tailUserCountBefore
       ) {
         const now = Date.now()
         conversation.value.messages.push({
