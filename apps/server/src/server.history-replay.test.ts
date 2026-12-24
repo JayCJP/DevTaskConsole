@@ -359,39 +359,46 @@ describe('历史会话恢复与回放一致性服务端契约', () => {
         // 测试主动 abort 读取流
       }
     })
-    await waitFor(() => received.some((event) => event.stream === 'snapshot'))
-    // 先通过托管 prompt 让 Node 建立活动轮次与上游通知流
-    const accepted = await fetch(
-      `${env.baseUrl}/api/v1/stories/STORY-1/sessions/sess-history/prompt`,
-      {
-        method: 'POST',
-        headers: { 'x-devtask-token': accessToken, 'content-type': 'application/json' },
-        body: JSON.stringify({
-          sendId: 'send-sse-merge',
-          prompt: [{ type: 'text', text: '开始' }],
-        }),
-      },
-    )
-    expect(accepted.status).toBe(202)
-    await waitFor(() => env.getNotify() !== undefined)
-    // 上游通知流与 POST 双推历史重复事件与 GET 独有实时增量：重复只显示一次，实时仅一次
-    // 先确保 /replay 已建立权威历史缓存，再推送与历史相同的事件进行跨来源去重
-    await fetch(`${env.baseUrl}/api/v1/stories/STORY-1/sessions/sess-history/replay`, {
-      headers: { 'x-devtask-token': accessToken },
-    })
-    env.getNotify()!.write(sessionUpdateFrame(textUpdate('历史一', 'hist-a')))
-    env.getNotify()!.write(sessionUpdateFrame(textUpdate('实时二', 'live-b')))
-    env.getNotify()!.write(sessionUpdateFrame(textUpdate('实时二', 'live-b')))
-    await waitFor(
-      () => received.filter((event) => event.update?.content?.text === '实时二').length >= 1,
-    )
-    const updates = received.filter((event) => event.type === 'session.update')
-    expect(updates.every((event) => event.storyId === 'STORY-1')).toBe(true)
-    // 历史回放与实时增量同事件只出现一次，重复增量只出现一次，POST 流事件仅一次
-    expect(updates.filter((event) => event.update?.content?.text === '历史一')).toHaveLength(0)
-    expect(updates.filter((event) => event.update?.content?.text === '实时二')).toHaveLength(1)
-    expect(updates.filter((event) => event.update?.content?.text === 'POST 实时')).toHaveLength(1)
-    controller.abort()
-    await ssePromise.catch(() => undefined)
+    try {
+      await waitFor(() => received.some((event) => event.stream === 'snapshot'))
+      // 先通过托管 prompt 让 Node 建立活动轮次与上游通知流
+      const accepted = await fetch(
+        `${env.baseUrl}/api/v1/stories/STORY-1/sessions/sess-history/prompt`,
+        {
+          method: 'POST',
+          headers: { 'x-devtask-token': accessToken, 'content-type': 'application/json' },
+          body: JSON.stringify({
+            sendId: 'send-sse-merge',
+            prompt: [{ type: 'text', text: '开始' }],
+          }),
+        },
+      )
+      expect(accepted.status).toBe(202)
+      await waitFor(
+        () =>
+          env.getNotify() !== undefined &&
+          received.some((event) => event.update?.content?.text === 'POST 实时'),
+      )
+      // 上游通知流与 POST 双推历史重复事件与 GET 独有实时增量：重复只显示一次，实时仅一次
+      // 先确保 /replay 已建立权威历史缓存，再推送与历史相同的事件进行跨来源去重
+      await fetch(`${env.baseUrl}/api/v1/stories/STORY-1/sessions/sess-history/replay`, {
+        headers: { 'x-devtask-token': accessToken },
+      })
+      env.getNotify()!.write(sessionUpdateFrame(textUpdate('历史一', 'hist-a')))
+      env.getNotify()!.write(sessionUpdateFrame(textUpdate('实时二', 'live-b')))
+      env.getNotify()!.write(sessionUpdateFrame(textUpdate('实时二', 'live-b')))
+      await waitFor(
+        () => received.filter((event) => event.update?.content?.text === '实时二').length >= 1,
+      )
+      const updates = received.filter((event) => event.type === 'session.update')
+      expect(updates.every((event) => event.storyId === 'STORY-1')).toBe(true)
+      // 历史回放与实时增量同事件只出现一次，重复增量只出现一次，POST 流事件仅一次
+      expect(updates.filter((event) => event.update?.content?.text === '历史一')).toHaveLength(0)
+      expect(updates.filter((event) => event.update?.content?.text === '实时二')).toHaveLength(1)
+      expect(updates.filter((event) => event.update?.content?.text === 'POST 实时')).toHaveLength(1)
+    } finally {
+      controller.abort()
+      await ssePromise.catch(() => undefined)
+    }
   })
 })
