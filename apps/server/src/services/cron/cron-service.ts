@@ -120,7 +120,13 @@ export interface CronServiceDeps {
   /** 本地 owner/模式映射 */
   mappings: CronMappingStore
   /** 可选：Story 级共享 ACP 连接所有者（注入后复用连接并避免超过单连接上限） */
-  connectionOwner?: Pick<AcpConnectionOwner, 'withConnection' | 'runWithConnection'>
+  connectionOwner?: Pick<AcpConnectionOwner, 'withConnection' | 'runWithConnection'> &
+    Partial<
+      Pick<
+        AcpConnectionOwner,
+        'setActiveSession' | 'beginCronSession' | 'tryAcquireBusyOwner' | 'isInstanceBusy'
+      >
+    >
   /** 可选：判断某 Story 当前是否有交互式 ACP 在途轮次（true 时让路返回 409 CRON_OWNER_BUSY） */
   isStoryAcpBusy?: (storyId: string) => boolean
   /** 错误与补偿日志回调（缺省静默） */
@@ -284,22 +290,31 @@ export class CronService {
         `调用方传入的 ownerSessionId（${body.ownerSessionId}）已忽略，专属会话由控制台自动创建。`,
       )
     }
-    const acpChannel = this.acpChannelFor(service.storyId)
-    const { ownerSessionId } = await ensureCronOwnerSession(
-      this.deps.api,
-      service,
-      this.deps.client,
-      acpChannel,
-    )
-    // ACP session/new 建的是空白会话：CodeBuddy 会话列表会过滤掉没有用户消息的空会话，
-    // 因此先发一条初始化 prompt 写入真实用户消息，专属会话才会出现在实例页会话列表中。
-    // 初始化失败不阻断任务创建（会话仍可用，只是暂时不在列表），但记 warning 便于排查。
+    const busyLease = this.acquireCronBusy(service.storyId, {
+      sessionId: '',
+      operation: 'create',
+    })
+    const acpChannel = this.acpChannelFor(service.storyId, {
+      ...(busyLease.leaseId ? { busyLeaseId: busyLease.leaseId } : {}),
+    })
+    let ownerSessionId: string
     try {
-      await primeCronOwnerSession(this.deps.api, service, ownerSessionId, acpChannel)
-    } catch (primeError) {
-      warnings.push(
-        `专属会话初始化失败，可能暂不显示在会话列表：${primeError instanceof Error ? primeError.message : String(primeError)}`,
-      )
+      ownerSessionId = (
+        await ensureCronOwnerSession(this.deps.api, service, this.deps.client, acpChannel)
+      ).ownerSessionId
+      busyLease.setSessionId(ownerSessionId)
+      // ACP session/new 建的是空白会话：CodeBuddy 会话列表会过滤掉没有用户消息的空会话，
+      // 因此先发一条初始化 prompt 写入真实用户消息，专属会话才会出现在实例页会话列表中。
+      // 初始化失败不阻断任务创建（会话仍可用，只是暂时不在列表），但记 warning 便于排查。
+      try {
+        await primeCronOwnerSession(this.deps.api, service, ownerSessionId, acpChannel)
+      } catch (primeError) {
+        warnings.push(
+          `专属会话初始化失败，可能暂不显示在会话列表：${primeError instanceof Error ? primeError.message : String(primeError)}`,
+        )
+      }
+    } finally {
+      busyLease.release()
     }
     let result: unknown
     try {
@@ -466,11 +481,14 @@ export class CronService {
     const located = await this.locate(taskId)
     const storyId = this.requireStory(located)
     const service = await this.requireService(storyId)
-    // 同 Story 正有交互式 ACP 在途轮次时，同步直接让路（409 CRON_OWNER_BUSY），不抢占连接也不触发重建
-    if (this.deps.isStoryAcpBusy?.(storyId)) {
+    // 同 Story 正有交互式 ACP 在途轮次或其他巡检占锁时，同步直接让路（409 CRON_OWNER_BUSY）
+    if (
+      this.deps.isStoryAcpBusy?.(storyId) ||
+      this.deps.connectionOwner?.isInstanceBusy?.(storyId)
+    ) {
       throw new CronError(
         CRON_OWNER_BUSY_CODE,
-        '专属会话正忙（该 Story 当前有交互式 ACP 对话在途），请稍后重试。',
+        '专属会话正忙（该 Story 当前有在途 ACP 操作），请稍后重试。',
         409,
       )
     }
@@ -494,11 +512,14 @@ export class CronService {
     const located = await this.locate(taskId)
     const storyId = this.requireStory(located)
     const service = await this.requireService(storyId)
-    // 同 Story 正有交互式 ACP 在途轮次时，同步直接让路（409 CRON_OWNER_BUSY），不抢占连接也不触发重建
-    if (this.deps.isStoryAcpBusy?.(storyId)) {
+    // 同 Story 正有交互式 ACP 在途轮次或其他巡检占锁时，同步直接让路（409 CRON_OWNER_BUSY）
+    if (
+      this.deps.isStoryAcpBusy?.(storyId) ||
+      this.deps.connectionOwner?.isInstanceBusy?.(storyId)
+    ) {
       throw new CronError(
         CRON_OWNER_BUSY_CODE,
-        '专属会话正忙（该 Story 当前有交互式 ACP 对话在途），请稍后重试。',
+        '专属会话正忙（该 Story 当前有在途 ACP 操作），请稍后重试。',
         409,
       )
     }
@@ -615,32 +636,45 @@ export class CronService {
     const located = await this.locate(taskId)
     const storyId = this.requireStory(located)
     const service = await this.requireService(storyId)
-    // 同 Story 正有交互式 ACP 在途轮次时，同步直接让路（409 CRON_OWNER_BUSY），不抢占连接也不触发重建
-    if (this.deps.isStoryAcpBusy?.(storyId)) {
-      throw new CronError(
-        CRON_OWNER_BUSY_CODE,
-        '专属会话正忙（该 Story 当前有交互式 ACP 对话在途），请稍后重试。',
-        409,
-      )
-    }
-    const mapping = await this.deps.mappings.find(taskId)
-    // 派发属写路径：映射绑定的专属会话缺失时先重建并改绑（不兜底主会话）
-    const { ownerSessionId, rebuilt } = await this.resolveOwnerForWrite({
-      service,
+    // 同 Story 正有交互式 ACP 在途轮次或其他巡检占锁时，同步直接让路（409 CRON_OWNER_BUSY）
+    const busyLease = this.acquireCronBusy(storyId, {
+      sessionId: '',
       taskId,
-      cron: located.cron,
-      mapping,
+      operation: 'dispatch',
     })
+    let ownerSessionId: string
+    let rebuilt: boolean
     const dispatchId = randomUUID()
     const promptText = prompt ?? `/start fixbugs ${storyId}`
-    // 派发前同步探测：专属会话正被占用（writerOccupied）直接 409，不发起任何 ACP 调用、不取消别人
-    // 该探测只读 sessions/live；接口不可用或其它会话被占用时不阻断
-    if (await isCronOwnerSessionBusy(this.deps.api, service, ownerSessionId)) {
-      throw new CronError(CRON_OWNER_BUSY_CODE, '专属会话正忙（writer 被占用），请稍后重试。', 409)
+    try {
+      const mapping = await this.deps.mappings.find(taskId)
+      // 派发属写路径：映射绑定的专属会话缺失时先重建并改绑（不兜底主会话）
+      const resolved = await this.resolveOwnerForWrite({
+        service,
+        taskId,
+        cron: located.cron,
+        mapping,
+        ...(busyLease.leaseId ? { busyLeaseId: busyLease.leaseId } : {}),
+      })
+      ownerSessionId = resolved.ownerSessionId
+      rebuilt = resolved.rebuilt
+      busyLease.setSessionId(ownerSessionId)
+      // 派发前同步探测：专属会话正被占用（writerOccupied）直接 409，不发起任何 ACP 调用、不取消别人
+      // 该探测只读 sessions/live；接口不可用或其它会话被占用时不阻断
+      if (await isCronOwnerSessionBusy(this.deps.api, service, ownerSessionId)) {
+        throw new CronError(
+          CRON_OWNER_BUSY_CODE,
+          '专属会话正忙（writer 被占用），请稍后重试。',
+          409,
+        )
+      }
+    } catch (error) {
+      busyLease.release()
+      throw error
     }
     // 后台异步直发：不阻塞 HTTP；resume 返回占用冲突时写回 dispatchConflict 供重试者读取
     this.pendingDispatchConflicts.delete(dispatchId)
-    void this.runDispatch(service, taskId, ownerSessionId, promptText, dispatchId)
+    void this.runDispatch(service, taskId, ownerSessionId, promptText, dispatchId, busyLease)
     return {
       taskId,
       storyId,
@@ -681,6 +715,7 @@ export class CronService {
     ownerSessionId: string,
     prompt: string,
     dispatchId: string,
+    busyLease?: { leaseId?: string; release: () => void },
   ): Promise<void> {
     try {
       await dispatchPromptViaAcp(
@@ -688,7 +723,10 @@ export class CronService {
         service,
         ownerSessionId,
         prompt,
-        this.acpChannelFor(service.storyId),
+        this.acpChannelFor(service.storyId, {
+          taskId,
+          ...(busyLease?.leaseId ? { busyLeaseId: busyLease.leaseId } : {}),
+        }),
       )
     } catch (error) {
       if (isAcpBusyConflict(error)) {
@@ -703,6 +741,7 @@ export class CronService {
           : `CRON_DISPATCH_FAILED 派发 ${dispatchId}（任务 ${taskId}，会话 ${ownerSessionId}）失败：${messageOf(error)}`,
       )
     } finally {
+      busyLease?.release()
       // 无论成功/失败/冲突，后台 ACP 直发已可能改变该会话回放与用量：通知失效会话缓存
       this.deps.onSessionMutated?.({ storyId: service.storyId, sessionId: ownerSessionId })
     }
@@ -734,8 +773,9 @@ export class CronService {
     cron: LocatedCron['cron']
     mapping?: CronTaskMapping
     preferredOwnerSessionId?: string
+    busyLeaseId?: string
   }): Promise<ResolvedCronOwner> {
-    const { service, taskId, cron, mapping, preferredOwnerSessionId } = input
+    const { service, taskId, cron, mapping, preferredOwnerSessionId, busyLeaseId } = input
     const savedOwner = ownerSessionIdOf(cron, mapping)
     const candidate = mapping?.ownerSessionId ?? preferredOwnerSessionId ?? savedOwner
     if (!candidate) {
@@ -746,6 +786,7 @@ export class CronService {
         cron: cron.cron,
         mapping,
         previousOwner: '(未绑定)',
+        ...(busyLeaseId ? { busyLeaseId } : {}),
       })
     }
     const sessionIds = await this.deps.client.listSessionIds(service.port, service.cwd)
@@ -765,6 +806,7 @@ export class CronService {
       cron: cron.cron,
       mapping,
       previousOwner: candidate,
+      ...(busyLeaseId ? { busyLeaseId } : {}),
     })
   }
 
@@ -788,8 +830,9 @@ export class CronService {
     cron?: string
     mapping?: CronTaskMapping
     previousOwner: string
+    busyLeaseId?: string
   }): Promise<ResolvedCronOwner> {
-    const { service, taskId, cron, mapping, previousOwner } = input
+    const { service, taskId, cron, mapping, previousOwner, busyLeaseId } = input
     let newOwner: string
     try {
       newOwner = (
@@ -797,7 +840,10 @@ export class CronService {
           this.deps.api,
           service,
           this.deps.client,
-          this.acpChannelFor(service.storyId),
+          this.acpChannelFor(service.storyId, {
+            taskId,
+            ...(busyLeaseId ? { busyLeaseId } : {}),
+          }),
         )
       ).ownerSessionId
     } catch (error) {
@@ -899,15 +945,57 @@ export class CronService {
     return service
   }
 
+  private acquireCronBusy(
+    storyId: string,
+    input: {
+      sessionId: string
+      taskId?: string
+      operation: 'create' | 'prime' | 'dispatch' | 'rebuild'
+    },
+  ): { leaseId?: string; release: () => void; setSessionId: (sessionId: string) => void } {
+    if (this.deps.isStoryAcpBusy?.(storyId)) {
+      throw new CronError(
+        CRON_OWNER_BUSY_CODE,
+        '专属会话正忙（该 Story 当前有交互式 ACP 对话在途），请稍后重试。',
+        409,
+      )
+    }
+    if (!this.deps.connectionOwner?.tryAcquireBusyOwner) {
+      return { release: () => undefined, setSessionId: () => undefined }
+    }
+    const result = this.deps.connectionOwner.tryAcquireBusyOwner({
+      kind: 'cron',
+      storyId,
+      ...input,
+    })
+    if (!result.acquired) {
+      throw new CronError(
+        CRON_OWNER_BUSY_CODE,
+        '专属会话正忙（该 Story 当前有在途 ACP 操作），请稍后重试。',
+        409,
+      )
+    }
+    return {
+      leaseId: result.leaseId,
+      release: result.release,
+      setSessionId: result.setSessionId,
+    }
+  }
+
   /**
    * 构造绑定到指定 Story 的共享 ACP 通道配置；未注入共享通道或忙守卫时返回 undefined（保留兼容旧链路）。
    */
-  private acpChannelFor(storyId: string): CronAcpChannel | undefined {
+  private acpChannelFor(
+    storyId: string,
+    extra: { busyLeaseId?: string; taskId?: string } = {},
+  ): CronAcpChannel | undefined {
     if (!this.deps.connectionOwner && !this.deps.isStoryAcpBusy) return undefined
     return {
       storyId,
       ...(this.deps.connectionOwner ? { connectionOwner: this.deps.connectionOwner } : {}),
       ...(this.deps.isStoryAcpBusy ? { isStoryBusy: this.deps.isStoryAcpBusy } : {}),
+      ...(extra.busyLeaseId ? { busyLeaseId: extra.busyLeaseId } : {}),
+      ...(extra.taskId ? { taskId: extra.taskId } : {}),
     }
   }
 

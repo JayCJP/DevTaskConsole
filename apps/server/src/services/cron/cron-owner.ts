@@ -34,11 +34,17 @@ export class CronError extends Error {
 export interface CronAcpChannel {
   /** Story 级共享 ACP 连接所有者 */
   connectionOwner?: Pick<AcpConnectionOwner, 'withConnection' | 'runWithConnection'> &
-    Partial<Pick<AcpConnectionOwner, 'setActiveSession' | 'beginCronSession'>>
+    Partial<
+      Pick<AcpConnectionOwner, 'setActiveSession' | 'beginCronSession' | 'tryAcquireBusyOwner'>
+    >
   /** 判断目标 Story 当前是否存在交互式 ACP 在途轮次 */
   isStoryBusy?: (storyId: string) => boolean
   /** 目标 Story ID（缺省回退 service.storyId） */
   storyId?: string
+  /** 外层复合流程已持有实例忙锁租约时传入（允许复合步骤内可重入） */
+  busyLeaseId?: string
+  /** 关联定时任务 ID（用于 409 STORY_TURN_BUSY 附带当前占用任务详情） */
+  taskId?: string
 }
 
 /** 控制台创建专属会话时的临时名前缀（任务与映射写入成功前使用） */
@@ -95,21 +101,27 @@ export async function createSessionViaAcp(
     if (!storyId) {
       throw new Error('使用共享 ACP 连接创建专属会话时缺少 storyId。')
     }
-    const result = await acpChannel.connectionOwner.runWithConnection(
-      storyId,
-      (connectionId) =>
-        acpJsonRpc(api, service.port, connectionId, 'session/new', {
-          cwd: service.cwd,
-          mcpServers: [],
-        }),
-      service,
-    )
-    const sessionId = extractAcpSessionId(result)
-    if (!sessionId) {
-      throw new Error('ACP session/new 未返回会话 ID，无法创建专属会话。')
+    const busyLease = acquireCronBusyLease(storyId, '', 'create', acpChannel)
+    try {
+      const result = await acpChannel.connectionOwner.runWithConnection(
+        storyId,
+        (connectionId) =>
+          acpJsonRpc(api, service.port, connectionId, 'session/new', {
+            cwd: service.cwd,
+            mcpServers: [],
+          }),
+        service,
+      )
+      const sessionId = extractAcpSessionId(result)
+      if (!sessionId) {
+        throw new Error('ACP session/new 未返回会话 ID，无法创建专属会话。')
+      }
+      busyLease.setSessionId(sessionId)
+      acpChannel.connectionOwner.setActiveSession?.(storyId, sessionId)
+      return sessionId
+    } finally {
+      busyLease.release()
     }
-    acpChannel.connectionOwner.setActiveSession?.(storyId, sessionId)
-    return sessionId
   }
 
   // 1) 建立轻量连接，拿到后续请求必须携带的 acp-connection-id
@@ -332,7 +344,8 @@ export async function primeCronOwnerSession(
       storyId,
       ownerSessionId,
       CRON_OWNER_PRIME_PROMPT,
-      acpChannel.connectionOwner,
+      { ...acpChannel, connectionOwner: acpChannel.connectionOwner },
+      'prime',
       randomUUID(),
     )
   }
@@ -475,8 +488,41 @@ function matchResponse(
 }
 
 /**
+ * 为定时巡检 ACP 操作申请实例级统一忙锁租约；若外层已持有租约则复用（不提前释放）。
+ */
+function acquireCronBusyLease(
+  storyId: string,
+  sessionId: string,
+  operation: 'create' | 'prime' | 'dispatch',
+  acpChannel?: CronAcpChannel,
+): { release: () => void; setSessionId: (sid: string) => void } {
+  const connectionOwner = acpChannel?.connectionOwner
+  if (!acpChannel || !connectionOwner?.tryAcquireBusyOwner || !storyId) {
+    return { release: () => undefined, setSessionId: () => undefined }
+  }
+  const result = connectionOwner.tryAcquireBusyOwner(
+    {
+      kind: 'cron',
+      storyId,
+      sessionId,
+      ...(acpChannel.taskId ? { taskId: acpChannel.taskId } : {}),
+      operation,
+    },
+    ...(acpChannel.busyLeaseId ? [{ leaseId: acpChannel.busyLeaseId }] : []),
+  )
+  if (!result.acquired) {
+    throw new CronError(
+      CRON_OWNER_BUSY_CODE,
+      '专属会话正忙（同 Story 当前有在途 ACP 操作），请稍后重试。',
+      409,
+    )
+  }
+  return { release: result.release, setSessionId: result.setSessionId }
+}
+
+/**
  * 通过共享连接所有者执行一次定时巡检的 `session/resume` + `session/prompt`：
- * 期间登记定时巡检占用标记（供 `writerOwner === 'cron'` 裁决）并刷新连接最后激活会话。
+ * 期间持有实例忙锁并登记定时巡检占用标记（供 `writerOwner === 'cron'` 与双向 `409` 裁决），同时刷新连接最后激活会话。
  */
 async function runCronPromptViaConnectionOwner(
   api: Pick<CodeBuddyApi, 'request'>,
@@ -484,9 +530,15 @@ async function runCronPromptViaConnectionOwner(
   storyId: string,
   ownerSessionId: string,
   prompt: string,
-  connectionOwner: NonNullable<CronAcpChannel['connectionOwner']>,
+  acpChannel: CronAcpChannel & {
+    connectionOwner: NonNullable<CronAcpChannel['connectionOwner']>
+  },
+  operation: 'prime' | 'dispatch',
   promptRequestId?: string,
 ): Promise<Record<string, unknown>> {
+  const { connectionOwner } = acpChannel
+  const busyLease = acquireCronBusyLease(storyId, ownerSessionId, operation, acpChannel)
+  busyLease.setSessionId(ownerSessionId)
   const endCron = connectionOwner.beginCronSession?.(storyId, ownerSessionId)
   try {
     return await connectionOwner.withConnection(
@@ -516,6 +568,7 @@ async function runCronPromptViaConnectionOwner(
     )
   } finally {
     endCron?.()
+    busyLease.release()
   }
 }
 
@@ -557,7 +610,8 @@ export async function dispatchPromptViaAcp(
       storyId,
       ownerSessionId,
       prompt,
-      acpChannel.connectionOwner,
+      { ...acpChannel, connectionOwner: acpChannel.connectionOwner },
+      'dispatch',
     )
   }
 

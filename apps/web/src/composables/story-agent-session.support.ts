@@ -227,21 +227,61 @@ export const PROMPT_CONFLICT_MESSAGES: Record<string, string> = {
   PROMPT_INSTANCE_STOPPED: '实例已停止，请先启动实例后再发送',
 }
 
+interface ConflictResponseErrorBody {
+  code?: string
+  message?: string
+  busyKind?: 'turn' | 'cron'
+  busySessionId?: string
+  busyTaskId?: string
+  busyTurnId?: string
+  busyOwner?: {
+    kind?: 'turn' | 'cron'
+    sessionId?: string
+    taskId?: string
+    turnId?: string
+  }
+}
+
 /**
- * 解析托管发送 409 响应为面向用户的中文提示：优先按 `error.code` 给出明确原因与下一步，
- * 未分类冲突回退到服务端 `error.message`，响应体不可读时回退到通用说明。
- * @param response /prompt 的 409 响应
+ * 格式化 `STORY_TURN_BUSY` 冲突负载，展示占用方（主会话轮次或定时巡检任务与会话标识）。
+ */
+function formatStoryBusyMessage(error: ConflictResponseErrorBody): string {
+  const kind = error.busyKind ?? error.busyOwner?.kind
+  const sessionId = error.busySessionId ?? error.busyOwner?.sessionId
+  const taskId = error.busyTaskId ?? error.busyOwner?.taskId
+  const shortSession = sessionId ? sessionId.slice(0, 8) : ''
+  if (kind === 'cron') {
+    const taskPart = taskId ? `（${taskId}）` : ''
+    const sessionPart = shortSession ? `（会话 ${shortSession}）` : ''
+    return `定时巡检任务${taskPart}正在占用当前实例${sessionPart}，请等待其结束后再试`
+  }
+  if (kind === 'turn') {
+    return `当前实例正忙：会话 ${shortSession || '其它会话'} 正在执行轮次，请等待其结束后再试`
+  }
+  return error.message || '当前实例正忙，请等待当前任务结束后再试'
+}
+
+/**
+ * 解析托管发送 / 设置 / 激活 409 响应为面向用户的中文提示：优先按 `error.code` 给出明确原因与下一步，
+ * `STORY_TURN_BUSY` 附带当前占用会话或定时任务信息，未分类冲突回退到服务端 `error.message`。
+ * @param response 409 响应
+ * @param actionPrefix 未分类冲突前缀文案（默认「发送被拒绝」）
  * @returns 中文提示文案
  */
-export async function describePromptConflict(response: Response): Promise<string> {
+export async function describePromptConflict(
+  response: Response,
+  actionPrefix = '发送被拒绝',
+): Promise<string> {
   try {
-    const body = (await response.json()) as { error?: { code?: string; message?: string } }
-    const code = body.error?.code
+    const body = (await response.json()) as { error?: ConflictResponseErrorBody }
+    const error = body.error
+    const code = error?.code
+    if (code === 'STORY_TURN_BUSY' && error) return formatStoryBusyMessage(error)
     if (code && PROMPT_CONFLICT_MESSAGES[code]) return PROMPT_CONFLICT_MESSAGES[code]!
-    if (body.error?.message) return `发送被拒绝：${body.error.message}`
-    return '发送被拒绝：请求与当前会话状态冲突，请稍后重试'
+    if (error?.message) return `${actionPrefix}：${error.message}`
+    return `${actionPrefix}：请求与当前会话状态冲突，请稍后重试`
   } catch {
-    return '发送被拒绝：请求与当前会话状态冲突，请稍后重试'
+    return `${actionPrefix}：请求与当前会话状态冲突，请稍后重试`
   }
 }
 

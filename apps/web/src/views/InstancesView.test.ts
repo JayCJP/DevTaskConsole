@@ -26,6 +26,7 @@ const turnExecutionRef = ref<{
 const submittingStateRef = ref<Record<string, 'approve' | 'reject'>>({})
 const writerOccupiedByExternalRef = ref(false)
 const writerOccupiedByCronRef = ref(false)
+const actionErrorRef = ref('')
 const activeDraftRef = ref('')
 const sendPromptMock = vi.fn(async () => true)
 const sendLightReplyMock = vi.fn(async () => true)
@@ -116,7 +117,7 @@ vi.mock('../composables/useStoryAgentSession', () => ({
     availableCommands: ref([]),
     sessionExecutionMarks: computed(() => ({})),
     turnExecution: turnExecutionRef,
-    actionError: ref(''),
+    actionError: actionErrorRef,
     settingBusy: ref(false),
     loadStorySessions: vi.fn(),
     loadStorySessionsOnly: vi.fn(),
@@ -169,6 +170,7 @@ describe('InstancesView AskUserQuestion、Teammate 与 Team 状态栏集成', ()
     sendLightReplyMock.mockClear()
     writerOccupiedByExternalRef.value = false
     writerOccupiedByCronRef.value = false
+    actionErrorRef.value = ''
     activeDraftRef.value = ''
     isStreamingRef.value = false
     turnExecutionRef.value = { active: false, phaseLabel: null, tone: null }
@@ -468,4 +470,27 @@ describe('InstancesView AskUserQuestion、Teammate 与 Team 状态栏集成', ()
       wrapper.unmount()
     }
   }, 15_000)
+
+  it('发送遭遇 409 忙态冲突时展示错误横幅并保留草稿', async () => {
+    sendPromptMock.mockImplementationOnce(async () => {
+      actionErrorRef.value = '定时巡检任务（task-daily）正在占用当前实例，请等待其结束后再试'
+      return false
+    })
+    const wrapper = mount(InstancesView, { global: { plugins: [ElementPlus] } })
+    try {
+      const textarea = wrapper.find('textarea')
+      await textarea.setValue('待发送草稿')
+      const sendBtn = wrapper.findAll('button').find((btn) => btn.text().trim() === '发送')!
+      await sendBtn.trigger('click')
+      await wrapper.vm.$nextTick()
+
+      const alert = wrapper.find('[role="alert"]')
+      expect(alert.exists()).toBe(true)
+      expect(alert.text()).toContain('定时巡检任务（task-daily）正在占用当前实例')
+      expect(activeDraftRef.value).toBe('待发送草稿')
+    } finally {
+      await wrapper.vm.$nextTick()
+      wrapper.unmount()
+    }
+  })
 })

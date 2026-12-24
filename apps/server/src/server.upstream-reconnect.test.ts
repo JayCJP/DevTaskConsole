@@ -688,11 +688,15 @@ describe('Node 与上游断线恢复', () => {
     // 终态仍只由一次明确 stopReason 收敛（被回放补齐的那次）
     const status = await fetchStatus(baseUrl, sessionId)
     expect(status.turn.state).toBe('completed')
-    // 未重复执行 prompt；未把 session/resume 当作恢复手段
+    // 未重复执行 prompt；断线校准未把 session/resume 当作恢复手段（首轮懒激活仅在 session/prompt 之前）
+    const promptIndex = calls.findIndex(
+      (call) => call.method === 'POST' && call.rpcMethod === 'session/prompt',
+    )
+    expect(promptIndex).toBeGreaterThanOrEqual(0)
     expect(
       calls.filter((call) => call.method === 'POST' && call.rpcMethod === 'session/prompt'),
     ).toHaveLength(1)
-    expect(calls.some((call) => call.rpcMethod === 'session/resume')).toBe(false)
+    expect(calls.slice(promptIndex).some((call) => call.rpcMethod === 'session/resume')).toBe(false)
     expect(calls.some((call) => call.url === '/api/v1/sessions/live')).toBe(true)
     expect(calls.some((call) => call.url === `/api/v1/sessions/${sessionId}/replay`)).toBe(true)
     // 通知流保持开启：重建/重开不应发生
@@ -738,11 +742,15 @@ describe('Node 与上游断线恢复', () => {
     expect(status.turn.toolName).toBe('Grep')
     expect(typeof status.gapNotice).toBe('string')
     expect(status.gapNotice.length).toBeGreaterThan(0)
-    // 不自动重发 prompt
+    // 不自动重发 prompt；断线校准不触发 session/resume
+    const promptIndex = calls.findIndex(
+      (call) => call.method === 'POST' && call.rpcMethod === 'session/prompt',
+    )
+    expect(promptIndex).toBeGreaterThanOrEqual(0)
     expect(
       calls.filter((call) => call.method === 'POST' && call.rpcMethod === 'session/prompt'),
     ).toHaveLength(1)
-    expect(calls.some((call) => call.rpcMethod === 'session/resume')).toBe(false)
+    expect(calls.slice(promptIndex).some((call) => call.rpcMethod === 'session/resume')).toBe(false)
     // 结果只有一次待确认终态，没有被猜测为成功
     const finals = events.filter(
       (event) => event.type === 'turn.finished' && event.turnId === accepted.turnId,

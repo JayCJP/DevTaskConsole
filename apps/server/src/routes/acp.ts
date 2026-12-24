@@ -14,6 +14,7 @@ import {
   type ConsoleEvent,
   type ManagedSettingResult,
 } from '../services/acp-turn-manager.js'
+import { buildStoryTurnBusyError } from '../services/acp-turn-errors.js'
 import type { StoryService } from '../services/story-service-supervisor.js'
 import {
   appendSessionReplayEvents,
@@ -136,7 +137,34 @@ export interface AcpReplayErrorLog {
   error?: unknown
 }
 
-/** 审批决策枚举：沿用既有 `_codebuddy.ai/resolveInterruption` 决策语义，不新增取值 */
+/** 受单连接忙锁与串行队列保护的托管 ACP 方法（不影响 session/cancel 与只读探活） */
+const MANAGED_ACP_SERIAL_METHODS = new Set([
+  'session/new',
+  'session/resume',
+  'session/load',
+  'session/prompt',
+  'session/set_model',
+  'session/set_mode',
+  'session/set_config_option',
+])
+
+/** 统一输出托管冲突 409 响应（附带错误码与忙锁占用详情） */
+function sendPromptConflictReply(reply: FastifyReply, error: unknown): FastifyReply {
+  if (error instanceof AcpPromptConflictError) {
+    return reply.code(409).send({
+      error: {
+        code: error.code,
+        message: error.message,
+        ...(error.details ? error.details : {}),
+      },
+    })
+  }
+  return reply.code(409).send({
+    error: {
+      message: error instanceof Error ? error.message : 'Request rejected.',
+    },
+  })
+}
 const INTERACTION_DECISIONS = ['allow', 'allowAll', 'deny', 'rejectAndExitPlan'] as const
 type InteractionDecisionValue = (typeof INTERACTION_DECISIONS)[number]
 
@@ -1190,13 +1218,32 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
       )
       return reply.code(202).send(acceptance)
     } catch (error) {
-      // 冲突细分可区分 error.code：内容冲突 / 轮次重叠 / 实例已停止（未分类冲突保持通用 409）
-      return reply.code(409).send({
-        error: {
-          ...(error instanceof AcpPromptConflictError ? { code: error.code } : {}),
-          message: error instanceof Error ? error.message : 'Prompt rejected.',
-        },
-      })
+      // 冲突细分可区分 error.code：内容冲突 / 轮次重叠 / 实例已停止 / 实例忙锁（未分类冲突保持通用 409）
+      return sendPromptConflictReply(reply, error)
+    }
+  })
+
+  /**
+   * 显式激活会话入口：实例空闲时经 Node 串行队列按需懒执行 `session/resume` 并更新当前激活会话；
+   * 若目标已是当前有效连接的激活会话则跳过重复 `session/resume`；实例忙时返回 `409 STORY_TURN_BUSY`。
+   */
+  app.post('/api/v1/stories/:storyId/sessions/:id/activate', async (request, reply) => {
+    const params = storyParamsSchema
+      .extend({ id: codeBuddySessionIdSchema })
+      .safeParse(request.params)
+    if (!params.success) return invalidParameters(reply)
+    if (!deps.turnManager) {
+      return reply.code(404).send({ error: { message: 'Session activation is unavailable.' } })
+    }
+    const body = request.body as { cwd?: unknown } | undefined
+    const cwd = typeof body?.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : undefined
+    try {
+      return await deps.turnManager.activateSession(params.data.storyId, params.data.id, cwd)
+    } catch (error) {
+      if (error instanceof AcpPromptConflictError) {
+        return sendPromptConflictReply(reply, error)
+      }
+      return acpUpstreamError(request, reply, error)
     }
   })
 
@@ -1257,24 +1304,33 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
     }
     const storyId = params.data.storyId
     const sessionId = params.data.id
-    deps.turnManager.registerSession(storyId, sessionId)
-    let outcome: ManagedSettingResult
-    if (action === 'set_model') {
-      const modelId = typeof body?.modelId === 'string' ? body.modelId.trim() : ''
-      if (!modelId) return invalidParameters(reply)
-      outcome = await deps.turnManager.setModel(storyId, sessionId, modelId)
-    } else if (action === 'set_mode') {
-      const modeId = typeof body?.modeId === 'string' ? body.modeId.trim() : ''
-      if (!modeId) return invalidParameters(reply)
-      outcome = await deps.turnManager.setMode(storyId, sessionId, modeId)
-    } else if (action === 'set_config_option') {
-      const configId = typeof body?.configId === 'string' ? body.configId.trim() : ''
-      if (!configId || !('value' in (body ?? {}))) return invalidParameters(reply)
-      outcome = await deps.turnManager.setConfigOption(storyId, sessionId, configId, body?.value)
-    } else {
-      return invalidParameters(reply)
+    try {
+      let outcome: ManagedSettingResult
+      if (action === 'set_model') {
+        const modelId = typeof body?.modelId === 'string' ? body.modelId.trim() : ''
+        if (!modelId) return invalidParameters(reply)
+        deps.turnManager.registerSession(storyId, sessionId)
+        outcome = await deps.turnManager.setModel(storyId, sessionId, modelId)
+      } else if (action === 'set_mode') {
+        const modeId = typeof body?.modeId === 'string' ? body.modeId.trim() : ''
+        if (!modeId) return invalidParameters(reply)
+        deps.turnManager.registerSession(storyId, sessionId)
+        outcome = await deps.turnManager.setMode(storyId, sessionId, modeId)
+      } else if (action === 'set_config_option') {
+        const configId = typeof body?.configId === 'string' ? body.configId.trim() : ''
+        if (!configId || !('value' in (body ?? {}))) return invalidParameters(reply)
+        deps.turnManager.registerSession(storyId, sessionId)
+        outcome = await deps.turnManager.setConfigOption(storyId, sessionId, configId, body?.value)
+      } else {
+        return invalidParameters(reply)
+      }
+      return outcome
+    } catch (error) {
+      if (error instanceof AcpPromptConflictError) {
+        return sendPromptConflictReply(reply, error)
+      }
+      return acpUpstreamError(request, reply, error)
     }
-    return outcome
   })
 
   /**
@@ -1400,78 +1456,112 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
       externalPromptWrite,
     })
     let releaseUse: (() => void) | undefined
-    try {
-      const { connectionId, managed } = await resolveConnection(storyId, explicitConnectionId)
-      const service = await deps.ensureStoryService(storyId)
-      releaseUse = managed ? deps.connectionOwner?.beginUse(storyId) : undefined
-      controller.signal.addEventListener('abort', () => releaseUse?.(), { once: true })
-      const upstream = await deps.api.openStream(service.port, '/api/v1/acp', controller.signal, {
-        method: 'POST',
-        body: body.data,
-        headers: {
-          'acp-connection-id': connectionId,
-          accept: 'text/event-stream, application/json',
-        },
-      })
-      // 先取请求 params 里的 sessionId（session/prompt、session/resume 等都有），
-      // 再补 SSE 响应里解析出的（session/new 的 result）；两者都没有时回调按 method 退化处理
-      if (requestSessionId) sessionIdOut.value = requestSessionId
-      let outcome: { failed: boolean; aborted: boolean; collected: number } = {
-        failed: false,
-        aborted: false,
-        collected: 0,
-      }
-      try {
-        const result = await pipeAcpUpstreamResponse(upstream, reply, sessionIdOut, {
-          source: 'post',
-          method,
-          onSessionUpdate: collector.onSessionUpdate,
-          onError: collector.onError,
+    const checkManagedBusy = (): void => {
+      if (explicitConnectionId || !MANAGED_ACP_SERIAL_METHODS.has(method)) return
+      const busy = deps.connectionOwner?.getBusyOwner(storyId)
+      if (busy) throw buildStoryTurnBusyError(busy)
+      if (deps.turnManager?.hasActiveStoryTurn(storyId)) {
+        throw buildStoryTurnBusyError({
+          kind: 'turn',
+          storyId,
+          sessionId: requestSessionId ?? '',
+          turnId: '',
+          startedAt: Date.now(),
         })
-        outcome = {
-          failed: result.failed,
-          aborted: result.aborted,
-          collected: result.collected,
+      }
+    }
+    try {
+      checkManagedBusy()
+      const openUpstreamPost = async (): Promise<{ upstream: Response; managed: boolean }> => {
+        checkManagedBusy()
+        const { connectionId, managed } = await resolveConnection(storyId, explicitConnectionId)
+        const service = await deps.ensureStoryService(storyId)
+        releaseUse = managed ? deps.connectionOwner?.beginUse(storyId) : undefined
+        controller.signal.addEventListener('abort', () => releaseUse?.(), { once: true })
+        const upstream = await deps.api.openStream(service.port, '/api/v1/acp', controller.signal, {
+          method: 'POST',
+          body: body.data,
+          headers: {
+            'acp-connection-id': connectionId,
+            accept: 'text/event-stream, application/json',
+          },
+        })
+        return { upstream, managed }
+      }
+
+      const pipeAndFinalize = async (upstream: Response, managed: boolean): Promise<void> => {
+        // 先取请求 params 里的 sessionId（session/prompt、session/resume 等都有），
+        // 再补 SSE 响应里解析出的（session/new 的 result）；两者都没有时回调按 method 退化处理
+        if (requestSessionId) sessionIdOut.value = requestSessionId
+        let outcome: { failed: boolean; aborted: boolean; collected: number } = {
+          failed: false,
+          aborted: false,
+          collected: 0,
         }
-      } catch (error) {
-        // 流异常（上游断开 / 客户端 abort / pipeline 抛错）：标记 failed/aborted 供回调回退清空回放；
-        // 已采集到的事件仍计入 collected，由装配层结合 failed 判定回退
-        outcome = {
-          failed: true,
-          aborted: isReplyAborted(reply),
-          collected: collector.tracker.handled,
+        try {
+          const result = await pipeAcpUpstreamResponse(upstream, reply, sessionIdOut, {
+            source: 'post',
+            method,
+            onSessionUpdate: collector.onSessionUpdate,
+            onError: collector.onError,
+          })
+          outcome = {
+            failed: result.failed,
+            aborted: result.aborted,
+            collected: result.collected,
+          }
+        } catch (error) {
+          // 流异常（上游断开 / 客户端 abort / pipeline 抛错）：标记 failed/aborted 供回调回退清空回放；
+          // 已采集到的事件仍计入 collected，由装配层结合 failed 判定回退
+          outcome = {
+            failed: true,
+            aborted: isReplyAborted(reply),
+            collected: collector.tracker.handled,
+          }
+          throw error
+        } finally {
+          if (
+            managed &&
+            !outcome.failed &&
+            !outcome.aborted &&
+            sessionIdOut.value &&
+            MANAGED_ACP_SERIAL_METHODS.has(method)
+          ) {
+            deps.connectionOwner?.setActiveSession(storyId, sessionIdOut.value)
+          }
+          // 正常完成 / 上游报错 / 客户端 abort（pipeline 抛错）都执行：确保会话缓存不会长期陈旧
+          deps.onAcpExchange?.(
+            buildExchangeInput(
+              {
+                storyId,
+                method,
+                ...(sessionIdOut.value ? { sessionId: sessionIdOut.value } : {}),
+              },
+              outcome,
+              collector.tracker,
+            ),
+          )
         }
-        throw error
-      } finally {
-        if (
-          managed &&
-          !outcome.failed &&
-          !outcome.aborted &&
-          sessionIdOut.value &&
-          (method === 'session/new' ||
-            method === 'session/resume' ||
-            method === 'session/load' ||
-            method === 'session/prompt' ||
-            method === 'session/set_model' ||
-            method === 'session/set_mode' ||
-            method === 'session/set_config_option')
-        ) {
-          deps.connectionOwner?.setActiveSession(storyId, sessionIdOut.value)
+      }
+
+      if (!explicitConnectionId && deps.connectionOwner && MANAGED_ACP_SERIAL_METHODS.has(method)) {
+        if (method === 'session/prompt') {
+          const opened = await deps.connectionOwner.runSerialized(storyId, openUpstreamPost)
+          await pipeAndFinalize(opened.upstream, opened.managed)
+        } else {
+          await deps.connectionOwner.runSerialized(storyId, async () => {
+            const opened = await openUpstreamPost()
+            await pipeAndFinalize(opened.upstream, opened.managed)
+          })
         }
-        // 正常完成 / 上游报错 / 客户端 abort（pipeline 抛错）都执行：确保会话缓存不会长期陈旧
-        deps.onAcpExchange?.(
-          buildExchangeInput(
-            {
-              storyId,
-              method,
-              ...(sessionIdOut.value ? { sessionId: sessionIdOut.value } : {}),
-            },
-            outcome,
-            collector.tracker,
-          ),
-        )
+      } else {
+        const opened = await openUpstreamPost()
+        await pipeAndFinalize(opened.upstream, opened.managed)
       }
     } catch (error) {
+      if (error instanceof AcpPromptConflictError && !reply.sent) {
+        return sendPromptConflictReply(reply, error)
+      }
       if (reply.sent) return
       return acpUpstreamError(request, reply, error)
     } finally {

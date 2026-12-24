@@ -3733,16 +3733,66 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
         body: JSON.stringify(body),
       },
     )
-    const payload = (await response.json().catch(() => ({}))) as ManagedSettingReply
     if (!response.ok) {
+      if (response.status === 409) {
+        throw new AcpRpcCallError(await describePromptConflict(response, '设置修改被拒绝'))
+      }
+      const payload = (await response.json().catch(() => ({}))) as ManagedSettingReply
       throw new AcpRpcCallError(
         payload?.error?.message ?? payload?.message ?? `设置失败（HTTP ${response.status}）`,
       )
     }
+    const payload = (await response.json().catch(() => ({}))) as ManagedSettingReply
     if (!payload.ok) {
       throw new AcpRpcCallError(payload?.message ?? payload?.error?.message ?? '设置失败，已回滚。')
     }
     return payload
+  }
+
+  /**
+   * 显式激活目标会话：实例空闲时由 Node 串行队列按需懒执行 `session/resume` 并更新当前激活会话；
+   * 若实例正忙则返回 false 并把 `409 STORY_TURN_BUSY` 冲突提示写入 `actionError`。
+   */
+  async function activateSession(
+    storyId = activeStoryId.value ?? '',
+    sessionId = activeSessionId.value ?? '',
+  ): Promise<boolean> {
+    if (!storyId || !sessionId) return false
+    actionError.value = ''
+    const token = readConsoleToken()
+    try {
+      const response = await fetch(
+        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/activate`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            ...(token ? { 'x-devtask-token': token } : {}),
+          },
+          body: JSON.stringify(activeCwd.value ? { cwd: activeCwd.value } : {}),
+        },
+      )
+      if (!response.ok) {
+        if (response.status === 409) {
+          actionError.value = await describePromptConflict(response, '激活会话被拒绝')
+          return false
+        }
+        const errBody = (await response.json().catch(() => ({}))) as {
+          error?: { message?: string }
+        }
+        actionError.value = errBody.error?.message ?? `激活会话失败（HTTP ${response.status}）`
+        return false
+      }
+      const payload = (await response.json().catch(() => ({}))) as { result?: unknown }
+      if (payload.result && typeof payload.result === 'object') {
+        const current = ensureConversation(storyId, sessionId)
+        current.settings = applySessionInitResult(current.settings, payload.result)
+      }
+      return true
+    } catch (cause) {
+      actionError.value = cause instanceof Error ? cause.message : '激活会话失败。'
+      return false
+    }
   }
 
   /**
@@ -4203,6 +4253,7 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     focusStoryWorkspace,
     createNewSession,
     openSession,
+    activateSession,
     settingsUnavailable,
     refreshSessionCost,
     sendPrompt,

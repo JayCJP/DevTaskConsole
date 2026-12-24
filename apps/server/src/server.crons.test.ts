@@ -2251,4 +2251,165 @@ describe('cron owner 写路径其余入口（删除任务 / 派发 / 执行记�
       writerOwner: 'none',
     })
   })
+
+  it('定时巡检执行或预热期间，主会话发送/改设置/激活返回 409 STORY_TURN_BUSY（含占用会话与任务信息），且并发巡检返回 409 CRON_OWNER_BUSY；结束后主会话自动懒切回', async () => {
+    let promptPending = false
+    let releasePrompt: () => void = () => undefined
+    const acpCalls: Array<{ method: string; sessionId?: string }> = []
+    const api = {
+      request: vi.fn(
+        async (_port: number, path: string, method: string, body?: unknown): Promise<unknown> => {
+          if (path === '/api/v1/acp/connect' && method === 'POST') {
+            return { connectionId: 'conn-cron-mutex', sessionToken: 'token-cron-mutex' }
+          }
+          if (path === '/api/v1/acp' && method === 'POST') {
+            const record = body as Record<string, unknown>
+            const rpcMethod = String(record.method ?? '')
+            const params = (record.params ?? {}) as Record<string, unknown>
+            const sessionId = typeof params.sessionId === 'string' ? params.sessionId : undefined
+            acpCalls.push({ method: rpcMethod, ...(sessionId ? { sessionId } : {}) })
+            if (rpcMethod === 'session/prompt' && sessionId === 'session-a') {
+              await new Promise<void>((resolve) => {
+                promptPending = true
+                releasePrompt = () => {
+                  promptPending = false
+                  resolve()
+                }
+              })
+            }
+            return acpStreamBody(rpcMethod, String(record.id), 'owner-created-1')
+          }
+          if (path === '/api/v1/sessions/live' && method === 'GET') {
+            return { data: { sessionId: null, writerOccupied: false } }
+          }
+          return {}
+        },
+      ),
+      openStream: vi.fn(
+        async (
+          _port: number,
+          path: string,
+          signal: AbortSignal,
+          init?: { method?: string; body?: unknown },
+        ) => {
+          if (path === '/api/v1/acp' && (!init?.method || init.method === 'GET')) {
+            return new Response(
+              new ReadableStream({
+                start(controller) {
+                  signal.addEventListener('abort', () => {
+                    try {
+                      controller.close()
+                    } catch {
+                      // ignore
+                    }
+                  })
+                },
+              }),
+              { status: 200, headers: { 'content-type': 'text/event-stream' } },
+            )
+          }
+          const record = (
+            typeof init?.body === 'string' ? JSON.parse(init.body) : (init?.body ?? {})
+          ) as { method?: string; params?: { sessionId?: string } }
+          const rpcMethod = String(record.method ?? '')
+          const sessionId = record.params?.sessionId
+          acpCalls.push({ method: rpcMethod, ...(sessionId ? { sessionId } : {}) })
+          return new Response(
+            `data: ${JSON.stringify({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId,
+                update: { sessionUpdate: 'session_end', stopReason: 'end_turn' },
+              },
+            })}\n\n`,
+            { status: 200, headers: { 'content-type': 'text/event-stream' } },
+          )
+        },
+      ),
+    } as unknown as CodeBuddyApi
+    const client = stubClient()
+    const { app } = await buildApp({ client, api })
+
+    // 1) 派发定时巡检 task-1（owner: session-a）并挂起上游 prompt
+    const dispatch1 = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crons/task-1/dispatch',
+      headers,
+      payload: {},
+    })
+    expect(dispatch1.statusCode).toBe(202)
+    await vi.waitFor(() => {
+      expect(promptPending).toBe(true)
+    })
+
+    // 2) 巡检执行期间：主会话发送 / 改设置 / 显式激活全部返回 409 STORY_TURN_BUSY（含 cron 占用详情）
+    const [promptBusy, settingBusy, activateBusy, concurrentDispatch] = await Promise.all([
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/stories/STORY-1/sessions/session-main/prompt',
+        headers,
+        payload: { sendId: 'send-during-cron', prompt: [{ type: 'text', text: 'hello' }] },
+      }),
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/stories/STORY-1/sessions/session-main/settings',
+        headers,
+        payload: { action: 'set_model', modelId: 'model-main' },
+      }),
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/stories/STORY-1/sessions/session-main/activate',
+        headers,
+        payload: {},
+      }),
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/crons/task-1/dispatch',
+        headers,
+        payload: {},
+      }),
+    ])
+
+    for (const mainRes of [promptBusy, settingBusy, activateBusy]) {
+      expect(mainRes.statusCode).toBe(409)
+      expect(mainRes.json()).toMatchObject({
+        error: {
+          code: 'STORY_TURN_BUSY',
+          busyKind: 'cron',
+          busySessionId: 'session-a',
+          busyTaskId: 'task-1',
+        },
+      })
+    }
+    expect(concurrentDispatch.statusCode).toBe(409)
+    expect(concurrentDispatch.json()).toMatchObject({
+      error: { code: 'CRON_OWNER_BUSY' },
+    })
+    expect(acpCalls.some((item) => item.sessionId === 'session-main')).toBe(false)
+
+    // 3) 放行定时巡检结束后：主会话发送成功并自动对 session-main 执行懒 session/resume
+    releasePrompt()
+    await vi.waitFor(async () => {
+      const promptAfter = await app!.inject({
+        method: 'POST',
+        url: '/api/v1/stories/STORY-1/sessions/session-main/prompt',
+        headers,
+        payload: { sendId: 'send-after-cron', prompt: [{ type: 'text', text: 'hello after' }] },
+      })
+      expect(promptAfter.statusCode).toBe(202)
+    })
+    await vi.waitFor(() => {
+      expect(
+        acpCalls.some(
+          (item) => item.method === 'session/prompt' && item.sessionId === 'session-main',
+        ),
+      ).toBe(true)
+    })
+    expect(
+      acpCalls.some(
+        (item) => item.method === 'session/resume' && item.sessionId === 'session-main',
+      ),
+    ).toBe(true)
+  })
 })

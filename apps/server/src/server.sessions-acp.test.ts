@@ -2378,3 +2378,242 @@ describe('写入归属裁决与 /sessions/live 实时探测', () => {
     })
   })
 })
+
+describe('实例单连接串行调度、激活会话跟踪与懒 session/resume', () => {
+  const workspace = 'C:\\workspaces\\story-one\\repo'
+  let upstream: Server | undefined
+  let app: ReturnType<typeof buildServer> | undefined
+
+  afterEach(async () => {
+    await app?.close()
+    app = undefined
+    upstream?.closeAllConnections?.()
+    if (upstream) {
+      await new Promise<void>((resolve, reject) =>
+        upstream?.close((error) => (error ? reject(error) : resolve())),
+      )
+    }
+    upstream = undefined
+    invalidateSessionsCache()
+  })
+
+  it('显式激活、发消息与改设置按需触发懒 session/resume，已激活时跳过重复 resume，并发操作严格串行且停服重建后清空激活会话', async () => {
+    const rpcOrder: Array<{ method: string; sessionId?: string }> = []
+    let inFlightAcpPost = 0
+    let maxConcurrentAcpPost = 0
+    let releaseDelayedResume: (() => void) | undefined
+    let delayNextResume = false
+    let acpOwnerRef:
+      { markStopped: (s: string) => void; markRunning: (s: string) => void } | undefined
+
+    upstream = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const url = request.url ?? ''
+        const text = Buffer.concat(chunks).toString('utf8')
+        const body = text ? (JSON.parse(text) as Record<string, unknown>) : {}
+        if (url === '/api/v1/acp/connect') {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ data: { connectionId: 'conn-serial-1' } }))
+          return
+        }
+        if (request.method === 'POST' && url === '/api/v1/acp') {
+          inFlightAcpPost += 1
+          maxConcurrentAcpPost = Math.max(maxConcurrentAcpPost, inFlightAcpPost)
+          const method = String(body.method ?? '')
+          const params = (body.params ?? {}) as Record<string, unknown>
+          const sessionId = typeof params.sessionId === 'string' ? params.sessionId : undefined
+          rpcOrder.push({ method, ...(sessionId ? { sessionId } : {}) })
+
+          const finish = (payload: unknown, contentType = 'application/json') => {
+            inFlightAcpPost -= 1
+            response.writeHead(200, { 'content-type': contentType })
+            response.end(typeof payload === 'string' ? payload : JSON.stringify(payload))
+          }
+
+          if (method === 'session/resume' && delayNextResume) {
+            delayNextResume = false
+            releaseDelayedResume = () => finish({ jsonrpc: '2.0', id: body.id, result: {} })
+            return
+          }
+          if (method === 'session/prompt') {
+            finish(
+              `data: ${JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId,
+                  update: { sessionUpdate: 'session_end', stopReason: 'end_turn' },
+                },
+              })}\n\n`,
+              'text/event-stream',
+            )
+            return
+          }
+          finish({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: 1 } })
+          return
+        }
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ data: {} }))
+      })
+    })
+    await listen(upstream)
+    const port = (upstream.address() as AddressInfo).port
+    const supervisor = new StoryServiceSupervisor({
+      dataDirectory: 'C:\\devtask-test-serial-queue',
+    })
+    supervisor.inspect = async (storyId) => ({
+      storyId,
+      port,
+      cwd: workspace,
+      status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    supervisor.ensureRunning = async (storyId) => ({
+      storyId,
+      port,
+      cwd: workspace,
+      status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    app = buildServer({
+      token: accessToken,
+      logger: false,
+      workspacesRoot: 'C:\\workspaces',
+      storyServiceSupervisor: supervisor,
+      snapshotProvider: async () => ({
+        snapshotAt: '2026-01-01T00:00:00.000Z',
+        channels: {},
+        requirements: [
+          { storyId: 'STORY-1', title: 'Requirement', workspacePath: 'story-one\\repo' },
+        ],
+        bugs: [],
+        harnessBugs: [],
+        openQuestions: [],
+        harnessActive: [],
+        inbox: [],
+        jobs: [],
+        crons: [],
+      }),
+      onAcpReady: ({ connectionOwner }) => {
+        acpOwnerRef = connectionOwner
+      },
+    })
+
+    const headers = { 'x-devtask-token': accessToken, 'content-type': 'application/json' }
+
+    // 1) 显式激活 sess-a：首次激活触发一次 session/resume
+    const actA1 = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/sessions/sess-a/activate',
+      headers,
+      payload: {},
+    })
+    expect(actA1.statusCode).toBe(200)
+    expect(actA1.json()).toMatchObject({
+      ok: true,
+      storyId: 'STORY-1',
+      sessionId: 'sess-a',
+      activeSessionId: 'sess-a',
+      resumed: true,
+    })
+
+    // 2) 同会话再次显式激活 / 改设置 / 发消息：跳过重复 session/resume
+    const actA2 = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/sessions/sess-a/activate',
+      headers,
+      payload: {},
+    })
+    expect(actA2.statusCode).toBe(200)
+    expect(actA2.json()).toMatchObject({ ok: true, activeSessionId: 'sess-a', resumed: false })
+
+    const setA = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/sessions/sess-a/settings',
+      headers,
+      payload: { action: 'set_model', modelId: 'model-a' },
+    })
+    expect(setA.statusCode).toBe(200)
+    expect(setA.json()).toMatchObject({ ok: true })
+
+    const promptA = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/sessions/sess-a/prompt',
+      headers,
+      payload: { sendId: 'send-a-1', prompt: [{ type: 'text', text: 'hi a' }] },
+    })
+    expect(promptA.statusCode).toBe(202)
+    await vi.waitFor(async () => {
+      const status = await app!.inject({
+        method: 'GET',
+        url: '/api/v1/stories/STORY-1/sessions/sess-a/status',
+        headers: { 'x-devtask-token': accessToken },
+      })
+      expect(
+        status.json<{ turn?: { state?: string }; connection?: { activeSessionId?: string } }>(),
+      ).toMatchObject({
+        turn: { state: 'completed' },
+        connection: { activeSessionId: 'sess-a' },
+      })
+    })
+    expect(
+      rpcOrder.filter((entry) => entry.method === 'session/resume' && entry.sessionId === 'sess-a'),
+    ).toHaveLength(1)
+
+    // 3) 空闲时并发发起激活 sess-b（延迟 resume）与修改 sess-b 设置：Node 串行队列确保不并发抢锁且仅 resume 一次
+    delayNextResume = true
+    const activateBP = app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/sessions/sess-b/activate',
+      headers,
+      payload: {},
+    })
+    await vi.waitFor(() => {
+      expect(releaseDelayedResume).toBeDefined()
+    })
+    const settingBP = app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/sessions/sess-b/settings',
+      headers,
+      payload: { action: 'set_mode', modeId: 'plan' },
+    })
+    // 队列阻塞中：set_mode 尚未发出
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(rpcOrder.some((entry) => entry.method === 'session/set_mode')).toBe(false)
+
+    releaseDelayedResume?.()
+    const [activateBRes, settingBRes] = await Promise.all([activateBP, settingBP])
+    expect(activateBRes.statusCode).toBe(200)
+    expect(settingBRes.statusCode).toBe(200)
+    expect(maxConcurrentAcpPost).toBe(1)
+    expect(
+      rpcOrder.filter((entry) => entry.method === 'session/resume' && entry.sessionId === 'sess-b'),
+    ).toHaveLength(1)
+
+    // 4) 实例停止/重启（代次变更）清空 activeSessionId，下次操作 sess-b 重新触发 session/resume
+    acpOwnerRef?.markStopped('STORY-1')
+    acpOwnerRef?.markRunning('STORY-1')
+    const statusAfterRestart = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/sess-b/status',
+      headers: { 'x-devtask-token': accessToken },
+    })
+    expect(
+      statusAfterRestart.json<{ connection?: { activeSessionId?: string } }>().connection
+        ?.activeSessionId,
+    ).toBeUndefined()
+
+    const setBAgain = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/sessions/sess-b/settings',
+      headers,
+      payload: { action: 'set_model', modelId: 'model-b' },
+    })
+    expect(setBAgain.statusCode).toBe(200)
+    expect(
+      rpcOrder.filter((entry) => entry.method === 'session/resume' && entry.sessionId === 'sess-b'),
+    ).toHaveLength(2)
+  })
+})

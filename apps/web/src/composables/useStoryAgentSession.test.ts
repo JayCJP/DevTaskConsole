@@ -6936,3 +6936,149 @@ describe('写入归属裁决与轻量投递隔离', () => {
     vi.unstubAllGlobals()
   })
 })
+
+describe('单连接串行互斥、409 忙态反馈与多窗口视图独立性', () => {
+  beforeEach(() => {
+    mockedRequest.mockReset()
+  })
+
+  it('sendPrompt / setModel / activateSession 遇到 409 STORY_TURN_BUSY 时展示含占用信息的清晰反馈并回滚本地状态', async () => {
+    const storyId = 'story-busy-409'
+    const sessionId = 'sess-preview'
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions/live')) return { sessionId: null, writerOccupied: false }
+      if (/\/replay(?:\?|$)/.test(path)) {
+        return {
+          sessionId,
+          events: [
+            {
+              type: 'sessionUpdate',
+              sessionId,
+              update: {
+                sessionUpdate: 'model_update',
+                currentModelId: 'model-old',
+                availableModels: [
+                  { modelId: 'model-old', name: 'Old' },
+                  { modelId: 'model-new', name: 'New' },
+                ],
+              },
+            },
+          ],
+        }
+      }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/status')) return { storyId, sessionId, tracked: false }
+      return {}
+    })
+
+    let next409Payload: Record<string, unknown> = {
+      error: {
+        code: 'STORY_TURN_BUSY',
+        message: 'busy by cron',
+        busyKind: 'cron',
+        busySessionId: 'cron-owner-1',
+        busyTaskId: 'task-daily',
+      },
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.endsWith('/prompt') || url.endsWith('/settings') || url.endsWith('/activate')) {
+          return new Response(JSON.stringify(next409Payload), {
+            status: 409,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: { models: {}, modes: {} } }])
+      }),
+    )
+
+    const agent = useStoryAgentSession()
+    await agent.openSession(storyId, sessionId)
+
+    // 1) sendPrompt 遇到定时巡检 409：提示包含任务与会话信息
+    const sent = await agent.sendPrompt('尝试发送')
+    expect(sent).toBe(false)
+    expect(agent.actionError.value).toContain('定时巡检')
+    expect(agent.actionError.value).toContain('task-daily')
+    expect(agent.isStreaming.value).toBe(false)
+
+    // 2) setModel 遇到主会话 409：回滚模型并展示占用会话信息
+    next409Payload = {
+      error: {
+        code: 'STORY_TURN_BUSY',
+        message: 'busy by another session',
+        busyKind: 'turn',
+        busySessionId: 'sess-running-99',
+        busyTurnId: 'turn-99',
+      },
+    }
+    agent.actionError.value = ''
+    await agent.setModel('model-new')
+    expect(agent.conversation.value.settings.currentModelId).toBe('model-old')
+    expect(agent.actionError.value).toContain('sess-run')
+
+    // 3) activateSession 遇到 409：返回 false 并展示清晰忙态冲突提示
+    agent.actionError.value = ''
+    const activated = await agent.activateSession(storyId, sessionId)
+    expect(activated).toBe(false)
+    expect(agent.actionError.value).toContain('sess-run')
+
+    agent.disposeAll()
+    vi.unstubAllGlobals()
+  })
+
+  it('多窗口各自保持独立视图不跨窗口广播切换，另一窗口空闲切走后本窗口可直接激活或发送', async () => {
+    const storyId = 'story-tabs'
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (/\/replay(?:\?|$)/.test(path)) {
+        const sid = path.includes('sess-tab-a') ? 'sess-tab-a' : 'sess-tab-b'
+        return { sessionId: sid, events: [] }
+      }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/status')) return { storyId, sessionId: 'sess-tab-b', tracked: false }
+      return {}
+    })
+
+    const fetchCalls: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        fetchCalls.push(url)
+        if (url.endsWith('/activate')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              storyId,
+              sessionId: 'sess-tab-b',
+              activeSessionId: 'sess-tab-b',
+              resumed: true,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const tab1 = useStoryAgentSession()
+    const tab2 = useStoryAgentSession()
+    await tab1.openSession(storyId, 'sess-tab-a')
+    await tab2.openSession(storyId, 'sess-tab-b')
+
+    expect(tab1.activeSessionId.value).toBe('sess-tab-a')
+    expect(tab2.activeSessionId.value).toBe('sess-tab-b')
+
+    // 显式激活 tab2：仅影响后端连接激活，不改写 tab1 的独立视图
+    const ok = await tab2.activateSession(storyId, 'sess-tab-b')
+    expect(ok).toBe(true)
+    expect(fetchCalls.some((u) => u.endsWith('/sess-tab-b/activate'))).toBe(true)
+    expect(tab1.activeSessionId.value).toBe('sess-tab-a')
+    expect(tab2.activeSessionId.value).toBe('sess-tab-b')
+
+    tab1.disposeAll()
+    tab2.disposeAll()
+    vi.unstubAllGlobals()
+  })
+})
