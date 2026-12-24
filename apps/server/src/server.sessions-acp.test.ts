@@ -1928,6 +1928,179 @@ describe('回放增量端到端验收（双标签页/双流去重、慢回放不
     expect(second.statusCode).toBe(200)
     expect(second.json().connectionId).toBe('conn-2')
   })
+
+  it('running Story service resolves from registry without calling snapshotProvider or pageDataProvider', async () => {
+    upstream = createServer((request, response) => {
+      const url = request.url ?? ''
+      if (url === '/api/v1/sessions/s1/replay') {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ data: { sessionId: 's1', events: [] } }))
+        return
+      }
+      if (url === '/api/v1/sessions/live') {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ data: { sessionId: 's1', writerOccupied: false } }))
+        return
+      }
+      if (url === '/api/v1/sessions/s1/cost') {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            data: {
+              sessionId: 's1',
+              total: { credits: 0, hasCredits: false, usage: {}, modelCalls: 0 },
+              usageByModel: {},
+            },
+          }),
+        )
+        return
+      }
+      response.writeHead(404).end()
+    })
+    await listen(upstream)
+    const port = (upstream.address() as AddressInfo).port
+    const supervisor = new StoryServiceSupervisor({ dataDirectory: 'C:\\devtask-test-data' })
+    supervisor.inspect = async (storyId) => ({
+      storyId,
+      port,
+      cwd: workspace,
+      status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    const ensureRunning = vi.fn(async (storyId: string) => ({
+      storyId,
+      port,
+      cwd: workspace,
+      status: 'running' as const,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    }))
+    supervisor.ensureRunning = ensureRunning
+    const snapshotProvider = vi.fn(async () => {
+      throw new Error('snapshotProvider must not be called for running story service')
+    })
+    const pageDataProvider = vi.fn(async () => {
+      throw new Error('pageDataProvider must not be called for running story service')
+    })
+
+    app = buildServer({
+      token: accessToken,
+      logger: false,
+      workspacesRoot: 'C:\\workspaces',
+      storyServiceSupervisor: supervisor,
+      snapshotProvider,
+      pageDataProvider,
+    })
+
+    const headers = { 'x-devtask-token': accessToken }
+    const [replayRes, liveRes, costRes] = await Promise.all([
+      app.inject({ method: 'GET', url: '/api/v1/stories/STORY-1/sessions/s1/replay', headers }),
+      app.inject({ method: 'GET', url: '/api/v1/stories/STORY-1/sessions/live', headers }),
+      app.inject({ method: 'GET', url: '/api/v1/stories/STORY-1/sessions/s1/cost', headers }),
+    ])
+
+    expect(replayRes.statusCode).toBe(200)
+    expect(liveRes.statusCode).toBe(200)
+    expect(costRes.statusCode).toBe(200)
+    expect(snapshotProvider).not.toHaveBeenCalled()
+    expect(pageDataProvider).not.toHaveBeenCalled()
+    expect(ensureRunning).not.toHaveBeenCalled()
+  })
+
+  it('unregistered Story service falls back to instances pageDataProvider rather than full snapshotProvider, and stopped stays 503 on read-only endpoints', async () => {
+    upstream = createServer((request, response) => {
+      if (request.url === '/api/v1/acp/connect') {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ connectionId: 'conn-lazy' }))
+        return
+      }
+      if (request.method === 'POST' && request.url === '/api/v1/acp') {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } }))
+        return
+      }
+      response.writeHead(404).end()
+    })
+    await listen(upstream)
+    const port = (upstream.address() as AddressInfo).port
+
+    let currentStatus: 'unregistered' | 'stopped' = 'unregistered'
+    const supervisor = new StoryServiceSupervisor({ dataDirectory: 'C:\\devtask-test-data' })
+    supervisor.inspect = async (storyId) =>
+      currentStatus === 'stopped'
+        ? {
+            storyId,
+            port,
+            cwd: workspace,
+            status: 'stopped',
+            updatedAt: '2026-01-01T00:00:00.000Z',
+          }
+        : undefined
+    const ensureRunning = vi.fn(
+      async (storyId: string, cwd: string, _root: string, opts?: { allowStopped?: boolean }) => {
+        if (currentStatus === 'stopped' && opts?.allowStopped === false) {
+          throw new StoryServiceStoppedError(storyId)
+        }
+        return {
+          storyId,
+          port,
+          cwd,
+          status: 'running' as const,
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        }
+      },
+    )
+    supervisor.ensureRunning = ensureRunning
+
+    const snapshotProvider = vi.fn(async () => {
+      throw new Error('full snapshotProvider must never be called by ensureStoryService')
+    })
+    const pageDataProvider = vi.fn(async () => ({
+      snapshotAt: '2026-01-01T00:00:00.000Z',
+      channels: {},
+      requirements: [
+        { storyId: 'STORY-1', title: 'Requirement', workspacePath: 'story-one\\repo' },
+      ],
+      bugs: [],
+      harnessBugs: [],
+      openQuestions: [],
+      harnessActive: [],
+      inbox: [],
+      crons: [],
+      workspacePipelines: [],
+    }))
+
+    app = buildServer({
+      token: accessToken,
+      logger: false,
+      workspacesRoot: 'C:\\workspaces',
+      storyServiceSupervisor: supervisor,
+      snapshotProvider,
+      pageDataProvider,
+    })
+
+    const headers = { 'x-devtask-token': accessToken }
+    const connectRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp/connect',
+      headers,
+    })
+    expect(connectRes.statusCode).toBe(200)
+    expect(snapshotProvider).not.toHaveBeenCalled()
+    expect(pageDataProvider).toHaveBeenCalledTimes(1)
+    expect(pageDataProvider).toHaveBeenCalledWith('instances', false)
+    expect(ensureRunning).toHaveBeenCalledTimes(1)
+
+    currentStatus = 'stopped'
+    const replayRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/s1/replay',
+      headers,
+    })
+    expect(replayRes.statusCode).toBe(503)
+    expect(snapshotProvider).not.toHaveBeenCalled()
+    expect(pageDataProvider).toHaveBeenCalledTimes(1)
+    expect(ensureRunning).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe('写入归属裁决与 /sessions/live 实时探测', () => {

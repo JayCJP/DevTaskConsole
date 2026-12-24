@@ -293,9 +293,6 @@ async function openSession(storyId: string, sessionId: string): Promise<void> {
   if (!agent.sessionsByStory.value[storyId] && storyServices.value[storyId]?.status !== 'stopped') {
     void agent.loadStorySessionsOnly(storyId)
   }
-  if (storyServices.value[storyId]?.status !== 'stopped') {
-    void agent.refreshLiveSession(storyId)
-  }
   await agent.openSession(storyId, sessionId, cwdOf(storyId))
   if (agent.activeStoryId.value !== storyId || agent.activeSessionId.value !== sessionId) return
   await scrollToBottom()
