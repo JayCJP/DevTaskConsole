@@ -612,6 +612,18 @@ function unwrapSessionUpdate(rawEvent: Record<string, unknown>): Record<string, 
   return null
 }
 
+/** 轻量回复合成消息标识前缀（`light:需求ID:会话ID:时间戳`） */
+const LIGHT_SYNTHETIC_MESSAGE_ID_PREFIX = 'light:'
+
+/**
+ * 判断消息标识是否为轻量回复合成标识（`light:` 前缀）。
+ * @param id 消息标识
+ * @returns 为 `light:` 合成标识时返回 true
+ */
+export function isLightSyntheticMessageId(id: string | undefined): boolean {
+  return typeof id === 'string' && id.startsWith(LIGHT_SYNTHETIC_MESSAGE_ID_PREFIX)
+}
+
 /**
  * 判断是否为需要与真实用户分片对齐的本地用户消息（本地乐观气泡）。
  * 发送提示词产生 `local-user-` 前缀，轻量 reply 产生 `light-user-` 前缀，两者都需要
@@ -619,8 +631,24 @@ function unwrapSessionUpdate(rawEvent: Record<string, unknown>): Record<string, 
  * @param id 消息 id
  * @returns 是本地用户消息气泡时为 true
  */
-function isLocalUserMessageId(id: string): boolean {
+export function isLocalUserMessageId(id: string): boolean {
   return id.startsWith('local-user-') || id.startsWith('light-user-')
+}
+
+/**
+ * 查找最后一条非流式助手消息（即上一轮已落定边界）在消息列表中的下标。
+ * 该下标之后的元素构成当前尚未落定助手回复的尾部区间。
+ * @param messages 对话消息列表
+ * @returns 最后一条非流式助手消息的下标；不存在时返回 -1
+ */
+export function findLastNonStreamingAssistantIndex(messages: readonly AcpChatMessage[]): number {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const msg = messages[index]!
+    if (msg.role === 'assistant' && msg.status !== 'streaming') {
+      return index
+    }
+  }
+  return -1
 }
 
 /**
@@ -643,7 +671,10 @@ function isLocalAssistantPlaceholder(id: string): boolean {
 function findUserMessageIndexByMessageId(state: AcpConversationState, msgId: string): number {
   for (let index = state.messages.length - 1; index >= 0; index -= 1) {
     const msg = state.messages[index]!
-    if ((msg.role === 'user' || msg.kind === 'teammate') && msg.messageId === msgId) return index
+    if (msg.role !== 'user' && msg.kind !== 'teammate') continue
+    if (msg.messageId === msgId) return index
+    // 若合成 `light:` 消息已升级为真实 UUID `messageId`，保留原 `id` 命中以防止延迟重放重复插入
+    if (isLightSyntheticMessageId(msgId) && msg.id === msgId) return index
   }
   return -1
 }
@@ -770,21 +801,28 @@ function isDuplicateUserChunk(existingContent: string, textChunk: string): boole
 }
 
 /**
- * 从后往前查找正文相同的用户消息（真实回显或本地气泡均可）：
- * 发送提示词后本地气泡之后紧跟乐观助手占位，真实用户回显到达时末尾已不是用户消息，
- * 需要向前定位以去重对齐；通知流先到真实回显时，同一正文的本地气泡也不应重复出现。
+ * 仅在最近一轮未落定尾部（上一条非流式助手消息之后）按正文兜底查找可对齐的用户消息：
+ * - 允许命中尚未绑定任何 `messageId` 的本地乐观气泡（`local-user-` / `light-user-`）；
+ * - 当新事件携带非 `light:` 的真实 `messageId` 时，允许命中仅绑定 `light:` 合成标识的气泡并升级覆写；
+ * - 凡已绑定不同真实 `messageId` 的用户消息绝不命中，防止同正文多发被误吞。
  * @param state 会话状态
  * @param textChunk 最近到达的用户消息正文
- * @returns 命中的用户消息；未命中返回 undefined
+ * @param incomingMsgId 新到达事件的 `messageId`
+ * @returns 可对齐/升级的用户消息；未命中返回 undefined
  */
-function findLatestUserMessageByContent(
+function findTailFallbackUserMessage(
   state: AcpConversationState,
   textChunk: string,
+  incomingMsgId: string,
 ): AcpChatMessage | undefined {
   const target = textChunk.trim()
-  for (let index = state.messages.length - 1; index >= 0; index -= 1) {
+  const tailStart = findLastNonStreamingAssistantIndex(state.messages) + 1
+  const incomingIsLight = isLightSyntheticMessageId(incomingMsgId)
+  for (let index = state.messages.length - 1; index >= tailStart; index -= 1) {
     const msg = state.messages[index]!
-    if (msg.role === 'user' && msg.content.trim() === target) return msg
+    if (msg.role !== 'user' || msg.content.trim() !== target) continue
+    if (isLocalUserMessageId(msg.id) && !msg.messageId) return msg
+    if (isLightSyntheticMessageId(msg.messageId) && !incomingIsLight) return msg
   }
   return undefined
 }
@@ -1884,13 +1922,11 @@ export function applySessionUpdate(
         }
         return
       }
-      // 非 `<teammate-message>` 时才按同正文去重对齐本地用户气泡（避免误匹配）
+      // 非 `<teammate-message>` 时仅在未落定尾部按同正文对齐本地乐观气泡或升级 `light:` 合成标识
       if (!isTeammateMessageText(textChunk)) {
-        const sameTextUser = findLatestUserMessageByContent(state, textChunk)
+        const sameTextUser = findTailFallbackUserMessage(state, textChunk, msgId)
         if (sameTextUser) {
-          if (isLocalUserMessageId(sameTextUser.id) && !sameTextUser.messageId) {
-            sameTextUser.messageId = msgId
-          }
+          sameTextUser.messageId = msgId
           return
         }
       }
