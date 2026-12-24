@@ -14,6 +14,7 @@ import {
   type ConsoleEvent,
   type ManagedSettingResult,
 } from '../services/acp-turn-manager.js'
+import { SETTING_UPDATE_KINDS } from '../services/acp-turn-types.js'
 import { buildStoryTurnBusyError } from '../services/acp-turn-errors.js'
 import type { StoryService } from '../services/story-service-supervisor.js'
 import {
@@ -252,6 +253,14 @@ export interface PipeAcpUpstreamOptions {
   method?: string
   /** 回调：收到一条通过过滤的 `session/update` 时调用；由调用方负责追加或忽略 */
   onSessionUpdate?: (input: AcpCollectedSessionUpdate) => void
+  /** 回调：收到设置/命令类更新（`SETTING_UPDATE_KINDS`）时调用（即使在 resume/new 流中被跳过回放） */
+  onSettingUpdate?: (input: {
+    sessionId: string
+    update: Record<string, unknown>
+    event: Record<string, unknown>
+  }) => void
+  /** 回调：JSON-RPC result（如 `session/new` / `session/resume` 初始化响应）到达时调用 */
+  onRpcResult?: (info: { sessionId?: string; result: Record<string, unknown> }) => void
   /** 回调：SSE 帧解析或回调本身抛错时调用（不影响透传），供记录日志 */
   onError?: (error: unknown, context: { phase: 'parse' | 'callback' }) => void
 }
@@ -512,8 +521,8 @@ function shouldDropReplayUpdate(
   // session/load 响应流 v1 保守整段过滤：其内容都是历史重建，不追加到回放增量（避免与全量快照重复）。
   // 后续若确认 end 之后存在实时事件，可在此处改为“仅允许 end 之后的非回放标记事件”。
   if (method === 'session/load') return true
-  // session/resume 不整段过滤，但初始化配置/会话信息等通知不写入回放（前端由 result 更新设置）
-  if (method === 'session/resume') {
+  // session/resume 与 session/new 不整段过滤，但初始化配置/会话信息/命令清单通知不写入对话回放
+  if (method === 'session/resume' || method === 'session/new') {
     const kind = update.sessionUpdate
     if (typeof kind === 'string' && RESUME_SKIPPED_UPDATE_KINDS.has(kind)) return true
   }
@@ -521,19 +530,24 @@ function shouldDropReplayUpdate(
 }
 
 /**
- * 处理一条 SSE `data:` 载荷：解析 JSON-RPC 消息并交给 sessionId 提取与 `session/update` 采集。
+ * 处理一条 SSE `data:` 载荷：解析 JSON-RPC 消息并交给 sessionId 提取、元数据采集与 `session/update` 采集。
  * 仅由观察流调用；任何解析/回调异常都在内部消化，不向外抛出，确保透传不中断。
  * @param payload `data:` 行拼接后的文本
  * @param sessionIdOut 输出：首次解析到的 sessionId
- * @param options 采集参数（source/method/onSessionUpdate/onError）
+ * @param options 采集参数（source/method/onSessionUpdate/onSettingUpdate/onRpcResult/onError）
  * @param filter 当前流的历史回放过滤状态
+ * @param pendingSettingUpdates 尚未解析到 sessionId 前暂存的设置/命令类更新
  * @returns 本帧采集到的 `session/update` 数量（0 或 1）
  */
 function processAcpSsePayload(
   payload: string,
   sessionIdOut: { value?: string } | undefined,
-  options: Pick<PipeAcpUpstreamOptions, 'source' | 'method' | 'onSessionUpdate' | 'onError'>,
+  options: Pick<
+    PipeAcpUpstreamOptions,
+    'source' | 'method' | 'onSessionUpdate' | 'onSettingUpdate' | 'onRpcResult' | 'onError'
+  >,
   filter: AcpHistoryReplayFilter,
+  pendingSettingUpdates?: Array<Record<string, unknown>>,
 ): number {
   const text = payload.trim()
   if (!text || text === '[DONE]') return 0
@@ -553,6 +567,30 @@ function processAcpSsePayload(
   } catch (error) {
     options.onError?.(error, { phase: 'parse' })
   }
+  if (sessionIdOut?.value && pendingSettingUpdates?.length && options.onSettingUpdate) {
+    const resolvedId = sessionIdOut.value
+    for (const pendingUpdate of pendingSettingUpdates.splice(0)) {
+      try {
+        options.onSettingUpdate({
+          sessionId: resolvedId,
+          update: pendingUpdate,
+          event: toReplayEvent(resolvedId, pendingUpdate),
+        })
+      } catch (error) {
+        options.onError?.(error, { phase: 'callback' })
+      }
+    }
+  }
+  if (isRecord(msg.result) && options.onRpcResult) {
+    try {
+      options.onRpcResult({
+        ...(sessionIdOut?.value ? { sessionId: sessionIdOut.value } : {}),
+        result: msg.result,
+      })
+    } catch (error) {
+      options.onError?.(error, { phase: 'callback' })
+    }
+  }
   if (msg.method !== 'session/update') return 0
   const params = asRecord(msg.params)
   const update = params ? asRecord(params.update) : undefined
@@ -561,8 +599,37 @@ function processAcpSsePayload(
   const explicitSessionId =
     typeof params.sessionId === 'string' && params.sessionId ? params.sessionId : ''
   const sessionId = explicitSessionId || sessionIdOut?.value
-  if (!sessionId) return 0
+  const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
+  if (!sessionId) {
+    if (
+      options.onSettingUpdate &&
+      pendingSettingUpdates &&
+      SETTING_UPDATE_KINDS.has(kind) &&
+      !asRecord(update._meta)?.['codebuddy.ai/historyReplay']
+    ) {
+      pendingSettingUpdates.push(update)
+    }
+    return 0
+  }
   const method = options.method ?? ACP_NOTIFICATION_METHOD
+  const meta = asRecord(update._meta)
+  const isHistoryReplay = meta?.['codebuddy.ai/historyReplay'] !== undefined
+  if (
+    options.onSettingUpdate &&
+    SETTING_UPDATE_KINDS.has(kind) &&
+    !isHistoryReplay &&
+    !filter.activeSessions.has(sessionId)
+  ) {
+    try {
+      options.onSettingUpdate({
+        sessionId,
+        update,
+        event: toReplayEvent(sessionId, update),
+      })
+    } catch (error) {
+      options.onError?.(error, { phase: 'callback' })
+    }
+  }
   let drop = false
   try {
     drop = shouldDropReplayUpdate(filter, method, sessionId, update)
@@ -628,7 +695,24 @@ async function pipeAcpUpstreamResponse(
     }
     if (contentType.includes('application/json')) {
       try {
-        reply.code(upstream.status).send(JSON.parse(text) as unknown)
+        const parsedJson = JSON.parse(text) as unknown
+        if (isRecord(parsedJson)) {
+          const found = extractSessionIdFromMessage(parsedJson)
+          if (found && sessionIdOut && !sessionIdOut.value) sessionIdOut.value = found
+          if (isRecord(parsedJson.result) && options?.onRpcResult) {
+            try {
+              options.onRpcResult({
+                ...(found || sessionIdOut?.value
+                  ? { sessionId: found ?? sessionIdOut?.value }
+                  : {}),
+                result: parsedJson.result,
+              })
+            } catch (error) {
+              options.onError?.(error, { phase: 'callback' })
+            }
+          }
+        }
+        reply.code(upstream.status).send(parsedJson)
         return result
       } catch {
         // 无法解析 JSON 则原样发送文本
@@ -653,7 +737,13 @@ async function pipeAcpUpstreamResponse(
   reply.raw.flushHeaders()
   result.sse = true
   // 观察流（不改变透传内容）：需要提取 sessionId 或配置了采集回调时，按行解析 SSE data 分帧
-  const needsInspect = Boolean(sessionIdOut || options?.onSessionUpdate || options?.onError)
+  const needsInspect = Boolean(
+    sessionIdOut ||
+    options?.onSessionUpdate ||
+    options?.onSettingUpdate ||
+    options?.onRpcResult ||
+    options?.onError,
+  )
   if (!needsInspect) {
     try {
       await pipeline(Readable.from(upstream.body), reply.raw)
@@ -666,13 +756,16 @@ async function pipeAcpUpstreamResponse(
   }
 
   const filter: AcpHistoryReplayFilter = { activeSessions: new Set<string>() }
+  const pendingSettingUpdates: Array<Record<string, unknown>> = []
   const decodeOptions: Pick<
     PipeAcpUpstreamOptions,
-    'source' | 'method' | 'onSessionUpdate' | 'onError'
+    'source' | 'method' | 'onSessionUpdate' | 'onSettingUpdate' | 'onRpcResult' | 'onError'
   > = {
     source: options?.source ?? 'post',
     ...(options?.method !== undefined ? { method: options.method } : {}),
     ...(options?.onSessionUpdate ? { onSessionUpdate: options.onSessionUpdate } : {}),
+    ...(options?.onSettingUpdate ? { onSettingUpdate: options.onSettingUpdate } : {}),
+    ...(options?.onRpcResult ? { onRpcResult: options.onRpcResult } : {}),
     ...(options?.onError ? { onError: options.onError } : {}),
   }
   const decoder = new TextDecoder('utf-8', { fatal: false })
@@ -685,7 +778,13 @@ async function pipeAcpUpstreamResponse(
     buffer = lines.pop() ?? ''
     for (const line of lines) {
       consumeNotifyLine(lineState, line, (payload) => {
-        result.collected += processAcpSsePayload(payload, sessionIdOut, decodeOptions, filter)
+        result.collected += processAcpSsePayload(
+          payload,
+          sessionIdOut,
+          decodeOptions,
+          filter,
+          pendingSettingUpdates,
+        )
       })
     }
   }
@@ -717,7 +816,13 @@ async function pipeAcpUpstreamResponse(
         if (lineState.pending.length > 0) {
           const joined = lineState.pending.join('\n')
           lineState.pending = []
-          result.collected += processAcpSsePayload(joined, sessionIdOut, decodeOptions, filter)
+          result.collected += processAcpSsePayload(
+            joined,
+            sessionIdOut,
+            decodeOptions,
+            filter,
+            pendingSettingUpdates,
+          )
         }
       } catch (error) {
         try {
@@ -848,10 +953,17 @@ function createExchangeCollector(
             return
           }
         }
-        // 设置类通知（模型 / 模式 / 可用命令 / 配置项）不依赖活动轮次：按归属实时同步到页面设置区
-        if (deps.turnManager?.syncSettingUpdate({ ...input, update, storyId })) {
-          tracker.handled += 1
-          return
+        // 设置类通知（模型 / 模式 / 可用命令 / 配置项）不依赖活动轮次：刷新实例能力元数据并按归属实时同步到页面设置区
+        if (
+          !options.externalPromptWrite &&
+          typeof update.sessionUpdate === 'string' &&
+          SETTING_UPDATE_KINDS.has(update.sessionUpdate)
+        ) {
+          deps.connectionOwner?.recordSessionUpdateMetadata(storyId, input.sessionId, update)
+          if (deps.turnManager?.syncSettingUpdate({ ...input, update, storyId })) {
+            tracker.handled += 1
+            return
+          }
         }
       }
     }
@@ -972,8 +1084,11 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
     const query = (request.query ?? {}) as Record<string, unknown>
     const withReplay = query.replay === '1' || query.replay === 1
     const history = withReplay ? peekSessionReplayEvents(params.data.storyId, sessionId) : undefined
-    // 连接只读信息：上游连接状态与实例代次（不发起上游请求、不唤醒已停止实例）
+    // 连接只读信息：上游连接状态、唯一激活会话、忙锁占有与缓存能力元数据（不发起上游请求、不唤醒已停止实例）
     const connection = deps.connectionOwner?.getConnectionInfo(params.data.storyId)
+    const activeSessionId = connection?.activeSessionId
+    const instanceBusy = deps.turnManager.getActiveStoryBusyInfo(params.data.storyId)
+    const metadata = deps.connectionOwner?.getSessionMetadata(params.data.storyId, sessionId)
     // 在途轮次的提示词原文仅由 `/status` 按需返回（内存态，不写入会话列表标记或日志），
     // 供浏览器刷新 / 重开后恢复当前轮次的用户消息，不重发提示词。
     const prompt = deps.turnManager.getTrackedTurnPrompt(params.data.storyId, sessionId)
@@ -982,6 +1097,9 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
       ...(prompt ? { prompt } : {}),
       ...(connection ? { connection } : {}),
       ...(connection ? { instanceGeneration: connection.instanceGeneration } : {}),
+      ...(activeSessionId ? { activeSessionId } : {}),
+      ...(instanceBusy ? { instanceBusy } : {}),
+      ...(metadata ? { metadata } : {}),
       ...(history ? { history } : {}),
     }
   })
@@ -1503,6 +1621,40 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
             source: 'post',
             method,
             onSessionUpdate: collector.onSessionUpdate,
+            onSettingUpdate:
+              !explicitConnectionId &&
+              (method === 'session/new' || method === 'session/resume' || method === 'session/load')
+                ? (input) => {
+                    deps.connectionOwner?.recordSessionUpdateMetadata(
+                      storyId,
+                      input.sessionId,
+                      input.update,
+                    )
+                    deps.turnManager?.registerSession(storyId, input.sessionId)
+                    deps.turnManager?.syncSettingUpdate({
+                      source: 'post',
+                      sessionId: input.sessionId,
+                      event: input.event,
+                      update: input.update,
+                      storyId,
+                    })
+                  }
+                : undefined,
+            onRpcResult:
+              !explicitConnectionId &&
+              (method === 'session/new' || method === 'session/resume' || method === 'session/load')
+                ? (info) => {
+                    const targetSessionId = info.sessionId ?? sessionIdOut.value
+                    deps.connectionOwner?.recordSessionInitResult(
+                      storyId,
+                      targetSessionId,
+                      info.result,
+                    )
+                    if (targetSessionId) {
+                      deps.turnManager?.registerSession(storyId, targetSessionId)
+                    }
+                  }
+                : undefined,
             onError: collector.onError,
           })
           outcome = {

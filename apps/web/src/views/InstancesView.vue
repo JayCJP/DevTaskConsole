@@ -333,6 +333,23 @@ function isSessionActive(storyId: string, sessionId: string): boolean {
   return agent.activeStoryId.value === storyId && agent.activeSessionId.value === sessionId
 }
 
+function isInstanceActiveSession(storyId: string, sessionId: string): boolean {
+  return agent.activeStoryId.value === storyId && agent.activeInstanceSessionId?.value === sessionId
+}
+
+const activatingSession = ref(false)
+async function activatePreviewSession(): Promise<void> {
+  const storyId = selectedStoryId.value
+  const sessionId = agent.activeSessionId.value
+  if (!storyId || !sessionId || !agent.activateSession) return
+  activatingSession.value = true
+  try {
+    await agent.activateSession(storyId, sessionId)
+  } finally {
+    activatingSession.value = false
+  }
+}
+
 /** 中栏是否展示对话工作台 */
 const showChat = computed(() => Boolean(currentStory.value) && currentServiceRunning.value)
 
@@ -349,17 +366,27 @@ const messages = computed(() => agent.conversation.value.messages)
 const unseenCountForCurrent = computed(() => agent.unseenUpdateCount.value)
 
 /**
- * 当前会话视图是否可发送：另一会话生成中时禁止并发发送（全局只允许一个主动生成轮次）。
- * @returns 可发送返回 true
+ * 当前会话视图是否因实例忙而阻止发送或修改设置（另一会话生成中或定时巡检占用）。
  */
 const sendBlockedHint = computed(() => {
   if (!showChat.value) return ''
   if (agent.writerOccupiedByCron?.value)
-    return '定时巡检正在占用当前实例执行任务，主会话暂不可发送，请稍候再试'
+    return '定时巡检正在占用当前实例执行任务，主会话暂不可发送或修改设置，请稍候再试'
   if (agent.sessionSendingBlocked.value)
-    return '其他会话正在生成，当前会话暂不可发送（同一时间只允许一个生成轮次）'
+    return '其他会话正在生成，当前会话暂不可发送或修改设置（同一时间只允许一个生成轮次）'
+  const busy = agent.instanceBusy?.value
+  if (busy && busy.sessionId && busy.sessionId !== agent.activeSessionId.value) {
+    if (busy.kind === 'cron') {
+      return `定时巡检任务（${busy.taskId ?? busy.sessionId.slice(0, 8)}）正在占用当前实例，暂不可发送或修改设置`
+    }
+    return `会话 ${busy.sessionId.slice(0, 8)} 正在执行轮次，当前会话暂不可发送或修改设置`
+  }
   return ''
 })
+
+const settingsDisabled = computed(
+  () => agent.settingBusy.value || agent.isStreaming.value || Boolean(sendBlockedHint.value),
+)
 
 /**
  * 自有气泡列表的每一项：在通用气泡项基础上附加原始 ACP 对话消息，
@@ -789,8 +816,7 @@ const canSend = computed(
     composerText.value.trim().length > 0 &&
     !agent.sending.value &&
     !agent.creatingSession?.value &&
-    !agent.sessionSendingBlocked.value &&
-    !agent.writerOccupiedByCron?.value &&
+    !sendBlockedHint.value &&
     !agent.historyLoading.value,
 )
 
@@ -1337,12 +1363,19 @@ watch(
                         class="status-dot"
                         :class="{
                           'is-active':
+                            isInstanceActiveSession(requirement.storyId, session.id) ||
                             agent.liveSessionByStory.value[requirement.storyId]?.sessionId ===
-                            session.id,
+                              session.id,
                         }"
                       />
                       <span class="ac-session-title">
                         <span class="ac-session-name">{{ session.name }}</span>
+                        <span
+                          v-if="isInstanceActiveSession(requirement.storyId, session.id)"
+                          class="ac-session-active-badge"
+                          title="该实例当前唯一激活会话"
+                          >激活会话</span
+                        >
                         <span
                           v-if="sessionMarkOf(requirement.storyId, session.id)"
                           class="ac-session-exec-mark"
@@ -1544,7 +1577,7 @@ watch(
               size="small"
               class="ac-select"
               aria-label="模型"
-              :disabled="agent.settingBusy.value || agent.isStreaming.value"
+              :disabled="settingsDisabled"
               @update:model-value="(v: string) => agent.setModel(v)"
             >
               <el-option
@@ -1560,7 +1593,7 @@ watch(
               size="small"
               class="ac-select"
               aria-label="权限模式"
-              :disabled="agent.settingBusy.value || agent.isStreaming.value"
+              :disabled="settingsDisabled"
               @update:model-value="(v: string) => agent.setMode(v)"
             >
               <el-option
@@ -1579,7 +1612,7 @@ watch(
                 :model-value="booleanValueOf(thinkingOption)"
                 size="small"
                 :aria-label="thinkingOption.name"
-                :disabled="agent.settingBusy.value || agent.isStreaming.value"
+                :disabled="settingsDisabled"
                 @update:model-value="
                   (v: string | number | boolean) =>
                     agent.setConfigOption(thinkingOption!.id, Boolean(v))
@@ -1591,7 +1624,7 @@ watch(
                 size="small"
                 class="ac-select"
                 :aria-label="thinkingOption.name"
-                :disabled="agent.settingBusy.value || agent.isStreaming.value"
+                :disabled="settingsDisabled"
                 @update:model-value="
                   (v: string | number) => agent.setConfigOption(thinkingOption!.id, v)
                 "
@@ -1613,7 +1646,7 @@ watch(
                 :model-value="booleanValueOf(opt)"
                 size="small"
                 :aria-label="opt.name"
-                :disabled="agent.settingBusy.value || agent.isStreaming.value"
+                :disabled="settingsDisabled"
                 @update:model-value="
                   (v: string | number | boolean) => agent.setConfigOption(opt.id, Boolean(v))
                 "
@@ -1624,7 +1657,7 @@ watch(
                 size="small"
                 class="ac-select"
                 :aria-label="opt.name"
-                :disabled="agent.settingBusy.value || agent.isStreaming.value"
+                :disabled="settingsDisabled"
                 @update:model-value="(v: string | number) => agent.setConfigOption(opt.id, v)"
               >
                 <el-option
@@ -1641,7 +1674,38 @@ watch(
             <span v-else class="ac-session-id mono" :title="agent.activeSessionId.value">
               {{ agent.activeSessionId.value.slice(0, 8) }}
             </span>
+            <span
+              v-if="agent.isPreviewingSession?.value"
+              class="ac-preview-tag"
+              data-session-mode="readonly-preview"
+            >
+              只读预览
+            </span>
             <span v-if="agent.connecting.value" class="ac-muted">正在连接 ACP…</span>
+          </div>
+
+          <div
+            v-if="agent.isPreviewingSession?.value"
+            class="ac-banner is-info ac-preview-banner"
+            data-session-mode="readonly-preview"
+            role="status"
+          >
+            <span>
+              当前为只读回放预览<template v-if="agent.activeInstanceSessionId?.value"
+                >（当前激活会话：<code>{{ agent.activeInstanceSessionId.value.slice(0, 8) }}</code
+                >）</template
+              >；发送消息、修改设置或点击右侧按钮将激活此会话。
+            </span>
+            <el-button
+              size="small"
+              type="primary"
+              plain
+              class="ac-activate-session-btn"
+              :loading="activatingSession"
+              :disabled="Boolean(sendBlockedHint)"
+              @click="activatePreviewSession()"
+              >激活此会话</el-button
+            >
           </div>
 
           <div v-if="sendBlockedHint" class="ac-banner is-warn" role="status">
@@ -2547,6 +2611,40 @@ watch(
 .ac-phase-tag-elapsed {
   color: var(--text-faint);
   font-feature-settings: 'tnum';
+}
+.ac-session-active-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in oklch, var(--success) 42%, transparent);
+  background: color-mix(in oklch, var(--success) 12%, transparent);
+  color: var(--success);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.ac-preview-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in oklch, var(--brand) 38%, transparent);
+  background: color-mix(in oklch, var(--brand) 10%, transparent);
+  color: var(--brand);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.ac-preview-banner {
+  justify-content: space-between;
+}
+.ac-activate-session-btn {
+  margin-left: auto;
+  flex: 0 0 auto;
 }
 /* 会话列表执行标记：执行中 / 待审批 / 等待回答 / 结果待确认（与 live 圆点分离） */
 .ac-session-exec-mark {

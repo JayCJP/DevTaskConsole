@@ -443,4 +443,247 @@ describe('useStoryAgentSession 多会话状态隔离与后台进度', () => {
     await wrapper.find('.job-output-scroll-bottom-btn').trigger('click')
     expect(scrollTo).toHaveBeenCalled()
   })
+
+  it('在途切换 B 仅作只读回放预览并从 /status 元数据缓存填充设置与斜杠命令；A 结束后不被动抢占激活，显式激活后切活', async () => {
+    const { sse } = setupMultiSession()
+    const rpcMethods: Array<{ method: string; sessionId?: string }> = []
+    const activateCalls: string[] = []
+    let turnBusy = false
+    let activeOnNode = 'session-a'
+
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.includes('/sessions/session-b/replay')) {
+        return {
+          sessionId: 'session-b',
+          events: [
+            {
+              sessionUpdate: 'agent_message_chunk',
+              messageId: 'hist-b',
+              content: { type: 'text', text: 'B 只读历史' },
+              _meta: { 'codebuddy.ai/messageId': 'hist-b' },
+            },
+          ],
+        }
+      }
+      if (path.includes('/replay')) {
+        return { sessionId: 'session-a', events: [] }
+      }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      if (path.includes('/sessions/session-a/status')) {
+        return {
+          storyId: 'story-1',
+          sessionId: 'session-a',
+          tracked: turnBusy,
+          activeSessionId: activeOnNode,
+          metadata: {
+            availableModels: [
+              { modelId: 'model-a', name: 'Model A' },
+              { modelId: 'model-b', name: 'Model B' },
+            ],
+            availableModes: [{ id: 'default', name: '默认' }],
+            configOptions: [
+              {
+                type: 'select',
+                id: 'thought_level',
+                name: '思考深度',
+                currentValue: 'medium',
+                options: [{ value: 'medium', name: '中' }],
+              },
+            ],
+            availableCommands: [{ name: 'plan', description: '规划方案' }],
+            currentModelId: 'model-a',
+            currentModeId: 'default',
+            source: 'session',
+            updatedAt: 100,
+          },
+        }
+      }
+      if (path.includes('/sessions/session-b/status')) {
+        return {
+          storyId: 'story-1',
+          sessionId: 'session-b',
+          tracked: false,
+          activeSessionId: activeOnNode,
+          ...(turnBusy
+            ? {
+                instanceBusy: {
+                  kind: 'turn',
+                  storyId: 'story-1',
+                  sessionId: 'session-a',
+                  turnId: 'turn-a',
+                },
+              }
+            : {}),
+          metadata: {
+            availableModels: [
+              { modelId: 'model-a', name: 'Model A' },
+              { modelId: 'model-b', name: 'Model B' },
+            ],
+            availableModes: [{ id: 'default', name: '默认' }],
+            configOptions: [
+              {
+                type: 'select',
+                id: 'thought_level',
+                name: '思考深度',
+                currentValue: 'medium',
+                options: [{ value: 'medium', name: '中' }],
+              },
+            ],
+            availableCommands: [{ name: 'plan', description: '规划方案' }],
+            currentModelId: 'model-b',
+            currentModeId: 'default',
+            source: 'session',
+            updatedAt: 100,
+          },
+        }
+      }
+      return {}
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init: { body?: string; signal?: AbortSignal } = {}) => {
+        const url = String(input)
+        if (url.startsWith('/api/v1/events')) {
+          return sse.response({ signal: init.signal })
+        }
+        if (url.includes('/sessions/session-a/prompt')) {
+          turnBusy = true
+          return new Response(
+            JSON.stringify({ turnId: 'turn-a', status: 'accepted', duplicate: false }),
+            { status: 202, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (url.includes('/sessions/session-b/activate')) {
+          activateCalls.push(url)
+          if (turnBusy) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  code: 'STORY_TURN_BUSY',
+                  busyKind: 'turn',
+                  busySessionId: 'session-a',
+                  message: 'busy',
+                },
+              }),
+              { status: 409, headers: { 'content-type': 'application/json' } },
+            )
+          }
+          activeOnNode = 'session-b'
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              storyId: 'story-1',
+              sessionId: 'session-b',
+              activeSessionId: 'session-b',
+              resumed: true,
+              result: {
+                models: {
+                  availableModels: [
+                    { modelId: 'model-a', name: 'Model A' },
+                    { modelId: 'model-b', name: 'Model B' },
+                  ],
+                  currentModelId: 'model-b',
+                },
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (url.endsWith('/acp')) {
+          const parsed = JSON.parse(String(init.body ?? '{}')) as {
+            id?: number
+            method?: string
+            params?: { sessionId?: string }
+          }
+          rpcMethods.push({
+            method: String(parsed.method ?? ''),
+            sessionId: parsed.params?.sessionId,
+          })
+          return sseResponse([{ jsonrpc: '2.0', id: parsed.id ?? 1, result: {} }])
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-1', 'session-a')
+    await flushAsync()
+    expect(agent.activeInstanceSessionId.value).toBe('session-a')
+    expect(agent.isPreviewingSession.value).toBe(false)
+
+    // 启动 A 的在途轮次
+    expect(await agent.sendPrompt('A 执行中')).toBe(true)
+    sse.push({
+      type: 'turn.accepted',
+      sequence: 1,
+      sessionSequence: 1,
+      generation: 7,
+      storyId: 'story-1',
+      sessionId: 'session-a',
+      turnId: 'turn-a',
+      status: 'accepted',
+      execution: { turnId: 'turn-a', state: 'running', phase: 'preparing' },
+    })
+    await flushAsync()
+
+    // 切到 B：只读预览、不发 session/resume(B)、保留草稿、设置栏与斜杠命令完整可用
+    await agent.openSession('story-1', 'session-b')
+    await flushAsync()
+    agent.setDraft('session-b', 'B 预览草稿')
+    expect(
+      rpcMethods.some(
+        (m) =>
+          (m.method === 'session/resume' || m.method === 'session/load') &&
+          m.sessionId === 'session-b',
+      ),
+    ).toBe(false)
+    expect(agent.activeInstanceSessionId.value).toBe('session-a')
+    expect(agent.isPreviewingSession.value).toBe(true)
+    expect(agent.actionError.value).toBe('')
+    expect(agent.conversation.value.messages.map((m) => m.content)).toContain('B 只读历史')
+    expect(agent.conversation.value.settings.availableModels).toHaveLength(2)
+    expect(agent.conversation.value.settings.currentModelId).toBe('model-b')
+    expect(agent.availableCommands.value.map((c) => c.name)).toContain('plan')
+    expect(agent.settingsUnavailable.value).toBe(false)
+
+    // A 在途期间尝试显式激活 B：409 冲突提示
+    expect(await agent.activateSession('story-1', 'session-b')).toBe(false)
+    expect(agent.actionError.value).toContain('正在执行轮次')
+    expect(agent.actionError.value).toContain('session-')
+
+    // A 结束后：绝不后台自动抢占激活 B；草稿继续保留
+    turnBusy = false
+    sse.push({
+      type: 'turn.finished',
+      sequence: 2,
+      sessionSequence: 2,
+      generation: 7,
+      storyId: 'story-1',
+      sessionId: 'session-a',
+      turnId: 'turn-a',
+      status: 'completed',
+      execution: { turnId: 'turn-a', state: 'completed' },
+    })
+    await flushAsync()
+    expect(
+      rpcMethods.some(
+        (m) =>
+          (m.method === 'session/resume' || m.method === 'session/load') &&
+          m.sessionId === 'session-b',
+      ),
+    ).toBe(false)
+    expect(activateCalls).toHaveLength(1)
+    expect(agent.activeInstanceSessionId.value).toBe('session-a')
+    expect(agent.isPreviewingSession.value).toBe(true)
+    expect(agent.activeDraft.value).toBe('B 预览草稿')
+
+    // 空闲后显式点击激活 B：切活成功
+    expect(await agent.activateSession('story-1', 'session-b')).toBe(true)
+    expect(activateCalls).toHaveLength(2)
+    expect(agent.activeInstanceSessionId.value).toBe('session-b')
+    expect(agent.isPreviewingSession.value).toBe(false)
+  })
 })

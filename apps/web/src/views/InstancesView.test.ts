@@ -8,10 +8,24 @@ const resolveInterruptionMock = vi.fn(async () => undefined)
 const syncActiveSessionMock = vi.fn(async () => true)
 const openSessionMock = vi.fn(async () => undefined)
 const refreshLiveSessionMock = vi.fn(async () => undefined)
+const activateSessionMock = vi.fn(async () => true)
 const instanceGroupsRef = ref<Array<Record<string, unknown>>>([])
 const sessionsByStoryRef = ref<Record<string, Array<Record<string, unknown>>>>({})
 const conversationRef = ref<AcpConversationState>(createEmptyConversationState())
 const isStreamingRef = ref(false)
+const activeInstanceSessionIdRef = ref<string | null>('session-1')
+const isPreviewingSessionRef = ref(false)
+const instanceBusyRef = ref<{
+  kind?: 'turn' | 'cron'
+  storyId?: string
+  sessionId?: string
+  taskId?: string
+  turnId?: string
+} | null>(null)
+const sessionSendingBlockedRef = ref(false)
+const availableCommandsRef = ref<Array<{ name: string; description: string; inputHint?: string }>>(
+  [],
+)
 const turnExecutionRef = ref<{
   active: boolean
   state?: string
@@ -100,6 +114,9 @@ vi.mock('../composables/useStoryAgentSession', () => ({
       messageCount: 1,
     }),
     activeLiveSession: ref(undefined),
+    activeInstanceSessionId: activeInstanceSessionIdRef,
+    isPreviewingSession: isPreviewingSessionRef,
+    instanceBusy: instanceBusyRef,
     conversation: conversationRef,
     sessionCost: ref(null),
     historyLoading: ref(false),
@@ -114,7 +131,7 @@ vi.mock('../composables/useStoryAgentSession', () => ({
     syncActiveSession: syncActiveSessionMock,
     writerOccupiedByExternal: writerOccupiedByExternalRef,
     writerOccupiedByCron: writerOccupiedByCronRef,
-    availableCommands: ref([]),
+    availableCommands: availableCommandsRef,
     sessionExecutionMarks: computed(() => ({})),
     turnExecution: turnExecutionRef,
     actionError: actionErrorRef,
@@ -126,6 +143,7 @@ vi.mock('../composables/useStoryAgentSession', () => ({
     focusStoryWorkspace: vi.fn(),
     createNewSession: vi.fn(),
     openSession: openSessionMock,
+    activateSession: activateSessionMock,
     settingsUnavailable: ref(false),
     sendPrompt: sendPromptMock,
     cancelTurn: vi.fn(),
@@ -150,7 +168,7 @@ vi.mock('../composables/useStoryAgentSession', () => ({
     setDraft: vi.fn((_sessionId: string | null, value: string) => {
       activeDraftRef.value = value
     }),
-    sessionSendingBlocked: ref(false),
+    sessionSendingBlocked: sessionSendingBlockedRef,
     unseenUpdateCount: ref(0),
     setScrollState: vi.fn(),
   }),
@@ -164,6 +182,12 @@ describe('InstancesView AskUserQuestion、Teammate 与 Team 状态栏集成', ()
     syncActiveSessionMock.mockClear()
     openSessionMock.mockClear()
     refreshLiveSessionMock.mockClear()
+    activateSessionMock.mockClear()
+    activeInstanceSessionIdRef.value = 'session-1'
+    isPreviewingSessionRef.value = false
+    instanceBusyRef.value = null
+    sessionSendingBlockedRef.value = false
+    availableCommandsRef.value = []
     instanceGroupsRef.value = []
     sessionsByStoryRef.value = {}
     sendPromptMock.mockClear()
@@ -488,6 +512,76 @@ describe('InstancesView AskUserQuestion、Teammate 与 Team 状态栏集成', ()
       expect(alert.exists()).toBe(true)
       expect(alert.text()).toContain('定时巡检任务（task-daily）正在占用当前实例')
       expect(activeDraftRef.value).toBe('待发送草稿')
+    } finally {
+      await wrapper.vm.$nextTick()
+      wrapper.unmount()
+    }
+  })
+
+  it('区分唯一激活会话与只读预览态：展示「激活此会话」入口、保持设置栏与斜杠菜单非空可用，在途忙态阻止冲突发送与改设置', async () => {
+    instanceGroupsRef.value = [
+      {
+        key: 'ws-1',
+        name: '工作区 1',
+        missingProjects: [],
+        project: { name: 'demo', branch: 'main' },
+        stories: [{ storyId: 'story-1', title: '测试 Story', workspacePath: '/tmp/ws' }],
+      },
+    ]
+    sessionsByStoryRef.value = {
+      'story-1': [
+        { id: 'session-1', name: '预览会话 1', createdAt: 1, updatedAt: 1 },
+        { id: 'session-2', name: '激活会话 2', createdAt: 2, updatedAt: 2 },
+      ],
+    }
+    activeInstanceSessionIdRef.value = 'session-2'
+    isPreviewingSessionRef.value = true
+    conversationRef.value.settings = {
+      availableModels: [{ modelId: 'model-a', name: 'Model A' }],
+      currentModelId: 'model-a',
+      availableModes: [{ id: 'default', name: '默认' }],
+      currentModeId: 'default',
+      configOptions: [],
+    }
+    availableCommandsRef.value = [{ name: 'plan', description: '规划方案' }]
+
+    const wrapper = mount(InstancesView, { global: { plugins: [ElementPlus] } })
+    try {
+      await wrapper.vm.$nextTick()
+
+      // 侧边栏明确标识 session-2 为当前实例唯一激活会话，session-1 不标
+      const sessionItems = wrapper.findAll('.ac-session-item')
+      expect(sessionItems).toHaveLength(2)
+      expect(sessionItems[0]!.find('.ac-session-active-badge').exists()).toBe(false)
+      expect(sessionItems[1]!.find('.ac-session-active-badge').text()).toBe('激活会话')
+
+      // 预览态标签 + 横幅 + 显式「激活此会话」按钮
+      expect(wrapper.find('.ac-preview-tag').text()).toBe('只读预览')
+      const previewBanner = wrapper.find('.ac-preview-banner')
+      expect(previewBanner.exists()).toBe(true)
+      expect(previewBanner.text()).toContain('只读回放预览')
+      const activateBtn = previewBanner.find('.ac-activate-session-btn')
+      expect(activateBtn.exists()).toBe(true)
+      await activateBtn.trigger('click')
+      expect(activateSessionMock).toHaveBeenCalledWith('story-1', 'session-1')
+
+      // 顶部设置栏与 `/` 斜杠命令菜单在只读预览下非空可用
+      expect(wrapper.find('[aria-label="模型"]').exists()).toBe(true)
+      expect(wrapper.find('[aria-label="权限模式"]').exists()).toBe(true)
+      const textarea = wrapper.find('textarea')
+      await textarea.setValue('/p')
+      await textarea.trigger('input')
+      await wrapper.vm.$nextTick()
+      expect(wrapper.text()).toContain('/plan')
+
+      // 在途期间（如另一会话正在运行）：阻止冲突发送、激活与改设置
+      sessionSendingBlockedRef.value = true
+      instanceBusyRef.value = { kind: 'turn', storyId: 'story-1', sessionId: 'session-2' }
+      await wrapper.vm.$nextTick()
+      expect(wrapper.text()).toContain('不可发送')
+      const sendBtn = wrapper.findAll('button').find((btn) => btn.text().trim() === '发送')!
+      expect((sendBtn.element as HTMLButtonElement).disabled).toBe(true)
+      expect((activateBtn.element as HTMLButtonElement).disabled).toBe(true)
     } finally {
       await wrapper.vm.$nextTick()
       wrapper.unmount()

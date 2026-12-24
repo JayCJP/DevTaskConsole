@@ -1,6 +1,21 @@
 import { randomUUID } from 'node:crypto'
-import { consoleSessionKey, consoleStoryKeyPrefix, isRecord } from '@devtask/shared'
-import { readAcpRpcReply } from './acp-turn-helpers.js'
+import {
+  consoleSessionKey,
+  consoleStoryKeyPrefix,
+  isConfigValue,
+  isRecord,
+  parseAcpModes,
+  parseAcpModels,
+  parseAvailableCommands,
+  parseConfigOptions,
+  type AcpAvailableCommand,
+  type AcpConfigOption,
+  type AcpConfigValue,
+  type AcpModeOption,
+  type AcpModelOption,
+  type AcpSessionMetadataSnapshot,
+} from '@devtask/shared'
+import { readAcpRpcReply, type AcpReplyStreamUpdate } from './acp-turn-helpers.js'
 import type { InstanceBusyOwner } from './acp-turn-types.js'
 import { CodeBuddyApiError, unwrapCodeBuddyData, type CodeBuddyApi } from './codebuddy-api.js'
 import { StoryServiceStoppedError, type StoryService } from './story-service-supervisor.js'
@@ -123,6 +138,33 @@ function readInitializeMetadata(payload: unknown): {
   }
 }
 
+/** 按实例缓存的最近一次能力元数据（来自 session/new 或 session/resume） */
+interface CachedInstanceMetadata {
+  availableModels: AcpModelOption[]
+  availableModes: AcpModeOption[]
+  configOptions: AcpConfigOption[]
+  availableCommands: AcpAvailableCommand[]
+  defaultModelId?: string
+  defaultModeId?: string
+  updatedAt: number
+}
+
+/** 按需求 + 会话记忆的最近已知配置选型 */
+interface CachedSessionSettings {
+  currentModelId?: string
+  currentModeId?: string
+  configOptions?: AcpConfigOption[]
+  updatedAt: number
+}
+
+/** 深拷贝配置项列表，避免调用方/缓存互相污染 */
+function cloneConfigOptions(options: readonly AcpConfigOption[]): AcpConfigOption[] {
+  return options.map((opt) => ({
+    ...opt,
+    options: opt.options.map((sub) => ({ ...sub })),
+  }))
+}
+
 /**
  * 维护 Node 侧按实例复用的 ACP 逻辑连接。
  * 浏览器不再持有 connectionId；connect/initialize 的并发调用合并为一次上游握手。
@@ -143,6 +185,10 @@ export class AcpConnectionOwner {
   private readonly busyOwners = new Map<string, { owner: InstanceBusyOwner; leaseId: string }>()
   /** 正在执行的主会话控制/设置操作计数（保护激活/改设置在途期间不被定时巡检抢占） */
   private readonly controlActiveCounts = new Map<string, number>()
+  /** 实例级能力元数据缓存（按 storyId 保存最近一次 session/new 或 session/resume 的可用项） */
+  private readonly instanceMetadata = new Map<string, CachedInstanceMetadata>()
+  /** 会话级最近已知配置选型缓存（按 `storyId \0 sessionId` 保存） */
+  private readonly sessionSettings = new Map<string, CachedSessionSettings>()
 
   /**
    * @param deps 连接所有者依赖
@@ -577,7 +623,252 @@ export class AcpConnectionOwner {
     })()
   }
 
-  /** 释放所有连接（服务关闭时调用；不发起上游请求） */
+  /**
+   * 取得或初始化某实例的能力元数据缓存条目。
+   */
+  private ensureInstanceMetadata(storyId: string): CachedInstanceMetadata {
+    let entry = this.instanceMetadata.get(storyId)
+    if (!entry) {
+      entry = {
+        availableModels: [],
+        availableModes: [],
+        configOptions: [],
+        availableCommands: [],
+        updatedAt: Date.now(),
+      }
+      this.instanceMetadata.set(storyId, entry)
+    }
+    return entry
+  }
+
+  /**
+   * 取得或初始化某会话的最近已知配置缓存条目。
+   */
+  private ensureSessionSettings(storyId: string, sessionId: string): CachedSessionSettings {
+    const key = consoleSessionKey(storyId, sessionId)
+    let entry = this.sessionSettings.get(key)
+    if (!entry) {
+      entry = { updatedAt: Date.now() }
+      this.sessionSettings.set(key, entry)
+    }
+    return entry
+  }
+
+  /**
+   * 从 `session/new` / `session/resume` / `session/load` 的 JSON-RPC result 采集实例能力元数据与会话选型。
+   * @param storyId 需求 ID
+   * @param sessionId 目标会话 ID（缺省时仅刷新实例级能力元数据）
+   * @param result JSON-RPC result
+   */
+  recordSessionInitResult(storyId: string, sessionId: string | undefined, result: unknown): void {
+    if (!storyId || !isRecord(result)) return
+    const now = Date.now()
+    const inst = this.ensureInstanceMetadata(storyId)
+    let instTouched = false
+
+    const models = parseAcpModels(result.models)
+    if (models.availableModels?.length) {
+      inst.availableModels = models.availableModels.map((m) => ({ ...m }))
+      instTouched = true
+    }
+    if (models.currentModelId) {
+      inst.defaultModelId = models.currentModelId
+      instTouched = true
+    }
+
+    const modes = parseAcpModes(result.modes)
+    if (modes.availableModes?.length) {
+      inst.availableModes = modes.availableModes.map((m) => ({ ...m }))
+      instTouched = true
+    }
+    if (modes.currentModeId) {
+      inst.defaultModeId = modes.currentModeId
+      instTouched = true
+    }
+
+    const parsedConfigs = Array.isArray(result.configOptions)
+      ? parseConfigOptions(result.configOptions).options
+      : undefined
+    if (parsedConfigs?.length) {
+      inst.configOptions = cloneConfigOptions(parsedConfigs)
+      instTouched = true
+    }
+    if (instTouched) inst.updatedAt = now
+
+    if (sessionId) {
+      const sess = this.ensureSessionSettings(storyId, sessionId)
+      if (models.currentModelId) sess.currentModelId = models.currentModelId
+      if (modes.currentModeId) sess.currentModeId = modes.currentModeId
+      if (parsedConfigs?.length) sess.configOptions = cloneConfigOptions(parsedConfigs)
+      sess.updatedAt = now
+    }
+  }
+
+  /**
+   * 从 `session/update` 通知采集能力元数据与会话选型（含 `available_commands_update` 等）。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID（可选）
+   * @param update `SessionUpdate` 对象
+   */
+  recordSessionUpdateMetadata(
+    storyId: string,
+    sessionId: string | undefined,
+    update: Record<string, unknown>,
+  ): void {
+    if (!storyId || !isRecord(update)) return
+    const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
+    if (!kind) return
+    const now = Date.now()
+
+    if (kind === 'available_commands_update' && Array.isArray(update.availableCommands)) {
+      const inst = this.ensureInstanceMetadata(storyId)
+      inst.availableCommands = parseAvailableCommands(update.availableCommands)
+      inst.updatedAt = now
+      return
+    }
+
+    if (kind === 'config_option_update' && Array.isArray(update.configOptions)) {
+      const options = parseConfigOptions(update.configOptions).options
+      const inst = this.ensureInstanceMetadata(storyId)
+      if (options.length > 0 || inst.configOptions.length === 0) {
+        inst.configOptions = cloneConfigOptions(options)
+        inst.updatedAt = now
+      }
+      if (sessionId) {
+        const sess = this.ensureSessionSettings(storyId, sessionId)
+        sess.configOptions = cloneConfigOptions(options)
+        sess.updatedAt = now
+      }
+      return
+    }
+
+    if (kind === 'model_update') {
+      const models = parseAcpModels(update)
+      const directModelId =
+        typeof update.modelId === 'string' && update.modelId ? update.modelId : undefined
+      const currentModelId = models.currentModelId ?? directModelId
+      const inst = this.ensureInstanceMetadata(storyId)
+      if (models.availableModels?.length) {
+        inst.availableModels = models.availableModels.map((m) => ({ ...m }))
+        inst.updatedAt = now
+      }
+      if (currentModelId) {
+        inst.defaultModelId = currentModelId
+        inst.updatedAt = now
+        if (sessionId) {
+          const sess = this.ensureSessionSettings(storyId, sessionId)
+          sess.currentModelId = currentModelId
+          sess.updatedAt = now
+        }
+      }
+      return
+    }
+
+    if (kind === 'mode_update' || kind === 'current_mode_update') {
+      const modes = parseAcpModes(update)
+      const directModeId =
+        typeof update.modeId === 'string' && update.modeId ? update.modeId : undefined
+      const currentModeId = modes.currentModeId ?? directModeId
+      const inst = this.ensureInstanceMetadata(storyId)
+      if (modes.availableModes?.length) {
+        inst.availableModes = modes.availableModes.map((m) => ({ ...m }))
+        inst.updatedAt = now
+      }
+      if (currentModeId) {
+        inst.defaultModeId = currentModeId
+        inst.updatedAt = now
+        if (sessionId) {
+          const sess = this.ensureSessionSettings(storyId, sessionId)
+          sess.currentModeId = currentModeId
+          sess.updatedAt = now
+        }
+      }
+    }
+  }
+
+  /**
+   * 在托管设置（`set_model` / `set_mode` / `set_config_option`）成功后更新某会话最近已知配置。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param selection 成功的设置变更
+   */
+  recordSessionSettingSelection(
+    storyId: string,
+    sessionId: string,
+    selection: {
+      modelId?: string
+      modeId?: string
+      configOptions?: AcpConfigOption[]
+      configSelection?: { configId: string; value: AcpConfigValue }
+    },
+  ): void {
+    if (!storyId || !sessionId) return
+    const now = Date.now()
+    const sess = this.ensureSessionSettings(storyId, sessionId)
+    if (selection.modelId) sess.currentModelId = selection.modelId
+    if (selection.modeId) sess.currentModeId = selection.modeId
+    if (selection.configOptions?.length) {
+      sess.configOptions = cloneConfigOptions(selection.configOptions)
+      const inst = this.ensureInstanceMetadata(storyId)
+      if (inst.configOptions.length === 0) {
+        inst.configOptions = cloneConfigOptions(selection.configOptions)
+        inst.updatedAt = now
+      }
+    } else if (selection.configSelection && isConfigValue(selection.configSelection.value)) {
+      const base = sess.configOptions ?? this.instanceMetadata.get(storyId)?.configOptions ?? []
+      if (base.length > 0) {
+        sess.configOptions = cloneConfigOptions(base).map((opt) =>
+          opt.id === selection.configSelection!.configId
+            ? { ...opt, currentValue: selection.configSelection!.value }
+            : opt,
+        )
+      }
+    }
+    sess.updatedAt = now
+  }
+
+  /**
+   * 读取某实例缓存的能力元数据与指定会话最近已知选型（纯只读内存，不发起上游请求）。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @returns 合并后的元数据快照；无任何可用缓存时返回 undefined
+   */
+  getSessionMetadata(storyId: string, sessionId: string): AcpSessionMetadataSnapshot | undefined {
+    const inst = this.instanceMetadata.get(storyId)
+    const sess = sessionId
+      ? this.sessionSettings.get(consoleSessionKey(storyId, sessionId))
+      : undefined
+    if (!inst && !sess) return undefined
+    const availableModels = inst?.availableModels.map((m) => ({ ...m })) ?? []
+    const availableModes = inst?.availableModes.map((m) => ({ ...m })) ?? []
+    const availableCommands = inst?.availableCommands.map((c) => ({ ...c })) ?? []
+    const configOptions = cloneConfigOptions(sess?.configOptions ?? inst?.configOptions ?? [])
+    const currentModelId = sess?.currentModelId ?? inst?.defaultModelId
+    const currentModeId = sess?.currentModeId ?? inst?.defaultModeId
+    if (
+      availableModels.length === 0 &&
+      availableModes.length === 0 &&
+      availableCommands.length === 0 &&
+      configOptions.length === 0 &&
+      !currentModelId &&
+      !currentModeId
+    ) {
+      return undefined
+    }
+    return {
+      availableModels,
+      availableModes,
+      configOptions,
+      availableCommands,
+      ...(currentModelId ? { currentModelId } : {}),
+      ...(currentModeId ? { currentModeId } : {}),
+      source: sess ? 'session' : 'instance',
+      updatedAt: Math.max(inst?.updatedAt ?? 0, sess?.updatedAt ?? 0),
+    }
+  }
+
+  /**
+   * 释放所有连接（服务关闭时调用；不发起上游请求） */
   releaseAll(): void {
     this.busyOwners.clear()
     this.controlActiveCounts.clear()
@@ -664,7 +955,7 @@ export class AcpConnectionOwner {
     sessionId: string,
     operation: (
       connectionId: string,
-      activation: { resumed: boolean; result?: unknown },
+      activation: { resumed: boolean; result?: unknown; updates?: AcpReplyStreamUpdate[] },
     ) => Promise<T>,
     options: {
       cwd?: string
@@ -782,7 +1073,7 @@ export class AcpConnectionOwner {
     connectionId: string,
     sessionId: string,
     options: { cwd?: string; knownService?: Pick<StoryService, 'port' | 'cwd'> } = {},
-  ): Promise<{ resumed: boolean; result?: unknown }> {
+  ): Promise<{ resumed: boolean; result?: unknown; updates?: AcpReplyStreamUpdate[] }> {
     if (this.getActiveSessionId(storyId) === sessionId) {
       return { resumed: false }
     }
@@ -816,8 +1107,16 @@ export class AcpConnectionOwner {
         throw new Error(rpc.error)
       }
     }
+    for (const entry of rpc.updates ?? []) {
+      this.recordSessionUpdateMetadata(storyId, entry.sessionId ?? sessionId, entry.update)
+    }
+    this.recordSessionInitResult(storyId, sessionId, rpc.result)
     this.setActiveSession(storyId, sessionId)
-    return { resumed: true, result: rpc.result }
+    return {
+      resumed: true,
+      result: rpc.result,
+      ...(rpc.updates ? { updates: rpc.updates } : {}),
+    }
   }
 
   /**

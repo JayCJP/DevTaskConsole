@@ -6,40 +6,29 @@
 import {
   isBooleanConfigValue,
   isRecord,
+  parseAcpModes,
+  parseAcpModels,
+  parseAvailableCommands,
   parseConfigOptions,
+  type AcpAvailableCommand,
   type AcpConfigOption,
   type AcpConfigValue,
   type AcpConfigOptionsParseResult,
+  type AcpModeOption,
+  type AcpModelOption,
   type AgentAskQuestion,
 } from '@devtask/shared'
 
 export {
   isBooleanConfigValue,
   parseConfigOptions,
+  type AcpAvailableCommand,
   type AcpConfigOption,
   type AcpConfigOptionsParseResult,
   type AcpConfigValue,
+  type AcpModeOption,
+  type AcpModelOption,
   type AgentAskQuestion,
-}
-
-export interface AcpModelOption {
-  modelId: string
-  name: string
-}
-
-export interface AcpModeOption {
-  id: string
-  name: string
-}
-
-/** ACP 下发的可用斜杠命令（含 Skill），来自 `available_commands_update` */
-export interface AcpAvailableCommand {
-  /** 命令名，不含前导 `/`（可含连字符、冒号、中文） */
-  name: string
-  /** 命令说明，缺失时为空串 */
-  description: string
-  /** 参数输入提示（如 `[prompt]`） */
-  inputHint?: string
 }
 
 export interface AcpSessionSettings {
@@ -393,29 +382,6 @@ export function createEmptyConversationState(): AcpConversationState {
 }
 
 /**
- * 解析 `available_commands_update` 中的 availableCommands 列表（容错丢弃非法条目）。
- * @param rawList 原始 availableCommands 数组（未知类型时视为空）
- * @returns 归一化后的命令清单，保持服务端顺序
- */
-function parseAvailableCommands(rawList: unknown): AcpAvailableCommand[] {
-  if (!Array.isArray(rawList)) return []
-  const result: AcpAvailableCommand[] = []
-  for (const item of rawList) {
-    if (!isRecord(item)) continue
-    const name = pickString(item.name)?.trim()
-    if (!name) continue
-    const input = isRecord(item.input) ? item.input : undefined
-    const inputHint = input ? pickString(input.hint)?.trim() : undefined
-    result.push({
-      name,
-      description: typeof item.description === 'string' ? item.description : '',
-      ...(inputHint ? { inputHint } : {}),
-    })
-  }
-  return result
-}
-
-/**
  * 判断是否为上下文压缩（compact）产生的内部消息：这类消息携带完整历史摘要（cb_summary），
  * 仅用于模型上下文重建，不应出现在对话流界面。兼容两种 _meta 键名。
  * @param meta SessionUpdate._meta
@@ -510,31 +476,13 @@ export function applySessionInitResult(
     configOptions: [...settings.configOptions],
   }
 
-  if (isRecord(result.models)) {
-    const rawModels = Array.isArray(result.models.availableModels)
-      ? result.models.availableModels
-      : []
-    next.availableModels = rawModels.flatMap((m) =>
-      isRecord(m) && typeof m.modelId === 'string'
-        ? [{ modelId: m.modelId, name: typeof m.name === 'string' ? m.name : m.modelId }]
-        : [],
-    )
-    if (typeof result.models.currentModelId === 'string') {
-      next.currentModelId = result.models.currentModelId
-    }
-  }
+  const models = parseAcpModels(result.models)
+  if (models.availableModels) next.availableModels = models.availableModels
+  if (models.currentModelId) next.currentModelId = models.currentModelId
 
-  if (isRecord(result.modes)) {
-    const rawModes = Array.isArray(result.modes.availableModes) ? result.modes.availableModes : []
-    next.availableModes = rawModes.flatMap((m) =>
-      isRecord(m) && typeof m.id === 'string'
-        ? [{ id: m.id, name: typeof m.name === 'string' ? m.name : m.id }]
-        : [],
-    )
-    if (typeof result.modes.currentModeId === 'string') {
-      next.currentModeId = result.modes.currentModeId
-    }
-  }
+  const modes = parseAcpModes(result.modes)
+  if (modes.availableModes) next.availableModes = modes.availableModes
+  if (modes.currentModeId) next.currentModeId = modes.currentModeId
 
   if (Array.isArray(result.configOptions)) {
     next.configOptions = parseConfigOptions(result.configOptions).options

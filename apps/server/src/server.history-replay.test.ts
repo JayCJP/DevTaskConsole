@@ -518,4 +518,47 @@ describe('历史会话恢复与回放一致性服务端契约', () => {
     }
     expect(duringTurnBody.snapshot).toBeUndefined()
   })
+
+  it('在途轮次期间对另一会话发起只读 /replay 与 /status：返回 activeSessionId 与 instanceBusy 且不触发 session/resume', async () => {
+    const env = await startHistoryEnv()
+    const accepted = await fetch(
+      `${env.baseUrl}/api/v1/stories/STORY-1/sessions/sess-history/prompt`,
+      {
+        method: 'POST',
+        headers: { 'x-devtask-token': accessToken, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sendId: 'send-busy-preview',
+          prompt: [{ type: 'text', text: '长任务执行中' }],
+        }),
+      },
+    )
+    expect(accepted.status).toBe(202)
+    const { turnId } = (await accepted.json()) as { turnId: string }
+    await waitFor(() => env.getPrompt() !== undefined)
+    const resumesBeforePreview = env.methods.filter((m) => m === 'session/resume').length
+
+    const [previewReplay, previewStatus] = await Promise.all([
+      fetch(`${env.baseUrl}/api/v1/stories/STORY-1/sessions/sess-other/replay`, {
+        headers: { 'x-devtask-token': accessToken },
+      }),
+      fetch(`${env.baseUrl}/api/v1/stories/STORY-1/sessions/sess-other/status`, {
+        headers: { 'x-devtask-token': accessToken },
+      }),
+    ])
+    expect(previewReplay.status).toBe(200)
+    expect(previewStatus.status).toBe(200)
+    expect(await previewStatus.json()).toMatchObject({
+      storyId: 'STORY-1',
+      sessionId: 'sess-other',
+      tracked: false,
+      activeSessionId: 'sess-history',
+      instanceBusy: {
+        kind: 'turn',
+        storyId: 'STORY-1',
+        sessionId: 'sess-history',
+        turnId,
+      },
+    })
+    expect(env.methods.filter((m) => m === 'session/resume')).toHaveLength(resumesBeforePreview)
+  })
 })

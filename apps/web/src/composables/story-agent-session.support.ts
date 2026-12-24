@@ -2,7 +2,12 @@
  * `useStoryAgentSession` 的类型、常量与纯辅助函数。
  * 不含任何响应式状态或实例级可变状态，便于页面级 SSE 控制器与会话编排复用。
  */
-import { consoleScopedKey, consoleSessionKey, parseConsoleSessionKey } from '@devtask/shared'
+import {
+  consoleScopedKey,
+  consoleSessionKey,
+  parseConsoleSessionKey,
+  type AcpSessionMetadataSnapshot,
+} from '@devtask/shared'
 import type {
   AcpChatMessage,
   AcpConversationState,
@@ -22,6 +27,7 @@ export interface ManagedSettingReply {
   modeId?: string
   configOptions?: unknown[]
   skippedSubItems?: string[]
+  activeSessionId?: string
 }
 
 export interface AcpRpcResult {
@@ -102,11 +108,30 @@ export interface ConsolePendingInteraction {
   receivedAt?: number
 }
 
-/** Node 会话状态响应（含可选历史缓存事件） */
+/** Node 侧 `/status` 返回的实例忙锁占位信息 */
+export interface SessionNodeInstanceBusy {
+  kind?: 'turn' | 'cron'
+  storyId?: string
+  sessionId?: string
+  taskId?: string
+  turnId?: string
+  startedAt?: number
+}
+
+/** Node 会话状态响应（含可选历史缓存事件与实例能力元数据） */
 export interface SessionNodeStatusPayload {
   storyId?: string
   sessionId?: string
   tracked?: boolean
+  activeSessionId?: string
+  connection?: {
+    connected?: boolean
+    connectionId?: string
+    activeSessionId?: string
+    instanceGeneration?: number
+  }
+  instanceBusy?: SessionNodeInstanceBusy
+  metadata?: AcpSessionMetadataSnapshot
   turn?: {
     turnId?: string
     state?: string
