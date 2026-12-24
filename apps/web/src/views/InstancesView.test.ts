@@ -404,14 +404,17 @@ describe('InstancesView AskUserQuestion、Teammate 与 Team 状态栏集成', ()
 
     const wrapper = mount(InstancesView, { global: { plugins: [ElementPlus] } })
     try {
+      await wrapper.vm.$nextTick()
       const buttons = wrapper.findAll('.ac-session-select')
       expect(buttons).toHaveLength(2)
       await buttons[1]!.trigger('click')
+      await wrapper.vm.$nextTick()
 
       expect(openSessionMock).toHaveBeenCalledTimes(1)
       expect(openSessionMock).toHaveBeenCalledWith('story-1', 'session-2', '/tmp/ws')
       expect(refreshLiveSessionMock).not.toHaveBeenCalled()
     } finally {
+      await wrapper.vm.$nextTick()
       wrapper.unmount()
     }
   }, 15_000)
