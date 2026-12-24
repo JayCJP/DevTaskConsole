@@ -7,6 +7,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useConsoleContext } from '../composables/useConsoleContext'
 import { copyToClipboard } from '../utils/clipboard'
+import { summarizeWorkspaceProjects } from '../utils/release-summary'
 
 const {
   loadReleaseGate,
@@ -31,6 +32,7 @@ const {
   buildConfirmItems,
   buildOutcomes,
   requestWorkspaceBuild,
+  requestWorkspacesBuild,
   requestSingleBuild,
   isAppBuilding,
   // 批量发布
@@ -187,17 +189,18 @@ function openSummarizeDialog(): void {
  * 仅统计 projects 数组中的项目名，不包含缺失目录项目。
  * @returns 去重排序后的项目名数组
  */
-const summarizedProjects = computed<string[]>(() => {
-  const names = new Set<string>()
-  const selected = new Set(selectedWorkspaceNames.value)
-  for (const workspace of workspaces.value) {
-    if (!selected.has(workspace.name)) continue
-    for (const project of workspace.projects) {
-      if (project.name) names.add(project.name)
-    }
+const summarizedProjects = computed<string[]>(() =>
+  summarizeWorkspaceProjects(workspaces.value, selectedWorkspaceNames.value),
+)
+
+/**
+ * 把汇总项目按当前所选环境提交批量构建（关闭汇总弹窗后打开构建二次确认弹窗）。
+ */
+function requestSummarizedBuild(): void {
+  if (requestWorkspacesBuild(selectedWorkspaceNames.value)) {
+    summarizeDialogOpen.value = false
   }
-  return Array.from(names).sort((a, b) => a.localeCompare(b))
-})
+}
 
 /**
  * 把选中工作区汇总的项目（一行一个）复制到剪贴板，成功/失败均给出 toast 提示。
@@ -906,7 +909,7 @@ async function copySummarizedProjects(): Promise<void> {
     <div class="release-confirm-list">
       <div
         v-for="item in buildConfirmItems"
-        :key="`${item.workspace}/${item.app}`"
+        :key="`${item.workspace}/${item.group}/${item.app}`"
         class="release-confirm-row"
       >
         <div class="release-confirm-target">
@@ -977,20 +980,46 @@ async function copySummarizedProjects(): Promise<void> {
     </template>
   </el-dialog>
 
-  <!-- 汇总项目：选择工作区后汇总其项目并复制 -->
+  <!-- 汇总项目：选择工作区后汇总其项目并复制或按所选环境批量构建 -->
   <el-dialog
     v-model="summarizeDialogOpen"
     title="汇总项目"
-    width="min(560px, 94vw)"
+    width="min(600px, 94vw)"
     :close-on-click-modal="false"
   >
     <div class="summarize-dialog-body">
-      <p class="muted">选择要汇总的工作区，项目会去重后按名称排序，一行一个复制。</p>
+      <p class="muted">选择要汇总的工作区，项目会去重后按名称排序，可复制或按所选环境批量构建。</p>
       <el-checkbox-group v-model="selectedWorkspaceNames" class="summarize-workspace-list">
         <el-checkbox v-for="workspace in workspaces" :key="workspace.name" :value="workspace.name"
           >{{ workspace.name }}（{{ workspace.projects.length }} 个项目）</el-checkbox
         >
       </el-checkbox-group>
+      <div class="summarize-env-section">
+        <div class="summarize-env-head">
+          <strong>构建环境</strong>
+          <div class="release-env-facts">
+            <span
+              >构建分支 <code>{{ branchOfEnv(selectedBuildEnv) }}</code></span
+            >
+            <span
+              >build_other <code>{{ buildOtherOf(selectedBuildEnv) }}</code></span
+            >
+          </div>
+        </div>
+        <div class="env-segments" role="group" aria-label="汇总构建环境">
+          <button
+            v-for="env in buildEnvironments"
+            :key="env"
+            type="button"
+            class="env-segment"
+            :class="{ 'is-active': selectedBuildEnv === env, 'is-prod': env === 'prod' }"
+            :aria-pressed="selectedBuildEnv === env"
+            @click="selectBuildEnv(env)"
+          >
+            <span>{{ env }}</span>
+          </button>
+        </div>
+      </div>
       <div class="summarize-result">
         <strong>汇总结果（{{ summarizedProjects.length }} 个项目）</strong>
         <ul v-if="summarizedProjects.length" class="summarize-project-list">
@@ -1000,13 +1029,22 @@ async function copySummarizedProjects(): Promise<void> {
       </div>
     </div>
     <template #footer>
-      <el-button @click="summarizeDialogOpen = false">取消</el-button>
-      <el-button
-        type="primary"
-        :disabled="!summarizedProjects.length"
-        @click="copySummarizedProjects"
-        >复制汇总项目</el-button
-      >
+      <div class="summarize-dialog-footer">
+        <el-button @click="summarizeDialogOpen = false">取消</el-button>
+        <el-button :disabled="!summarizedProjects.length" @click="copySummarizedProjects"
+          >复制汇总项目</el-button
+        >
+        <el-tooltip :disabled="buildAllowed" :content="buildBlockReason" placement="bottom">
+          <span>
+            <el-button
+              type="primary"
+              :disabled="!summarizedProjects.length || !buildAllowed || buildingApps.length > 0"
+              @click="requestSummarizedBuild"
+              >批量构建</el-button
+            >
+          </span>
+        </el-tooltip>
+      </div>
     </template>
   </el-dialog>
 </template>

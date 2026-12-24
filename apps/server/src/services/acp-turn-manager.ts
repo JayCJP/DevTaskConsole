@@ -151,6 +151,8 @@ interface ManagedTurn {
   lastUpdate?: Record<string, unknown>
   /** 当前轮次的 POST 流是否仍在读取：通知先暂存，POST 结束后按序归并 */
   postActive?: boolean
+  /** POST 流自身是否已收到终态帧（session_end / RPC result / error）或已结束读取 */
+  postTerminal?: boolean
   /** 在本轮之后被「会话清理 / 实例停止 / 服务关闭」失效：旧流回调一律忽略，不再写入或广播 */
   invalidated?: boolean
   /** 本轮已实际入账的更新数量（用于日志中的补齐数量统计） */
@@ -166,6 +168,42 @@ interface ManagedTurn {
 /** 判断工具入参是否已包含结构化 questions 数组 */
 function hasToolInputQuestions(value: unknown): boolean {
   return isRecord(value) && Array.isArray(value.questions)
+}
+
+/**
+ * 判断通知更新是否属于需要即时送达用户的交互与状态关键更新：
+ * POST 仍在读取期间不进 `notifyBuffers` 阻塞，而是立即处理并广播，避免审批卡死或终态延迟。
+ * @param update 归一化后的 SessionUpdate
+ * @returns 需要即时处理返回 true
+ */
+function isImmediateNotifyUpdate(update: Record<string, unknown>): boolean {
+  const kind = update.sessionUpdate
+  if (kind === 'interruption_request' || kind === 'session_end') return true
+  if (kind === 'tool_call') {
+    const toolName =
+      typeof update.toolName === 'string' && update.toolName
+        ? update.toolName
+        : typeof update.title === 'string' && update.title
+          ? update.title
+          : undefined
+    const rawInput =
+      update.rawInput !== undefined && update.rawInput !== null
+        ? update.rawInput
+        : update.input !== undefined && update.input !== null
+          ? update.input
+          : undefined
+    return toolName === 'AskUserQuestion' || hasToolInputQuestions(rawInput)
+  }
+  if (kind === 'session_info_update' && isRecord(update._meta)) {
+    const meta = update._meta
+    return (
+      (meta['codebuddy.ai/interruptionRequest'] !== undefined &&
+        meta['codebuddy.ai/interruptionRequest'] !== null) ||
+      meta['codebuddy.ai/permissionResolved'] === true ||
+      isRecord(meta['codebuddy.ai/agentPhase'])
+    )
+  }
+  return false
 }
 
 /** 通知流中暂存的一条已归属更新（POST 读取期间暂存，结束/退役后按序归并） */
@@ -1321,6 +1359,7 @@ export class AcpTurnManager {
         if (liveAfterHost) {
           // POST 已结束：停止把新通知继续暂存为「POST 读取中」；暂存的 GET 更新按顺序归并
           turn.postActive = false
+          turn.postTerminal = true
           const slot = this.getSessionSlot(storyId, sessionId)
           // 保留归属窗口：迟到的通知仍归并到原轮次（不改写已落定终态），不进入后续新轮次
           if (slot && slot.active === turn) {
@@ -2142,10 +2181,14 @@ export class AcpTurnManager {
         update,
         storyId,
       )
+      if (update.sessionUpdate === 'session_end') {
+        turn.postTerminal = true
+      }
       return
     }
     if (message.id === 1) {
       if (isRecord(message.error)) {
+        turn.postTerminal = true
         const messageText =
           typeof message.error.message === 'string'
             ? message.error.message
@@ -2157,6 +2200,7 @@ export class AcpTurnManager {
         const result = message.result
         const stopReason = typeof result.stopReason === 'string' ? result.stopReason : undefined
         if (stopReason && STOP_REASONS.has(stopReason)) {
+          turn.postTerminal = true
           this.applyStopReason(turn, stopReason, result)
         }
       }
@@ -2345,11 +2389,35 @@ export class AcpTurnManager {
     event: Record<string, unknown>,
     update: Record<string, unknown>,
     storyId: string = turn.key.storyId,
+    options: { allowSettledFlush?: boolean } = {},
   ): boolean {
     if (!this.isTurnLive(turn)) return false
     // 携带显式轮次归属的更新必须与目标轮次匹配；不匹配（迟到/错归属）不写入、不广播执行状态。
     const declaredTurnId = readUpdateTurnId(update)
     if (declaredTurnId && declaredTurnId !== turn.turnId) return false
+    // 已落定明确终态的轮次不再写入或广播滞后的 session.update：
+    // 例外：1) unconfirmed 校准升级；2) POST 结束时冲刷 completed 轮次此前暂存的内容/工具分片（cancelled/error/refusal 不补推）；
+    // 3) GET 提前送达 session_end 时，仍允许未达终态的 POST 主流继续排空在途分片；
+    // 4) 正常完成后的退役归属窗口内（slot.retired），仍允许通知流补齐断线重连途中的文本/思考分片（不改写终态）。
+    if (turn.settled && turn.execution.state !== 'unconfirmed') {
+      const settledCompletedFlush =
+        options.allowSettledFlush === true &&
+        turn.execution.state === 'completed' &&
+        update.sessionUpdate !== 'interruption_request' &&
+        update.sessionUpdate !== 'session_info_update'
+      const drainingPostBeforeTerminal =
+        source === 'post' && !turn.postTerminal && turn.execution.state === 'completed'
+      const retiredGetChunk =
+        source === 'get' &&
+        !turn.postActive &&
+        turn.execution.state === 'completed' &&
+        this.sessionSlots.get(consoleSessionKey(storyId, turn.key.sessionId))?.retired === turn &&
+        (update.sessionUpdate === 'agent_message_chunk' ||
+          update.sessionUpdate === 'agent_thought_chunk')
+      if (!settledCompletedFlush && !drainingPostBeforeTerminal && !retiredGetChunk) {
+        return false
+      }
+    }
     const sessionId = turn.key.sessionId
     const turnId = turn.turnId
     // 执行状态推进在回放去重之前按事件语义处理：重复事件的终态只归并一次，状态推进本身幂等。
@@ -2401,14 +2469,16 @@ export class AcpTurnManager {
     }
     const active = slot.active
     if (active) {
-      if (active.postActive) {
+      const immediate = isImmediateNotifyUpdate(entry.update)
+      if (active.postActive && !immediate) {
+        if (active.settled && active.execution.state !== 'unconfirmed') return
         const key = consoleSessionKey(active.key.storyId, sessionId)
         const buffer = this.notifyBuffers.get(key) ?? []
         if (buffer.length < MAX_NOTIFY_BUFFER) buffer.push(entry)
         this.notifyBuffers.set(key, buffer)
         return
       }
-      this.applyBufferedNotifyNow(slot, entry)
+      this.applyBufferedNotifyNow(slot, entry, { immediate })
       return
     }
     // 活动轮次已退役（POST 结束后的归属窗口）：仍按原轮次归并，不改写其终态
@@ -2433,7 +2503,9 @@ export class AcpTurnManager {
     if (!slot) return 0
     let merged = 0
     for (const entry of buffer) {
-      if (this.applyBufferedNotifyNow(slot, entry)) merged += 1
+      if (this.applyBufferedNotifyNow(slot, entry, { allowSettledFlush: true })) {
+        merged += 1
+      }
     }
     return merged
   }
@@ -2444,17 +2516,23 @@ export class AcpTurnManager {
    * @param entry 通知更新
    * @returns 实际写入回放返回 true
    */
-  private applyBufferedNotifyNow(slot: TurnSlot, entry: BufferedNotifyUpdate): boolean {
+  private applyBufferedNotifyNow(
+    slot: TurnSlot,
+    entry: BufferedNotifyUpdate,
+    options: { immediate?: boolean; allowSettledFlush?: boolean } = {},
+  ): boolean {
     const target = this.resolveNotifyTarget(slot, entry)
     if (!target) return false
-    if (target.postActive) {
+    if (target.postActive && !options.immediate) {
       const key = consoleSessionKey(target.key.storyId, target.key.sessionId)
       const buffer = this.notifyBuffers.get(key) ?? []
       if (buffer.length < MAX_NOTIFY_BUFFER) buffer.push(entry)
       this.notifyBuffers.set(key, buffer)
       return false
     }
-    return this.applyCollectedUpdate(target, 'get', entry.event, entry.update)
+    return this.applyCollectedUpdate(target, 'get', entry.event, entry.update, undefined, {
+      allowSettledFlush: options.allowSettledFlush,
+    })
   }
 
   /**

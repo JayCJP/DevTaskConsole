@@ -21,6 +21,7 @@ import {
 import { createFrameCoalescer } from '../utils/acp-stream'
 import {
   CONSOLE_SSE_BACKOFF_MS,
+  CONSOLE_SSE_HEARTBEAT_TIMEOUT_MS,
   CONSOLE_SSE_STABLE_MS,
   AcpRpcCallError,
   preserveLocalConversationFacts,
@@ -103,6 +104,14 @@ export interface ConsoleEventStreamDeps {
   refreshConsoleSessionStatus: () => Promise<void>
   /** SSE 意外断开后的状态核对：以 Node 状态为准，无法确认时才提示结果待确认 */
   reconcileAfterStreamDisconnect: () => Promise<boolean>
+  /** 可选：收到某会话的有效控制台推进事件时回调，用于重置活跃轮次静默检测计时器 */
+  onSessionActivity?: (storyId: string, sessionId: string) => void
+}
+
+/** 页面级 SSE 控制器可配置选项（主要用于测试注入短超时） */
+export interface ConsoleEventStreamOptions {
+  /** SSE 心跳超时看门狗阈值（毫秒），默认 `CONSOLE_SSE_HEARTBEAT_TIMEOUT_MS`（45_000）；<= 0 表示禁用 */
+  heartbeatTimeoutMs?: number
 }
 
 /** 页面级 SSE 连接控制器（由 `useConsoleEventStream` 返回，供会话编排与测试清理使用） */
@@ -152,6 +161,8 @@ export interface ConsoleEventStreamController {
    * @returns 是否成功重新同步
    */
   resyncActiveSessionFromReplay: () => Promise<boolean>
+  /** 读取最近从 SSE 流控制帧或事件中观测到的控制台代次 */
+  getLastStreamGeneration: () => number | null
 }
 
 /** 内部分发动作：订阅回调与直接注入共用，由本模块闭包执行 */
@@ -160,9 +171,13 @@ type EventDispatcher = (event: ConsoleEventPayload) => void
 /**
  * 创建页面级 SSE 连接控制器（每个 `useStoryAgentSession` 实例一份）。
  * @param deps 会话状态读取与事件分发回调
+ * @param options 可选连接层参数（如测试用短心跳超时）
  * @returns 连接控制器
  */
-export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEventStreamController {
+export function useConsoleEventStream(
+  deps: ConsoleEventStreamDeps,
+  options: ConsoleEventStreamOptions = {},
+): ConsoleEventStreamController {
   /** 页面级 SSE 连接状态（「正在恢复连接」/ 缺口提示等展示依据） */
   const consoleConnection = ref<ConsoleConnectionState>('idle')
   /** 无法补齐事件缺口时的提示文本（空串表示无缺口）；保留当前可见内容不清空 */
@@ -193,6 +208,8 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
   let consoleSseToken = 0
   /** 页面级 SSE 已主动退订（实例停止/销毁）：不再由宿主挂载或后台轮次自动重建订阅 */
   let consoleSseRetired = false
+  /** 最近一次从 SSE 流观测到的服务端代次（用于静默期比对代次变化） */
+  let lastStreamGeneration: number | null = null
 
   /** 实际事件分发器：首次连接时绑定，之后每条事件按归属交给会话编排的处理器 */
   let dispatch: EventDispatcher = () => undefined
@@ -217,6 +234,14 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
       // 订阅控制事件：快照边界游标 / 需要重新同步（缺口提示）；不占会话序号
       if (streamControl === 'snapshot' || streamControl === 'resync.required') {
         const cursor = (event as { cursor?: { sequence?: number; generation?: number } }).cursor
+        const rawGen = (event as { generation?: unknown }).generation
+        const ctrlGen =
+          typeof cursor?.generation === 'number'
+            ? cursor.generation
+            : typeof rawGen === 'number'
+              ? rawGen
+              : undefined
+        if (ctrlGen !== undefined) lastStreamGeneration = ctrlGen
         if (typeof cursor?.sequence === 'number') {
           consoleSseCursor = {
             sequence: cursor.sequence,
@@ -239,6 +264,7 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
       // Node 归并后的事件带全局单调序号与代次：按已消费游标去重，并独立推进重连游标
       const eventSequence = event.sequence
       const eventGeneration = (event as { generation?: number }).generation
+      if (typeof eventGeneration === 'number') lastStreamGeneration = eventGeneration
       if (typeof eventSequence === 'number') {
         const sameAppliedGeneration =
           appliedSseCursor?.generation === undefined ||
@@ -274,6 +300,7 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
                 ...(typeof eventGeneration === 'number' ? { generation: eventGeneration } : {}),
               }
       }
+      deps.onSessionActivity?.(event.storyId, event.sessionId)
       const isExecutionEvent =
         event.type === 'turn.accepted' ||
         event.type === 'turn.status' ||
@@ -391,6 +418,7 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
       consoleSseCursor = null
       appliedSseCursor = null
       consolePendingTail = []
+      lastStreamGeneration = null
     }
   }
 
@@ -520,9 +548,45 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
     const token = readConsoleToken()
     const frame = createFrameCoalescer()
     const url = buildConsoleEventsUrl()
+    const heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? CONSOLE_SSE_HEARTBEAT_TIMEOUT_MS
+    let watchdogTimedOut = false
+    let heartbeatTimeoutTimer: ReturnType<typeof setTimeout> | null = null
+    const clearHeartbeatWatchdog = (): void => {
+      if (heartbeatTimeoutTimer !== null) {
+        clearTimeout(heartbeatTimeoutTimer)
+        heartbeatTimeoutTimer = null
+      }
+    }
+    const resetHeartbeatWatchdog = (): void => {
+      clearHeartbeatWatchdog()
+      if (!(heartbeatTimeoutMs > 0)) return
+      if (controller.signal.aborted || consoleSseRetired || tokenId !== consoleSseToken) return
+      heartbeatTimeoutTimer = setTimeout(() => {
+        heartbeatTimeoutTimer = null
+        if (
+          consoleSseAbortController !== controller ||
+          controller.signal.aborted ||
+          consoleSseRetired ||
+          tokenId !== consoleSseToken
+        ) {
+          return
+        }
+        // 心跳超时：标记为非主动退订的超时断线并立即中止挂死连接，触发状态对账与退避重连
+        watchdogTimedOut = true
+        consoleConnection.value = 'reconnecting'
+        controller.abort()
+      }, heartbeatTimeoutMs)
+    }
+    controller.signal.addEventListener('abort', clearHeartbeatWatchdog, { once: true })
+    const isUnexpectedDisconnect = (): boolean =>
+      (!controller.signal.aborted || watchdogTimedOut) &&
+      tokenId === consoleSseToken &&
+      !consoleSseRetired
     // 每条连接使用独立分发器（共享当前游标与退避/连接状态）；直接注入的事件使用最近一次的分发器
     dispatch = createEventDispatcher(frame)
     void (async () => {
+      resetHeartbeatWatchdog()
+      let streamFailed = false
       try {
         const response = await fetch(url, {
           headers: {
@@ -535,6 +599,7 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
           throw new AcpRpcCallError(`Console events unavailable (HTTP ${response.status}).`)
         }
         consoleConnection.value = 'open'
+        resetHeartbeatWatchdog()
         void deps.refreshConsoleSessionStatus()
         // 稳定判定：持续存活超过阈值后重置退避序号（由独立计时器触发，不依赖消息到达）
         const stabilityTimer = setTimeout(() => {
@@ -549,30 +614,27 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
               dispatch(msg as unknown as ConsoleEventPayload)
             },
             controller.signal,
+            {
+              onActivity: () => {
+                resetHeartbeatWatchdog()
+              },
+            },
           )
         } finally {
           clearTimeout(stabilityTimer)
         }
-        // 先把队列中照常落定的终态/阶段事件，再以 Node 跟踪状态校准未收敛轮次的真实执行状态
-        frame.flushNow()
-        // 流正常结束（无异常抛出）但仍有未收敛轮次：SSE 断开不直接判定成功或待确认，
-        // 以 Node 跟踪状态 / 单会话状态核对后再决定是否进入结果待确认
-        if (!controller.signal.aborted) {
-          void deps.reconcileAfterStreamDisconnect()
-        }
       } catch {
-        // 页面级订阅断开不中止上游轮次：先显示「正在恢复连接」并保留既有内容；
-        // 以 Node 跟踪状态 / 状态快照校准，只有 Node 确实无法确认时才进入「结果待确认」
-        frame.flushNow()
-        if (!controller.signal.aborted) {
-          consoleConnection.value = 'reconnecting'
-          void deps.reconcileAfterStreamDisconnect()
-        }
+        // 页面级订阅断开不中止上游轮次：下方统一展示「正在恢复连接」、保留既有内容并向 Node 状态核对
+        streamFailed = true
       } finally {
+        clearHeartbeatWatchdog()
+        // 先把队列中照常落定的终态/阶段事件冲刷落地，再以 Node 跟踪状态校准未收敛轮次
         frame.flushNow()
         if (consoleSseAbortController === controller) consoleSseAbortController = null
-        // 主动退订（abort / 令牌失效）或实例停止不重连；意外断开 / 读取失败 / 连不上进入退避重连
-        if (!controller.signal.aborted && tokenId === consoleSseToken && !consoleSseRetired) {
+        // 主动退订（abort / 令牌失效）或实例停止不重连；意外断开 / 读取失败 / 心跳超时 / 连不上进入退避重连
+        if (isUnexpectedDisconnect()) {
+          if (streamFailed || watchdogTimedOut) consoleConnection.value = 'reconnecting'
+          void deps.reconcileAfterStreamDisconnect()
           scheduleConsoleReconnect()
         }
       }
@@ -591,5 +653,6 @@ export function useConsoleEventStream(deps: ConsoleEventStreamDeps): ConsoleEven
     stopConsoleEventStream,
     recordConsolePendingTail,
     resyncActiveSessionFromReplay,
+    getLastStreamGeneration: () => lastStreamGeneration,
   }
 }

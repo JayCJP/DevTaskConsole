@@ -2259,6 +2259,30 @@
 .summarize-result {
   margin-top: 16px;
 }
+.summarize-env-section {
+  display: grid;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.summarize-env-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.summarize-dialog-footer {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.summarize-dialog-footer .el-button + .el-button {
+  margin-left: 0;
+}
 .summarize-project-list {
   margin: 8px 0 0;
   padding: 0;

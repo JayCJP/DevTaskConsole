@@ -1,9 +1,16 @@
 import { createServer, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildServer } from './server.js'
 import { StoryServiceSupervisor } from './services/story-service-supervisor.js'
 import { invalidateSessionsCache } from './aggregator/sessions-cache.js'
+import { registerAcpRoutes } from './routes/acp.js'
+import { AcpConnectionOwner } from './services/acp-connection-owner.js'
+import { AcpTurnManager } from './services/acp-turn-manager.js'
+import { CodeBuddyApi } from './services/codebuddy-api.js'
+import type { FastifyInstance } from 'fastify'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
 
 const accessToken = 'd'.repeat(64)
 let upstream: Server | undefined
@@ -103,7 +110,7 @@ function openEventStream(baseUrl: string, query = '') {
  * 启动可控上游与测试服务。每个 session/prompt 均返回一个可继续写入的 SSE 响应。
  * @returns baseUrl、已打开的上游响应写入器（与上游收到的 prompt 方法计数）
  */
-async function startEnvironment() {
+async function startEnvironment(options: { acpSseHeartbeatMs?: number } = {}) {
   const upstreamBodies: Array<Record<string, unknown>> = []
   upstream = createServer((request, response) => {
     const chunks: Buffer[] = []
@@ -172,6 +179,9 @@ async function startEnvironment() {
   app = buildServer({
     token: accessToken,
     logger: false,
+    ...(options.acpSseHeartbeatMs !== undefined
+      ? { acpSseHeartbeatMs: options.acpSseHeartbeatMs }
+      : {}),
     workspacesRoot: 'C:\\workspaces',
     storyServiceSupervisor: supervisor,
     snapshotProvider: async () => ({
@@ -484,4 +494,243 @@ describe('页面级 SSE 自动重连与增量补齐（服务端契约）', () =>
       sessionUpdateFrame({ sessionUpdate: 'session_end', stopReason: 'end_turn' }, sessionId),
     )
   }, 15000)
+
+  it('SSE /api/v1/events 定期写出 : keepalive 注释帧而不污染 JSON 事件流', async () => {
+    const { baseUrl } = await startEnvironment({ acpSseHeartbeatMs: 25 })
+    const controller = new AbortController()
+    controllers.push(controller)
+    const response = await fetch(`${baseUrl}/api/v1/events`, {
+      headers: { 'x-devtask-token': accessToken },
+      signal: controller.signal,
+    })
+    expect(response.status).toBe(200)
+    const reader = response.body!.getReader()
+    const decoder = new TextDecoder()
+    let rawText = ''
+    const deadline = Date.now() + 2000
+    while (Date.now() < deadline) {
+      const keepaliveCount = rawText.split(': keepalive\n\n').length - 1
+      if (keepaliveCount >= 2) break
+      const { done, value } = await reader.read()
+      if (done) break
+      rawText += decoder.decode(value, { stream: true })
+    }
+    expect(rawText).toContain(': keepalive\n\n')
+    const jsonEvents = parseSseEvents(rawText)
+    // 仅包含初始 snapshot 控制帧，心跳注释不会污染 JSON 事件列表
+    expect(jsonEvents).toHaveLength(1)
+    expect(jsonEvents[0]?.stream).toBe('snapshot')
+    controller.abort()
+  })
+
+  it('SSE 心跳在写入异常或连接关闭时立即清理定时器并记录 client_gone', async () => {
+    vi.useFakeTimers()
+    try {
+      const getHandlers = new Map<string, (req: unknown, rep: unknown) => unknown>()
+      const onCloseHooks: Array<() => Promise<void>> = []
+      const fakeApp = {
+        get: (path: string, handler: (req: unknown, rep: unknown) => unknown) => {
+          getHandlers.set(path, handler)
+        },
+        post: vi.fn(),
+        delete: vi.fn(),
+        addHook: (name: string, fn: () => Promise<void>) => {
+          if (name === 'onClose') onCloseHooks.push(fn)
+        },
+      } as unknown as FastifyInstance
+      const api = new CodeBuddyApi()
+      const ensureStoryService = async (storyId: string) => ({
+        storyId,
+        port: 1,
+        cwd: 'C:\\workspaces\\s1',
+        status: 'running' as const,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      })
+      const connectionOwner = new AcpConnectionOwner({ ensureStoryService, api })
+      const turnManager = new AcpTurnManager({ ensureStoryService, api, connectionOwner })
+      const subscriberLogs: Array<Record<string, unknown>> = []
+      registerAcpRoutes(fakeApp, {
+        ensureStoryService,
+        api,
+        connectionOwner,
+        turnManager,
+        sseHeartbeatMs: 50,
+        logAcpSubscriber: (entry) =>
+          subscriberLogs.push(entry as unknown as Record<string, unknown>),
+      })
+
+      const eventsHandler = getHandlers.get('/api/v1/events')
+      expect(eventsHandler).toBeDefined()
+
+      const rawRes = new PassThrough() as PassThrough & {
+        writeHead: ReturnType<typeof vi.fn>
+        flushHeaders: ReturnType<typeof vi.fn>
+        setTimeout: ReturnType<typeof vi.fn>
+      }
+      rawRes.writeHead = vi.fn()
+      rawRes.flushHeaders = vi.fn()
+      rawRes.setTimeout = vi.fn()
+      const rawReq = Object.assign(new EventEmitter(), { setTimeout: vi.fn() })
+
+      let writeCount = 0
+      const origWrite = rawRes.write.bind(rawRes)
+      rawRes.write = ((chunk: unknown, ...rest: unknown[]) => {
+        writeCount += 1
+        if (String(chunk).includes(': keepalive')) {
+          throw new Error('socket write failed')
+        }
+        return (origWrite as (...args: unknown[]) => boolean)(chunk, ...rest)
+      }) as typeof rawRes.write
+
+      const fakeReply = {
+        raw: rawRes,
+        hijack: vi.fn(),
+        code: vi.fn(() => fakeReply),
+        send: vi.fn(),
+      }
+      const fakeRequest = { raw: rawReq, query: {} }
+      eventsHandler!(fakeRequest, fakeReply)
+      expect(rawReq.setTimeout).toHaveBeenCalledWith(0)
+      expect(rawRes.setTimeout).toHaveBeenCalledWith(0)
+
+      const writesBeforeTick = writeCount
+      await vi.advanceTimersByTimeAsync(50)
+      expect(writeCount).toBe(writesBeforeTick + 1)
+      expect(
+        subscriberLogs.some(
+          (entry) => entry.reason === 'client_gone' && entry.outcome === 'dropped',
+        ),
+      ).toBe(true)
+
+      // 定时器已清理：继续推进不再写入
+      const writesAfterGone = writeCount
+      await vi.advanceTimersByTimeAsync(200)
+      expect(writeCount).toBe(writesAfterGone)
+
+      for (const hook of onCloseHooks) await hook()
+      await turnManager.close()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('SSE 心跳受慢订阅者写背压门限约束：积压超过阈值不堆积心跳，持续三次触发 overflow 隔离', async () => {
+    vi.useFakeTimers()
+    try {
+      const getHandlers = new Map<string, (req: unknown, rep: unknown) => unknown>()
+      const onCloseHooks: Array<() => Promise<void>> = []
+      const fakeApp = {
+        get: (path: string, handler: (req: unknown, rep: unknown) => unknown) => {
+          getHandlers.set(path, handler)
+        },
+        post: vi.fn(),
+        delete: vi.fn(),
+        addHook: (name: string, fn: () => Promise<void>) => {
+          if (name === 'onClose') onCloseHooks.push(fn)
+        },
+      } as unknown as FastifyInstance
+      const api = new CodeBuddyApi()
+      const ensureStoryService = async (storyId: string) => ({
+        storyId,
+        port: 1,
+        cwd: 'C:\\workspaces\\s1',
+        status: 'running' as const,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      })
+      const connectionOwner = new AcpConnectionOwner({ ensureStoryService, api })
+      const turnManager = new AcpTurnManager({ ensureStoryService, api, connectionOwner })
+      const subscriberLogs: Array<Record<string, unknown>> = []
+      registerAcpRoutes(fakeApp, {
+        ensureStoryService,
+        api,
+        connectionOwner,
+        turnManager,
+        sseHeartbeatMs: 50,
+        logAcpSubscriber: (entry) =>
+          subscriberLogs.push(entry as unknown as Record<string, unknown>),
+      })
+
+      const eventsHandler = getHandlers.get('/api/v1/events')
+      const rawRes = new PassThrough() as PassThrough & {
+        writeHead: ReturnType<typeof vi.fn>
+        flushHeaders: ReturnType<typeof vi.fn>
+        setTimeout: ReturnType<typeof vi.fn>
+      }
+      rawRes.writeHead = vi.fn()
+      rawRes.flushHeaders = vi.fn()
+      rawRes.setTimeout = vi.fn()
+      let simulatedBackpressure = 0
+      Object.defineProperty(rawRes, 'writableLength', {
+        get: () => simulatedBackpressure,
+        configurable: true,
+      })
+      const rawReq = Object.assign(new EventEmitter(), { setTimeout: vi.fn() })
+      const writtenChunks: string[] = []
+      const origWrite = rawRes.write.bind(rawRes)
+      rawRes.write = ((chunk: unknown, ...rest: unknown[]) => {
+        writtenChunks.push(String(chunk))
+        return (origWrite as (...args: unknown[]) => boolean)(chunk, ...rest)
+      }) as typeof rawRes.write
+
+      const fakeReply = {
+        raw: rawRes,
+        hijack: vi.fn(),
+        code: vi.fn(() => fakeReply),
+        send: vi.fn(),
+      }
+      eventsHandler!({ raw: rawReq, query: {} }, fakeReply)
+      // 初始 snapshot 写出后，模拟客户端 TCP 拥塞导致的写缓冲积压
+      simulatedBackpressure = 5 * 1024 * 1024
+
+      // 前两次心跳检测到积压，仅记录 strike 而不追加写 `: keepalive\n\n`
+      await vi.advanceTimersByTimeAsync(100)
+      expect(writtenChunks.some((c) => c.includes(': keepalive'))).toBe(false)
+      expect(subscriberLogs).toHaveLength(0)
+
+      // 第三次心跳达到慢订阅者阈值：关闭连接并发送 resync.required
+      await vi.advanceTimersByTimeAsync(50)
+      expect(writtenChunks.some((c) => c.includes(': keepalive'))).toBe(false)
+      expect(writtenChunks.some((c) => c.includes('resync.required'))).toBe(true)
+      expect(
+        subscriberLogs.some(
+          (entry) => entry.reason === 'write_backpressure' && entry.outcome === 'dropped',
+        ),
+      ).toBe(true)
+
+      for (const hook of onCloseHooks) await hook()
+      await turnManager.close()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('携带最新游标重连且无遗漏事件时，服务端立即写出 : connected 注释帧避免代理阻塞等待首个心跳', async () => {
+    const { baseUrl } = await startEnvironment({ acpSseHeartbeatMs: 60_000 })
+    const initial = openEventStream(baseUrl)
+    await waitFor(() => initial.events.some((event) => event.stream === 'snapshot'))
+    const snapshot = initial.events.find((event) => event.stream === 'snapshot')!
+    initial.controller.abort()
+    await initial.done
+
+    const controller = new AbortController()
+    controllers.push(controller)
+    const startedAt = Date.now()
+    const res = await fetch(
+      `${baseUrl}/api/v1/events?afterSequence=${snapshot.cursor.sequence}&generation=${snapshot.cursor.generation}`,
+      {
+        headers: { 'x-devtask-token': accessToken },
+        signal: controller.signal,
+      },
+    )
+    expect(res.status).toBe(200)
+    const reader = res.body!.getReader()
+    const decoder = new TextDecoder()
+    const { value, done } = await reader.read()
+    const elapsedMs = Date.now() - startedAt
+    expect(done).toBe(false)
+    expect(decoder.decode(value)).toContain(': connected\n\n')
+    // 首包注释必须毫秒级到达（远小于 60s 心跳周期）
+    expect(elapsedMs).toBeLessThan(2000)
+    controller.abort()
+  })
 })

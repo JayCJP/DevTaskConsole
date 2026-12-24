@@ -202,6 +202,10 @@ export interface SessionExecutionMark {
 export const CONSOLE_SSE_BACKOFF_MS = [1000, 2000, 4000, 8000, 16000, 30000] as const
 /** 连接稳定判定：连上后持续存活超过该时长才重置退避序号 */
 export const CONSOLE_SSE_STABLE_MS = 10_000
+/** 页面级 SSE 心跳超时看门狗阈值（毫秒）：超过该时长未收到任何字节/心跳则主动中止并重连 */
+export const CONSOLE_SSE_HEARTBEAT_TIMEOUT_MS = 45_000
+/** 活跃轮次静默期兜底对账阈值（毫秒）：超过该时长未收到轮次推进事件时只读校验一次状态 */
+export const CONSOLE_SILENT_RECONCILE_MS = 25_000
 
 /** 托管发送 409 的 error.code → 中文提示：按冲突原因给出可执行的下一步 */
 export const PROMPT_CONFLICT_MESSAGES: Record<string, string> = {

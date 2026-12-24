@@ -1,4 +1,4 @@
-import { computed, onUnmounted, ref } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import {
   codeBuddyLiveSessionSchema,
   codeBuddySessionCostSchema,
@@ -39,6 +39,7 @@ import {
 } from '../utils/acp-events'
 import {
   AcpRpcCallError,
+  CONSOLE_SILENT_RECONCILE_MS,
   buildUnconfirmedExecution,
   describePromptConflict,
   findVisibleInterruption,
@@ -49,6 +50,7 @@ import {
   isExecutionStateValue,
   isInterruptionDecision,
   isMethodNotFoundError,
+  isPendingTerminalExecution,
   isRemoteTerminalState,
   managedSendKey,
   preserveLocalConversationFacts,
@@ -91,11 +93,19 @@ export interface ResolveInterruptionOptions {
   feedback?: string
   answers?: AgentAskAnswers
 }
+/** `useStoryAgentSession` 可选配置（主要用于单测注入短超时） */
+export interface UseStoryAgentSessionOptions {
+  /** 页面级 SSE 心跳超时看门狗阈值（毫秒），默认 45_000 */
+  sseHeartbeatTimeoutMs?: number
+  /** 活跃轮次静默期兜底对账阈值（毫秒），默认 25_000 */
+  silentReconcileMs?: number
+}
+
 /**
  * Story 实例的「Sessions 会话管理 + ACP 实时对话」组合式状态管理。
  * 替代过去基于 `AgentJobs`（1 秒轮询 JSONL + 退出后需 respawn）的非实时交互。
  */
-export function useStoryAgentSession() {
+export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) {
   const sessionsByStory = ref<Record<string, CodeBuddySession[]>>({})
   const sessionsLoadingByStory = ref<Record<string, boolean>>({})
   const sessionsErrorByStory = ref<Record<string, string>>({})
@@ -122,35 +132,43 @@ export function useStoryAgentSession() {
    * 页面级 SSE 连接控制器（useConsoleEventStream）：连接状态、游标续传、指数退避重连、
    * `resync.required` 重新同步与断开核对触发。事件归属过滤与会话桶写入通过下方回调注入。
    */
-  const stageLifecycle = useConsoleEventStream({
-    activeStoryId,
-    activeSessionId,
-    scrollAtBottom,
-    unseenUpdateCount,
-    getConversation,
-    ensureConversation,
-    setConversation,
-    isActiveSession,
-    handleCancelRequestedEvent,
-    handleSettingEvent,
-    handleInteractionResolvedEvent,
-    handleTurnInteractionEvent,
-    handleExecutionEvent,
-    handleLegacyTurnFinished,
-    syncSessionResetId,
-    rememberTurnId,
-    bufferInflightTurnUpdate,
-    resolvePendingInflightRestore,
-    restoreInflightTurn,
-    reorderInflightUserMessages: reorderInflightUserMessagesInConversation,
-    lifecycle: {
-      forgetManagedTurn,
-      clearSessionSendRecords,
-      clearStorySendRecords,
+  const stageLifecycle = useConsoleEventStream(
+    {
+      activeStoryId,
+      activeSessionId,
+      scrollAtBottom,
+      unseenUpdateCount,
+      getConversation,
+      ensureConversation,
+      setConversation,
+      isActiveSession,
+      handleCancelRequestedEvent,
+      handleSettingEvent,
+      handleInteractionResolvedEvent,
+      handleTurnInteractionEvent,
+      handleExecutionEvent,
+      handleLegacyTurnFinished,
+      syncSessionResetId,
+      rememberTurnId,
+      bufferInflightTurnUpdate,
+      resolvePendingInflightRestore,
+      restoreInflightTurn,
+      reorderInflightUserMessages: reorderInflightUserMessagesInConversation,
+      lifecycle: {
+        forgetManagedTurn,
+        clearSessionSendRecords,
+        clearStorySendRecords,
+      },
+      refreshConsoleSessionStatus,
+      reconcileAfterStreamDisconnect,
+      onSessionActivity: recordTurnActivity,
     },
-    refreshConsoleSessionStatus,
-    reconcileAfterStreamDisconnect,
-  })
+    {
+      ...(options.sseHeartbeatTimeoutMs !== undefined
+        ? { heartbeatTimeoutMs: options.sseHeartbeatTimeoutMs }
+        : {}),
+    },
+  )
   const {
     consoleConnection,
     consoleConnectionNotice,
@@ -564,6 +582,7 @@ export function useStoryAgentSession() {
     receivedSettingSeqBySession.delete(key)
     clearSessionSendRecords(key)
     clearDeferredRuntimeResume(storyId, sessionId)
+    lastTurnActivityBySession.delete(key)
     if (
       pendingDeleteConfirm.value?.storyId === storyId &&
       pendingDeleteConfirm.value?.sessionId === sessionId
@@ -607,6 +626,9 @@ export function useStoryAgentSession() {
     }
     clearStorySendRecords(storyId)
     clearDeferredRuntimeResume(storyId)
+    for (const key of [...lastTurnActivityBySession.keys()]) {
+      if (key.startsWith(prefix)) lastTurnActivityBySession.delete(key)
+    }
     if (pendingDeleteConfirm.value?.storyId === storyId) pendingDeleteConfirm.value = null
     if (streamingSessionKey.value?.startsWith(prefix)) streamingSessionKey.value = null
     if (inFlightSendKey.value?.startsWith(prefix)) inFlightSendKey.value = null
@@ -1224,6 +1246,413 @@ export function useStoryAgentSession() {
     }
     return true
   }
+
+  /** 每个会话最近一次收到轮次推进事件的时间戳（毫秒），用于静默期兜底对账 */
+  const lastTurnActivityBySession = new Map<string, number>()
+  const silentReconcileMs = options.silentReconcileMs ?? CONSOLE_SILENT_RECONCILE_MS
+  const SYNC_ERROR_MESSAGE = '同步会话最新状态失败，请稍后重试。'
+  let silentReconcileTimer: ReturnType<typeof setTimeout> | null = null
+  let silentReconcileInFlight = false
+  let knownServerGeneration: number | null = null
+  let disposed = false
+  /** 手动/自动同步当前会话在途承诺（同会话并发同步串行/合并，避免竞态写桶） */
+  let activeSyncPromise: Promise<boolean> | null = null
+  let activeSyncKey: string | null = null
+
+  /**
+   * 评估会话桶的内容丰富度（仅作增量保护参考：用于防止回放落后时覆盖本地实时流式内容）。
+   */
+  function measureConversationRichness(bucket: AcpConversationState): number {
+    let score = 0
+    for (const msg of bucket.messages) {
+      score += 1 + msg.content.length + msg.thought.length
+      score += msg.plan.length * 5 + msg.interruptions.length * 5
+      for (const tc of msg.toolCalls) {
+        score += 10 + (tc.inputText?.length ?? 0) + (tc.outputText?.length ?? 0)
+        if (tc.status === 'completed' || tc.status === 'failed') score += 5
+      }
+    }
+    return score
+  }
+
+  /**
+   * 重建活跃轮次对话后，把 `managedAssistantId` 重新绑定到本轮尾部常规助手气泡（若有），
+   * 避免沿用已失效的旧本地占位 ID 而被 `restoreInflightTurn` 追加第二条空白流式气泡。
+   */
+  function rebindStreamingAssistantPlaceholder(
+    rebuilt: AcpConversationState,
+    sessionKey: string,
+    turnId?: string,
+  ): void {
+    let lastUserIdx = -1
+    for (let i = rebuilt.messages.length - 1; i >= 0; i -= 1) {
+      if (rebuilt.messages[i]!.role === 'user') {
+        lastUserIdx = i
+        break
+      }
+    }
+    let trailingAssistant: AcpChatMessage | undefined
+    for (let i = rebuilt.messages.length - 1; i > lastUserIdx; i -= 1) {
+      const candidate = rebuilt.messages[i]!
+      if (
+        candidate.role === 'assistant' &&
+        candidate.kind !== 'compact' &&
+        candidate.kind !== 'teammate'
+      ) {
+        trailingAssistant = candidate
+        break
+      }
+    }
+    if (trailingAssistant) {
+      trailingAssistant.status = 'streaming'
+      rebuilt.managedAssistantId = trailingAssistant.id
+      if (turnId) registerManagedTurn(sessionKey, turnId, trailingAssistant.id)
+    } else {
+      delete rebuilt.managedAssistantId
+    }
+  }
+
+  /** 清理活跃轮次静默检测定时器 */
+  function clearSilentReconcileTimer(): void {
+    if (silentReconcileTimer !== null) {
+      clearTimeout(silentReconcileTimer)
+      silentReconcileTimer = null
+    }
+  }
+
+  /**
+   * 记录某会话收到轮次推进事件的时间；若为当前正在生成中的活跃会话，则重置静默检测定时器。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   */
+  function recordTurnActivity(storyId: string, sessionId: string): void {
+    const key = sessionExecKey(storyId, sessionId)
+    lastTurnActivityBySession.set(key, Date.now())
+    if (!disposed && isActiveSession(storyId, sessionId) && isStreaming.value) {
+      scheduleSilentReconcileTimer()
+    }
+  }
+
+  /**
+   * 基于服务端 `/status` 与 `/replay` 校准指定会话的消息与执行态（保持输入草稿不丢）：
+   * - 若服务端仍跟踪活跃轮次，优先安全更新阶段与待处理交互；仅当本地无消息或手动/代次同步拿到更完整回放时替换并重绑占位，不覆盖本地流式正文、不重复生成占位气泡；
+   * - 若服务端已不再跟踪（`tracked === false`）、进程代次变化或轮次已进入终态/待确认，
+   *   刷新权威回放并收敛本地执行态与消息状态，防止界面卡死在 `running` / `streaming`。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @param preloadedNodeStatus 已查询的 `/status`（避免重复请求）
+   * @param syncOptions.generationChanged 是否检测到服务端代次变化
+   * @param syncOptions.forceReplay 活跃轮次下是否也拉取 `/replay` 对比补齐（手动同步 / 代次变化为 true）
+   * @returns 是否成功同步
+   */
+  async function reconcileActiveSessionWithServer(
+    storyId: string,
+    sessionId: string,
+    preloadedNodeStatus?: SessionNodeStatusPayload,
+    syncOptions: { generationChanged?: boolean; forceReplay?: boolean } = {},
+  ): Promise<boolean> {
+    if (disposed || !isActiveSession(storyId, sessionId)) return false
+    const nodeStatus =
+      preloadedNodeStatus !== undefined
+        ? preloadedNodeStatus
+        : await fetchSessionNodeStatus(storyId, sessionId)
+    if (disposed || !isActiveSession(storyId, sessionId)) return false
+
+    const key = sessionExecKey(storyId, sessionId)
+    const previous = getConversation(storyId, sessionId) ?? createEmptyConversationState()
+    const trackedBefore = getTrackedExecution(storyId, sessionId)
+    const wasPendingBefore = isPendingTerminalExecution(trackedBefore, previous)
+    const serverTurn = nodeStatus?.turn
+    const serverState = isExecutionStateValue(serverTurn?.state) ? serverTurn.state : undefined
+    const serverStillActive =
+      Boolean(nodeStatus?.tracked) && serverState !== undefined && isExecutionActive(serverState)
+
+    // 活跃轮次在非手动/非代次变化且本地已有对话内容时，只同步 Node 运行态与交互，跳过冗余 `/replay`
+    if (
+      serverStillActive &&
+      serverTurn &&
+      previous.messages.length > 0 &&
+      !syncOptions.forceReplay &&
+      !syncOptions.generationChanged
+    ) {
+      applyNodeSessionStatus(storyId, sessionId, nodeStatus!)
+      applyPendingInteractionsFromStatus(storyId, sessionId, nodeStatus!)
+      lastTurnActivityBySession.set(key, Date.now())
+      return true
+    }
+
+    let replayEvents: Array<Record<string, unknown>> = []
+    let replayCwd: string | undefined
+    try {
+      const replayRaw = await apiRequest<unknown>(
+        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/replay`,
+      )
+      if (disposed || !isActiveSession(storyId, sessionId)) return false
+      const replay = codeBuddySessionReplaySchema.parse(replayRaw)
+      replayEvents = replay.events
+      replayCwd = replay.cwd
+    } catch {
+      return false
+    }
+    if (replayCwd && !activeCwd.value) activeCwd.value = replayCwd
+
+    if (serverStillActive && serverTurn) {
+      if (replayEvents.length > 0) {
+        const rebuilt = buildConversationFromReplay(replayEvents, previous.settings)
+        const shouldAdoptReplay =
+          previous.messages.length === 0 ||
+          rebuilt.messages.length > previous.messages.length ||
+          (rebuilt.messages.length === previous.messages.length &&
+            measureConversationRichness(rebuilt) > measureConversationRichness(previous))
+        if (shouldAdoptReplay) {
+          preserveLocalConversationFacts(rebuilt, previous, {
+            includeExecutionToolName: true,
+            includeExecutionUsage: true,
+          })
+          const hadNoLocalMessages = previous.messages.length === 0
+          const turnId = typeof serverTurn.turnId === 'string' ? serverTurn.turnId : undefined
+          rebindStreamingAssistantPlaceholder(rebuilt, key, turnId)
+          setConversation(storyId, sessionId, rebuilt)
+          if (turnId) {
+            if (hadNoLocalMessages) {
+              restoreInflightTurn(
+                storyId,
+                sessionId,
+                turnId,
+                typeof serverTurn.phaseStartedAt === 'number'
+                  ? serverTurn.phaseStartedAt
+                  : Date.now(),
+                nodeStatus?.prompt,
+              )
+            } else {
+              // /replay 已提供比本地更完整的当前轮状态：清理已被覆盖的旧在途缓冲，避免后续 restore 用旧分片截断正文
+              clearInflightTurnUpdates(storyId, sessionId, turnId)
+              if (!rebuilt.managedAssistantId) {
+                const placeholderId = nextLocalId('local-assistant')
+                rebuilt.messages.push(createLocalAssistantPlaceholder(placeholderId, Date.now()))
+                rebuilt.managedAssistantId = placeholderId
+                registerManagedTurn(key, turnId, placeholderId)
+              }
+            }
+          }
+        }
+      }
+      applyNodeSessionStatus(storyId, sessionId, nodeStatus!)
+      applyPendingInteractionsFromStatus(storyId, sessionId, nodeStatus!)
+      lastTurnActivityBySession.set(key, Date.now())
+      return true
+    }
+
+    // 服务端不再跟踪、代次变化、或已进入明确终态/待确认：仅当回放不丢失本地已展示的当前轮内容时替换
+    if (replayEvents.length > 0) {
+      const rebuilt = buildConversationFromReplay(replayEvents, previous.settings)
+      const safeToReplace =
+        previous.messages.length === 0 ||
+        rebuilt.messages.length >= previous.messages.length ||
+        measureConversationRichness(rebuilt) >= measureConversationRichness(previous)
+      if (safeToReplace) {
+        if (previous.usage && !rebuilt.usage) rebuilt.usage = previous.usage
+        if (previous.executionState === 'locally_cancelled') {
+          preserveLocalConversationFacts(rebuilt, previous, { includeExecutionUsage: true })
+        }
+        setConversation(storyId, sessionId, rebuilt)
+      }
+    }
+
+    if (serverTurn && serverState !== undefined) {
+      applyNodeTurnExecution({ storyId, sessionId }, serverTurn)
+      if (nodeStatus) applyPendingInteractionsFromStatus(storyId, sessionId, nodeStatus)
+      lastTurnActivityBySession.set(key, Date.now())
+      return true
+    }
+
+    const currentBucket = getConversation(storyId, sessionId)
+    const replayTerminalState =
+      currentBucket?.executionState && isExecutionTerminal(currentBucket.executionState)
+        ? currentBucket.executionState
+        : undefined
+    if (replayTerminalState) {
+      const finishedAt = currentBucket?.executionFinishedAt ?? Date.now()
+      handleExecutionEvent({
+        type: 'turn.finished',
+        storyId,
+        sessionId,
+        ...(trackedBefore?.turnId ? { turnId: trackedBefore.turnId } : {}),
+        status: replayTerminalState,
+        execution: {
+          ...(trackedBefore?.turnId ? { turnId: trackedBefore.turnId } : {}),
+          state: replayTerminalState,
+          finishedAt,
+        },
+      })
+      if (nodeStatus) applyPendingInteractionsFromStatus(storyId, sessionId, nodeStatus)
+      lastTurnActivityBySession.set(key, Date.now())
+      return true
+    }
+
+    if (
+      wasPendingBefore &&
+      (nodeStatus?.tracked === false || syncOptions.generationChanged || !nodeStatus)
+    ) {
+      if (trackedBefore && isExecutionActive(trackedBefore.state)) {
+        markSessionUnconfirmed(storyId, sessionId)
+      } else if (currentBucket) {
+        applyExecutionUnconfirmed(currentBucket)
+        currentBucket.executionFinishedAt = Date.now()
+        setSessionExecution(storyId, sessionId, {
+          storyId,
+          sessionId,
+          ...(trackedBefore?.turnId ? { turnId: trackedBefore.turnId } : {}),
+          state: 'unconfirmed',
+          finishedAt: Date.now(),
+          lastEventAt: trackedBefore?.lastEventAt ?? Date.now(),
+        })
+      }
+      finalizeTerminalTracking(storyId, sessionId, key, 'unconfirmed', trackedBefore?.turnId)
+    }
+    if (nodeStatus) applyPendingInteractionsFromStatus(storyId, sessionId, nodeStatus)
+    lastTurnActivityBySession.set(key, Date.now())
+    return true
+  }
+
+  /**
+   * 在同会话串行锁内执行对账任务，避免手动点击与静默定时对账并发覆盖状态。
+   */
+  async function runLockedSync(
+    storyId: string,
+    sessionId: string,
+    work: () => Promise<boolean>,
+  ): Promise<boolean> {
+    const key = sessionExecKey(storyId, sessionId)
+    if (activeSyncPromise && activeSyncKey === key) return activeSyncPromise
+    const task = work()
+    activeSyncKey = key
+    activeSyncPromise = task
+    try {
+      return await task
+    } finally {
+      if (activeSyncPromise === task) {
+        activeSyncPromise = null
+        activeSyncKey = null
+      }
+    }
+  }
+
+  /**
+   * 静默期低频兜底对账：仅在活跃会话处于生成中且超过阈值未收到推进事件时执行一次只读校验。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   */
+  async function runSilentReconcile(storyId: string, sessionId: string): Promise<void> {
+    if (
+      disposed ||
+      silentReconcileInFlight ||
+      !isStreaming.value ||
+      !isActiveSession(storyId, sessionId)
+    ) {
+      return
+    }
+    const key = sessionExecKey(storyId, sessionId)
+    if (activeSyncPromise && activeSyncKey === key) return
+    silentReconcileInFlight = true
+    try {
+      await runLockedSync(storyId, sessionId, async () => {
+        const [nodeStatus, capsRaw] = await Promise.all([
+          fetchSessionNodeStatus(storyId, sessionId),
+          apiRequest<Record<string, unknown>>('/api/v1/console-capabilities').catch(
+            () => undefined,
+          ),
+        ])
+        if (disposed || !isActiveSession(storyId, sessionId)) return false
+
+        const capsGen = typeof capsRaw?.generation === 'number' ? capsRaw.generation : undefined
+        const streamGen = stageLifecycle.getLastStreamGeneration()
+        const generationChanged =
+          capsGen !== undefined &&
+          ((knownServerGeneration !== null && capsGen !== knownServerGeneration) ||
+            (streamGen !== null && capsGen !== streamGen))
+        if (capsGen !== undefined) knownServerGeneration = capsGen
+
+        const tracked = getTrackedExecution(storyId, sessionId)
+        const serverTurn = nodeStatus?.turn
+        const serverState = isExecutionStateValue(serverTurn?.state) ? serverTurn.state : undefined
+        const needsReconcile =
+          generationChanged ||
+          nodeStatus?.tracked === false ||
+          (serverState !== undefined &&
+            (isExecutionTerminal(serverState) || serverState !== tracked?.state))
+
+        if (needsReconcile) {
+          return await reconcileActiveSessionWithServer(storyId, sessionId, nodeStatus, {
+            generationChanged,
+          })
+        }
+        // 同一活跃 state 下若阶段/工具/待处理交互发生漂移，直接依据已取得的 /status 增量对齐，无需拉 /replay
+        if (nodeStatus?.tracked && serverTurn) {
+          const drifted =
+            tracked === undefined ||
+            serverTurn.phase !== tracked.phase ||
+            serverTurn.toolName !== tracked.toolName ||
+            (nodeStatus.pendingInteractions?.length ?? 0) > 0
+          if (drifted) {
+            applyNodeSessionStatus(storyId, sessionId, nodeStatus)
+            applyPendingInteractionsFromStatus(storyId, sessionId, nodeStatus)
+          }
+        }
+        return true
+      })
+    } finally {
+      silentReconcileInFlight = false
+      lastTurnActivityBySession.set(key, Date.now())
+      if (!disposed && isStreaming.value && isActiveSession(storyId, sessionId)) {
+        scheduleSilentReconcileTimer()
+      }
+    }
+  }
+
+  /** 为当前处于生成中的活跃会话安排一次静默期兜底校验（幂等、限频） */
+  function scheduleSilentReconcileTimer(): void {
+    clearSilentReconcileTimer()
+    if (disposed || !(silentReconcileMs > 0)) return
+    const storyId = activeStoryId.value
+    const sessionId = activeSessionId.value
+    if (!storyId || !sessionId || !isStreaming.value) return
+    const key = sessionExecKey(storyId, sessionId)
+    const lastAt = lastTurnActivityBySession.get(key)
+    const elapsed = lastAt !== undefined ? Date.now() - lastAt : 0
+    const delay = Math.max(0, silentReconcileMs - elapsed)
+    silentReconcileTimer = setTimeout(() => {
+      silentReconcileTimer = null
+      void runSilentReconcile(storyId, sessionId)
+    }, delay)
+  }
+
+  /**
+   * 供视图层调用的只读同步入口：拉取 `/status` 与 `/replay` 校准当前会话最新状态与消息，
+   * 保持输入草稿不丢，并在非主动退订场景确保事件流订阅已建立。
+   * @returns 同步是否成功
+   */
+  async function syncActiveSession(): Promise<boolean> {
+    const storyId = activeStoryId.value
+    const sessionId = activeSessionId.value
+    if (disposed || !storyId || !sessionId) return false
+    if (actionError.value === SYNC_ERROR_MESSAGE) actionError.value = ''
+    return runLockedSync(storyId, sessionId, async () => {
+      const ok = await reconcileActiveSessionWithServer(storyId, sessionId, undefined, {
+        forceReplay: true,
+      })
+      if (!disposed) {
+        if (!ok && isActiveSession(storyId, sessionId)) {
+          actionError.value = SYNC_ERROR_MESSAGE
+        }
+        stageLifecycle.ensureConsoleEventsForRestore()
+        if (isActiveSession(storyId, sessionId) && isStreaming.value) {
+          scheduleSilentReconcileTimer()
+        }
+      }
+      return ok
+    })
+  }
   /**
    * 页面级 SSE 首包快照中按轮次归属的活动轮次更新缓冲（`storyId \0 sessionId \0 turnId` → update 列表）。
    * 刷新 / 重开时订阅先于会话打开建立：此时对话桶尚未由 `/replay` 重建，快照内当前轮次的
@@ -1441,6 +1870,13 @@ export function useStoryAgentSession() {
     { storyId: string; sessionId: string; cwd: string }
   >()
   const connecting = ref(false)
+  /** 新建会话（session/new）进行中：防止未拿到新 sessionId 前发送导致双重建会话竞态 */
+  const creatingSession = ref(false)
+  let pendingCreateSession: {
+    seq: number
+    storyId: string
+    promise: Promise<string | null>
+  } | null = null
   /** 本窗口在途托管发送（受理请求尚未返回）：全局只允许一个主动生成轮次 */
   const sending = ref(false)
   const cancelling = ref(false)
@@ -1947,6 +2383,7 @@ export function useStoryAgentSession() {
     if (activeStoryId.value === storyId) {
       resetActiveConversation()
     }
+    clearSilentReconcileTimer()
     // 只有当前已无其他运行中需求 / 活动会话时才退订整页 SSE；停用单个实例不得切断其他运行中实例的事件流
     const hasRemainingStories =
       Object.keys(sessionsByStory.value).length > 0 ||
@@ -1962,6 +2399,8 @@ export function useStoryAgentSession() {
     if (leavingStoryId) clearDeferredRuntimeResume(leavingStoryId)
     openSequence += 1
     abortPendingOpen()
+    pendingCreateSession = null
+    creatingSession.value = false
     promptAbortController?.abort()
     promptAbortController = null
     activeSessionId.value = null
@@ -1985,6 +2424,8 @@ export function useStoryAgentSession() {
     if (pendingDeleteConfirm.value?.storyId === storyId) pendingDeleteConfirm.value = null
     openSequence += 1
     abortPendingOpen()
+    pendingCreateSession = null
+    creatingSession.value = false
     activeStoryId.value = storyId
     activeCwd.value = cwd
     activeSessionId.value = null
@@ -1995,36 +2436,63 @@ export function useStoryAgentSession() {
 
   /**
    * 创建全新的 ACP 会话并直接激活，适合手动点「+ 新建会话」。
+   * - 同 Story 在途重复点击合并为同一次 `session/new`；
+   * - 受 `openSequence` 与 `AbortController` 保护，中途切走其他会话后迟到结果不会覆盖新视图。
    */
   async function createNewSession(storyId: string, cwd = ''): Promise<string | null> {
+    if (sending.value && activeStoryId.value === storyId && !activeSessionId.value) return null
+    if (
+      pendingCreateSession &&
+      pendingCreateSession.storyId === storyId &&
+      pendingCreateSession.seq === openSequence
+    ) {
+      return pendingCreateSession.promise
+    }
     clearDeferredRuntimeResume(storyId)
-    openSequence += 1
+    const seq = ++openSequence
     abortPendingOpen()
+    const createController = new AbortController()
+    openAbortController = createController
+    const signal = createController.signal
     activeStoryId.value = storyId
     if (cwd) activeCwd.value = cwd
     activeSessionId.value = null
     actionError.value = ''
+    creatingSession.value = true
 
-    try {
-      const params: Record<string, unknown> = { mcpServers: [] }
-      if (activeCwd.value) params.cwd = activeCwd.value
-      const { result } = await callAcpRpc(storyId, 'session/new', params)
-      const sessionId =
-        result && typeof result === 'object' && 'sessionId' in result
-          ? String((result as { sessionId: unknown }).sessionId ?? '')
-          : ''
-      if (!sessionId) throw new AcpRpcCallError('ACP session/new did not return a sessionId.')
-      activeSessionId.value = sessionId
-      ensureConversation(storyId, sessionId).settings = applySessionInitResult(
-        createEmptyAcpSettings(),
-        result,
-      )
-      await loadStorySessions(storyId, { includeLive: false })
-      return sessionId
-    } catch (cause) {
-      actionError.value = cause instanceof Error ? cause.message : '新建会话失败。'
-      return null
-    }
+    const task = (async (): Promise<string | null> => {
+      try {
+        const params: Record<string, unknown> = { mcpServers: [] }
+        if (activeCwd.value) params.cwd = activeCwd.value
+        const { result } = await callAcpRpc(storyId, 'session/new', params, { signal })
+        if (seq !== openSequence || signal.aborted) return null
+        const sessionId =
+          result && typeof result === 'object' && 'sessionId' in result
+            ? String((result as { sessionId: unknown }).sessionId ?? '')
+            : ''
+        if (!sessionId) throw new AcpRpcCallError('ACP session/new did not return a sessionId.')
+        activeSessionId.value = sessionId
+        ensureConversation(storyId, sessionId).settings = applySessionInitResult(
+          createEmptyAcpSettings(),
+          result,
+        )
+        await loadStorySessions(storyId, { includeLive: false })
+        return sessionId
+      } catch (cause) {
+        if (seq !== openSequence || signal.aborted) return null
+        actionError.value = cause instanceof Error ? cause.message : '新建会话失败。'
+        return null
+      } finally {
+        if (pendingCreateSession?.seq === seq) {
+          pendingCreateSession = null
+          creatingSession.value = false
+        }
+        if (openAbortController === createController) openAbortController = null
+      }
+    })()
+
+    pendingCreateSession = { seq, storyId, promise: task }
+    return task
   }
 
   /**
@@ -2246,6 +2714,7 @@ export function useStoryAgentSession() {
         // 未能从 Node 预取到状态（如旧服务/网络瞬断）：回退单独读取 /status 恢复待处理审批 / 提问
         void restorePendingInteractions(storyId, sessionId, seq, signal)
       }
+      lastTurnActivityBySession.set(sessionExecKey(storyId, sessionId), Date.now())
 
       // 同一 Story 下有其它会话在途轮次时，跳过会打断共享 ACP 连接上在途 POST 的 session/resume / session/load，
       // 保留当前只读回放与状态展示，并把运行态恢复延后到在途轮次落定后自动补做；延后期间不标记设置不可用。
@@ -2452,6 +2921,7 @@ export function useStoryAgentSession() {
     startedAt: number,
   ): void {
     streamingSessionKey.value = sessionKey
+    lastTurnActivityBySession.set(sessionKey, startedAt)
     setSessionExecution(storyId, sessionId, {
       storyId,
       sessionId,
@@ -2577,6 +3047,13 @@ export function useStoryAgentSession() {
     }
 
     try {
+      // 若同 Story 已有正在进行的 `createNewSession`，复用其生成的 sessionId，避免重复发起 `session/new` 引发竞态跳转
+      if (!targetSessionId && pendingCreateSession && pendingCreateSession.storyId === storyId) {
+        const created = await pendingCreateSession.promise
+        if (controller.signal.aborted || activeStoryId.value !== storyId) return false
+        targetSessionId = created ?? activeSessionId.value
+        if (!targetSessionId) return false
+      }
       // 首次新会话先通过 Node 托管的 `session/new` 创建会话并应用初始化配置，再统一走托管 `/prompt`。
       if (!targetSessionId) {
         const params: Record<string, unknown> = { mcpServers: [] }
@@ -3371,18 +3848,37 @@ export function useStoryAgentSession() {
   }
 
   function disposeAll(): void {
+    disposed = true
+    clearSilentReconcileTimer()
+    lastTurnActivityBySession.clear()
     deferredRuntimeResumes.clear()
     pendingDeleteConfirm.value = null
     submittingInterruptions.clear()
     submittingInterruptionState.value = {}
     openSequence += 1
     abortPendingOpen()
+    pendingCreateSession = null
+    creatingSession.value = false
     promptAbortController?.abort()
     promptAbortController = null
     streamingSessionKey.value = null
     inFlightSendKey.value = null
     stopConsoleEventStream({ reset: true })
   }
+
+  watch(
+    () => [isStreaming.value, activeStoryId.value, activeSessionId.value] as const,
+    ([streaming, storyId, sessionId]) => {
+      clearSilentReconcileTimer()
+      if (disposed || !streaming || !storyId || !sessionId) return
+      const key = sessionExecKey(storyId, sessionId)
+      if (!lastTurnActivityBySession.has(key)) {
+        lastTurnActivityBySession.set(key, Date.now())
+      }
+      scheduleSilentReconcileTimer()
+    },
+    { immediate: true },
+  )
 
   /**
    * 登记已受理的托管轮次 → 乐观助手占位消息 id（按会话键分组）。
@@ -3413,6 +3909,7 @@ export function useStoryAgentSession() {
     sessionCost,
     historyLoading,
     connecting,
+    creatingSession,
     sending,
     cancelling,
     isStreaming,
@@ -3420,6 +3917,7 @@ export function useStoryAgentSession() {
     consoleConnectionNotice,
     startConsoleEventStream,
     stopConsoleEventStream,
+    syncActiveSession,
     writerOccupiedByExternal,
     availableCommands,
     sessionExecutionMarks,

@@ -2555,6 +2555,12 @@ export function buildConversationFromReplay(
   return state
 }
 
+/** `consumeAcpSseStream` 可选参数 */
+export interface ConsumeAcpSseStreamOptions {
+  /** 只要 `reader.read()` 收到任意数据块（含 `: keepalive` 注释帧）即触发活动回调 */
+  onActivity?: () => void
+}
+
 /**
  * 增量读取 SSE 响应流，逐条解析 `data: ...` 中的 JSON-RPC 消息并回调。
  */
@@ -2562,11 +2568,16 @@ export async function consumeAcpSseStream(
   response: Response,
   onMessage: (message: Record<string, unknown>) => void,
   signal?: AbortSignal,
+  options?: ConsumeAcpSseStreamOptions,
 ): Promise<void> {
   if (!response.body) throw new Error('ACP stream returned an empty response body.')
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
+  const onAbort = (): void => {
+    void reader.cancel().catch(() => undefined)
+  }
+  signal?.addEventListener('abort', onAbort, { once: true })
 
   /**
    * 派发一条 SSE 事件的 data 负载：忽略心跳/注释/非 JSON，对 JSON-RPC 消息回调。
@@ -2621,9 +2632,14 @@ export async function consumeAcpSseStream(
   }
 
   try {
+    if (signal?.aborted) {
+      await reader.cancel().catch(() => undefined)
+      return
+    }
     while (!signal?.aborted) {
       const { done, value } = await reader.read()
       if (done) break
+      options?.onActivity?.()
       buffer += decoder.decode(value, { stream: true })
       const lines = buffer.split(/\r?\n/)
       buffer = lines.pop() ?? ''
@@ -2638,6 +2654,7 @@ export async function consumeAcpSseStream(
       eventData = []
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort)
     reader.releaseLock()
   }
 }

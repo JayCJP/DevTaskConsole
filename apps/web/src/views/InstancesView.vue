@@ -725,6 +725,26 @@ const placeholderLabel = computed(() => {
   return 'CodeBuddy 正在思考…'
 })
 
+/** 长消息生成中底部状态条文案：优先展示实时阶段标签，无明确阶段时兜底「正在等待响应」 */
+const liveFooterLabel = computed(() => livePhaseLabel.value?.label ?? '正在等待响应')
+/** 长消息生成中底部状态条色调（与阶段圆点一致） */
+const liveFooterTone = computed(() => livePhaseLabel.value?.tone ?? 'brand')
+/** 手动触发会话状态与回放同步的防重入标记 */
+const syncingActiveSession = ref(false)
+
+/**
+ * 立即从服务端拉取 `/status` 与 `/replay` 校准当前会话状态与消息。
+ */
+async function onSyncActiveSession(): Promise<void> {
+  if (syncingActiveSession.value) return
+  syncingActiveSession.value = true
+  try {
+    await agent.syncActiveSession?.()
+  } finally {
+    syncingActiveSession.value = false
+  }
+}
+
 const settings = computed(() => agent.conversation.value.settings)
 /** 深度思考配置项的 id（CodeBuddy ACP 实际下发为 thought_level，兼容旧版 thinking） */
 const THINKING_CONFIG_IDS = new Set(['thought_level', 'thinking'])
@@ -765,6 +785,7 @@ const canSend = computed(
     showChat.value &&
     composerText.value.trim().length > 0 &&
     !agent.sending.value &&
+    !agent.creatingSession?.value &&
     !agent.sessionSendingBlocked.value &&
     !agent.historyLoading.value,
 )
@@ -2026,6 +2047,36 @@ watch(
                   <p v-if="item.message.errorMessage" class="mapping-error">
                     {{ item.message.errorMessage }}
                   </p>
+                  <div
+                    v-if="
+                      agent.isStreaming.value &&
+                      item.message.id === lastAssistantMessageId &&
+                      !item.loading
+                    "
+                    class="ac-msg-live-footer"
+                    :class="`is-${liveFooterTone}`"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    <span class="ac-msg-live-main">
+                      <span class="ac-phase-tag-dot" aria-hidden="true" />
+                      <span class="ac-msg-live-label">{{ liveFooterLabel }}</span>
+                      <span
+                        v-if="elapsedLabel"
+                        class="ac-msg-live-elapsed tabular"
+                        :title="`当前阶段已持续 ${elapsedLabel}`"
+                        >{{ elapsedLabel }}</span
+                      >
+                    </span>
+                    <button
+                      type="button"
+                      class="ac-msg-sync-btn"
+                      :disabled="syncingActiveSession"
+                      @click="onSyncActiveSession"
+                    >
+                      {{ syncingActiveSession ? '同步中…' : '同步最新状态' }}
+                    </button>
+                  </div>
                 </div>
               </template>
               <template #loading>
@@ -2629,6 +2680,73 @@ watch(
   flex-direction: column;
   gap: 8px;
   min-width: 0;
+}
+/* 长消息生成中底部实时状态条：克制紧凑，便于长输出时感知阶段与手动校准 */
+.ac-msg-live-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 10px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  color: var(--text-muted);
+  font-size: var(--text-2xs);
+  line-height: 1.4;
+}
+.ac-msg-live-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ac-msg-live-footer.is-brand .ac-phase-tag-dot {
+  background: var(--brand);
+  animation: ac-phase-pulse 1.2s ease-in-out infinite;
+}
+.ac-msg-live-footer.is-warning .ac-phase-tag-dot {
+  background: var(--warning);
+}
+.ac-msg-live-footer.is-success .ac-phase-tag-dot {
+  background: var(--success);
+}
+.ac-msg-live-label {
+  color: var(--text);
+  font-weight: 500;
+}
+.ac-msg-live-elapsed {
+  color: var(--text-faint);
+  font-feature-settings: 'tnum';
+}
+.ac-msg-sync-btn {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-2xs);
+  line-height: 1.4;
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    color 0.15s ease,
+    background 0.15s ease;
+}
+.ac-msg-sync-btn:hover:not(:disabled) {
+  border-color: var(--brand);
+  background: var(--bg-hover);
+  color: var(--brand);
+}
+.ac-msg-sync-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ac-msg-live-footer.is-brand .ac-phase-tag-dot {
+    animation: none;
+  }
 }
 /* 上下文压缩提示：对话流中的居中分隔线样式（非普通消息气泡） */
 .ac-compact-head {

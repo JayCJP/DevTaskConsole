@@ -172,6 +172,8 @@ export interface ServerOptions {
   acpTrace?: Partial<import('./services/acp-turn-manager.js').AcpTraceLimits>
   /** 控制台代次覆盖（仅测试用；缺省 Date.now()，用于区分「旧进程」与「新进程」） */
   acpGeneration?: number
+  /** 页面级 SSE 保活心跳间隔（毫秒）；测试可注入短值（<= 0 禁用） */
+  acpSseHeartbeatMs?: number
   /** 注入 Node 侧 ACP 连接所有者（测试可替换） */
   acpConnectionOwner?: AcpConnectionOwner
   /** 内部/生命周期回调：ACP 连接所有者与轮次管理器就绪后通知（供启动恢复复用共享连接） */
@@ -934,6 +936,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     api: codeBuddyApi,
     connectionOwner: acpConnectionOwner,
     turnManager: acpTurnManager,
+    ...(options.acpSseHeartbeatMs !== undefined
+      ? { sseHeartbeatMs: options.acpSseHeartbeatMs }
+      : {}),
     logAcpSubscriber: (entry) => {
       try {
         app.log.warn(entry, 'ACP event subscriber')

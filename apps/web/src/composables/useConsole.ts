@@ -57,6 +57,7 @@ import { copyToClipboard } from '../utils/clipboard'
 import { formatTime } from '../utils/format-time'
 import { buildInstanceGroups, type InstanceGroup } from '../utils/instance-groups'
 import { mrStatusClass, mrStatusLabel } from '../utils/mr-status'
+import { collectSummarizedBuildItems, type BuildConfirmItem } from '../utils/release-summary'
 
 export function useConsole() {
   /* ------------------------- 共享基础：路由、快照、抽屉、刷新分发 ------------------------- */
@@ -1811,13 +1812,6 @@ export function useConsole() {
     return buildEnvironmentSpecs[env].branch
   }
 
-  /** 二次确认弹窗：待构建的清单（每项 = 一个应用） */
-  interface BuildConfirmItem {
-    workspace: string
-    project: string
-    group: string
-    app: string
-  }
   /** 二次确认弹窗开关 */
   const buildConfirmOpen = ref(false)
   /** 二次确认弹窗展示的构建清单 */
@@ -1918,6 +1912,27 @@ export function useConsole() {
       return
     }
     openBuildConfirm(items)
+  }
+
+  /**
+   * 为多个选中工作区汇总并去重后的项目打开一键构建确认。
+   * @param workspaceNames 选中的工作区名称列表
+   * @returns 是否成功打开确认弹窗
+   */
+  function requestWorkspacesBuild(workspaceNames: string[]): boolean {
+    if (!buildAllowed.value || buildingApps.value.length > 0) return false
+    const items = collectSummarizedBuildItems(
+      workspaces.value,
+      workspaceNames,
+      devopsAppOf,
+      devopsGroupOf,
+    )
+    if (!items.length) {
+      actionToasts.notify('所选工作区没有可构建的项目。', 'error')
+      return false
+    }
+    openBuildConfirm(items)
+    return true
   }
 
   /** 二次确认是否可提交：仅在途时禁用 */
@@ -2463,6 +2478,7 @@ ${bugFixPromptSuffix.value}`
     requestSingleBuild,
     collectBuildItems,
     requestWorkspaceBuild,
+    requestWorkspacesBuild,
     canSubmitBuild,
     submitBuilds,
     isAppBuilding,

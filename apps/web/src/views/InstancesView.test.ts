@@ -5,7 +5,20 @@ import ElementPlus from 'element-plus'
 import { createEmptyConversationState, type AcpConversationState } from '../utils/acp-events'
 
 const resolveInterruptionMock = vi.fn(async () => undefined)
+const syncActiveSessionMock = vi.fn(async () => true)
 const conversationRef = ref<AcpConversationState>(createEmptyConversationState())
+const isStreamingRef = ref(false)
+const turnExecutionRef = ref<{
+  active: boolean
+  state?: string
+  phase?: string
+  toolName?: string
+  phaseStartedAt?: number
+  lastEventAt?: number
+  finishedAt?: number
+  phaseLabel: string | null
+  tone: 'neutral' | 'brand' | 'warning' | 'success' | null
+}>({ active: false, phaseLabel: null, tone: null })
 const submittingStateRef = ref<Record<string, 'approve' | 'reject'>>({})
 
 vi.mock('vue-router', () => ({
@@ -83,15 +96,16 @@ vi.mock('../composables/useStoryAgentSession', () => ({
     connecting: ref(false),
     sending: ref(false),
     cancelling: ref(false),
-    isStreaming: ref(false),
+    isStreaming: isStreamingRef,
     consoleConnection: ref('open'),
     consoleConnectionNotice: ref(''),
     startConsoleEventStream: vi.fn(),
     stopConsoleEventStream: vi.fn(),
+    syncActiveSession: syncActiveSessionMock,
     writerOccupiedByExternal: ref(false),
     availableCommands: ref([]),
     sessionExecutionMarks: computed(() => ({})),
-    turnExecution: computed(() => ({ active: false, phaseLabel: null, tone: null })),
+    turnExecution: turnExecutionRef,
     actionError: ref(''),
     settingBusy: ref(false),
     loadStorySessions: vi.fn(),
@@ -134,6 +148,9 @@ import InstancesView from './InstancesView.vue'
 describe('InstancesView AskUserQuestion、Teammate 与 Team 状态栏集成', () => {
   beforeEach(() => {
     resolveInterruptionMock.mockReset()
+    syncActiveSessionMock.mockClear()
+    isStreamingRef.value = false
+    turnExecutionRef.value = { active: false, phaseLabel: null, tone: null }
     submittingStateRef.value = {}
     conversationRef.value = createEmptyConversationState()
     Element.prototype.scrollTo = vi.fn()
@@ -312,5 +329,51 @@ describe('InstancesView AskUserQuestion、Teammate 与 Team 状态栏集成', ()
 
     // 普通助手消息的 memberEvent 徽标
     expect(bubbles[2]!.find('.ac-member-tag').text()).toBe('@coder')
+  })
+
+  it('长消息生成中在 .ac-msg 底部渲染阶段状态条与「同步最新状态」按钮并可触发同步', async () => {
+    isStreamingRef.value = true
+    turnExecutionRef.value = {
+      active: true,
+      state: 'running',
+      phase: 'model_streaming',
+      phaseStartedAt: Date.now() - 5000,
+      phaseLabel: '正在生成回复',
+      tone: 'brand',
+    }
+    conversationRef.value.agentPhase = 'model_streaming'
+    conversationRef.value.lastPhase = { phase: 'model_streaming', startedAt: Date.now() - 5000 }
+    conversationRef.value.messages = [
+      {
+        id: 'm-stream-footer',
+        role: 'assistant',
+        content: '已经生成的前半段正文…',
+        thought: '',
+        toolCalls: [],
+        plan: [],
+        interruptions: [],
+        status: 'streaming',
+        createdAt: 1000,
+      },
+    ]
+
+    const wrapper = mount(InstancesView, { global: { plugins: [ElementPlus] } })
+    const footer = wrapper.find('.ac-msg-live-footer')
+    expect(footer.exists()).toBe(true)
+    expect(footer.text()).toContain('模型输出中')
+    expect(footer.text()).toContain('5 秒')
+
+    const syncBtn = footer.find('.ac-msg-sync-btn')
+    expect(syncBtn.exists()).toBe(true)
+    expect(syncBtn.text()).toBe('同步最新状态')
+    await syncBtn.trigger('click')
+    expect(syncActiveSessionMock).toHaveBeenCalledTimes(1)
+
+    // 无明确阶段时兜底显示「正在等待响应」
+    turnExecutionRef.value = { active: false, phaseLabel: null, tone: null }
+    conversationRef.value.agentPhase = undefined
+    conversationRef.value.lastPhase = undefined
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('.ac-msg-live-label').text()).toBe('正在等待响应')
   })
 })

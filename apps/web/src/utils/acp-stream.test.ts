@@ -352,6 +352,34 @@ describe('流式阶段判定与 usage 解析', () => {
     await consumeAcpSseStream(new Response(body), (m) => received.push(m))
     expect(received.map((m) => m.method)).toEqual(['a', 'b'])
   })
+
+  it('收到 : keepalive 注释帧或任意数据块时触发 onActivity 探测回调', async () => {
+    const encoder = new TextEncoder()
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller
+      },
+    })
+    const onActivity = vi.fn()
+    const received: Array<Record<string, unknown>> = []
+    const task = consumeAcpSseStream(
+      new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+      (m) => received.push(m),
+      undefined,
+      { onActivity },
+    )
+    streamController!.enqueue(encoder.encode(': keepalive\n\n'))
+    await Promise.resolve()
+    expect(onActivity).toHaveBeenCalledTimes(1)
+    expect(received).toHaveLength(0)
+
+    streamController!.enqueue(encoder.encode('data: {"jsonrpc":"2.0","method":"ping"}\n\n'))
+    streamController!.close()
+    await task
+    expect(onActivity).toHaveBeenCalledTimes(2)
+    expect(received).toHaveLength(1)
+  })
 })
 
 describe('用户提供样本：agentPhase 流转 + usage_update + heartbeat', () => {

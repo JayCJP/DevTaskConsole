@@ -19,15 +19,17 @@ const createdAgents: Array<ReturnType<typeof createStoryAgentSession>> = []
  * 调用到后续用例替换的全局 fetch，造成 `eventsCall` 等订阅计数被其他实例污染（并行负载下偶发失败）。
  * @returns 新建的 agent
  */
-function useStoryAgentSession(): ReturnType<typeof createStoryAgentSession> {
-  const agent = createStoryAgentSession()
+function useStoryAgentSession(
+  options?: Parameters<typeof createStoryAgentSession>[0],
+): ReturnType<typeof createStoryAgentSession> {
+  const agent = createStoryAgentSession(options)
   createdAgents.push(agent)
   return agent
 }
 
 afterEach(() => {
   for (const agent of createdAgents.splice(0)) {
-    agent.stopConsoleEventStream({ reset: true })
+    agent.disposeAll()
   }
 })
 
@@ -5502,5 +5504,553 @@ describe('useStoryAgentSession AskUserQuestion 与 Teammate 集成', () => {
       memberEvent: 'reviewer',
       content: '汇总完成。',
     })
+  })
+})
+
+describe('useStoryAgentSession SSE 看门狗重连、静默兜底对账与手动同步', () => {
+  beforeEach(() => {
+    mockedRequest.mockReset()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  function controllableEvents() {
+    const encoder = new TextEncoder()
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null
+    let aborted = false
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller
+      },
+    })
+    return {
+      response: (init?: { signal?: AbortSignal }) => {
+        init?.signal?.addEventListener('abort', () => {
+          aborted = true
+          try {
+            streamController?.error(new DOMException('aborted', 'AbortError'))
+          } catch {
+            // 已关闭
+          }
+        })
+        return new Response(body, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        })
+      },
+      pushRaw(text: string) {
+        streamController?.enqueue(encoder.encode(text))
+      },
+      pushJson(event: Record<string, unknown>) {
+        streamController?.enqueue(
+          encoder.encode(`event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`),
+        )
+      },
+      close() {
+        if (aborted) return
+        try {
+          streamController?.close()
+        } catch {
+          // 已关闭
+        }
+      },
+    }
+  }
+
+  it('SSE 心跳超时看门狗：收到 : keepalive 重置计时，超时无数据立即转 reconnecting、对账并重连', async () => {
+    vi.useFakeTimers()
+    const streams = [controllableEvents(), controllableEvents()]
+    const eventCalls: string[] = []
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) {
+        return {
+          sessions: [{ id: 'sess-wd', name: 'WD', createdAt: 1, updatedAt: 1 }],
+          pinned: [],
+        }
+      }
+      if (path.endsWith('/replay')) return { sessionId: 'sess-wd', events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/status'))
+        return { storyId: 'story-wd', sessionId: 'sess-wd', tracked: true }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: { signal?: AbortSignal }) => {
+        if (url.startsWith('/api/v1/events')) {
+          eventCalls.push(url)
+          const idx = Math.min(eventCalls.length - 1, streams.length - 1)
+          return streams[idx]!.response(init)
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession({ sseHeartbeatTimeoutMs: 500, silentReconcileMs: 0 })
+    await agent.openSession('story-wd', 'sess-wd')
+    agent.startConsoleEventStream()
+    await vi.advanceTimersByTimeAsync(10)
+    expect(agent.consoleConnection.value).toBe('open')
+    expect(eventCalls).toHaveLength(1)
+
+    // 发送 snapshot 以建立游标
+    streams[0]!.pushJson({
+      type: 'heartbeat',
+      stream: 'snapshot',
+      sequence: 3,
+      generation: 11,
+      sessionSequence: 0,
+      cursor: { sequence: 3, generation: 11 },
+    })
+    await vi.advanceTimersByTimeAsync(0)
+
+    // 在 300ms 时收到 : keepalive 注释帧：重置看门狗，到 600ms 仍保持 open
+    await vi.advanceTimersByTimeAsync(300)
+    streams[0]!.pushRaw(': keepalive\n\n')
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(300)
+    expect(agent.consoleConnection.value).toBe('open')
+    expect(eventCalls).toHaveLength(1)
+
+    // 超过 500ms 无任何字节：触发看门狗超时，立即进入 reconnecting、触发对账，并在 1 秒退避后重连
+    await vi.advanceTimersByTimeAsync(250)
+    expect(agent.consoleConnection.value).toBe('reconnecting')
+    expect(
+      mockedRequest.mock.calls.some(([path]) => path === '/api/v1/console/session-status'),
+    ).toBe(true)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(eventCalls).toHaveLength(2)
+    expect(eventCalls[1]).toBe('/api/v1/events?afterSequence=3&generation=11')
+    expect(agent.consoleConnection.value).toBe('open')
+
+    agent.disposeAll()
+  })
+
+  it('活跃轮次静默期自动对账：服务端 tracked=false 或代次变化时拉取 /replay 并收敛本地状态', async () => {
+    vi.useFakeTimers()
+    const stream = controllableEvents()
+    let trackedOnServer = false
+    let serverGeneration = 100
+    let replayEvents: Array<Record<string, unknown>> = []
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) {
+        return {
+          sessions: [{ id: 'sess-silent', name: 'Silent', createdAt: 1, updatedAt: 1 }],
+          pinned: [],
+        }
+      }
+      if (path.endsWith('/replay')) return { sessionId: 'sess-silent', events: replayEvents }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/console-capabilities')) return { generation: serverGeneration }
+      if (path.endsWith('/status')) {
+        return trackedOnServer
+          ? {
+              storyId: 'story-silent',
+              sessionId: 'sess-silent',
+              tracked: true,
+              turn: { turnId: 'turn-s1', state: 'running', phase: 'model_streaming' },
+            }
+          : { storyId: 'story-silent', sessionId: 'sess-silent', tracked: false }
+      }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: { signal?: AbortSignal }) => {
+        if (url.startsWith('/api/v1/events')) return stream.response(init)
+        if (url.includes('/prompt')) {
+          trackedOnServer = true
+          return new Response(JSON.stringify({ turnId: 'turn-s1', status: 'accepted' }), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession({ sseHeartbeatTimeoutMs: 0, silentReconcileMs: 1000 })
+    await agent.openSession('story-silent', 'sess-silent')
+    const sendPromise = agent.sendPrompt('测试静默恢复')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await sendPromise).toBe(true)
+    expect(agent.isStreaming.value).toBe(true)
+
+    // 模拟后端重启：SSE 静默假死，但服务端 generation 变化且 tracked=false，/replay 已有完整终态结果
+    trackedOnServer = false
+    serverGeneration = 200
+    replayEvents = [
+      {
+        type: 'sessionUpdate',
+        sessionId: 'sess-silent',
+        update: {
+          sessionUpdate: 'user_message_chunk',
+          messageId: 'u1',
+          content: { type: 'text', text: '测试静默恢复' },
+        },
+      },
+      {
+        type: 'sessionUpdate',
+        sessionId: 'sess-silent',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'a1',
+          content: { type: 'text', text: '服务端已完成的回复' },
+        },
+      },
+      {
+        type: 'sessionUpdate',
+        sessionId: 'sess-silent',
+        update: { sessionUpdate: 'session_end', stopReason: 'end_turn' },
+      },
+    ]
+
+    await vi.advanceTimersByTimeAsync(1100)
+    expect(agent.isStreaming.value).toBe(false)
+    expect(agent.turnExecution.value.state).toBe('completed')
+    expect(agent.conversation.value.messages.map((m) => m.content)).toContain('服务端已完成的回复')
+    expect(agent.conversation.value.messages.every((m) => m.status !== 'streaming')).toBe(true)
+
+    agent.disposeAll()
+  })
+
+  it('syncActiveSession 手动同步：拉取 /status 与 /replay 校准消息与状态，同时保留输入草稿', async () => {
+    const stream = controllableEvents()
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) {
+        return {
+          sessions: [{ id: 'sess-sync', name: 'Sync', createdAt: 1, updatedAt: 1 }],
+          pinned: [],
+        }
+      }
+      if (path.endsWith('/replay')) {
+        return {
+          sessionId: 'sess-sync',
+          events: [
+            {
+              type: 'sessionUpdate',
+              sessionId: 'sess-sync',
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                messageId: 'a-sync',
+                content: { type: 'text', text: '最新同步消息' },
+              },
+            },
+            {
+              type: 'sessionUpdate',
+              sessionId: 'sess-sync',
+              update: { sessionUpdate: 'session_end', stopReason: 'end_turn' },
+            },
+          ],
+        }
+      }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/status')) {
+        return {
+          storyId: 'story-sync',
+          sessionId: 'sess-sync',
+          tracked: true,
+          turn: { turnId: 'turn-sync', state: 'completed', finishedAt: 5000 },
+        }
+      }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: { signal?: AbortSignal }) => {
+        if (url.startsWith('/api/v1/events')) return stream.response(init)
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession({ sseHeartbeatTimeoutMs: 0, silentReconcileMs: 0 })
+    await agent.openSession('story-sync', 'sess-sync')
+    agent.setDraft('sess-sync', '尚未发送的草稿内容')
+
+    const ok = await agent.syncActiveSession()
+    expect(ok).toBe(true)
+    expect(agent.activeDraft.value).toBe('尚未发送的草稿内容')
+    expect(agent.turnExecution.value.state).toBe('completed')
+    expect(agent.conversation.value.messages.map((m) => m.content)).toContain('最新同步消息')
+    agent.disposeAll()
+  })
+
+  it('活跃轮次同步保护：不覆写本地流式内容、不重复追加占位，并可在 /replay 更完整时平滑合并', async () => {
+    vi.useFakeTimers()
+    const stream = controllableEvents()
+    let replayEvents: Array<Record<string, unknown>> = []
+    let trackedOnServer = false
+    let failReplay = false
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) {
+        return {
+          sessions: [{ id: 'sess-active-sync', name: 'ActiveSync', createdAt: 1, updatedAt: 1 }],
+          pinned: [],
+        }
+      }
+      if (path.endsWith('/replay')) {
+        if (failReplay) throw new Error('replay unavailable')
+        return { sessionId: 'sess-active-sync', events: replayEvents }
+      }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/status')) {
+        return trackedOnServer
+          ? {
+              storyId: 'story-active-sync',
+              sessionId: 'sess-active-sync',
+              tracked: true,
+              turn: {
+                turnId: 'turn-active-1',
+                state: 'running',
+                phase: 'tool_executing',
+                toolName: 'Bash',
+              },
+            }
+          : { storyId: 'story-active-sync', sessionId: 'sess-active-sync', tracked: false }
+      }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: { signal?: AbortSignal }) => {
+        if (url.startsWith('/api/v1/events')) return stream.response(init)
+        if (url.includes('/prompt')) {
+          trackedOnServer = true
+          return new Response(JSON.stringify({ turnId: 'turn-active-1', status: 'accepted' }), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession({ sseHeartbeatTimeoutMs: 0, silentReconcileMs: 0 })
+    await agent.openSession('story-active-sync', 'sess-active-sync')
+    const sendPromise = agent.sendPrompt('执行长任务')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await sendPromise).toBe(true)
+
+    // 模拟通过 SSE 收到流式文本分片（而上游 /replay 与之等长甚至更短）
+    stream.pushJson({
+      type: 'session.update',
+      sequence: 1,
+      generation: 1,
+      sessionSequence: 1,
+      storyId: 'story-active-sync',
+      sessionId: 'sess-active-sync',
+      turnId: 'turn-active-1',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'a-live',
+        content: { type: 'text', text: '先写入 story-input.json 。' },
+      },
+    })
+    await vi.advanceTimersByTimeAsync(30)
+    expect(agent.conversation.value.messages).toHaveLength(2)
+    expect(agent.conversation.value.messages[1]?.content).toBe('先写入 story-input.json 。')
+
+    // 场景 A：/replay 条数相同但内容不如本地实时丰富 -> 保留本地流式消息与 streaming 状态，不追加重复占位
+    replayEvents = [
+      {
+        type: 'sessionUpdate',
+        sessionId: 'sess-active-sync',
+        update: {
+          sessionUpdate: 'user_message_chunk',
+          messageId: 'u-live',
+          content: { type: 'text', text: '执行长任务' },
+        },
+      },
+      {
+        type: 'sessionUpdate',
+        sessionId: 'sess-active-sync',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'a-live',
+          content: { type: 'text', text: '先写入' },
+        },
+      },
+    ]
+    expect(await agent.syncActiveSession()).toBe(true)
+    expect(agent.conversation.value.messages).toHaveLength(2)
+    expect(agent.conversation.value.messages[1]?.content).toBe('先写入 story-input.json 。')
+    expect(agent.conversation.value.messages[1]?.status).toBe('streaming')
+    expect(agent.turnExecution.value.toolName).toBe('Bash')
+
+    // 场景 B：/replay 已有比本地更完整的遗漏文本 -> 替换并重新绑定原助手气泡为 streaming，不新增第三条气泡
+    replayEvents = [
+      {
+        type: 'sessionUpdate',
+        sessionId: 'sess-active-sync',
+        update: {
+          sessionUpdate: 'user_message_chunk',
+          messageId: 'u-live',
+          content: { type: 'text', text: '执行长任务' },
+        },
+      },
+      {
+        type: 'sessionUpdate',
+        sessionId: 'sess-active-sync',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'a-live',
+          content: { type: 'text', text: '先写入 story-input.json 。后续已完成第一阶段' },
+        },
+      },
+    ]
+    expect(await agent.syncActiveSession()).toBe(true)
+    expect(agent.conversation.value.messages).toHaveLength(2)
+    expect(agent.conversation.value.messages[1]?.content).toBe(
+      '先写入 story-input.json 。后续已完成第一阶段',
+    )
+    expect(agent.conversation.value.messages[1]?.status).toBe('streaming')
+
+    // 场景 C：手动同步 /replay 失败给出错误提示，下一次成功同步后自动清除
+    failReplay = true
+    expect(await agent.syncActiveSession()).toBe(false)
+    expect(agent.actionError.value).toBe('同步会话最新状态失败，请稍后重试。')
+    failReplay = false
+    expect(await agent.syncActiveSession()).toBe(true)
+    expect(agent.actionError.value).toBe('')
+    agent.disposeAll()
+  })
+
+  it('静默期对账在同为 running 时也能同步漂移的 phase/toolName（且无需额外请求 /replay）', async () => {
+    vi.useFakeTimers()
+    const stream = controllableEvents()
+    let replayCalls = 0
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) {
+        return {
+          sessions: [{ id: 'sess-drift', name: 'Drift', createdAt: 1, updatedAt: 1 }],
+          pinned: [],
+        }
+      }
+      if (path.endsWith('/replay')) {
+        replayCalls += 1
+        return { sessionId: 'sess-drift', events: [] }
+      }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path === '/api/v1/console-capabilities') return { generation: 10 }
+      if (path.endsWith('/status')) {
+        return {
+          storyId: 'story-drift',
+          sessionId: 'sess-drift',
+          tracked: true,
+          turn: {
+            turnId: 'turn-drift',
+            state: 'running',
+            phase: 'tool_executing',
+            toolName: 'Read',
+          },
+        }
+      }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: { signal?: AbortSignal }) => {
+        if (url.startsWith('/api/v1/events')) return stream.response(init)
+        if (url.includes('/prompt')) {
+          return new Response(JSON.stringify({ turnId: 'turn-drift', status: 'accepted' }), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession({ sseHeartbeatTimeoutMs: 0, silentReconcileMs: 1000 })
+    await agent.openSession('story-drift', 'sess-drift')
+    const replayCallsAfterOpen = replayCalls
+    await agent.sendPrompt('读取文件')
+    await vi.advanceTimersByTimeAsync(1100)
+
+    expect(agent.turnExecution.value.phase).toBe('tool_executing')
+    expect(agent.turnExecution.value.toolName).toBe('Read')
+    expect(replayCalls).toBe(replayCallsAfterOpen)
+    agent.disposeAll()
+  })
+
+  it('新建会话竞态保护：createNewSession 未返回前重复调用或发送不重复发 session/new，且中途切走不覆写新会话', async () => {
+    let releaseSessionNew: ((id: string) => void) | undefined
+    const sessionNewCalls: string[] = []
+    const promptCalls: string[] = []
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) {
+        return {
+          sessions: [{ id: 'sess-existing', name: 'Existing', createdAt: 1, updatedAt: 1 }],
+          pinned: [],
+        }
+      }
+      if (path.endsWith('/replay')) return { sessionId: 'sess-existing', events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/status'))
+        return { storyId: 'story-race', sessionId: 'sess-existing', tracked: false }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: { body?: string }) => {
+        if (url.startsWith('/api/v1/events')) return controllableEvents().response()
+        if (url.includes('/acp')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { id?: number; method?: string }
+          if (parsed.method === 'session/new') {
+            sessionNewCalls.push(url)
+            const id = await new Promise<string>((resolve) => {
+              releaseSessionNew = resolve
+            })
+            return sseResponse([{ jsonrpc: '2.0', id: parsed.id ?? 1, result: { sessionId: id } }])
+          }
+          return sseResponse([{ jsonrpc: '2.0', id: parsed.id ?? 1, result: {} }])
+        }
+        if (url.includes('/prompt')) {
+          promptCalls.push(url)
+          return new Response(JSON.stringify({ turnId: 'turn-race-1', status: 'accepted' }), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return new Response('{}', { status: 200 })
+      }),
+    )
+
+    const agent = useStoryAgentSession({ sseHeartbeatTimeoutMs: 0, silentReconcileMs: 0 })
+    const createP1 = agent.createNewSession('story-race')
+    expect(agent.creatingSession.value).toBe(true)
+    // 重复点击新建会话 & 在途期间直接发送：应复用同一个 session/new，仅发一次
+    const createP2 = agent.createNewSession('story-race')
+    const sendP = agent.sendPrompt('竞态测试消息')
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(sessionNewCalls).toHaveLength(1)
+
+    releaseSessionNew?.('sess-created-once')
+    const [id1, id2, sent] = await Promise.all([createP1, createP2, sendP])
+    expect(id1).toBe('sess-created-once')
+    expect(id2).toBe('sess-created-once')
+    expect(sent).toBe(true)
+    expect(agent.creatingSession.value).toBe(false)
+    expect(sessionNewCalls).toHaveLength(1)
+    expect(promptCalls).toEqual(['/api/v1/stories/story-race/sessions/sess-created-once/prompt'])
+    expect(agent.activeSessionId.value).toBe('sess-created-once')
+
+    // 中途切换到已有会话时，在途的 createNewSession 返回不得覆写 activeSessionId
+    const staleCreate = agent.createNewSession('story-race')
+    await agent.openSession('story-race', 'sess-existing')
+    releaseSessionNew?.('sess-stale-late')
+    expect(await staleCreate).toBeNull()
+    expect(agent.activeSessionId.value).toBe('sess-existing')
+
+    agent.disposeAll()
   })
 })

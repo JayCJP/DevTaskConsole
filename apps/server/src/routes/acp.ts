@@ -212,6 +212,8 @@ export interface AcpRouteDeps {
   logReplayError?: (info: AcpReplayErrorLog) => void
   /** 可选：页面 SSE 订阅者诊断日志（慢订阅者/写背压/断开；脱敏，不含事件正文） */
   logAcpSubscriber?: (entry: AcpSubscriberLog) => void
+  /** 可选：页面级 SSE 保活心跳间隔（毫秒），默认 15_000；<= 0 表示禁用 */
+  sseHeartbeatMs?: number
 }
 
 /** 对流式响应逐条观察时的可选参数 */
@@ -268,36 +270,57 @@ const SSE_SLOW_SUBSCRIBER_BYTES = 4 * 1024 * 1024
 /** 短时间内单连接积压超过阈值的次数达到该值，持续慢则断开（瞬时抖动仅走背压计数容错，不立刻切断） */
 const SSE_SLOW_STRIKES_LIMIT = 3
 
+/** 心跳写入状态：正常写出 / 背压跳过 / 持续慢订阅者溢出 / 连接已关闭 */
+type SseKeepaliveStatus = 'written' | 'backpressure' | 'overflow' | 'closed'
+
 /**
- * 向单个 SSE 响应写一帧的函数；处理写背压与已关闭连接：
- * - 连接已销毁/已结束/已关闭：返回 false（调用方据此退订）；
- * - 写缓冲超过慢订阅者阈值：计数一次，累计达到上限判定为持续慢订阅者，返回 false（路由层关闭该连接，它重连后重新同步）。
+ * 向单个 SSE 响应写帧与保活心跳；共用写背压与已关闭连接检测：
+ * - 连接已销毁/已结束/已关闭：停止写入并返回失败；
+ * - 写缓冲超过慢订阅者阈值：累计慢计数，达到上限判定为持续慢订阅者（由路由层隔离断开）。
  * @param raw 底层响应
- * @returns 写帧函数；返回 false 表示该连接已不可继续写入（应退订并关闭）
+ * @returns 帧写入器（事件帧 + 保活心跳）
  */
-function createSseFrameWriter(
-  raw: Writable,
-): (event: ConsoleEvent | Record<string, unknown>) => boolean {
+function createSseFrameWriter(raw: Writable): {
+  writeFrame: (event: ConsoleEvent | Record<string, unknown>) => boolean
+  writeKeepalive: () => SseKeepaliveStatus
+} {
   let overflowed = false
   let slowStrikes = 0
-  return (event: ConsoleEvent | Record<string, unknown>): boolean => {
-    if (overflowed) return false
-    if (raw.destroyed || raw.writableEnded || raw.closed) return false
+  const checkBackpressure = (): 'ok' | 'backpressure' | 'overflow' => {
+    if (overflowed) return 'overflow'
     if (raw.writableLength > SSE_SLOW_SUBSCRIBER_BYTES) {
       slowStrikes += 1
       if (slowStrikes >= SSE_SLOW_STRIKES_LIMIT) {
         overflowed = true
+        return 'overflow'
+      }
+      return 'backpressure'
+    }
+    slowStrikes = 0
+    return 'ok'
+  }
+  return {
+    writeFrame: (event: ConsoleEvent | Record<string, unknown>): boolean => {
+      if (raw.destroyed || raw.writableEnded || raw.closed) return false
+      if (checkBackpressure() === 'overflow') return false
+      try {
+        raw.write(formatConsoleSseFrame(event as { type: string; stream?: string }))
+        return true
+      } catch {
         return false
       }
-    } else {
-      slowStrikes = 0
-    }
-    try {
-      raw.write(formatConsoleSseFrame(event as { type: string; stream?: string }))
-      return true
-    } catch {
-      return false
-    }
+    },
+    writeKeepalive: (): SseKeepaliveStatus => {
+      if (raw.destroyed || raw.writableEnded || raw.closed) return 'closed'
+      const pressure = checkBackpressure()
+      if (pressure !== 'ok') return pressure
+      try {
+        raw.write(': keepalive\n\n')
+        return 'written'
+      } catch {
+        return 'closed'
+      }
+    },
   }
 }
 
@@ -871,23 +894,26 @@ function buildExchangeInput(
   }
 }
 
+/** 页面级 SSE 默认保活心跳间隔（毫秒）：防止空闲长连接被中间代理或浏览器静默回收 */
+const DEFAULT_SSE_HEARTBEAT_MS = 15_000
+
 /**
  * 注册 Story 专属的 CodeBuddy ACP（Agent Client Protocol）代理路由。
  * 支持建立连接、SSE 通知订阅、JSON-RPC 请求转发（含流式输出）与断开连接；
  * POST 响应流与 GET 通知流都采集 `session/update` 并写入会话回放缓存（双流共享去重集合）。
  */
 export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): void {
-  /** 活跃的页面级 SSE 响应；服务关闭时主动结束，避免 hijack 连接挂起 close */
-  const sseResponses = new Set<Writable>()
+  /** 活跃 SSE 连接的清理回调（结束响应并清理心跳定时器，保证 onClose 时统一回收） */
+  const sseCleanups = new Set<() => void>()
   app.addHook('onClose', async () => {
-    for (const raw of sseResponses) {
+    for (const cleanup of [...sseCleanups]) {
       try {
-        raw.end()
+        cleanup()
       } catch {
         // 已关闭的连接忽略
       }
     }
-    sseResponses.clear()
+    sseCleanups.clear()
   })
 
   /** 能力探测：前端据此选择托管发送与页面级 SSE，旧代理行为保持不变 */
@@ -1026,28 +1052,44 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
     }
     const turnManager = deps.turnManager
     const after = parseEventsCursor(request)
+    const heartbeatMs = deps.sseHeartbeatMs ?? DEFAULT_SSE_HEARTBEAT_MS
     reply.hijack()
+    // 显式关闭长连接请求/响应/socket 的空闲超时，避免 Node 默认超时切断空闲 SSE
+    request.raw.setTimeout?.(0)
+    ;(reply.raw as Writable & { setTimeout?: (ms: number) => void }).setTimeout?.(0)
     reply.raw.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache, no-transform',
       connection: 'keep-alive',
     })
     reply.raw.flushHeaders()
-    // 关闭 Nagle：SSE 帧小块即时下发，缩短测试与真实浏览器的收包延迟
-    const socket = (reply.raw as Writable & { socket?: { setNoDelay?: (on: boolean) => void } })
-      .socket
+    // 关闭 Nagle 与 socket 超时：SSE 帧小块即时下发，长连接不被 idle timeout 断开
+    const socket = (
+      reply.raw as Writable & {
+        socket?: { setNoDelay?: (on: boolean) => void; setTimeout?: (ms: number) => void }
+      }
+    ).socket
     socket?.setNoDelay?.(true)
-    sseResponses.add(reply.raw)
+    socket?.setTimeout?.(0)
     let streamClosed = false
     let subscription: ConsoleSseSubscription | undefined
-    const writeFrame = createSseFrameWriter(reply.raw)
-    /** 结束该 SSE 连接并清理订阅（幂等）；reason 为 overflow 时记录脱敏诊断日志 */
+    let heartbeatTimer: ReturnType<typeof setInterval> | undefined
+    const stopHeartbeat = (): void => {
+      if (heartbeatTimer !== undefined) {
+        clearInterval(heartbeatTimer)
+        heartbeatTimer = undefined
+      }
+    }
+    const { writeFrame, writeKeepalive } = createSseFrameWriter(reply.raw)
+    const cleanupRef = (): void => closeConnection('closed')
+    /** 结束该 SSE 连接并清理订阅与心跳定时器（幂等）；reason 为 overflow/client_gone 时记录脱敏诊断日志 */
     const closeConnection = (reason: 'overflow' | 'closed' | 'client_gone'): void => {
       if (streamClosed) return
       streamClosed = true
+      stopHeartbeat()
+      sseCleanups.delete(cleanupRef)
       subscription?.unsubscribe()
       subscription = undefined
-      sseResponses.delete(reply.raw)
       if (reason === 'overflow' || reason === 'client_gone') {
         // 慢订阅者/写失败：记录脱敏诊断日志并断开该连接（它重连时会收到 resync.required）
         deps.logAcpSubscriber?.({
@@ -1084,6 +1126,7 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
         // 已关闭的连接忽略
       }
     }
+    sseCleanups.add(cleanupRef)
     const writeEvent = (event: ConsoleEvent): boolean => {
       if (streamClosed) return false
       return writeFrame(event)
@@ -1094,8 +1137,35 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
     if (streamClosed) {
       subscription?.unsubscribe()
       subscription = undefined
+      stopHeartbeat()
+    } else {
+      // 建连后立即下发注释帧，保证 `?afterSequence=latest` 无新增事件重连时经代理也能毫秒级完成首包握手，
+      // 不必等待 15 秒首个心跳才离开「正在恢复连接」状态
+      if (!reply.raw.destroyed && !reply.raw.writableEnded && !reply.raw.closed) {
+        try {
+          reply.raw.write(': connected\n\n')
+        } catch {
+          closeConnection('client_gone')
+        }
+      }
+      if (!streamClosed && heartbeatMs > 0) {
+        heartbeatTimer = setInterval(() => {
+          if (streamClosed) {
+            stopHeartbeat()
+            return
+          }
+          const status = writeKeepalive()
+          if (status === 'overflow') {
+            closeConnection('overflow')
+          } else if (status === 'closed') {
+            closeConnection('client_gone')
+          }
+        }, heartbeatMs)
+        heartbeatTimer.unref?.()
+      }
     }
     reply.raw.once('close', () => closeConnection('closed'))
+    reply.raw.once('error', () => closeConnection('client_gone'))
     return reply
   })
 
