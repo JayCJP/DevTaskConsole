@@ -77,6 +77,19 @@ async function createServerHarness() {
 
   let snapshotGate: (() => void) | undefined
   let holdSnapshot = false
+  let inspectGate: (() => void) | undefined
+  let holdInspect = false
+  const originalInspect = supervisor.inspect.bind(supervisor)
+  vi.spyOn(supervisor, 'inspect').mockImplementation(async (storyId) => {
+    const result = await originalInspect(storyId)
+    if (holdInspect) {
+      holdInspect = false
+      await new Promise<void>((resolve) => {
+        inspectGate = resolve
+      })
+    }
+    return result
+  })
   app = buildServer({
     token: accessToken,
     logger: false,
@@ -125,6 +138,17 @@ async function createServerHarness() {
       release()
     },
     waitForSnapshotEntry: () => vi.waitFor(() => expect(snapshotGate).toBeTypeOf('function')),
+    pauseInspect: () => {
+      holdInspect = true
+    },
+    releaseInspect: async () => {
+      await vi.waitFor(() => expect(inspectGate).toBeTypeOf('function'))
+      holdInspect = false
+      const release = inspectGate!
+      inspectGate = undefined
+      release()
+    },
+    waitForInspectEntry: () => vi.waitFor(() => expect(inspectGate).toBeTypeOf('function')),
   }
 }
 
@@ -148,21 +172,21 @@ describe('Story service stop vs concurrent read/restart race', () => {
     await expect(supervisor.get('666opt')).resolves.toMatchObject({ status: 'stopped' })
   })
 
-  it('在途上传请求（POST /uploads）卡在快照期间遇停服，不得在停服后把服务重新拉起', async () => {
+  it('在途上传请求（POST /uploads）卡在实例状态探测期间遇停服，不得在停服后把服务重新拉起', async () => {
     const {
       app: server,
       supervisor,
       launch,
       headers,
-      pauseSnapshots,
-      waitForSnapshotEntry,
-      releaseSnapshot,
+      pauseInspect,
+      waitForInspectEntry,
+      releaseInspect,
     } = await createServerHarness()
 
     await server.inject({ method: 'POST', url: '/api/v1/stories/666opt/service', headers })
     expect(launch).toHaveBeenCalledTimes(1)
 
-    pauseSnapshots()
+    pauseInspect()
     const form = new FormData()
     form.append('file', new Blob(['hello'], { type: 'text/plain' }), 'notes.txt')
     const uploadPromise = server.inject({
@@ -171,7 +195,7 @@ describe('Story service stop vs concurrent read/restart race', () => {
       headers,
       payload: form,
     })
-    await waitForSnapshotEntry()
+    await waitForInspectEntry()
 
     const stopped = await server.inject({
       method: 'POST',
@@ -180,7 +204,7 @@ describe('Story service stop vs concurrent read/restart race', () => {
     })
     expect(stopped.statusCode).toBe(200)
 
-    await releaseSnapshot()
+    await releaseInspect()
     const uploadResponse = await uploadPromise
     expect(uploadResponse.statusCode).toBe(503)
     expect(launch).toHaveBeenCalledTimes(1)
