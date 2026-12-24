@@ -256,6 +256,54 @@ export function sortKeys(value: unknown): unknown {
   return value
 }
 
+/** 回放响应附带的顶层空闲快照 */
+export interface ReplaySnapshotInfo {
+  busy?: boolean
+  activeGoal?: unknown
+}
+
+/** 提取后的规范化回放载荷 */
+export interface ExtractedReplayPayload {
+  events: Array<Record<string, unknown>>
+  snapshot?: ReplaySnapshotInfo
+}
+
+/**
+ * 归一化单条回放事件，提取核心 sessionUpdate 对象。
+ * @param raw 原始事件记录
+ * @returns sessionUpdate 对象；无法识别时返回 undefined
+ */
+export function extractReplayUpdate(raw: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(raw)) return undefined
+  // 回放事件可能是 { sessionUpdate, ... } 直接形状或 { type:'sessionUpdate', update }
+  const update = isRecord(raw.update) ? raw.update : raw
+  return typeof update.sessionUpdate === 'string' ? update : undefined
+}
+
+/**
+ * 从回放响应中同时取出事件数组与可选顶层 `snapshot`。
+ * @param rawReplay 上游响应
+ * @returns 事件数组与可选 snapshot；无法识别时返回 undefined
+ */
+export function extractReplayPayload(rawReplay: unknown): ExtractedReplayPayload | undefined {
+  const root = isRecord(rawReplay) ? rawReplay : undefined
+  const data = root && isRecord(root.data) ? root.data : root
+  if (!data || !Array.isArray(data.events)) return undefined
+  const events: Array<Record<string, unknown>> = []
+  for (const raw of data.events) {
+    const update = extractReplayUpdate(raw)
+    if (update) events.push(update)
+  }
+  let snapshot: ReplaySnapshotInfo | undefined
+  if (isRecord(data.snapshot)) {
+    snapshot = {
+      ...(typeof data.snapshot.busy === 'boolean' ? { busy: data.snapshot.busy } : {}),
+      ...('activeGoal' in data.snapshot ? { activeGoal: data.snapshot.activeGoal } : {}),
+    }
+  }
+  return { events, ...(snapshot !== undefined ? { snapshot } : {}) }
+}
+
 /**
  * 从回放响应中取出事件数组。
  * @param rawReplay 上游响应
@@ -264,18 +312,166 @@ export function sortKeys(value: unknown): unknown {
 export function extractReplayEvents(
   rawReplay: unknown,
 ): Array<Record<string, unknown>> | undefined {
-  const root = isRecord(rawReplay) ? rawReplay : undefined
-  const data = root && isRecord(root.data) ? root.data : root
-  if (!data || !Array.isArray(data.events)) return undefined
-  const events: Array<Record<string, unknown>> = []
-  for (const raw of data.events) {
-    if (!isRecord(raw)) continue
-    // 回放事件可能是 { sessionUpdate, ... } 直接形状或 { type:'sessionUpdate', update }
-    const update = isRecord(raw.update) ? raw.update : raw
-    if (typeof update.sessionUpdate !== 'string') continue
-    events.push(update)
+  return extractReplayPayload(rawReplay)?.events
+}
+
+/**
+ * 从序列化的 prompt 内容块数组中提取纯文本（用于回放用户消息对齐）。
+ * @param promptJson `JSON.stringify(prompt)` 字符串
+ * @returns 拼接后的文本
+ */
+export function extractPromptText(promptJson: string): string {
+  let blocks: unknown
+  try {
+    blocks = JSON.parse(promptJson)
+  } catch {
+    return ''
   }
-  return events
+  if (!Array.isArray(blocks)) return ''
+  const texts: string[] = []
+  for (const block of blocks) {
+    if (isRecord(block) && block.type === 'text' && typeof block.text === 'string' && block.text) {
+      texts.push(block.text)
+    }
+  }
+  return texts.join('\n')
+}
+
+/**
+ * 读取回放更新携带的稳定 `messageId`。
+ * @param update 回放事件
+ * @returns 消息标识（缺省返回 undefined）
+ */
+export function extractUpdateMessageId(update: Record<string, unknown>): string | undefined {
+  if (typeof update.messageId === 'string' && update.messageId) return update.messageId
+  const meta = isRecord(update._meta) ? update._meta : undefined
+  const metaId = meta?.['codebuddy.ai/messageId']
+  return typeof metaId === 'string' && metaId ? metaId : undefined
+}
+
+function extractChunkText(update: Record<string, unknown>): string {
+  if (isRecord(update.content)) {
+    if (update.content.type === 'text' && typeof update.content.text === 'string') {
+      return update.content.text
+    }
+  } else if (Array.isArray(update.content)) {
+    const parts: string[] = []
+    for (const block of update.content) {
+      if (isRecord(block) && block.type === 'text' && typeof block.text === 'string') {
+        parts.push(block.text)
+      }
+    }
+    return parts.join('')
+  }
+  return typeof update.text === 'string' ? update.text : ''
+}
+
+function isAssistantOutputOrCompletedTool(update: Record<string, unknown>): boolean {
+  const kind = update.sessionUpdate
+  if (kind === 'agent_message_chunk') {
+    const meta = isRecord(update._meta) ? update._meta : undefined
+    if (meta?.['codebuddy.ai/isCompactSummary'] === true) return false
+    return extractChunkText(update).trim().length > 0
+  }
+  if (kind === 'tool_call' || kind === 'tool_call_update') {
+    return update.status === 'completed' || update.status === 'failed'
+  }
+  return false
+}
+
+/**
+ * 在回放事件中定位本轮用户消息并评估其后的助手输出：
+ * - 先跳过最后一个 `session_end` 及轮次受理前已存在的基线前缀（防止同文历史轮次串台）；
+ * - 优先按已采集的 `userMessageId` 精准定位；否则在基线之后按提示词文本匹配最近一次用户消息；
+ * - 判定是否已见本轮用户消息，以及其后（或基线之后）是否存在非空助手输出或已完结工具调用。
+ */
+export function evaluateIdleSnapshotTail(input: {
+  replayEvents: Array<Record<string, unknown>>
+  promptText: string
+  userMessageId?: string
+  baselineLength?: number
+  baselineTailKey?: string
+  priorUserMessageIds?: ReadonlySet<string>
+}): { seenTurnUserMessage: boolean; hasAssistantOutput: boolean } {
+  const { replayEvents, promptText, userMessageId, baselineLength, baselineTailKey } = input
+  let minStart = 0
+  for (let i = replayEvents.length - 1; i >= 0; i -= 1) {
+    if (replayEvents[i]!.sessionUpdate === 'session_end') {
+      minStart = i + 1
+      break
+    }
+  }
+  if (baselineLength && baselineLength > minStart) {
+    if (baselineTailKey) {
+      if (
+        replayEvents.length >= baselineLength &&
+        canonicalUpdateKey(replayEvents[baselineLength - 1]) === baselineTailKey
+      ) {
+        minStart = baselineLength
+      } else {
+        for (let i = replayEvents.length - 1; i >= minStart; i -= 1) {
+          if (canonicalUpdateKey(replayEvents[i]) === baselineTailKey) {
+            minStart = i + 1
+            break
+          }
+        }
+      }
+    } else if (replayEvents.length >= baselineLength) {
+      minStart = baselineLength
+    }
+  }
+
+  const tail = replayEvents.slice(minStart)
+  interface UserGroup {
+    startIndex: number
+    endIndex: number
+    messageId?: string
+    text: string
+  }
+  const userGroups: UserGroup[] = []
+  let current: UserGroup | undefined
+  for (let i = 0; i < tail.length; i += 1) {
+    const update = tail[i]!
+    if (update.sessionUpdate === 'user_message_chunk') {
+      const msgId = extractUpdateMessageId(update)
+      const chunkText = extractChunkText(update)
+      if (current && ((msgId && current.messageId === msgId) || (!msgId && !current.messageId))) {
+        current.endIndex = i
+        current.text += chunkText
+      } else {
+        current = {
+          startIndex: i,
+          endIndex: i,
+          ...(msgId ? { messageId: msgId } : {}),
+          text: chunkText,
+        }
+        userGroups.push(current)
+      }
+    } else {
+      current = undefined
+    }
+  }
+
+  let matchedGroup: UserGroup | undefined
+  if (userMessageId) {
+    matchedGroup = userGroups.find((g) => g.messageId === userMessageId)
+  }
+  if (!matchedGroup) {
+    const normalizedPrompt = promptText.trim()
+    for (let i = userGroups.length - 1; i >= 0; i -= 1) {
+      const group = userGroups[i]!
+      if (group.messageId && input.priorUserMessageIds?.has(group.messageId)) continue
+      if (!normalizedPrompt || group.text.trim() === normalizedPrompt) {
+        matchedGroup = group
+        break
+      }
+    }
+  }
+
+  const seenTurnUserMessage = matchedGroup !== undefined
+  const outputSlice = matchedGroup ? tail.slice(matchedGroup.endIndex + 1) : tail
+  const hasAssistantOutput = outputSlice.some(isAssistantOutputOrCompletedTool)
+  return { seenTurnUserMessage, hasAssistantOutput }
 }
 
 /**

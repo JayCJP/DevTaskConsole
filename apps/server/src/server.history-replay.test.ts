@@ -74,11 +74,18 @@ afterEach(async () => {
  * @param options.historyEvents 初始历史回放事件
  * @returns 测试服务地址、已打开的通知流与上游方法日志
  */
-async function startHistoryEnv(options: { historyEvents?: Array<Record<string, unknown>> } = {}) {
+async function startHistoryEnv(
+  options: {
+    historyEvents?: Array<Record<string, unknown>>
+    snapshot?: { busy?: boolean; activeGoal?: unknown }
+  } = {},
+) {
   const methods: string[] = []
   let notifyResponse: import('node:http').ServerResponse | undefined
   let promptResponse: import('node:http').ServerResponse | undefined
   let resumeError: { code: number; message: string } | undefined
+  let replayHits = 0
+  let snapshot = options.snapshot
   let historyEvents = options.historyEvents ?? [
     {
       type: 'sessionUpdate',
@@ -110,8 +117,17 @@ async function startHistoryEnv(options: { historyEvents?: Array<Record<string, u
         return
       }
       if (url.startsWith('/api/v1/sessions/') && url.endsWith('/replay')) {
+        replayHits += 1
         response.writeHead(200, { 'content-type': 'application/json' })
-        response.end(JSON.stringify({ data: { sessionId: 'sess-history', events: historyEvents } }))
+        response.end(
+          JSON.stringify({
+            data: {
+              sessionId: 'sess-history',
+              events: historyEvents,
+              ...(snapshot !== undefined ? { snapshot } : {}),
+            },
+          }),
+        )
         return
       }
       if (url.startsWith('/api/v1/sessions/') && url.endsWith('/cost')) {
@@ -231,6 +247,10 @@ async function startHistoryEnv(options: { historyEvents?: Array<Record<string, u
     setHistory: (value: Array<Record<string, unknown>>) => {
       historyEvents = value
     },
+    setSnapshot: (value: { busy?: boolean; activeGoal?: unknown } | undefined) => {
+      snapshot = value
+    },
+    getReplayHits: () => replayHits,
   }
 }
 
@@ -393,5 +413,86 @@ describe('历史会话恢复与回放一致性服务端契约', () => {
     expect(updates.filter((event) => event.update?.content?.text === 'POST 实时')).toHaveLength(1)
     controller.abort()
     await ssePromise.catch(() => undefined)
+  })
+
+  it('透传回放顶层 snapshot 字段，?fresh=1 绕过 3 小时缓存，且追加实时事件或活动轮次会清除陈旧 snapshot', async () => {
+    const env = await startHistoryEnv({
+      snapshot: { busy: false, activeGoal: null },
+    })
+
+    // 1. 首次拉取保留顶层 snapshot；普通二次请求命中 3h 缓存
+    const first = await fetch(
+      `${env.baseUrl}/api/v1/stories/STORY-1/sessions/sess-history/replay`,
+      { headers: { 'x-devtask-token': accessToken } },
+    )
+    expect(first.status).toBe(200)
+    const firstBody = (await first.json()) as {
+      snapshot?: { busy?: boolean; activeGoal?: unknown }
+    }
+    expect(firstBody.snapshot).toEqual({ busy: false, activeGoal: null })
+    expect(env.getReplayHits()).toBe(1)
+
+    const cached = await fetch(
+      `${env.baseUrl}/api/v1/stories/STORY-1/sessions/sess-history/replay`,
+      { headers: { 'x-devtask-token': accessToken } },
+    )
+    expect(cached.status).toBe(200)
+    expect(env.getReplayHits()).toBe(1)
+
+    // 2. ?fresh=1 穿透 3h 缓存拉取新鲜上游数据并更新缓存
+    env.setSnapshot({ busy: true, activeGoal: { goalId: 'g-1' } })
+    env.setHistory([
+      {
+        type: 'sessionUpdate',
+        sessionId: 'sess-history',
+        update: textUpdate('历史正文', 'hist-a'),
+      },
+      {
+        type: 'sessionUpdate',
+        sessionId: 'sess-history',
+        update: textUpdate('新鲜输出', 'hist-b'),
+      },
+    ])
+    const fresh = await fetch(
+      `${env.baseUrl}/api/v1/stories/STORY-1/sessions/sess-history/replay?fresh=1`,
+      { headers: { 'x-devtask-token': accessToken } },
+    )
+    expect(fresh.status).toBe(200)
+    const freshBody = (await fresh.json()) as {
+      events: unknown[]
+      snapshot?: { busy?: boolean; activeGoal?: unknown }
+    }
+    expect(env.getReplayHits()).toBe(2)
+    expect(freshBody.events).toHaveLength(2)
+    expect(freshBody.snapshot).toEqual({ busy: true, activeGoal: { goalId: 'g-1' } })
+
+    // 3. 当存在未终结活动轮次或追加实时事件时，缓存中的陈旧 snapshot 必须被清除
+    env.setSnapshot({ busy: false, activeGoal: null })
+    await fetch(`${env.baseUrl}/api/v1/stories/STORY-1/sessions/sess-history/replay?fresh=1`, {
+      headers: { 'x-devtask-token': accessToken },
+    })
+    const accepted = await fetch(
+      `${env.baseUrl}/api/v1/stories/STORY-1/sessions/sess-history/prompt`,
+      {
+        method: 'POST',
+        headers: { 'x-devtask-token': accessToken, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sendId: 'send-clear-snap',
+          prompt: [{ type: 'text', text: '新问题' }],
+        }),
+      },
+    )
+    expect(accepted.status).toBe(202)
+    await waitFor(() => env.getPrompt() !== undefined)
+
+    const duringTurn = await fetch(
+      `${env.baseUrl}/api/v1/stories/STORY-1/sessions/sess-history/replay`,
+      { headers: { 'x-devtask-token': accessToken } },
+    )
+    expect(duringTurn.status).toBe(200)
+    const duringTurnBody = (await duringTurn.json()) as {
+      snapshot?: { busy?: boolean; activeGoal?: unknown }
+    }
+    expect(duringTurnBody.snapshot).toBeUndefined()
   })
 })
