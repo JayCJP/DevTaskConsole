@@ -1637,3 +1637,106 @@ describe('托管轮次插入 teammate/user 消息后的消息边界轮转', () =
     expect(state.executionState).toBe('completed')
   })
 })
+
+describe('BUG-04 回归：流式分片空格保留、合并文本跨流去重与 tool_call 原位更新', () => {
+  it('非托管/回放分片经 recordAgentChunkArrival 拼接时保留词边界空格', () => {
+    const state = buildState()
+    const chunks = [
+      'README.md 描述的技术栈是：',
+      '使用',
+      ' JavaScript',
+      ' 与',
+      ' Composition API',
+      '，实现',
+      ' PC 端',
+      '和',
+      ' Vue Router 4',
+    ]
+    for (const chunk of chunks) {
+      applySessionUpdate(state, agentChunk(chunk, 'msg-space-1'), { source: 'post' })
+    }
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0]!.content).toBe(
+      'README.md 描述的技术栈是：使用 JavaScript 与 Composition API，实现 PC 端和 Vue Router 4',
+    )
+  })
+
+  it('增量流式分片与合并后整段正文同 messageId 到达时不重复拼接（含空格差异与正反序）', () => {
+    // 1) 托管轮次：先收到增量分片 ["OK", "_T", "2"]，后收到整段 "OK_T2"
+    const managed1 = createEmptyConversationState()
+    managed1.messages.push({
+      id: 'local-assistant-ok',
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      interruptions: [],
+      status: 'streaming',
+      createdAt: 1,
+    })
+    managed1.managedAssistantId = 'local-assistant-ok'
+    managed1.executionState = 'running'
+    applySessionUpdate(managed1, agentChunk('OK', 'm-ok'), { source: 'post' })
+    applySessionUpdate(managed1, agentChunk('_T', 'm-ok'), { source: 'post' })
+    applySessionUpdate(managed1, agentChunk('2', 'm-ok'), { source: 'post' })
+    applySessionUpdate(managed1, agentChunk('OK_T2', 'm-ok'), { source: 'post' })
+    expect(managed1.messages[0]!.content).toBe('OK_T2')
+
+    // 2) 先收到含空格合并整段（如 /replay），再收到无界空格差异的增量分片
+    const state = buildState()
+    const merged =
+      'README.md 描述的技术栈是：使用 JavaScript 与 Composition API 开发，实现 PC 端与移动端分离。'
+    applySessionUpdate(state, agentChunk(merged, 'm-readme'), { isReplay: true })
+    for (const piece of [
+      'README.md',
+      ' 描述的技术栈是：',
+      '使用',
+      'JavaScript',
+      ' 与',
+      ' Composition API',
+      ' 开发，实现',
+      'PC 端',
+      '与移动端分离。',
+    ]) {
+      applySessionUpdate(state, agentChunk(piece, 'm-readme'), {
+        source: 'post',
+        isReplay: true,
+      })
+    }
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0]!.content).toBe(merged)
+  })
+
+  it('助手气泡已收尾为 done 后再次收到同 toolCallId 的 tool_call 时原位更新，不新建重复工具气泡', () => {
+    const state = buildConversationFromReplay([
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_read_readme',
+        toolName: 'Read',
+        title: 'Read README.md',
+        kind: 'read',
+        status: 'completed',
+      },
+      agentChunk('README.md 描述的技术栈是：Vue 3', 'm-readme-2'),
+    ])
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0]!.status).toBe('done')
+
+    applySessionUpdate(
+      state,
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_read_readme',
+        toolName: 'Read',
+        title: 'Read README.md',
+        kind: 'read',
+        status: 'completed',
+      },
+      { source: 'post', isReplay: true },
+    )
+    expect(state.messages).toHaveLength(1)
+    expect(state.messages[0]!.toolCalls).toHaveLength(1)
+    expect(state.messages[0]!.toolCalls[0]!.toolCallId).toBe('call_read_readme')
+  })
+})

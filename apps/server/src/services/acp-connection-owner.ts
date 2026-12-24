@@ -54,7 +54,7 @@ interface ManagedAcpConnection {
 /** 释放当前连接时通知轮次管理器的回调：清理该实例旧代次的订阅、计时器与缓冲 */
 export type ConnectionReleasedHandler = (
   storyId: string,
-  info: { instanceGeneration: number; reason: string },
+  info: { instanceGeneration: number; reason: string; connectionId?: string },
 ) => void
 
 /** 释放原因：归属异常保护日志（不含正文/凭据） */
@@ -464,6 +464,7 @@ export class AcpConnectionOwner {
       this.deps.onReleased?.(storyId, {
         instanceGeneration: connection.instanceGeneration,
         reason,
+        connectionId: connection.connectionId,
       })
     } catch {
       // 清理回调异常不影响释放主流程
@@ -600,10 +601,14 @@ export class AcpConnectionOwner {
     storyId: string,
     operation: (connectionId: string) => Promise<T>,
     knownService?: Pick<StoryService, 'port'>,
+    options?: { sessionId?: string | null },
   ): Promise<T> {
-    return this.runSerialized(storyId, () =>
-      this.withConnectionUnlocked(storyId, operation, knownService),
-    )
+    return this.runSerialized(storyId, () => {
+      if (options?.sessionId !== undefined) {
+        this.prepareConnectionForSession(storyId, options.sessionId ?? undefined)
+      }
+      return this.withConnectionUnlocked(storyId, operation, knownService)
+    })
   }
 
   /**
@@ -613,22 +618,48 @@ export class AcpConnectionOwner {
    * @param storyId 需求 ID
    * @param operation 使用 connectionId 执行的上游调用
    * @param knownService 可选已解析服务端口（供定时任务避免重复触发快照解析）
+   * @param options.sessionId 可选目标会话 ID（传 `string` 表示切到该会话，传 `null` 表示 `session/new`；
+   *        若当前连接已绑定到其它会话则先释放再新建连接）
    * @returns 调用结果
    */
   async runWithConnection<T>(
     storyId: string,
     operation: (connectionId: string) => Promise<T>,
     knownService?: Pick<StoryService, 'port'>,
+    options?: { sessionId?: string | null },
   ): Promise<T> {
-    return this.runSerialized(storyId, () =>
-      this.runWithConnectionUnlocked(storyId, operation, knownService),
-    )
+    return this.runSerialized(storyId, () => {
+      if (options?.sessionId !== undefined) {
+        this.prepareConnectionForSession(storyId, options.sessionId ?? undefined)
+      }
+      return this.runWithConnectionUnlocked(storyId, operation, knownService)
+    })
+  }
+
+  /**
+   * 单连接单会话隔离：若当前代次连接已绑定到其它会话（或即将通过 `session/new` 新建会话且当前已绑定会话），
+   * 先释放旧连接（`reason = 'replaced'`），确保后续 `ensure()` 建立全新 `connectionId`。
+   * 这样可避免上游 CodeBuddy `AcpView` 在同连接切走再切回同一会话时按字符串 `id` 复用已被 `SessionManager.setCurrent`
+   * 销毁的旧会话对象而死锁。必须在 `runSerialized` 队列内且通过业务忙检查后调用。
+   * @param storyId 需求 ID
+   * @param targetSessionId 目标会话 ID；传入 `undefined` 表示新建会话（`session/new`）
+   */
+  prepareConnectionForSession(storyId: string, targetSessionId?: string): void {
+    const currentGeneration = this.getInstanceGeneration(storyId)
+    const current = this.connections.get(storyId)
+    if (!current || current.instanceGeneration !== currentGeneration) return
+    if (
+      current.activeSessionId !== undefined &&
+      (targetSessionId === undefined || current.activeSessionId !== targetSessionId)
+    ) {
+      this.release(storyId, 'replaced')
+    }
   }
 
   /**
    * 在串行队列与可重放连接保护下，按需懒激活目标会话后执行操作（用于设置修改、显式激活）：
    * - 若当前有效连接已激活同一会话，跳过重复 `session/resume`；
-   * - 否则先发送 `session/resume`（仅 `-32601` 时回退 `session/load`）并更新 `activeSessionId`；
+   * - 否则先确保使用未绑定到其它会话的新鲜连接，再发送 `session/resume`（仅 `-32601` 时回退 `session/load`）并更新 `activeSessionId`；
    * - 若连接失效（400/404/409）自动释放连接（清空 `activeSessionId`）并重连补做一次。
    * @param storyId 需求 ID
    * @param sessionId 目标会话 ID
@@ -652,8 +683,10 @@ export class AcpConnectionOwner {
   ): Promise<T> {
     const endControl = this.locks.beginControl(storyId)
     try {
-      return await this.runSerialized(storyId, () =>
-        this.runWithConnectionUnlocked(
+      return await this.runSerialized(storyId, () => {
+        options.beforeRun?.()
+        this.prepareConnectionForSession(storyId, sessionId)
+        return this.runWithConnectionUnlocked(
           storyId,
           async (connectionId) => {
             options.beforeRun?.()
@@ -666,8 +699,8 @@ export class AcpConnectionOwner {
             return operation(connectionId, activation)
           },
           options.knownService,
-        ),
-      )
+        )
+      })
     } finally {
       endControl()
     }
@@ -675,7 +708,7 @@ export class AcpConnectionOwner {
 
   /**
    * 在同一串行队列槽位内完成「按需懒 `session/resume` + 打开一次性 `session/prompt` 流」：
-   * - `session/resume` 阶段若连接失效可安全重连并重试一次；
+   * - 先确保使用未绑定其它会话的连接，再按需执行 `session/resume`（若连接失效可安全重连并重试一次）；
    * - 一旦进入 `operation`（`session/prompt`），绝不自动重放。
    * @param storyId 需求 ID
    * @param sessionId 目标会话 ID
@@ -696,6 +729,7 @@ export class AcpConnectionOwner {
   ): Promise<T> {
     return this.runSerialized(storyId, async () => {
       options.beforeRun?.()
+      this.prepareConnectionForSession(storyId, sessionId)
       await this.runWithConnectionUnlocked(
         storyId,
         async (connectionId) => {

@@ -1752,6 +1752,9 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
               if (!lease.acquired) throw buildStoryTurnBusyError(lease.owner)
               busyLease = lease
               try {
+                if (requestSessionId) {
+                  deps.connectionOwner!.prepareConnectionForSession(storyId, requestSessionId)
+                }
                 return await openUpstreamPost()
               } catch (err) {
                 lease.release()
@@ -1766,6 +1769,11 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
         } else {
           await deps.connectionOwner.runSerialized(storyId, async () => {
             checkManagedBusy()
+            if (method === 'session/new') {
+              deps.connectionOwner!.prepareConnectionForSession(storyId, undefined)
+            } else if (requestSessionId) {
+              deps.connectionOwner!.prepareConnectionForSession(storyId, requestSessionId)
+            }
             const opened = await openUpstreamPost()
             await pipeAndFinalize(opened.upstream, opened.managed)
           })

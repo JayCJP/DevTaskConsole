@@ -1009,10 +1009,36 @@ describe('CronService 共享 AcpConnectionOwner 与在途互斥守卫', () => {
       api,
       idleReleaseMs: 0,
     })
+    const savedMappings = new Map<
+      string,
+      { taskId: string; storyId: string; ownerSessionId: string; mode: 'query_only' }
+    >()
     const { service } = buildService({
       api,
       connectionOwner,
       isStoryAcpBusy: () => false,
+      client: stubClient({
+        listSessionIds: vi.fn().mockResolvedValue(['owner-shared-1']),
+      }),
+      facts: {
+        crons: [
+          {
+            id: 'task-new',
+            storyId: 'STORY-1',
+            storyTitle: 'Requirement',
+            cron: '15 * * * *',
+            enabled: true,
+            workspacePath: 'work-one/repo-a',
+            ownerSessionId: 'owner-shared-1',
+          },
+        ],
+      },
+      mappings: {
+        save: vi.fn(async (record) => {
+          savedMappings.set(record.taskId, record)
+        }),
+        find: vi.fn(async (taskId: string) => savedMappings.get(taskId)),
+      },
     })
 
     const created = await service.createTask({
@@ -1021,10 +1047,11 @@ describe('CronService 共享 AcpConnectionOwner 与在途互斥守卫', () => {
       prompt: '检查缺陷',
       mode: 'query_only',
     })
+    expect(created.taskId).toBe('task-new')
     expect(created.ownerSessionId).toBe('owner-shared-1')
     expect(created.warnings).toEqual([])
 
-    await service.dispatchTask('task-1', '触发巡检')
+    await service.dispatchTask('task-new', '触发巡检')
     await vi.waitFor(() => {
       expect(calls.filter((c) => c.rpcMethod === 'session/prompt')).toHaveLength(2)
     })

@@ -3279,4 +3279,292 @@ describe('实例单连接串行调度、激活会话跟踪与懒 session/resume'
     expect(rpcMethods).toEqual(['initialize'])
     owner.releaseAll()
   })
+
+  it('BUG-01 回归：跨会话切换（S1→S2→S1 懒 resume 或 session/new→S1）自动旋转连接并平滑切换通知流，同会话继续复用连接', async () => {
+    let connectSeq = 0
+    const connectHistory: string[] = []
+    const deletedConnectionIds: string[] = []
+    const notifyConnectionIds: string[] = []
+    const openNotifyStreams = new Map<string, () => void>()
+    const rpcByConnection: Array<{
+      connectionId: string
+      method: string
+      sessionId?: string
+    }> = []
+
+    // 模拟真实上游 CodeBuddy 行为：同一 connectionId 上一旦切换到另一会话，原会话对象会被 teardown，
+    // 再切回原会话并发送 session/prompt 时若复用同一 connectionId 会永久挂起。
+    const connectionStates = new Map<
+      string,
+      { activeSessionId?: string; tornDownSessions: Set<string> }
+    >()
+
+    upstream = createServer((request, response) => {
+      const url = request.url ?? ''
+      const connHeader = request.headers['acp-connection-id']
+      const connId = typeof connHeader === 'string' ? connHeader : ''
+
+      if (request.method === 'GET' && url === '/api/v1/acp') {
+        notifyConnectionIds.push(connId)
+        response.writeHead(200, {
+          'content-type': 'text/event-stream',
+          'cache-control': 'no-cache',
+        })
+        response.write(': connected\n\n')
+        const closeStream = () => {
+          if (!response.writableEnded) response.end()
+        }
+        openNotifyStreams.set(connId, closeStream)
+        request.on('close', () => {
+          if (openNotifyStreams.get(connId) === closeStream) {
+            openNotifyStreams.delete(connId)
+          }
+        })
+        return
+      }
+
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8')
+        const body = text ? (JSON.parse(text) as Record<string, unknown>) : {}
+
+        if (request.method === 'POST' && url === '/api/v1/acp/connect') {
+          connectSeq += 1
+          const nextId = `conn-rot-${connectSeq}`
+          connectHistory.push(nextId)
+          connectionStates.set(nextId, { tornDownSessions: new Set() })
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ data: { connectionId: nextId } }))
+          return
+        }
+
+        if (request.method === 'DELETE' && url === '/api/v1/acp') {
+          deletedConnectionIds.push(connId)
+          openNotifyStreams.get(connId)?.()
+          response.writeHead(204).end()
+          return
+        }
+
+        if (request.method === 'POST' && url === '/api/v1/acp') {
+          const method = String(body.method ?? '')
+          const params = (body.params ?? {}) as Record<string, unknown>
+          const sessionId = typeof params.sessionId === 'string' ? params.sessionId : undefined
+          rpcByConnection.push({
+            connectionId: connId,
+            method,
+            ...(sessionId ? { sessionId } : {}),
+          })
+          const state = connectionStates.get(connId)
+
+          if (method === 'session/new') {
+            if (state) {
+              if (state.activeSessionId) state.tornDownSessions.add(state.activeSessionId)
+              state.activeSessionId = 'sess-new-1'
+            }
+            response.writeHead(200, { 'content-type': 'application/json' })
+            response.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: body.id,
+                result: { sessionId: 'sess-new-1' },
+              }),
+            )
+            return
+          }
+
+          if (method === 'session/resume' && sessionId && state) {
+            if (state.activeSessionId && state.activeSessionId !== sessionId) {
+              state.tornDownSessions.add(state.activeSessionId)
+            }
+            state.activeSessionId = sessionId
+          }
+
+          if (method === 'session/prompt' && sessionId) {
+            if (state?.tornDownSessions.has(sessionId)) {
+              // 复现未修复时的死锁：旧连接上切回已 teardown 会话，响应流永不结束
+              response.writeHead(200, { 'content-type': 'text/event-stream' })
+              response.write(': deadlocked-zombie-session\n\n')
+              return
+            }
+            response.writeHead(200, { 'content-type': 'text/event-stream' })
+            response.write(
+              `data: ${JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId,
+                  update: {
+                    sessionUpdate: 'agent_message_chunk',
+                    messageId: `msg-${sessionId}-${rpcByConnection.length}`,
+                    content: { type: 'text', text: `OK_${sessionId}` },
+                  },
+                },
+              })}\n\n`,
+            )
+            response.write(
+              `data: ${JSON.stringify({
+                jsonrpc: '2.0',
+                id: body.id,
+                result: { stopReason: 'end_turn' },
+              })}\n\n`,
+            )
+            response.end()
+            return
+          }
+
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(
+            JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: 1 } }),
+          )
+          return
+        }
+
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ data: {} }))
+      })
+    })
+    await listen(upstream)
+    const port = (upstream.address() as AddressInfo).port
+    const supervisor = new StoryServiceSupervisor({
+      dataDirectory: 'C:\\devtask-test-bug01-rotation',
+    })
+    supervisor.inspect = async (storyId) => ({
+      storyId,
+      port,
+      cwd: workspace,
+      status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    supervisor.ensureRunning = async (storyId) => ({
+      storyId,
+      port,
+      cwd: workspace,
+      status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    app = buildServer({
+      token: accessToken,
+      logger: false,
+      workspacesRoot: 'C:\\workspaces',
+      storyServiceSupervisor: supervisor,
+      snapshotProvider: async () => ({
+        snapshotAt: '2026-01-01T00:00:00.000Z',
+        channels: {},
+        requirements: [
+          { storyId: 'STORY-1', title: 'Requirement', workspacePath: 'story-one\\repo' },
+        ],
+        bugs: [],
+        harnessBugs: [],
+        openQuestions: [],
+        harnessActive: [],
+        inbox: [],
+        jobs: [],
+        crons: [],
+      }),
+    })
+
+    const headers = { 'x-devtask-token': accessToken, 'content-type': 'application/json' }
+    const waitTurnDone = async (sessionId: string, expectedTurnId?: string) => {
+      await vi.waitFor(async () => {
+        const res = await app!.inject({
+          method: 'GET',
+          url: `/api/v1/stories/STORY-1/sessions/${sessionId}/status`,
+          headers,
+        })
+        expect(res.statusCode).toBe(200)
+        const status = res.json() as {
+          activeSessionId?: string
+          gapNotice?: string
+          turn?: { state: string; turnId?: string }
+        }
+        expect(status.turn?.state).toBe('completed')
+        if (expectedTurnId) expect(status.turn?.turnId).toBe(expectedTurnId)
+        expect(status.activeSessionId).toBe(sessionId)
+        expect(status.gapNotice).toBeUndefined()
+      })
+    }
+
+    // 1) 首轮发送 sess-a -> 建立 conn-rot-1
+    const p1 = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/sessions/sess-a/prompt',
+      headers,
+      payload: { sendId: 's1-first', prompt: [{ type: 'text', text: 'first' }] },
+    })
+    expect(p1.statusCode).toBe(202)
+    await waitTurnDone('sess-a', (p1.json() as { turnId: string }).turnId)
+    expect(connectHistory).toEqual(['conn-rot-1'])
+
+    // 2) 同会话再次发送 sess-a -> 复用 conn-rot-1（不新建连接、不重复 session/resume）
+    const p2 = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/sessions/sess-a/prompt',
+      headers,
+      payload: { sendId: 's1-second', prompt: [{ type: 'text', text: 'second' }] },
+    })
+    expect(p2.statusCode).toBe(202)
+    await waitTurnDone('sess-a', (p2.json() as { turnId: string }).turnId)
+    expect(connectHistory).toEqual(['conn-rot-1'])
+
+    // 3) 显式激活 sess-b -> 旋转为 conn-rot-2，并通知上游释放 conn-rot-1
+    const actB = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/sessions/sess-b/activate',
+      headers,
+      payload: {},
+    })
+    expect(actB.statusCode).toBe(200)
+    expect(actB.json()).toMatchObject({ ok: true, activeSessionId: 'sess-b', resumed: true })
+    expect(connectHistory).toEqual(['conn-rot-1', 'conn-rot-2'])
+
+    // 4) TC-07b/TC-17b 关键路径：直接向 sess-a 发送 prompt（懒切回 S1）-> 旋转为 conn-rot-3，
+    // 不得复用已 teardown sess-a 的旧连接，且快速完成 + 无缺口
+    const p3 = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/sessions/sess-a/prompt',
+      headers,
+      payload: { sendId: 's1-lazy-back', prompt: [{ type: 'text', text: '只回复 OK_LAZY' }] },
+    })
+    expect(p3.statusCode).toBe(202)
+    await waitTurnDone('sess-a', (p3.json() as { turnId: string }).turnId)
+    expect(connectHistory).toEqual(['conn-rot-1', 'conn-rot-2', 'conn-rot-3'])
+
+    // 5) POST /acp session/new 在已绑定 sess-a 时也先旋转到 conn-rot-4，随后切回 sess-a 再旋转到 conn-rot-5
+    const newSessRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/acp',
+      headers,
+      payload: { jsonrpc: '2.0', id: 9, method: 'session/new', params: { cwd: workspace } },
+    })
+    expect(newSessRes.statusCode).toBe(200)
+    expect(connectHistory).toEqual(['conn-rot-1', 'conn-rot-2', 'conn-rot-3', 'conn-rot-4'])
+
+    const p4 = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/sessions/sess-a/prompt',
+      headers,
+      payload: { sendId: 's1-after-new', prompt: [{ type: 'text', text: 'after new' }] },
+    })
+    expect(p4.statusCode).toBe(202)
+    await waitTurnDone('sess-a', (p4.json() as { turnId: string }).turnId)
+    expect(connectHistory).toEqual([
+      'conn-rot-1',
+      'conn-rot-2',
+      'conn-rot-3',
+      'conn-rot-4',
+      'conn-rot-5',
+    ])
+
+    await vi.waitFor(() => {
+      expect(deletedConnectionIds).toEqual(['conn-rot-1', 'conn-rot-2', 'conn-rot-3', 'conn-rot-4'])
+    })
+    expect(notifyConnectionIds).toContain('conn-rot-3')
+    expect(notifyConnectionIds).toContain('conn-rot-5')
+    expect(
+      rpcByConnection.filter(
+        (item) => item.method === 'session/resume' && item.sessionId === 'sess-a',
+      ),
+    ).toHaveLength(3)
+  })
 })

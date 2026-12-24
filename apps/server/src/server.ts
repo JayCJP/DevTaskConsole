@@ -717,9 +717,13 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       // 连接释放（空闲/停止/替换/关闭）按归属清理轮次管理器的订阅、计时器与缓冲
       onReleased: (storyId, info) => {
         try {
-          if (info.reason === 'idle' || info.reason === 'replaced') {
-            // 空闲/替换：只清理旧代次的缓冲与订阅（不停止通知流，通知流按退避自行重连）
-            // 不在此主动停止，让通知流在连接重新建立后继续
+          if (info.reason === 'idle') {
+            // 空闲释放：只保留通知流，不清理会话归属与缓冲
+            return
+          }
+          if (info.reason === 'replaced') {
+            // 连接替换（如跨会话切换旋转连接）：平滑重开通知流接入新 connectionId，避免误报缺口或退避
+            acpTurnRef.manager?.onConnectionReplaced(storyId, info.connectionId)
             return
           }
           acpTurnRef.manager?.cleanupStory(storyId)

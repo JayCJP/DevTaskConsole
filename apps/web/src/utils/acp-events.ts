@@ -219,6 +219,8 @@ interface AgentChunkDedupTracker {
   managedChunksByTarget?: Map<string, ManagedChunkRecord[]>
   /** 托管轮次：按目标消息 ID 记录已归属的 messageId 集合 */
   managedMessageIdsByTarget?: Map<string, Set<string>>
+  /** 已合并全量分片对后续增量分片的覆盖游标（按 messageId 或目标+messageId 隔离） */
+  mergedPrefixCursor?: Map<string, { compactText: string; offset: number }>
   /** 流式 `<teammate-message>` 原始文本缓冲（按消息 id 索引，用于分片拼接与标签剥离） */
   teammateRawByMsgId?: Map<string, string>
 }
@@ -820,6 +822,60 @@ function normalizeAgentChunkKey(text: string): string {
   return text.trim()
 }
 
+/** 去除全部空白，用于比对合并分片与流式分片在词边界空格上的差异 */
+function normalizeCompactText(text: string): string {
+  return text.replace(/\s+/g, '')
+}
+
+/**
+ * 判断新到达的合并/完整分片是否与同一消息已累积正文完全重复。
+ */
+function isCoveredByAccumulatedMessage(accumulated: string, incoming: string): boolean {
+  const accKey = normalizeAgentChunkKey(accumulated)
+  const incomingKey = normalizeAgentChunkKey(incoming)
+  if (!accKey || !incomingKey) return false
+  if (incomingKey.length > 1 && accKey === incomingKey) return true
+  if (
+    incomingKey.length > 4 &&
+    normalizeCompactText(accumulated) === normalizeCompactText(incoming)
+  ) {
+    return true
+  }
+  return false
+}
+
+/**
+ * 当同一消息先收到单条合并后的完整文本（如回放或整段补推），随后又收到增量流式分片时，
+ * 按去空白游标逐片比对是否已被该合并文本覆盖，避免整段正文重复拼接。
+ */
+function isIncrementalChunkCoveredByMergedPrefix(
+  tracker: AgentChunkDedupTracker,
+  cursorKey: string,
+  existingTexts: readonly string[],
+  incomingText: string,
+): boolean {
+  const incomingCompact = normalizeCompactText(incomingText)
+  if (!incomingCompact) return false
+  const map = (tracker.mergedPrefixCursor ??= new Map())
+  let cursor = map.get(cursorKey)
+  if (!cursor) {
+    if (existingTexts.length !== 1) return false
+    const existingCompact = normalizeCompactText(existingTexts[0]!)
+    if (existingCompact.length < 2 || existingCompact.length <= incomingCompact.length) {
+      return false
+    }
+    cursor = { compactText: existingCompact, offset: 0 }
+  }
+  const remaining = cursor.compactText.slice(cursor.offset)
+  if (remaining.startsWith(incomingCompact)) {
+    const nextOffset = cursor.offset + incomingCompact.length
+    map.set(cursorKey, { compactText: cursor.compactText, offset: nextOffset })
+    return true
+  }
+  map.delete(cursorKey)
+  return false
+}
+
 /**
  * 读取（必要时创建）指定会话状态的助手分片去重记录，并清理过期条目。
  * @param state 会话状态
@@ -852,6 +908,7 @@ function getAgentChunkDedupTracker(
       tracker.byMessageContentCount.delete(messageId)
       tracker.byMessagePostChunks.delete(messageId)
       tracker.byMessagePostCount.delete(messageId)
+      tracker.mergedPrefixCursor?.delete(messageId)
       tracker.resetMessageIds.add(messageId)
     }
   }
@@ -933,10 +990,11 @@ function isToolOutputAlreadyApplied(
 function recordAgentChunkArrival(
   tracker: AgentChunkDedupTracker,
   messageId: string,
-  key: string,
+  chunkText: string,
   now: number,
   source?: 'post' | 'notify',
 ): void {
+  const key = normalizeAgentChunkKey(chunkText)
   let counts = tracker.byMessageContentCount.get(messageId)
   if (!counts) {
     counts = new Map()
@@ -944,38 +1002,50 @@ function recordAgentChunkArrival(
   }
   const seenCount = counts.get(key) ?? 0
   // 多字符分片：同 messageId 同内容只接受 1 次（双流/重连重复直接丢弃）；
-  // 单字符分片（如「哈」「哈」「哈」）允许 3 次（连续相同字符是流式输出的合法形态）
+  // 单字符分片（如「哈」「哈」「哈」）允许 3 次（连续相同字符是流式输出的合法形态）；
+  // 纯空白分片（如缩进/换行）用原文作键避免与普通文本混淆，且不按 3 次封顶误丢换行。
   const limit = key.length <= 1 ? AGENT_CHUNK_SINGLE_CHAR_RUN_LIMIT : 1
+  const existingPostList = tracker.byMessagePostChunks.get(messageId) ?? []
+  const existingList = tracker.byMessageChunks.get(messageId) ?? []
+  const arrivalCovered =
+    isCoveredByAccumulatedMessage(existingList.join(''), chunkText) ||
+    isIncrementalChunkCoveredByMergedPrefix(tracker, messageId, existingList, chunkText)
   // POST 主数据源分片始终进入有序 POST 序列（通知流可能乱序/先到，不能让它决定最终顺序）；
-  // 与 arrival 同等允许合法重复单字符分片，不用 includes() 误删「哈」「哈」「哈」后续出现。
-  if (source === 'post') {
+  // 若 existingList 已有全量合并正文（如 /replay）且尚未建立 POST 序列，已覆盖的分片不另建 POST 序列以免覆写全量文本。
+  if (source === 'post' && !(existingPostList.length === 0 && arrivalCovered)) {
     let postCounts = tracker.byMessagePostCount.get(messageId)
     if (!postCounts) {
       postCounts = new Map()
       tracker.byMessagePostCount.set(messageId, postCounts)
     }
     const postSeen = postCounts.get(key) ?? 0
-    if (postSeen < limit) {
-      postCounts.set(key, postSeen + 1)
-      const postList = tracker.byMessagePostChunks.get(messageId) ?? []
-      postList.push(key)
-      tracker.byMessagePostChunks.set(messageId, postList)
+    const postCovered =
+      isCoveredByAccumulatedMessage(existingPostList.join(''), chunkText) ||
+      isIncrementalChunkCoveredByMergedPrefix(
+        tracker,
+        `post:${messageId}`,
+        existingPostList,
+        chunkText,
+      )
+    if ((key === '' || postSeen < limit) && !postCovered) {
+      if (key !== '') postCounts.set(key, postSeen + 1)
+      existingPostList.push(chunkText)
+      tracker.byMessagePostChunks.set(messageId, existingPostList)
     }
   }
-  if (seenCount >= limit) {
-    // 重复分片不进入到达序列；调用方仍会触发一次重建（返回类型为 void，调用方不依赖布尔结果）
+  if ((key !== '' && seenCount >= limit) || arrivalCovered) {
+    // 重复或已被全量覆盖的分片不进入到达序列；调用方仍会触发一次重建
     return
   }
-  counts.set(key, seenCount + 1)
+  if (key !== '') counts.set(key, seenCount + 1)
   tracker.byMessageId.set(messageId, {
     text: key,
     runLength: seenCount + 1,
     messageKey: tracker.byMessageId.get(messageId)?.messageKey ?? '',
     updatedAt: now,
   })
-  const list = tracker.byMessageChunks.get(messageId) ?? []
-  list.push(key)
-  tracker.byMessageChunks.set(messageId, list)
+  existingList.push(chunkText)
+  tracker.byMessageChunks.set(messageId, existingList)
 }
 
 /**
@@ -1291,6 +1361,7 @@ interface ManagedChunkRecord {
   source: 'post' | 'notify' | undefined
   /** GET 到达的独有分片：若之后 POST 序列覆盖了相同内容则丢弃，避免重复 */
   notifyOnly: boolean
+  messageId?: string
 }
 
 /**
@@ -1326,12 +1397,36 @@ function consumeManagedChunk(
   const chunksByTarget = (tracker.managedChunksByTarget ??= new Map<string, ManagedChunkRecord[]>())
   let chunks = chunksByTarget.get(target.id)
   if (!chunks) {
-    chunks = []
+    chunks = target.content
+      ? [
+          {
+            text: target.content,
+            key: normalizeAgentChunkKey(target.content),
+            source: undefined,
+            notifyOnly: false,
+            ...(target.messageId ? { messageId: target.messageId } : {}),
+          },
+        ]
+      : []
     chunksByTarget.set(target.id, chunks)
   }
   const key = normalizeAgentChunkKey(chunkText)
   const limit = key.length <= 1 ? AGENT_CHUNK_SINGLE_CHAR_RUN_LIMIT : 1
   const sameKeyCount = chunks.filter((item) => item.key === key).length
+  const scopedChunks = messageId ? chunks.filter((item) => item.messageId === messageId) : chunks
+  const scopedTexts = scopedChunks.map((item) => item.text)
+  const scopedAccumulated = scopedTexts.join('')
+  if (
+    isCoveredByAccumulatedMessage(scopedAccumulated, chunkText) ||
+    isIncrementalChunkCoveredByMergedPrefix(
+      tracker,
+      `managed:${target.id}:${messageId ?? ''}`,
+      scopedTexts,
+      chunkText,
+    )
+  ) {
+    return
+  }
   if (source !== 'post') {
     // GET 通知流与 POST 双推同一内容：已经在 POST 序列中出现过则不重复追加
     if (chunks.some((item) => item.key === key && item.source === 'post')) return
@@ -1343,7 +1438,7 @@ function consumeManagedChunk(
       return
     }
   }
-  if (sameKeyCount >= limit) {
+  if (key !== '' && sameKeyCount >= limit) {
     // POST 补全顺序：带同内容 POST 分片到达时，把最早一条 GET 独有记录升级为 POST 来源
     if (source === 'post') {
       const notifyItem = chunks.find((item) => item.key === key && item.notifyOnly)
@@ -1356,7 +1451,13 @@ function consumeManagedChunk(
     target.content = chunks.map((item) => item.text).join('')
     return
   }
-  chunks.push({ text: chunkText, key, source, notifyOnly: source !== 'post' })
+  chunks.push({
+    text: chunkText,
+    key,
+    source,
+    notifyOnly: source !== 'post',
+    ...(messageId ? { messageId } : {}),
+  })
   target.content = chunks.map((item) => item.text).join('')
 }
 
@@ -2002,8 +2103,7 @@ export function applySessionUpdate(
     const effectiveMessageId = messageId ?? target.messageId
     // 3) 去重记录：有 messageId 按 messageId + 内容计数；无 messageId 记录目标消息最近连续相同内容
     if (effectiveMessageId) {
-      const contentKey = normalizeAgentChunkKey(chunkText)
-      recordAgentChunkArrival(tracker, effectiveMessageId, contentKey, now, options.source)
+      recordAgentChunkArrival(tracker, effectiveMessageId, chunkText, now, options.source)
     } else {
       acceptAgentChunkWithoutId(tracker, target.id, chunkText, now)
     }
@@ -2055,11 +2155,26 @@ export function applySessionUpdate(
   if (kind === 'tool_call') {
     const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : ''
     if (!toolCallId) return
-    const target =
-      (options.isReplay
-        ? undefined
-        : resolveManagedTargetForUpdate(state, { toolCallId, isToolCall: true })) ??
-      ensureAssistantMessage(state)
+    const managedToolTarget = options.isReplay
+      ? undefined
+      : resolveManagedTargetForUpdate(state, { toolCallId, isToolCall: true })
+    // 若已存在同 toolCallId（例如重连补推或回放合并），原位更新所在助手消息，避免在已落定气泡后再新建重复气泡
+    let ownerMsg: AcpChatMessage | undefined
+    if (managedToolTarget?.toolCalls.some((item) => item.toolCallId === toolCallId)) {
+      ownerMsg = managedToolTarget
+    } else {
+      for (let i = state.messages.length - 1; i >= 0; i -= 1) {
+        const candidate = state.messages[i]!
+        if (
+          candidate.role === 'assistant' &&
+          candidate.toolCalls.some((item) => item.toolCallId === toolCallId)
+        ) {
+          ownerMsg = candidate
+          break
+        }
+      }
+    }
+    const target = ownerMsg ?? managedToolTarget ?? ensureAssistantMessage(state)
     applyMessageMemberMeta(target, meta)
     const rawToolName =
       typeof update.toolName === 'string'

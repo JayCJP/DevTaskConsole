@@ -595,6 +595,13 @@ describe('InstancesView AskUserQuestion、Teammate 与 Team 状态栏集成', ()
       expect(wrapper.text()).toContain('定时巡检任务')
       expect(wrapper.text()).toContain('cron-task-9')
       expect((sendBtn.element as HTMLButtonElement).disabled).toBe(true)
+
+      // BUG-02：后台轮次完结清理 instanceBusy 后，停留在当前预览视图自动解除横幅与激活/设置禁用态
+      instanceBusyRef.value = null
+      await wrapper.vm.$nextTick()
+      expect(wrapper.text()).not.toContain('正在执行轮次')
+      expect(wrapper.text()).not.toContain('定时巡检任务')
+      expect((activateBtn.element as HTMLButtonElement).disabled).toBe(false)
     } finally {
       await wrapper.vm.$nextTick()
       wrapper.unmount()

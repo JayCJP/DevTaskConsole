@@ -7303,3 +7303,380 @@ describe('单连接串行互斥、409 忙态反馈与多窗口视图独立性', 
     vi.unstubAllGlobals()
   })
 })
+
+describe('BUG-03 与 BUG-04 回归：新建会话列表实时同步、resync 不重演已完成轮次、restoreBeforeApply 不双重应用', () => {
+  beforeEach(() => {
+    mockedRequest.mockReset()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('BUG-03：createNewSession 后立即插入本地会话项且不阻塞 creatingSession，首轮标题更新与 turn.finished 自动刷新列表', async () => {
+    const storyId = 'story-bug03'
+    const newSessionId = '01a2a741-new'
+    const stream = controllableSseResponse()
+    let serverHasNewSession = false
+    let serverSessionName = '新会话'
+    let releaseInitialList: (() => void) | undefined
+
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path === `/api/v1/stories/${storyId}/sessions`) {
+        if (!serverHasNewSession) {
+          await new Promise<void>((resolve) => {
+            releaseInitialList = resolve
+          })
+        }
+        return {
+          sessions: [
+            ...(serverHasNewSession
+              ? [
+                  {
+                    id: newSessionId,
+                    name: serverSessionName,
+                    createdAt: 2_000_000,
+                    updatedAt: 2_000_100,
+                    messageCount: 2,
+                    isCurrent: true,
+                  },
+                ]
+              : []),
+            {
+              id: 'session-old',
+              name: '旧会话',
+              createdAt: 1_000_000,
+              updatedAt: 1_000_000,
+              messageCount: 4,
+              isCurrent: false,
+            },
+          ],
+          pinned: [],
+        }
+      }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      return {}
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: { body?: string }) => {
+        const url = String(input)
+        if (url.startsWith('/api/v1/events')) return stream.response
+        if (url.endsWith('/acp')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { id?: number; method?: string }
+          if (body.method === 'session/new') {
+            return sseResponse([
+              { jsonrpc: '2.0', id: body.id ?? 1, result: { sessionId: newSessionId } },
+            ])
+          }
+        }
+        if (url.includes('/prompt')) {
+          return new Response(JSON.stringify({ turnId: 'turn-b03', status: 'accepted' }), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession({ sseHeartbeatTimeoutMs: 0, silentReconcileMs: 0 })
+    // 先加载过旧列表（模拟侧栏已有历史列表）
+    const oldLoadPromise = agent.loadStorySessionsOnly(storyId)
+    await flushAsync()
+    releaseInitialList?.()
+    await oldLoadPromise
+
+    // 点击新建会话：即使 /sessions 慢返回且尚未包含空会话，creatingSession 立即释放且新会话已出现在侧栏最前
+    const createdId = await agent.createNewSession(storyId, '/tmp/ws')
+    expect(createdId).toBe(newSessionId)
+    expect(agent.creatingSession.value).toBe(false)
+    expect(agent.activeInstanceSessionId.value).toBe(newSessionId)
+    expect(agent.sessionsByStory.value[storyId]?.[0]?.id).toBe(newSessionId)
+
+    // 慢 /sessions 返回且尚无新会话时，本地新建占位不被旧响应抹掉
+    releaseInitialList?.()
+    await flushAsync()
+    expect(agent.sessionsByStory.value[storyId]?.map((s) => s.id)).toEqual([
+      newSessionId,
+      'session-old',
+    ])
+
+    // 发起对话并收到标题更新 + turn.finished：侧栏自动更新标题并触发列表刷新拿到完整持久化信息
+    expect(await agent.sendPrompt('只回复 OK')).toBe(true)
+    await flushAsync()
+    serverHasNewSession = true
+    serverSessionName = '回复 OK 确认指令'
+    stream.push([
+      {
+        type: 'turn.accepted',
+        sequence: 1,
+        storyId,
+        sessionId: newSessionId,
+        turnId: 'turn-b03',
+        status: 'accepted',
+        execution: { turnId: 'turn-b03', state: 'running', phase: 'preparing' },
+      },
+      {
+        type: 'session.update',
+        sequence: 2,
+        storyId,
+        sessionId: newSessionId,
+        turnId: 'turn-b03',
+        update: {
+          sessionUpdate: 'session_info_update',
+          title: '回复 OK 确认指令',
+        },
+      },
+      {
+        type: 'turn.finished',
+        sequence: 3,
+        storyId,
+        sessionId: newSessionId,
+        turnId: 'turn-b03',
+        status: 'completed',
+        execution: { turnId: 'turn-b03', state: 'completed', finishedAt: 3000 },
+      },
+    ])
+    await flushAsync(10)
+
+    const updatedItem = agent.sessionsByStory.value[storyId]?.find((s) => s.id === newSessionId)
+    expect(updatedItem).toMatchObject({
+      id: newSessionId,
+      name: '回复 OK 确认指令',
+      messageCount: 2,
+    })
+
+    agent.disposeAll()
+  })
+
+  it('BUG-04：已完成轮次经 resync.required 重新同步时，不重复创建 tool_call 气泡也不重复拼接正文', async () => {
+    vi.useFakeTimers()
+    const storyId = 'story-bug04-resync'
+    const sessionId = 'sess-bug04-resync'
+    const first = controllableSseResponse()
+    const second = controllableSseResponse()
+    let eventAttempt = 0
+    const readmeText =
+      'README.md 描述的技术栈是：使用 JavaScript 与 Composition API 开发，实现 PC 端与移动端分离。'
+
+    let replayIncludeDoneTurn = false
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (/\/replay(?:\?|$)/.test(path)) {
+        return {
+          sessionId,
+          events: replayIncludeDoneTurn
+            ? [
+                {
+                  sessionUpdate: 'user_message_chunk',
+                  messageId: 'u-r2',
+                  content: { type: 'text', text: '请描述技术栈' },
+                },
+                {
+                  sessionUpdate: 'tool_call',
+                  toolCallId: 'call_read_readme_1',
+                  toolName: 'Read',
+                  title: 'Read README.md',
+                  kind: 'read',
+                  status: 'completed',
+                },
+                {
+                  sessionUpdate: 'agent_message_chunk',
+                  messageId: 'a-r2',
+                  content: { type: 'text', text: readmeText },
+                },
+              ]
+            : [],
+        }
+      }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (/\/status(?:\?|$)/.test(path)) return { storyId, sessionId, tracked: false }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      return {}
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.startsWith('/api/v1/events')) {
+          eventAttempt += 1
+          return eventAttempt === 1 ? first.response : second.response
+        }
+        if (url.includes('/prompt')) {
+          return new Response(JSON.stringify({ turnId: 'turn-b04', status: 'accepted' }), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession({ sseHeartbeatTimeoutMs: 0, silentReconcileMs: 0 })
+    await agent.openSession(storyId, sessionId)
+    const sent = agent.sendPrompt('请描述技术栈')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await sent).toBe(true)
+
+    // 流式推送一次工具调用与分片正文后完结轮次
+    first.push([
+      {
+        type: 'turn.accepted',
+        sequence: 1,
+        generation: 10,
+        storyId,
+        sessionId,
+        turnId: 'turn-b04',
+        status: 'accepted',
+        execution: { turnId: 'turn-b04', state: 'running', phase: 'preparing' },
+      },
+      {
+        type: 'session.update',
+        sequence: 2,
+        generation: 10,
+        storyId,
+        sessionId,
+        turnId: 'turn-b04',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_read_readme_1',
+          toolName: 'Read',
+          title: 'Read README.md',
+          kind: 'read',
+          status: 'completed',
+        },
+      },
+      ...[
+        'README.md 描述的技术栈是：',
+        '使用',
+        ' JavaScript',
+        ' 与',
+        ' Composition API',
+        ' 开发，实现',
+        ' PC 端',
+        '与移动端分离。',
+      ].map((piece, idx) => ({
+        type: 'session.update',
+        sequence: 3 + idx,
+        generation: 10,
+        storyId,
+        sessionId,
+        turnId: 'turn-b04',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'a-r2',
+          content: { type: 'text', text: piece },
+        },
+      })),
+      {
+        type: 'turn.finished',
+        sequence: 20,
+        generation: 10,
+        storyId,
+        sessionId,
+        turnId: 'turn-b04',
+        status: 'completed',
+        execution: { turnId: 'turn-b04', state: 'completed', finishedAt: 2000 },
+      },
+    ])
+    await vi.advanceTimersByTimeAsync(20)
+
+    // 断线重连触发 resync.required：/replay?fresh=1 返回完整权威历史
+    replayIncludeDoneTurn = true
+    first.close()
+    await vi.advanceTimersByTimeAsync(1000)
+    second.push([
+      {
+        type: 'heartbeat',
+        stream: 'resync.required',
+        sequence: 25,
+        generation: 11,
+        sessionSequence: 0,
+      },
+    ])
+    await vi.advanceTimersByTimeAsync(20)
+
+    const assistants = agent.conversation.value.messages.filter((m) => m.role === 'assistant')
+    expect(assistants).toHaveLength(1)
+    expect(assistants[0]!.toolCalls).toHaveLength(1)
+    expect(assistants[0]!.content).toBe(readmeText)
+
+    agent.disposeAll()
+    vi.useRealTimers()
+  })
+
+  it('BUG-04：pendingInflightRestore 补做恢复时，触发首条 session.update 不被双重应用', async () => {
+    const storyId = 'story-bug04-restore'
+    const sessionId = 'sess-bug04-restore'
+    const stream = controllableSseResponse()
+
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (/\/status(?:\?|$)/.test(path)) {
+        return {
+          storyId,
+          sessionId,
+          tracked: true,
+          activeSessionId: sessionId,
+          prompt: '恢复问题',
+          turn: {
+            turnId: 'turn-restore-once',
+            state: 'running',
+            phase: 'model_streaming',
+            phaseStartedAt: 1000,
+          },
+        }
+      }
+      if (/\/replay(?:\?|$)/.test(path)) return { sessionId, events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.startsWith('/api/v1/events')) return stream.response
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession({ sseHeartbeatTimeoutMs: 0, silentReconcileMs: 0 })
+    await agent.openSession(storyId, sessionId)
+    agent.startConsoleEventStream()
+    await flushAsync()
+
+    // 推送无 messageId 的首条文本与思考分片：仅应用一次，不出现双倍拼接
+    stream.push([
+      {
+        type: 'session.update',
+        sequence: 1,
+        storyId,
+        sessionId,
+        turnId: 'turn-restore-once',
+        update: {
+          sessionUpdate: 'agent_thought_chunk',
+          content: { type: 'text', text: '思考一次' },
+        },
+      },
+      {
+        type: 'session.update',
+        sequence: 2,
+        storyId,
+        sessionId,
+        turnId: 'turn-restore-once',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'OK_ONCE' },
+        },
+      },
+    ])
+    await flushAsync(8)
+
+    const assistants = agent.conversation.value.messages.filter((m) => m.role === 'assistant')
+    expect(assistants).toHaveLength(1)
+    expect(assistants[0]!.thought).toBe('思考一次')
+    expect(assistants[0]!.content).toBe('OK_ONCE')
+
+    agent.disposeAll()
+  })
+})

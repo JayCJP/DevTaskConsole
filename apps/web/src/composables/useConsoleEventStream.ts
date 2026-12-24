@@ -106,6 +106,8 @@ export interface ConsoleEventStreamDeps {
   reconcileAfterStreamDisconnect: () => Promise<boolean>
   /** 可选：收到某会话的有效控制台推进事件时回调，用于重置活跃轮次静默检测计时器 */
   onSessionActivity?: (storyId: string, sessionId: string) => void
+  /** 可选：收到 session_info_update 标题变更时同步更新侧栏会话列表标题 */
+  onSessionTitle?: (storyId: string, sessionId: string, title: string) => void
 }
 
 /** 页面级 SSE 控制器可配置选项（主要用于测试注入短超时） */
@@ -200,8 +202,11 @@ export function useConsoleEventStream(
   let consolePendingTail: Array<{
     storyId: string
     sessionId: string
+    turnId?: string
     update: Record<string, unknown>
   }> = []
+  /** 已落定终态的轮次 ID（用于在 resync 合并已知尾部时跳过已被 /replay 覆盖的已完成轮次） */
+  const settledTurnIds = new Set<string>()
   /** 重新同步串行号：期间过期结果不覆盖较新结果 */
   let consoleResyncSeq = 0
   /** 主动退订令牌：每次主动退订/新开连接递增，过期连接的收尾不再安排重连 */
@@ -333,16 +338,46 @@ export function useConsoleEventStream(
       {
         const { storyId, sessionId } = event
         const turnId = event.turnId || event.execution?.turnId
-        if (turnId) deps.rememberTurnId(consoleSessionKey(storyId, sessionId), turnId)
+        if (turnId) {
+          deps.rememberTurnId(consoleSessionKey(storyId, sessionId), turnId)
+          if (event.type === 'turn.finished') {
+            settledTurnIds.add(turnId)
+          } else if (event.type === 'turn.accepted') {
+            // 新轮次启动：清理同会话已落定旧轮次的已知尾部缓冲，避免历史回放重演旧轮次分片与工具卡
+            consolePendingTail = consolePendingTail.filter(
+              (item) =>
+                item.storyId !== storyId ||
+                item.sessionId !== sessionId ||
+                !item.turnId ||
+                item.turnId === turnId ||
+                !settledTurnIds.has(item.turnId),
+            )
+          }
+        }
       }
       // 单会话模式：当前已打开会话直接应用增量；尚未打开具体会话（如刷新后刚建链等待点击）时仅按轮次缓冲，不建后台会话桶
       if (event.type === 'session.update' && event.update) {
         const { storyId, sessionId } = event
         const update = event.update
-        const isTargetActive = deps.isActiveSession(storyId, sessionId)
-        if (isTargetActive) recordConsolePendingTail(storyId, sessionId, update)
+        if (
+          update.sessionUpdate === 'session_info_update' &&
+          typeof update.title === 'string' &&
+          update.title
+        ) {
+          const nextTitle = update.title
+          frame.push(() => deps.onSessionTitle?.(storyId, sessionId, nextTitle))
+        }
         const updateTurnId = event.turnId || event.execution?.turnId
         const hasTurnId = typeof updateTurnId === 'string' && Boolean(updateTurnId)
+        const isTargetActive = deps.isActiveSession(storyId, sessionId)
+        if (isTargetActive) {
+          recordConsolePendingTail(
+            storyId,
+            sessionId,
+            update,
+            hasTurnId ? (updateTurnId as string) : undefined,
+          )
+        }
         const pendingRestore = hasTurnId
           ? deps.resolvePendingInflightRestore(storyId, sessionId, updateTurnId as string)
           : undefined
@@ -350,19 +385,26 @@ export function useConsoleEventStream(
           Boolean(pendingRestore) &&
           pendingRestore!.turnId === updateTurnId &&
           Boolean(deps.getConversation(storyId, sessionId))
-        if (hasTurnId && (isTargetActive || !deps.activeSessionId.value)) {
+        if (hasTurnId && (isTargetActive || !deps.activeSessionId.value) && !restoreBeforeApply) {
           deps.bufferInflightTurnUpdate(storyId, sessionId, updateTurnId as string, update)
         }
         if (!isTargetActive) return
         frame.push(() => {
           const bucket = deps.ensureConversation(storyId, sessionId)
-          if (restoreBeforeApply) {
-            deps.restoreInflightTurn(
+          if (hasTurnId) {
+            const activePending = deps.resolvePendingInflightRestore(
               storyId,
               sessionId,
               updateTurnId as string,
-              pendingRestore!.startedAt,
             )
+            if (activePending) {
+              deps.restoreInflightTurn(
+                storyId,
+                sessionId,
+                updateTurnId as string,
+                activePending.startedAt,
+              )
+            }
           }
           deps.syncSessionResetId(update, storyId, sessionId)
           applySessionUpdate(bucket, update, { source: 'post' })
@@ -418,6 +460,7 @@ export function useConsoleEventStream(
       consoleSseCursor = null
       appliedSseCursor = null
       consolePendingTail = []
+      settledTurnIds.clear()
       lastStreamGeneration = null
     }
   }
@@ -433,10 +476,27 @@ export function useConsoleEventStream(
     storyId: string,
     sessionId: string,
     update: Record<string, unknown>,
+    turnId?: string,
   ): void {
-    consolePendingTail.push({ storyId, sessionId, update })
+    consolePendingTail.push({
+      storyId,
+      sessionId,
+      ...(turnId ? { turnId } : {}),
+      update,
+    })
     if (consolePendingTail.length > 1000)
       consolePendingTail.splice(0, consolePendingTail.length - 1000)
+  }
+
+  function extractUpdateMsgId(update: Record<string, unknown>): string | undefined {
+    if (typeof update.messageId === 'string' && update.messageId) return update.messageId
+    const meta =
+      typeof update._meta === 'object' && update._meta !== null
+        ? (update._meta as Record<string, unknown>)
+        : undefined
+    const namespaced = meta?.['codebuddy.ai/messageId']
+    if (typeof namespaced === 'string' && namespaced) return namespaced
+    return typeof meta?.messageId === 'string' && meta.messageId ? meta.messageId : undefined
   }
 
   /**
@@ -461,12 +521,41 @@ export function useConsoleEventStream(
         return true
       const previous = deps.getConversation(storyId, sessionId) ?? createEmptyConversationState()
       const rebuilt = buildConversationFromReplay(replay.events, previous.settings)
-      // 已知尾部合并：重新应用到重建结果上（幂等去重），不丢已见内容
+      const replayedMessageIds = new Set<string>()
+      const replayedToolCallIds = new Set<string>()
+      for (const msg of rebuilt.messages) {
+        if (msg.messageId && (msg.content.length > 0 || msg.toolCalls.length > 0)) {
+          replayedMessageIds.add(msg.messageId)
+        }
+        for (const tc of msg.toolCalls) replayedToolCallIds.add(tc.toolCallId)
+      }
+      // 已知尾部合并：跳过已被 /replay 权威历史覆盖的已完结轮次分片/工具，避免重演双倍气泡与双倍正文
       const tail = consolePendingTail.filter(
         (item) => item.storyId === storyId && item.sessionId === sessionId,
       )
       for (const item of tail) {
-        applySessionUpdate(rebuilt, item.update, { source: 'post', isReplay: true })
+        const isSettledItem = Boolean(item.turnId && settledTurnIds.has(item.turnId))
+        if (isSettledItem) {
+          const kind = item.update.sessionUpdate
+          const msgId = extractUpdateMsgId(item.update)
+          const toolCallId =
+            typeof item.update.toolCallId === 'string' ? item.update.toolCallId : undefined
+          if (
+            (kind === 'agent_message_chunk' || kind === 'user_message_chunk') &&
+            msgId &&
+            replayedMessageIds.has(msgId)
+          ) {
+            continue
+          }
+          if (
+            (kind === 'tool_call' || kind === 'tool_call_update') &&
+            toolCallId &&
+            replayedToolCallIds.has(toolCallId)
+          ) {
+            continue
+          }
+        }
+        applySessionUpdate(rebuilt, item.update, { isReplay: true })
       }
       // 执行状态、取消观察等本地事实历史无法表达：原样保留
       preserveLocalConversationFacts(rebuilt, previous)

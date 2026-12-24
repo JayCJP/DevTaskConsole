@@ -258,6 +258,8 @@ interface NotificationChannel {
   connectionId?: string
   active: boolean
   stopped: boolean
+  /** 内部正在处理 connection_invalid 释放重建：避免被 onConnectionReplaced 重复重启通道 */
+  handlingInvalid?: boolean
   /** 连续失败次数（决定退避档位）；稳定恢复或确认失效重建后清零 */
   attempt: number
   /** 待重试计时器：同一通道最多一个 */
@@ -1721,6 +1723,28 @@ export class AcpTurnManager {
   }
 
   /**
+   * 当需求托管连接被主动替换（例如跨会话切换触发单连接单会话旋转）时，
+   * 立即将活动通知流平滑切换到新连接：静默关闭旧连接上的通道（不误报 `GAP_NOTIFY_LOST`、不等待 1s 退避），
+   * 并开启新通道通过 `connectionOwner.ensure()` 接入新 `connectionId`。
+   * 若通道正在处理 `connection_invalid` 自身的重建流程则忽略，避免重复建连。
+   * @param storyId 需求 ID
+   * @param replacedConnectionId 被替换的旧连接 ID（可选，若提供则仅在匹配时触发）
+   */
+  onConnectionReplaced(storyId: string, replacedConnectionId?: string): void {
+    const channel = this.notifyChannels.get(storyId)
+    if (!channel || channel.stopped || channel.handlingInvalid || this.closed) return
+    if (
+      replacedConnectionId &&
+      channel.connectionId &&
+      channel.connectionId !== replacedConnectionId
+    ) {
+      return
+    }
+    this.stopNotificationStream(storyId)
+    this.openNotificationChannel(storyId)
+  }
+
+  /**
    * 主动停止某会话的监听（例如会话被删除）：安排该会话归属清理且不重连通知流；
    * 若同一需求下仍有其他未结束的活动轮次，则保留通知流继续服务它们。
    * @param sessionId 会话 ID
@@ -1896,6 +1920,17 @@ export class AcpTurnManager {
         clearTimeout(channel.stableTimer)
         channel.stableTimer = undefined
       }
+      // 若读取退出时连接已被主动替换为另一个有效 connectionId（单连接单会话旋转），直接静默切到新连接，不记缺口也不退避
+      const currentInfo = this.deps.connectionOwner.getConnectionInfo(storyId)
+      if (
+        !this.deps.connectionOwner.isStopped(storyId) &&
+        currentInfo.connected &&
+        currentInfo.connectionId &&
+        currentInfo.connectionId !== connectionId
+      ) {
+        channel.attempt = 0
+        continue
+      }
       channel.lastError = message
       // 通知流中断期间可能丢失更新：对正在执行的会话明确提示缺口，不猜测终态
       for (const slot of this.sessionSlots.values()) {
@@ -1908,7 +1943,12 @@ export class AcpTurnManager {
       const invalidConnection = reason === 'connection_invalid'
       if (invalidConnection) {
         // 确认失效：丢弃旧连接（下一次 ensure 会重新 connect + initialize）；不再按原连接重试
-        this.deps.connectionOwner.releaseIfCurrent(storyId, connectionId)
+        channel.handlingInvalid = true
+        try {
+          this.deps.connectionOwner.releaseIfCurrent(storyId, connectionId)
+        } finally {
+          channel.handlingInvalid = false
+        }
         channel.attempt = 0
         this.logReconnect({
           storyId,

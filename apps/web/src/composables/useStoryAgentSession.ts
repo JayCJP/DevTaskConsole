@@ -167,6 +167,7 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       refreshConsoleSessionStatus,
       reconcileAfterStreamDisconnect,
       onSessionActivity: recordTurnActivity,
+      onSessionTitle: handleSessionTitleUpdate,
     },
     {
       ...(options.sseHeartbeatTimeoutMs !== undefined
@@ -590,6 +591,7 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     turnExecutionBySession.value = nextExec
     openSessionFreshKeys.delete(key)
     syncedSessions.delete(key)
+    localCreatedSessions.delete(key)
     managedTurnsBySession.delete(key)
     forgetManagedTurn(key)
     settingSeqBySession.delete(key)
@@ -634,6 +636,10 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     for (const key of [...syncedSessions]) {
       if (key.startsWith(prefix)) syncedSessions.delete(key)
     }
+    for (const key of [...localCreatedSessions.keys()]) {
+      if (key.startsWith(prefix)) localCreatedSessions.delete(key)
+    }
+    sessionsRequestSeqByStory.delete(storyId)
     if (storyId in instanceActiveSessionByStory.value) {
       const nextActive = { ...instanceActiveSessionByStory.value }
       delete nextActive[storyId]
@@ -732,6 +738,17 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     if (streamingSessionKey.value === key) streamingSessionKey.value = null
   }
 
+  /**
+   * 仅当当前故事的实例忙锁仍指向刚完结的同一会话（与同轮次）时释放忙锁占位，
+   * 避免已完结轮次离开只读预览后永久锁死其它预览会话。
+   */
+  function clearMatchingInstanceBusy(storyId: string, sessionId: string, turnId?: string): void {
+    const busy = instanceBusyByStory.value[storyId]
+    if (!busy || busy.sessionId !== sessionId) return
+    if (busy.turnId && turnId && busy.turnId !== turnId) return
+    setInstanceBusy(storyId, null)
+  }
+
   function handleExecutionEvent(event: ConsoleEventPayload): void {
     const storyId = event.storyId
     const sessionId = event.sessionId
@@ -771,6 +788,10 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
         if (bucket) bucket.remoteStopReason = state
         if (nextTurnId) managedTurns.delete(nextTurnId)
         finalizeTerminalTracking(storyId, sessionId, key, state, nextTurnId)
+      }
+      if (isTerminal) {
+        clearMatchingInstanceBusy(storyId, sessionId, nextTurnId)
+        if (isRemoteTerminalState(state)) schedulePostTurnSessionsRefresh(storyId)
       }
       return
     }
@@ -813,8 +834,8 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     setSessionExecution(storyId, sessionId, next)
     if (isExecutionActive(state)) {
       setInstanceActiveSession(storyId, sessionId)
-    } else if (isTerminal && instanceBusyByStory.value[storyId]?.sessionId === sessionId) {
-      setInstanceBusy(storyId, null)
+    } else if (isTerminal) {
+      clearMatchingInstanceBusy(storyId, sessionId, nextTurnId)
     }
 
     // 同步进该会话自己的对话桶（无论是否为当前视图）：切回时直接看到最新执行事实
@@ -856,6 +877,7 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     }
     if (isTerminal) {
       finalizeTerminalTracking(storyId, sessionId, key, state, nextTurnId)
+      if (isRemoteTerminalState(state)) schedulePostTurnSessionsRefresh(storyId)
     }
   }
   /**
@@ -1389,6 +1411,10 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
         ? preloadedNodeStatus
         : await fetchSessionNodeStatus(storyId, sessionId)
     if (disposed || !isActiveSession(storyId, sessionId)) return false
+    if (nodeStatus !== undefined) {
+      applyNodeLiveSession(storyId, nodeStatus)
+      setInstanceBusy(storyId, nodeStatus.instanceBusy ?? null)
+    }
 
     const key = sessionExecKey(storyId, sessionId)
     const previous = getConversation(storyId, sessionId) ?? createEmptyConversationState()
@@ -1953,6 +1979,10 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
    * 与 sessionsLoadingByStory（仅表示请求在途）区分：loading 为 false 不代表已加载过。
    */
   const sessionsLoadedByStory = new Set<string>()
+  /** 每个 Story 最近一次会话列表请求序号，防止新建会话期间旧列表请求反超覆盖新列表 */
+  const sessionsRequestSeqByStory = new Map<string, number>()
+  /** 本窗口新建但上游 `/sessions` 尚未持久化返回前的本地占位会话 */
+  const localCreatedSessions = new Map<string, CodeBuddySession>()
   let promptAbortController: AbortController | null = null
   /** 已受理轮次：turnId → 乐观占位消息 id（托管轮次下作为唯一助手落点） */
   const managedTurns = new Map<string, { turnId: string; assistantId: string }>()
@@ -2365,11 +2395,8 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     setSessionExecution(storyId, sessionId, next)
     if (isExecutionActive(next.state)) {
       setInstanceActiveSession(storyId, sessionId)
-    } else if (
-      isExecutionTerminal(next.state) &&
-      instanceBusyByStory.value[storyId]?.sessionId === sessionId
-    ) {
-      setInstanceBusy(storyId, null)
+    } else if (isExecutionTerminal(next.state) && next.state !== 'locally_cancelled') {
+      clearMatchingInstanceBusy(storyId, sessionId, next.turnId)
     }
     if (next.turnId) turnIdBySession.set(sessionExecKey(storyId, sessionId), next.turnId)
     const bucket = getConversation(storyId, sessionId)
@@ -2534,11 +2561,109 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
 
   function updateLocalSessionTitle(storyId: string, sessionId: string, name: string): void {
     if (!sessionId) return
+    const key = sessionExecKey(storyId, sessionId)
+    const local = localCreatedSessions.get(key)
+    if (local) {
+      localCreatedSessions.set(key, { ...local, name })
+    }
     const list = sessionsByStory.value[storyId]
     if (!list) return
     sessionsByStory.value = {
       ...sessionsByStory.value,
       [storyId]: list.map((item) => (item.id === sessionId ? { ...item, name } : item)),
+    }
+  }
+
+  /**
+   * 把新建会话就地插入到当前 Story 的会话列表（排在置顶会话之后、非置顶会话最前），
+   * 避免上游尚未持久化空会话或 `/sessions` 慢响应期间侧栏缺失新会话。
+   */
+  function registerLocalCreatedSession(storyId: string, sessionId: string, cwd = ''): void {
+    if (!storyId || !sessionId) return
+    const key = sessionExecKey(storyId, sessionId)
+    const now = Date.now()
+    const bucketTitle = getConversation(storyId, sessionId)?.sessionTitle
+    const existing =
+      sessionsByStory.value[storyId]?.find((item) => item.id === sessionId) ??
+      localCreatedSessions.get(key)
+    const entry: CodeBuddySession = {
+      id: sessionId,
+      name: bucketTitle || existing?.name || '新会话',
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: existing?.updatedAt ?? now,
+      messageCount: existing?.messageCount ?? 0,
+      isCurrent: existing?.isCurrent ?? true,
+      pinned: existing?.pinned ?? false,
+      storyId,
+      ...(cwd ? { cwd } : existing?.cwd ? { cwd: existing.cwd } : {}),
+    }
+    localCreatedSessions.set(key, entry)
+    const current = sessionsByStory.value[storyId]
+    if (!current) {
+      sessionsByStory.value = { ...sessionsByStory.value, [storyId]: [entry] }
+      return
+    }
+    if (current.some((item) => item.id === sessionId)) return
+    sessionsByStory.value = {
+      ...sessionsByStory.value,
+      [storyId]: mergeLocalCreatedSessions(storyId, current),
+    }
+  }
+
+  /**
+   * 合并服务端返回列表与尚未落入上游列表的新建本地会话，保持置顶与更新时间排序。
+   */
+  function mergeLocalCreatedSessions(
+    storyId: string,
+    serverSessions: CodeBuddySession[],
+  ): CodeBuddySession[] {
+    const serverIds = new Set(serverSessions.map((item) => item.id))
+    const prefix = consoleStoryKeyPrefix(storyId)
+    const pendingLocals: CodeBuddySession[] = []
+    for (const [key, local] of [...localCreatedSessions.entries()]) {
+      if (!key.startsWith(prefix)) continue
+      if (serverIds.has(local.id)) {
+        localCreatedSessions.delete(key)
+      } else {
+        pendingLocals.push(local)
+      }
+    }
+    if (pendingLocals.length === 0) return serverSessions
+    const pinned = serverSessions.filter((item) => item.pinned)
+    const unpinned = serverSessions.filter((item) => !item.pinned)
+    pendingLocals.sort((a, b) => b.updatedAt - a.updatedAt)
+    return [...pinned, ...pendingLocals, ...unpinned]
+  }
+
+  function handleSessionTitleUpdate(storyId: string, sessionId: string, title: string): void {
+    updateLocalSessionTitle(storyId, sessionId, title)
+    const list = sessionsByStory.value[storyId]
+    if (!list?.some((item) => item.id === sessionId) && sessionsLoadedByStory.has(storyId)) {
+      registerLocalCreatedSession(storyId, sessionId)
+      updateLocalSessionTitle(storyId, sessionId, title)
+    }
+  }
+
+  function bumpLocalSessionActivity(storyId: string, sessionId: string): void {
+    const now = Date.now()
+    const key = sessionExecKey(storyId, sessionId)
+    const local = localCreatedSessions.get(key)
+    if (local) {
+      localCreatedSessions.set(key, {
+        ...local,
+        updatedAt: now,
+        messageCount: local.messageCount + 2,
+      })
+    }
+    const list = sessionsByStory.value[storyId]
+    if (!list) return
+    sessionsByStory.value = {
+      ...sessionsByStory.value,
+      [storyId]: list.map((item) =>
+        item.id === sessionId
+          ? { ...item, updatedAt: now, messageCount: item.messageCount + 2 }
+          : item,
+      ),
     }
   }
 
@@ -2561,33 +2686,58 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
    * 加载某个 Story 的会话列表；live 状态默认拉取，可通过 includeLive 关闭。
    * @param storyId Story 标识
    * @param options.includeLive 是否同时请求 /sessions/live，默认 true 兼容历史调用
+   * @param options.quiet 为 true 时不设置 loading/error 提示（后台轮次完结刷新用）
    */
   async function loadStorySessions(
     storyId: string,
-    options: { includeLive?: boolean } = {},
+    options: { includeLive?: boolean; quiet?: boolean } = {},
   ): Promise<void> {
-    const { includeLive = true } = options
-    sessionsLoadingByStory.value = { ...sessionsLoadingByStory.value, [storyId]: true }
-    sessionsErrorByStory.value = { ...sessionsErrorByStory.value, [storyId]: '' }
+    const { includeLive = true, quiet = false } = options
+    const seq = (sessionsRequestSeqByStory.get(storyId) ?? 0) + 1
+    sessionsRequestSeqByStory.set(storyId, seq)
+    if (!quiet) {
+      sessionsLoadingByStory.value = { ...sessionsLoadingByStory.value, [storyId]: true }
+      sessionsErrorByStory.value = { ...sessionsErrorByStory.value, [storyId]: '' }
+    }
     try {
       // 会话列表始终加载；live 状态按需请求，失败时静默忽略。
       const listRaw = await apiRequest<unknown>(
         `/api/v1/stories/${encodeURIComponent(storyId)}/sessions`,
       )
+      if (disposed || sessionsRequestSeqByStory.get(storyId) !== seq) return
       const parsed = codeBuddySessionListResponseSchema.parse(listRaw)
-      sessionsByStory.value = { ...sessionsByStory.value, [storyId]: parsed.sessions }
+      sessionsByStory.value = {
+        ...sessionsByStory.value,
+        [storyId]: mergeLocalCreatedSessions(storyId, parsed.sessions),
+      }
       sessionsLoadedByStory.add(storyId)
       if (includeLive) {
         await refreshLiveSession(storyId)
       }
     } catch (cause) {
-      sessionsErrorByStory.value = {
-        ...sessionsErrorByStory.value,
-        [storyId]: cause instanceof Error ? cause.message : '读取会话列表失败。',
+      if (!quiet && !disposed) {
+        sessionsErrorByStory.value = {
+          ...sessionsErrorByStory.value,
+          [storyId]: cause instanceof Error ? cause.message : '读取会话列表失败。',
+        }
       }
     } finally {
-      sessionsLoadingByStory.value = { ...sessionsLoadingByStory.value, [storyId]: false }
+      if (!quiet && !disposed) {
+        sessionsLoadingByStory.value = { ...sessionsLoadingByStory.value, [storyId]: false }
+      }
     }
+  }
+
+  /**
+   * 轮次终结后静默刷新会话列表，使新会话标题、消息数与激活徽标自动同步到左侧列表。
+   */
+  function schedulePostTurnSessionsRefresh(storyId: string): void {
+    if (disposed) return
+    const hasLocalCreated = [...localCreatedSessions.keys()].some((k) =>
+      k.startsWith(consoleStoryKeyPrefix(storyId)),
+    )
+    if (!sessionsLoadedByStory.has(storyId) && !hasLocalCreated) return
+    void loadStorySessions(storyId, { includeLive: false, quiet: true })
   }
 
   /**
@@ -2705,7 +2855,8 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
         syncedSessions.add(sessionExecKey(storyId, sessionId))
         const createdBucket = ensureConversation(storyId, sessionId)
         createdBucket.settings = applySessionInitResult(createdBucket.settings, result)
-        await loadStorySessions(storyId, { includeLive: false })
+        registerLocalCreatedSession(storyId, sessionId, activeCwd.value)
+        void loadStorySessions(storyId, { includeLive: false, quiet: true })
         return sessionId
       } catch (cause) {
         if (seq !== openSequence || signal.aborted) return null
@@ -3408,7 +3559,8 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
         syncedSessions.add(sessionExecKey(storyId, createdId))
         const createdBucket = ensureConversation(storyId, createdId)
         createdBucket.settings = applySessionInitResult(createdBucket.settings, result)
-        void loadStorySessions(storyId, { includeLive: false })
+        registerLocalCreatedSession(storyId, createdId, activeCwd.value)
+        void loadStorySessions(storyId, { includeLive: false, quiet: true })
       }
       const session = targetSessionId
       const sessionKey = sessionExecKey(storyId, session)
@@ -3456,6 +3608,7 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
         assistantId: optimisticAssistantId,
         bucket,
       })
+      bumpLocalSessionActivity(storyId, session)
       return true
     } catch (cause) {
       const failBucket = targetSessionId ? getConversation(storyId, targetSessionId) : undefined

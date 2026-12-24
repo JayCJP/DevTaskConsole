@@ -111,6 +111,7 @@ export async function createSessionViaAcp(
             mcpServers: [],
           }),
         service,
+        { sessionId: null },
       )
       const sessionId = extractAcpSessionId(result)
       if (!sessionId) {
@@ -565,6 +566,7 @@ async function runCronPromptViaConnectionOwner(
         )
       },
       service,
+      { sessionId: ownerSessionId },
     )
   } finally {
     endCron?.()

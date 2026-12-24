@@ -686,4 +686,102 @@ describe('useStoryAgentSession 多会话状态隔离与后台进度', () => {
     expect(agent.activeInstanceSessionId.value).toBe('session-b')
     expect(agent.isPreviewingSession.value).toBe(false)
   })
+
+  it('BUG-02 回归：A 本地中断后切到 B 只读预览期间挂有 instanceBusy，随后 A 后台取消完结时立即释放 B 的 instanceBusy', async () => {
+    const { sse } = setupMultiSession()
+    let sessionABusyOnServer = true
+
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) return sessionListPayload()
+      if (path.includes('/sessions/session-b/replay')) {
+        return { sessionId: 'session-b', events: [] }
+      }
+      if (path.includes('/replay')) return { sessionId: 'session-a', events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      if (path.includes('/sessions/session-a/status')) {
+        return {
+          storyId: 'story-1',
+          sessionId: 'session-a',
+          tracked: sessionABusyOnServer,
+          activeSessionId: 'session-a',
+        }
+      }
+      if (path.includes('/sessions/session-b/status')) {
+        return {
+          storyId: 'story-1',
+          sessionId: 'session-b',
+          tracked: false,
+          activeSessionId: 'session-a',
+          ...(sessionABusyOnServer
+            ? {
+                instanceBusy: {
+                  kind: 'turn',
+                  storyId: 'story-1',
+                  sessionId: 'session-a',
+                  turnId: 'turn-a',
+                },
+              }
+            : {}),
+        }
+      }
+      return {}
+    })
+
+    const agent = useStoryAgentSession()
+    await agent.openSession('story-1', 'session-a')
+    await flushAsync()
+    expect(await agent.sendPrompt('A 取消过渡测试')).toBe(true)
+    sse.push({
+      type: 'turn.accepted',
+      sequence: 1,
+      sessionSequence: 1,
+      generation: 7,
+      storyId: 'story-1',
+      sessionId: 'session-a',
+      turnId: 'turn-a',
+      status: 'accepted',
+      execution: { turnId: 'turn-a', state: 'running', phase: 'preparing' },
+    })
+    await flushAsync()
+
+    // 在 A 上点击停止：进入 locally_cancelled，远端尚未彻底完结
+    await agent.cancelTurn()
+    await flushAsync()
+
+    // 切到 B 只读预览：/status 返回 A 仍占着 instanceBusy
+    await agent.openSession('story-1', 'session-b')
+    await flushAsync()
+    expect(agent.isPreviewingSession.value).toBe(true)
+    expect(agent.instanceBusy.value).toMatchObject({
+      kind: 'turn',
+      sessionId: 'session-a',
+      turnId: 'turn-a',
+    })
+
+    // A 在后台彻底取消完结：SSE 推送 turn.finished(cancelled)
+    sessionABusyOnServer = false
+    sse.push({
+      type: 'turn.finished',
+      sequence: 2,
+      sessionSequence: 2,
+      generation: 7,
+      storyId: 'story-1',
+      sessionId: 'session-a',
+      turnId: 'turn-a',
+      status: 'cancelled',
+      execution: { turnId: 'turn-a', state: 'cancelled', finishedAt: 2000 },
+    })
+    await flushAsync()
+
+    // 停留在 B 不切走：instanceBusy 自动释放，A 仍保留本地中断标记与远端事实
+    expect(agent.activeSessionId.value).toBe('session-b')
+    expect(agent.isPreviewingSession.value).toBe(true)
+    expect(agent.instanceBusy.value).toBeNull()
+    const bucketA = agent.conversationsBySession.value['story-1\u0000session-a']
+    expect(bucketA?.executionState).toBe('locally_cancelled')
+    expect(bucketA?.remoteStopReason).toBe('cancelled')
+
+    agent.disposeAll()
+  })
 })
