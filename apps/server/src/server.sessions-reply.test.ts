@@ -654,11 +654,11 @@ describe('轻量 reply 合成用户事件与助手确认（服务集成）', () 
     expect(getReplayCacheStats().appendedEvents).toBe(0)
     expect(getReplyConfirmTracker().isPending('STORY-1', 'sess-1')).toBe(false)
     expect(getReplyConfirmTracker().size).toBe(0)
-    // 缓存仍命中（未失效）
+    // 用量缓存仍命中（未失效）；live 已取消 3 小时长期缓存，每次探测实时拉取
     await seeded.loadCost()
     await seeded.loadLive()
     expect(seeded.counts().costLoads).toBe(1)
-    expect(seeded.counts().liveLoads).toBe(1)
+    expect(seeded.counts().liveLoads).toBe(2)
 
     // 之后即使超过宽限窗口也不会有超时回退日志
     vi.useFakeTimers()

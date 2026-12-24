@@ -4,8 +4,8 @@ import type { CodeBuddySession, CodeBuddySessionListResponse } from '@devtask/sh
 /** session 列表内存缓存有效期：3 小时；写操作成功后按 Story 主动更新或失效 */
 export const SESSIONS_CACHE_TTL_MS = 3 * 60 * 60 * 1000
 
-/** 实时活会话缓存有效期：3 小时 */
-export const LIVE_SESSION_CACHE_TTL_MS = 3 * 60 * 60 * 1000
+/** 实时活会话缓存有效期：0（取消 3 小时长期缓存，改为实时探测 + 并发单飞合并） */
+export const LIVE_SESSION_CACHE_TTL_MS = 0
 /** 历史会话回放缓存有效期：3 小时 */
 export const SESSION_REPLAY_CACHE_TTL_MS = 3 * 60 * 60 * 1000
 /** 会话用量缓存有效期：3 小时 */
@@ -371,7 +371,7 @@ async function readThrough<T>(
   genKey: string,
   genResolver: (genKey: string) => string = genOf,
 ): Promise<T> {
-  const cached = map.get(key)
+  const cached = ttlMs > 0 ? map.get(key) : undefined
   if (cached && Date.now() - cached.at < ttlMs) return cached.value as T
   const before = genResolver(genKey)
   let inFlightByKey = readThroughInFlight.get(map)
@@ -385,8 +385,10 @@ async function readThrough<T>(
   }
   const promise = (async () => {
     const fresh = await loader()
-    // 版本号在 loader 期间变化（写操作/失效）：不写回旧值，避免覆盖新状态
-    if (genResolver(genKey) === before) map.set(key, { at: Date.now(), value: fresh })
+    // 版本号在 loader 期间变化（写操作/失效）或 TTL=0（仅单飞不落缓存）：不写入长期缓存
+    if (ttlMs > 0 && genResolver(genKey) === before) {
+      map.set(key, { at: Date.now(), value: fresh })
+    }
     return fresh
   })()
   inFlightByKey.set(key, { before, promise })
@@ -1088,9 +1090,9 @@ export async function loadSessionsPage(
 }
 
 /**
- * 读取实时活会话缓存（3 小时 TTL）。
+ * 实时探测活会话（并发请求单飞合并，不保留长期缓存）。
  * @param storyId Story ID
- * @param loader 未命中时拉取上游的函数
+ * @param loader 未命中在途单飞时拉取上游的函数
  * @returns 实时活会话响应
  */
 export async function loadLiveSession<T>(storyId: string, loader: () => Promise<T>): Promise<T> {

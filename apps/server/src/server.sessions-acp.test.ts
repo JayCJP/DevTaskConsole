@@ -1,7 +1,7 @@
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { Writable } from 'node:stream'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildServer } from './server.js'
 import {
   StoryServiceStoppedError,
@@ -322,7 +322,11 @@ describe('CodeBuddy Sessions & ACP proxy routes', () => {
       headers,
     })
     expect(liveRes.statusCode).toBe(200)
-    expect(liveRes.json()).toEqual({ sessionId: 'sess-2', writerOccupied: true })
+    expect(liveRes.json()).toEqual({
+      sessionId: 'sess-2',
+      writerOccupied: true,
+      writerOwner: 'external',
+    })
 
     const replayRes = await app.inject({
       method: 'GET',
@@ -1923,5 +1927,281 @@ describe('回放增量端到端验收（双标签页/双流去重、慢回放不
     })
     expect(second.statusCode).toBe(200)
     expect(second.json().connectionId).toBe('conn-2')
+  })
+})
+
+describe('写入归属裁决与 /sessions/live 实时探测', () => {
+  const workspace = 'C:\\workspaces\\story-one\\repo'
+  let upstream: Server | undefined
+  let app: ReturnType<typeof buildServer> | undefined
+
+  function buildTestServer(port: number) {
+    const supervisor = new StoryServiceSupervisor({
+      dataDirectory: 'C:\\devtask-test-writer-owner',
+    })
+    supervisor.inspect = async (storyId) => ({
+      storyId,
+      port,
+      cwd: workspace,
+      status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    supervisor.ensureRunning = async (storyId) => ({
+      storyId,
+      port,
+      cwd: workspace,
+      status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    return buildServer({
+      token: accessToken,
+      logger: false,
+      workspacesRoot: 'C:\\workspaces',
+      storyServiceSupervisor: supervisor,
+      snapshotProvider: async () => ({
+        snapshotAt: '2026-01-01T00:00:00.000Z',
+        channels: {},
+        requirements: [
+          { storyId: 'STORY-1', title: 'Requirement', workspacePath: 'story-one\\repo' },
+        ],
+        bugs: [],
+        harnessBugs: [],
+        openQuestions: [],
+        harnessActive: [],
+        inbox: [],
+        jobs: [],
+        crons: [],
+      }),
+    })
+  }
+
+  afterEach(async () => {
+    await app?.close()
+    app = undefined
+    upstream?.closeAllConnections?.()
+    if (upstream) {
+      await new Promise<void>((resolve, reject) =>
+        upstream?.close((error) => (error ? reject(error) : resolve())),
+      )
+    }
+    upstream = undefined
+    invalidateSessionsCache()
+  })
+
+  it('实时反映 writerOwner=none/external 且并发请求单飞合并（无 3 小时长期缓存）', async () => {
+    let liveState: { sessionId: string | null; writerOccupied: boolean } = {
+      sessionId: 'sess-ext',
+      writerOccupied: true,
+    }
+    let liveHits = 0
+    let holdFirstProbe: (() => void) | undefined
+    let holdNextProbe = false
+    upstream = createServer((request, response) => {
+      if (request.url === '/api/v1/sessions/live') {
+        liveHits += 1
+        const finish = () => {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ data: liveState }))
+        }
+        if (holdNextProbe) {
+          holdNextProbe = false
+          holdFirstProbe = finish
+          return
+        }
+        finish()
+        return
+      }
+      response.writeHead(404).end()
+    })
+    await listen(upstream)
+    app = buildTestServer((upstream.address() as AddressInfo).port)
+    const headers = { 'x-devtask-token': accessToken }
+
+    // 1) 并发两次请求：单飞合并为 1 次上游探测，返回 external
+    holdNextProbe = true
+    const p1 = app.inject({ method: 'GET', url: '/api/v1/stories/STORY-1/sessions/live', headers })
+    const p2 = app.inject({ method: 'GET', url: '/api/v1/stories/STORY-1/sessions/live', headers })
+    await vi.waitFor(() => {
+      expect(liveHits).toBe(1)
+      expect(holdFirstProbe).toBeDefined()
+    })
+    holdFirstProbe?.()
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(r1.statusCode).toBe(200)
+    expect(r2.statusCode).toBe(200)
+    expect(r1.json()).toEqual({
+      sessionId: 'sess-ext',
+      writerOccupied: true,
+      writerOwner: 'external',
+    })
+    expect(r2.json()).toEqual({
+      sessionId: 'sess-ext',
+      writerOccupied: true,
+      writerOwner: 'external',
+    })
+
+    // 2) 外部客户端释放写锁：紧接着再次请求立即返回 writerOwner=none（不被 3 小时缓存卡住）
+    liveState = { sessionId: null, writerOccupied: false }
+    const r3 = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/live',
+      headers,
+    })
+    expect(r3.statusCode).toBe(200)
+    expect(r3.json()).toEqual({ sessionId: null, writerOccupied: false, writerOwner: 'none' })
+    expect(liveHits).toBe(2)
+
+    // 3) 外部客户端重新占锁：立即反映为 external
+    liveState = { sessionId: 'sess-ext-2', writerOccupied: true }
+    const r4 = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/live',
+      headers,
+    })
+    expect(r4.json()).toEqual({
+      sessionId: 'sess-ext-2',
+      writerOccupied: true,
+      writerOwner: 'external',
+    })
+    expect(liveHits).toBe(3)
+  })
+
+  it('活动托管轮次与空闲有效连接返回 self；连接被外部抢占踢掉或活会话不一致时返回 external', async () => {
+    let liveState: { sessionId: string | null; writerOccupied: boolean } = {
+      sessionId: 'sess-self',
+      writerOccupied: true,
+    }
+    let validConnectionId = 'conn-self-1'
+    let finishPrompt: (() => void) | undefined
+    upstream = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const url = request.url ?? ''
+        const connHeader = String(request.headers['acp-connection-id'] ?? '')
+        if (request.method === 'POST' && url === '/api/v1/acp/connect') {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ data: { connectionId: validConnectionId } }))
+          return
+        }
+        if (url === '/api/v1/sessions/live') {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ data: liveState }))
+          return
+        }
+        if (request.method === 'GET' && url === '/api/v1/acp') {
+          response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          return
+        }
+        if (request.method === 'POST' && url === '/api/v1/acp') {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+            id?: unknown
+            method?: string
+          }
+          if (connHeader !== validConnectionId) {
+            response.writeHead(404, { 'content-type': 'application/json' })
+            response.end(JSON.stringify({ error: { message: 'Unknown acp-connection-id' } }))
+            return
+          }
+          if (body.method === 'initialize') {
+            response.writeHead(200, { 'content-type': 'application/json' })
+            response.end(
+              JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: 1 } }),
+            )
+            return
+          }
+          if (body.method === 'session/prompt') {
+            response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+            finishPrompt = () => {
+              response.end(
+                'data: {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-self","update":{"sessionUpdate":"session_end","stopReason":"end_turn"}}}\n\n' +
+                  `data: ${JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { stopReason: 'end_turn' } })}\n\n`,
+              )
+            }
+            return
+          }
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: {} }))
+          return
+        }
+        response.writeHead(404).end()
+      })
+    })
+    await listen(upstream)
+    app = buildTestServer((upstream.address() as AddressInfo).port)
+    const headers = { 'x-devtask-token': accessToken }
+
+    // 1) 托管活动轮次在途：writerOwner 裁决为 self
+    const promptRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/sessions/sess-self/prompt',
+      headers,
+      payload: { sendId: 'send-self-1', prompt: [{ type: 'text', text: 'hello' }] },
+    })
+    expect(promptRes.statusCode).toBe(202)
+    await vi.waitFor(() => {
+      expect(finishPrompt).toBeDefined()
+    })
+
+    const duringTurn = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/live',
+      headers,
+    })
+    expect(duringTurn.statusCode).toBe(200)
+    expect(duringTurn.json()).toEqual({
+      sessionId: 'sess-self',
+      writerOccupied: true,
+      writerOwner: 'self',
+    })
+
+    // 2) 轮次结束后，控制台仍空闲持锁且最后激活会话与活会话一致、连接经校验有效：仍返回 self
+    finishPrompt?.()
+    await vi.waitFor(async () => {
+      const status = await app!.inject({
+        method: 'GET',
+        url: '/api/v1/stories/STORY-1/sessions/sess-self/status',
+        headers,
+      })
+      expect(status.json<{ turn?: { state?: string } }>().turn?.state).toBe('completed')
+    })
+
+    const whileIdleValid = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/live',
+      headers,
+    })
+    expect(whileIdleValid.json()).toEqual({
+      sessionId: 'sess-self',
+      writerOccupied: true,
+      writerOwner: 'self',
+    })
+
+    // 3) 活会话切到其它会话（即使本连接仍在）→ 返回 external
+    liveState = { sessionId: 'sess-other-client', writerOccupied: true }
+    const otherSessionLive = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/live',
+      headers,
+    })
+    expect(otherSessionLive.json()).toEqual({
+      sessionId: 'sess-other-client',
+      writerOccupied: true,
+      writerOwner: 'external',
+    })
+
+    // 4) 活会话仍为 sess-self，但外部客户端抢占踢掉了原连接 conn-self-1 → 校验失败，返回 external
+    liveState = { sessionId: 'sess-self', writerOccupied: true }
+    validConnectionId = 'conn-stolen-by-external'
+    const afterStolen = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/live',
+      headers,
+    })
+    expect(afterStolen.json()).toEqual({
+      sessionId: 'sess-self',
+      writerOccupied: true,
+      writerOwner: 'external',
+    })
   })
 })

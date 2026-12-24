@@ -9,7 +9,10 @@ import {
   codeBuddySessionReplyRequestSchema,
   codeBuddySessionSchema,
   type CodeBuddySessionListResponse,
+  type WriterOwner,
 } from '@devtask/shared'
+import type { AcpConnectionOwner } from '../services/acp-connection-owner.js'
+import type { AcpTurnManager } from '../services/acp-turn-manager.js'
 import {
   CodeBuddyApi,
   CodeBuddyApiError,
@@ -65,6 +68,12 @@ export interface CodeBuddySessionRouteDeps {
   invalidateSessionsCache?: (storyId: string) => void
   /** 可选：会话删除成功后的通知（供 ACP 通知流清理该会话监听，不重连） */
   onSessionDeleted?: (input: { storyId: string; sessionId: string }) => void
+  /** 连接所有者（用于裁决写入归属：最后激活会话匹配且连接仍有效时判为 self） */
+  connectionOwner?: AcpConnectionOwner
+  /** 轮次管理器（用于裁决写入归属：存在托管活动轮次时判为 self） */
+  turnManager?: Pick<AcpTurnManager, 'hasActiveSessionTurn'>
+  /** 定时巡检会话忙查询（可选；缺省从 connectionOwner 读取） */
+  isCronSessionBusy?: (storyId: string, sessionId: string) => boolean
 }
 
 /**
@@ -193,9 +202,10 @@ export function registerCodeBuddySessionRoutes(
   app.get('/api/v1/stories/:storyId/sessions/live', async (request, reply) => {
     const params = storyParamsSchema.safeParse(request.params)
     if (!params.success) return invalidParameters(reply)
+    const storyId = params.data.storyId
     try {
-      const data = await loadLiveSession(params.data.storyId, async () => {
-        const service = await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
+      const data = await loadLiveSession(storyId, async () => {
+        const service = await deps.ensureStoryService(storyId, { allowStopped: false })
         const result = await deps.api.request(
           service.port,
           '/api/v1/sessions/live',
@@ -207,7 +217,8 @@ export function registerCodeBuddySessionRoutes(
         if (!parsed.success) {
           throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid live session response.')
         }
-        return parsed.data
+        const writerOwner = await resolveWriterOwner(deps, storyId, service, parsed.data)
+        return { ...parsed.data, writerOwner }
       })
       return data
     } catch (error) {
@@ -381,4 +392,46 @@ function isConfirmQuery(raw: unknown): boolean {
   if (typeof raw !== 'object' || raw === null) return false
   const value = (raw as Record<string, unknown>).confirm
   return value === true || value === 'true' || value === '1'
+}
+
+/**
+ * 结合上游活会话状态、定时巡检占用、托管轮次与连接有效性裁决写入归属：
+ * - 上游未占锁 → 'none'
+ * - 定时巡检正在该会话预热或派发 → 'cron'
+ * - 存在托管活动轮次 → 'self'
+ * - 连接空闲持锁、最后激活会话一致且校验连接仍有效 → 'self'
+ * - 其余占锁场景（无托管连接、会话不一致、或连接已被外部抢占踢掉）→ 'external'
+ * @param deps 路由依赖
+ * @param storyId 需求 ID
+ * @param service 运行中的服务信息
+ * @param live 上游 `/api/v1/sessions/live` 响应
+ * @returns 裁决后的写入归属
+ */
+async function resolveWriterOwner(
+  deps: CodeBuddySessionRouteDeps,
+  storyId: string,
+  service: StoryService,
+  live: { sessionId: string | null; writerOccupied: boolean },
+): Promise<WriterOwner> {
+  if (!live.writerOccupied) return 'none'
+  const sessionId = live.sessionId
+  if (
+    sessionId &&
+    (deps.isCronSessionBusy?.(storyId, sessionId) ||
+      deps.connectionOwner?.isCronSessionBusy(storyId, sessionId))
+  ) {
+    return 'cron'
+  }
+  if (sessionId && deps.turnManager?.hasActiveSessionTurn(storyId, sessionId)) {
+    return 'self'
+  }
+  if (
+    sessionId &&
+    deps.connectionOwner &&
+    deps.connectionOwner.getActiveSessionId(storyId) === sessionId
+  ) {
+    const valid = await deps.connectionOwner.verifyConnection(storyId, service)
+    if (valid) return 'self'
+  }
+  return 'external'
 }

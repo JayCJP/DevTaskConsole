@@ -2101,15 +2101,25 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
 
   /**
    * 外部客户端正在占用当前会话写锁时提示用户（仍允许查看或轻量投递 reply）。
+   * 仅当服务端明确裁决 `writerOwner === 'external'` 且命中当前会话时启用，杜绝自持连接误走轻量投递。
    */
   const writerOccupiedByExternal = computed(() => {
     const live = activeLiveSession.value
     if (!live || !activeSessionId.value) return false
     return (
       live.writerOccupied &&
+      live.writerOwner === 'external' &&
       live.sessionId === activeSessionId.value &&
       !isSessionGenerating(activeStoryId.value ?? '', activeSessionId.value)
     )
+  })
+
+  /**
+   * 定时巡检正在占用当前实例写锁时禁止主会话发送并提示用户。
+   */
+  const writerOccupiedByCron = computed(() => {
+    const live = activeLiveSession.value
+    return Boolean(live?.writerOccupied && live.writerOwner === 'cron')
   })
 
   function nextRpcId(): number {
@@ -3002,6 +3012,10 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     const storyId = activeStoryId.value
     // 同一页面全局只允许一个主动生成轮次：任一会话生成中/在途发送时拒绝并发发送
     if (!storyId || !text || sending.value || hasActiveGeneration.value) return false
+    if (writerOccupiedByCron.value) {
+      actionError.value = '定时巡检正在占用当前实例执行任务，主会话暂不可发送，请稍候再试。'
+      return false
+    }
     if (cwd) activeCwd.value = cwd
 
     actionError.value = ''
@@ -3919,6 +3933,7 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     stopConsoleEventStream,
     syncActiveSession,
     writerOccupiedByExternal,
+    writerOccupiedByCron,
     availableCommands,
     sessionExecutionMarks,
     turnExecution,

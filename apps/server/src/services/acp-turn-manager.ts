@@ -1158,6 +1158,7 @@ export class AcpTurnManager {
           return rpc.result
         },
       )
+      this.deps.connectionOwner.setActiveSession(storyId, sessionId)
       const extra = readResult(result)
       const outcome: ManagedSettingResult = { ...scope, ok: true, ...extra }
       // 成功结果只广播到请求自身的需求与会话：迟到回调不会写入其他会话。
@@ -1283,6 +1284,9 @@ export class AcpTurnManager {
           releaseUse = this.deps.connectionOwner.beginUse(storyId)
           return this.openPromptStream(turn, prompt, controller.signal, connectionId)
         })
+        if (upstream) {
+          this.deps.connectionOwner.setActiveSession(storyId, sessionId)
+        }
       } catch (error) {
         if (isAcpConnectionInvalidError(error)) {
           // 连接失效（400/404/409）：不重建连接、不重发 prompt，按读取失败进入结果待确认
@@ -3195,6 +3199,19 @@ export class AcpTurnManager {
       if (!turn.settled) return true
     }
     return false
+  }
+
+  /**
+   * 判断指定 Story 下某个会话此刻是否存在尚未落定的托管活动轮次（只读内存状态）。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @returns 存在未落定托管轮次时返回 true
+   */
+  hasActiveSessionTurn(storyId: string, sessionId: string): boolean {
+    if (this.closed) return false
+    const turn = this.sessionSlots.get(consoleSessionKey(storyId, sessionId))?.active
+    if (!turn || turn.invalidated) return false
+    return !turn.settled
   }
 
   /**

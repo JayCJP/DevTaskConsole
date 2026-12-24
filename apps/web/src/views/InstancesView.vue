@@ -357,6 +357,8 @@ const unseenCountForCurrent = computed(() => agent.unseenUpdateCount.value)
  */
 const sendBlockedHint = computed(() => {
   if (!showChat.value) return ''
+  if (agent.writerOccupiedByCron?.value)
+    return '定时巡检正在占用当前实例执行任务，主会话暂不可发送，请稍候再试'
   if (agent.sessionSendingBlocked.value)
     return '其他会话正在生成，当前会话暂不可发送（同一时间只允许一个生成轮次）'
   return ''
@@ -787,6 +789,7 @@ const canSend = computed(
     !agent.sending.value &&
     !agent.creatingSession?.value &&
     !agent.sessionSendingBlocked.value &&
+    !agent.writerOccupiedByCron?.value &&
     !agent.historyLoading.value,
 )
 
@@ -797,6 +800,7 @@ async function scrollToBottom(): Promise<void> {
 
 async function send(): Promise<void> {
   if (!canSend.value) return
+  if (agent.writerOccupiedByCron?.value) return
   const originalSessionId = agent.activeSessionId.value
   const text = composerText.value
   const storyId = selectedStoryId.value

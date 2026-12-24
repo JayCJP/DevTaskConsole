@@ -2129,4 +2129,126 @@ describe('cron owner 写路径其余入口（删除任务 / 派发 / 执行记�
     })
     expect(acpMethods).toContain('session/new')
   })
+
+  it('定时巡检正在派发或预热专属会话时 /sessions/live 返回 writerOwner=cron，完成后恢复', async () => {
+    let promptPending = false
+    let releasePrompt: () => void = () => undefined
+    let liveOccupied = false
+    let liveSessionId = 'session-a'
+    const api = {
+      request: vi.fn(
+        async (_port: number, path: string, method: string, body?: unknown): Promise<unknown> => {
+          if (path === '/api/v1/acp/connect' && method === 'POST') {
+            return { connectionId: 'conn-cron', sessionToken: 'token-cron' }
+          }
+          if (path === '/api/v1/acp' && method === 'POST') {
+            const record = body as Record<string, unknown>
+            if (record.method === 'session/prompt') {
+              liveOccupied = true
+              await new Promise<void>((resolve) => {
+                promptPending = true
+                releasePrompt = () => {
+                  promptPending = false
+                  resolve()
+                }
+              })
+            }
+            return acpStreamBody(String(record.method), String(record.id), 'owner-primed-1')
+          }
+          if (path === '/api/v1/sessions/live' && method === 'GET') {
+            return { data: { sessionId: liveSessionId, writerOccupied: liveOccupied } }
+          }
+          return {}
+        },
+      ),
+      openStream: vi.fn(),
+    } as unknown as CodeBuddyApi
+    const client = stubClient({
+      list: vi.fn().mockResolvedValue([]),
+      create: vi.fn().mockResolvedValue({ id: 'task-primed' }),
+      renameSession: vi.fn().mockResolvedValue(undefined),
+    })
+    const { app } = await buildApp({ client, api })
+
+    // 1) 派发期间：/sessions/live 返回 writerOwner='cron'
+    const dispatchRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/crons/task-1/dispatch',
+      headers,
+      payload: {},
+    })
+    expect(dispatchRes.statusCode).toBe(202)
+    await vi.waitFor(() => {
+      expect(promptPending).toBe(true)
+    })
+
+    const duringDispatch = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/live',
+      headers,
+    })
+    expect(duringDispatch.statusCode).toBe(200)
+    expect(duringDispatch.json()).toEqual({
+      sessionId: 'session-a',
+      writerOccupied: true,
+      writerOwner: 'cron',
+    })
+
+    releasePrompt()
+    await vi.waitFor(async () => {
+      const afterCron = await app!.inject({
+        method: 'GET',
+        url: '/api/v1/stories/STORY-1/sessions/live',
+        headers,
+      })
+      expect(afterCron.json()).toEqual({
+        sessionId: 'session-a',
+        writerOccupied: true,
+        writerOwner: 'self',
+      })
+    })
+
+    // 2) 创建任务预热期间（primeCronOwnerSession）：/sessions/live 返回 writerOwner='cron'
+    liveSessionId = 'owner-primed-1'
+    const createPromise = app.inject({
+      method: 'POST',
+      url: '/api/v1/crons',
+      headers,
+      payload: {
+        storyId: 'STORY-1',
+        cron: '15 * * * *',
+        prompt: '巡检',
+        mode: 'query_only',
+      },
+    })
+    await vi.waitFor(() => {
+      expect(promptPending).toBe(true)
+    })
+    const duringPrime = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/live',
+      headers,
+    })
+    expect(duringPrime.json()).toEqual({
+      sessionId: 'owner-primed-1',
+      writerOccupied: true,
+      writerOwner: 'cron',
+    })
+
+    releasePrompt()
+    const createdRes = await createPromise
+    expect(createdRes.statusCode).toBe(201)
+
+    liveOccupied = false
+    const afterRelease = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/live',
+      headers,
+    })
+    expect(afterRelease.json()).toEqual({
+      sessionId: 'owner-primed-1',
+      writerOccupied: false,
+      writerOwner: 'none',
+    })
+  })
 })
