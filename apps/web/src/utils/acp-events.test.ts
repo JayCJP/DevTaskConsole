@@ -286,6 +286,79 @@ describe('user_message_chunk 本地消息对齐与两种 messageId 键兼容', (
     applySessionUpdate(state, userChunk('第一问', 'u-old'), { isReplay: true })
     expect(state.messages.map((m) => m.content)).toEqual(['第一问', '第一答', '第二问'])
   })
+
+  it('同文多发（不同真实 messageId）在有/无助手回复的轮次后均保留为独立气泡不被吞掉', () => {
+    // 场景 A：历史已有同文轮次及助手回复，回放或实时再收到不同 messageId 的同文消息
+    const withReply = buildConversationFromReplay([
+      replayEvent(userChunk('输出一个九九乘法表', 'u-turn-1')),
+      replayEvent(agentChunk('1x1=1', 'a-turn-1')),
+      replayEvent(userChunk('输出一个九九乘法表', 'u-turn-2')),
+      replayEvent(agentChunk('再次输出 1x1=1', 'a-turn-2')),
+    ])
+    expect(withReply.messages.map((m) => [m.role, m.content, m.messageId])).toEqual([
+      ['user', '输出一个九九乘法表', 'u-turn-1'],
+      ['assistant', '1x1=1', 'a-turn-1'],
+      ['user', '输出一个九九乘法表', 'u-turn-2'],
+      ['assistant', '再次输出 1x1=1', 'a-turn-2'],
+    ])
+
+    // 场景 B：上一轮未收到任何助手回复便结束，紧接再发同文新轮次（不同真实 messageId）
+    const withoutReply = buildState()
+    applySessionUpdate(withoutReply, userChunk('输出一个九九乘法表', 'u-noreply-1'), {
+      isReplay: true,
+    })
+    applySessionUpdate(withoutReply, userChunk('输出一个九九乘法表', 'u-noreply-2'))
+    expect(withoutReply.messages.map((m) => [m.role, m.content, m.messageId])).toEqual([
+      ['user', '输出一个九九乘法表', 'u-noreply-1'],
+      ['user', '输出一个九九乘法表', 'u-noreply-2'],
+    ])
+  })
+
+  it('light: 合成标识在未落定尾部可被后续真实 UUID 覆写升级而不产生双气泡；已跨过非流式助手回复的历史 light: 不跨轮误合并', () => {
+    // 场景 A：local light-user- 先绑定 light: 合成标识，再收到真实 UUID 升级
+    const liveState = buildState()
+    liveState.messages.push(localUser('light-user-1710000000010', '继续'))
+    applySessionUpdate(liveState, userChunk('继续', 'light:STORY-1:sess-1:1710000000010'))
+    expect(liveState.messages).toHaveLength(1)
+    expect(liveState.messages[0]!.messageId).toBe('light:STORY-1:sess-1:1710000000010')
+
+    applySessionUpdate(liveState, userChunk('继续', '550e8400-e29b-41d4-a716-446655440000'))
+    expect(liveState.messages).toHaveLength(1)
+    expect(liveState.messages[0]!.id).toBe('light-user-1710000000010')
+    expect(liveState.messages[0]!.messageId).toBe('550e8400-e29b-41d4-a716-446655440000')
+
+    // 场景 B：回放序列内先有合成 light: 事件、后有真实 UUID 事件，合并为单气泡
+    const replayState = buildConversationFromReplay([
+      replayEvent(userChunk('继续', 'light:STORY-1:sess-1:1710000000020')),
+      replayEvent(userChunk('继续', 'uuid-real-replay-1')),
+      replayEvent(agentChunk('收到', 'a-replay-1')),
+      // 下一轮又发同文本「继续」，不回并到上一轮
+      replayEvent(userChunk('继续', 'uuid-real-replay-2')),
+    ])
+    expect(replayState.messages.map((m) => [m.role, m.content, m.messageId])).toEqual([
+      ['user', '继续', 'uuid-real-replay-1'],
+      ['assistant', '收到', 'a-replay-1'],
+      ['user', '继续', 'uuid-real-replay-2'],
+    ])
+
+    // 场景 C：尾部已有流式助手占位（local-assistant-）时，同轮本地乐观用户气泡仍能对齐真实 messageId
+    const streamingState = buildState()
+    streamingState.messages.push(localUser('local-user-1710000000030', '你好'))
+    streamingState.messages.push({
+      id: 'local-assistant-1710000000030',
+      role: 'assistant',
+      content: '',
+      thought: '',
+      toolCalls: [],
+      plan: [],
+      interruptions: [],
+      status: 'streaming',
+      createdAt: 2,
+    })
+    applySessionUpdate(streamingState, userChunk('你好', 'uuid-stream-1'))
+    expect(streamingState.messages.filter((m) => m.role === 'user')).toHaveLength(1)
+    expect(streamingState.messages[0]!.messageId).toBe('uuid-stream-1')
+  })
 })
 
 describe('agent_message_chunk 去重与合法多分片拼接', () => {

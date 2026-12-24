@@ -4615,6 +4615,254 @@ describe('useStoryAgentSession Web QA 修复回归（BUG-01 / BUG-03 / OBS-03）
     agent.stopConsoleEventStream({ reset: true })
   })
 
+  it('上一轮无助手回复结束并回放重建后，紧接 sendPrompt 发送同文提示词仍完整上屏并保留两条独立消息', async () => {
+    const storyId = 'story-dup-noreply'
+    const sessionId = 'session-dup-noreply'
+    let sseController: ReadableStreamDefaultController<Uint8Array> | null = null
+    const encoder = new TextEncoder()
+
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/replay')) {
+        return {
+          sessionId,
+          events: [
+            {
+              type: 'sessionUpdate',
+              sessionId,
+              update: {
+                sessionUpdate: 'user_message_chunk',
+                content: { type: 'text', text: '输出一个九九乘法表' },
+                _meta: { 'codebuddy.ai/messageId': 'u-noreply-1' },
+              },
+            },
+          ],
+        }
+      }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/status')) {
+        return { storyId, sessionId, tracked: false, pendingInteractions: [] }
+      }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.startsWith('/api/v1/events')) {
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                sseController = controller
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'text/event-stream' } },
+          )
+        }
+        if (url.includes('/prompt')) {
+          return new Response(
+            JSON.stringify({ turnId: 'turn-noreply-2', status: 'accepted', duplicate: false }),
+            { status: 202, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const pushEvent = (ev: Record<string, unknown>) => {
+      sseController?.enqueue(
+        encoder.encode(`event: ${String(ev.type)}\ndata: ${JSON.stringify(ev)}\n\n`),
+      )
+    }
+
+    const agent = useStoryAgentSession()
+    await agent.openSession(storyId, sessionId)
+    agent.startConsoleEventStream()
+    await flushAsync()
+
+    expect(await agent.sendPrompt('输出一个九九乘法表')).toBe(true)
+    // 发送后立即保留新的本地乐观用户气泡，不被无助手回复的上一轮吞掉
+    expect(
+      agent.conversation.value.messages
+        .filter((m) => m.role === 'user')
+        .map((m) => [m.content, m.messageId ?? null]),
+    ).toEqual([
+      ['输出一个九九乘法表', 'u-noreply-1'],
+      ['输出一个九九乘法表', null],
+    ])
+
+    pushEvent({
+      type: 'turn.accepted',
+      storyId,
+      sessionId,
+      turnId: 'turn-noreply-2',
+      sequence: 1,
+      generation: 1,
+      sessionSequence: 1,
+      status: 'accepted',
+    })
+    pushEvent({
+      type: 'session.update',
+      storyId,
+      sessionId,
+      turnId: 'turn-noreply-2',
+      sequence: 2,
+      generation: 1,
+      sessionSequence: 2,
+      update: {
+        sessionUpdate: 'user_message_chunk',
+        content: { type: 'text', text: '输出一个九九乘法表' },
+        _meta: { 'codebuddy.ai/messageId': 'u-noreply-2' },
+      },
+    })
+    pushEvent({
+      type: 'session.update',
+      storyId,
+      sessionId,
+      turnId: 'turn-noreply-2',
+      sequence: 3,
+      generation: 1,
+      sessionSequence: 3,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'a-noreply-2',
+        content: { type: 'text', text: '1x1=1' },
+      },
+    })
+    pushEvent({
+      type: 'turn.finished',
+      storyId,
+      sessionId,
+      turnId: 'turn-noreply-2',
+      sequence: 4,
+      generation: 1,
+      sessionSequence: 4,
+      status: 'completed',
+    })
+    await flushAsync(12)
+
+    expect(agent.conversation.value.messages.map((m) => [m.role, m.content, m.messageId])).toEqual([
+      ['user', '输出一个九九乘法表', 'u-noreply-1'],
+      ['user', '输出一个九九乘法表', 'u-noreply-2'],
+      ['assistant', '1x1=1', 'a-noreply-2'],
+    ])
+    agent.stopConsoleEventStream({ reset: true })
+    vi.unstubAllGlobals()
+  })
+
+  it('sendLightReply 在历史/无回复尾部存在同文消息时不误吞，且 light: 合成标识收到真实 UUID 后无缝升级不产生双气泡', async () => {
+    const storyId = 'story-light-upgrade'
+    const sessionId = 'session-light-upgrade'
+    const eventStream = controllableSseResponse()
+
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/replay')) {
+        return {
+          sessionId,
+          events: [
+            {
+              type: 'sessionUpdate',
+              sessionId,
+              update: {
+                sessionUpdate: 'user_message_chunk',
+                content: { type: 'text', text: '继续' },
+                _meta: { 'codebuddy.ai/messageId': 'u-hist-1' },
+              },
+            },
+            {
+              type: 'sessionUpdate',
+              sessionId,
+              update: agentChunkUpdate('好的', 'a-hist-1'),
+            },
+            // 上一轮无助手回复结束的同文用户消息
+            {
+              type: 'sessionUpdate',
+              sessionId,
+              update: {
+                sessionUpdate: 'user_message_chunk',
+                content: { type: 'text', text: '继续' },
+                _meta: { 'codebuddy.ai/messageId': 'u-hist-noreply' },
+              },
+            },
+          ],
+        }
+      }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/status')) {
+        return { storyId, sessionId, tracked: false, pendingInteractions: [] }
+      }
+      if (path.endsWith('/reply')) return { delivered: true }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init: { body?: string } = {}) => {
+        if (url.startsWith('/api/v1/events')) return eventStream.response
+        const req = parseRequestBody(init)
+        return sseResponse([{ jsonrpc: '2.0', id: req.id, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession()
+    await agent.openSession(storyId, sessionId)
+    agent.startConsoleEventStream()
+    await flushAsync()
+
+    // 1) 再次轻量发送同文「继续」，不被历史或无回复尾部吞掉
+    expect(await agent.sendLightReply(storyId, sessionId, '继续')).toBe(true)
+    expect(
+      agent.conversation.value.messages
+        .filter((m) => m.role === 'user')
+        .map((m) => [m.content, m.messageId ?? null]),
+    ).toEqual([
+      ['继续', 'u-hist-1'],
+      ['继续', 'u-hist-noreply'],
+      ['继续', null],
+    ])
+
+    // 2) 收到合成 light: 事件对齐，再收到真实 UUID 事件平滑升级为单气泡
+    eventStream.push([
+      {
+        type: 'session.update',
+        sequence: 1,
+        storyId,
+        sessionId,
+        update: {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: '继续' },
+          _meta: { 'codebuddy.ai/messageId': `light:${storyId}:${sessionId}:100` },
+        },
+      },
+      {
+        type: 'session.update',
+        sequence: 2,
+        storyId,
+        sessionId,
+        update: {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: '继续' },
+          _meta: { 'codebuddy.ai/messageId': 'uuid-real-light-1' },
+        },
+      },
+    ])
+    await flushAsync(12)
+
+    expect(
+      agent.conversation.value.messages
+        .filter((m) => m.role === 'user')
+        .map((m) => [m.content, m.messageId]),
+    ).toEqual([
+      ['继续', 'u-hist-1'],
+      ['继续', 'u-hist-noreply'],
+      ['继续', 'uuid-real-light-1'],
+    ])
+
+    // 3) 连续再次发送同文「继续」，依然保留独立新气泡
+    expect(await agent.sendLightReply(storyId, sessionId, '继续')).toBe(true)
+    expect(agent.conversation.value.messages.filter((m) => m.role === 'user')).toHaveLength(4)
+
+    agent.stopConsoleEventStream({ reset: true })
+    vi.unstubAllGlobals()
+  })
+
   it('BUG-03：refreshLiveSession 更新 liveSessionByStory 并激活外部写锁提示；失败时静默降级', async () => {
     const storyId = 'story-live-refresh'
     const sessionId = 'session-live'
