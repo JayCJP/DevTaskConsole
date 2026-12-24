@@ -626,44 +626,55 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   const candidateProvider = createSingleFlight(async (sourceRoot: string) =>
     listRepositoryCandidates(sourceRoot),
   )
+  const hasCustomPageDataProvider = Boolean(options.pageDataProvider)
+  const hasCustomSnapshotProvider = Boolean(options.snapshotProvider)
   const webDist = resolve(dirname(fileURLToPath(import.meta.url)), '../../web/dist')
   const ensureStoryService = async (
     storyId: string,
-    options?: { allowStopped?: boolean },
+    ensureArgs?: { allowStopped?: boolean },
   ): Promise<StoryService> => {
-    // 在读取慢速快照之前先记录停服代次：若请求在途期间用户触发了停服，后续不得唤醒该服务
+    // 先记录停服代次：若请求在途期间用户触发了停服，后续不得返回运行中或唤醒该服务
     const stopGeneration = storyServiceSupervisor.getStopGeneration?.(storyId)
-    if (options?.allowStopped === false) {
-      const existing = await storyServiceSupervisor.get?.(storyId)
-      if (existing?.status === 'stopped') {
+    // 优先直接查询运行态登记表；已运行直接复用，已停止且禁止唤醒时立即拒绝，不触发快照聚合
+    const inspected =
+      (await storyServiceSupervisor.inspect?.(storyId)) ??
+      (await storyServiceSupervisor.get?.(storyId))
+    if (inspected?.status === 'stopped' && ensureArgs?.allowStopped === false) {
+      throw new StoryServiceStoppedError(storyId)
+    }
+    if (inspected?.status === 'running') {
+      if (
+        stopGeneration !== undefined &&
+        storyServiceSupervisor.getStopGeneration?.(storyId) !== stopGeneration
+      ) {
         throw new StoryServiceStoppedError(storyId)
       }
+      return inspected
     }
-    // 显式传 false：与快照接口的非强制请求共用同一次构建（单飞按参数区分）
-    const snapshot = await snapshotProvider(false)
-    const requirement = snapshot.requirements.find((item) => item.storyId === storyId)
-    if (!requirement?.workspacePath) {
-      throw new StoryWorkspaceUnavailableError()
+    let workspacePath = inspected?.cwd
+    if (!workspacePath) {
+      // 仅在需要补查工作区路径时读取轻量本地实例视图，严禁在会话/ACP 查询链路触发全量快照；
+      // 若测试仅注入旧 snapshotProvider 而未注入 pageDataProvider，则保留兼容兜底
+      const instancesView =
+        hasCustomPageDataProvider || !hasCustomSnapshotProvider
+          ? await pageDataProvider('instances', false)
+          : await snapshotProvider(false)
+      const requirement = instancesView.requirements.find((item) => item.storyId === storyId)
+      if (!requirement?.workspacePath) {
+        throw new StoryWorkspaceUnavailableError()
+      }
+      workspacePath = resolve(workspacesRoot, requirement.workspacePath)
     }
     const ensureOptions: EnsureRunningOptions | undefined =
-      options?.allowStopped === false || stopGeneration !== undefined
+      ensureArgs?.allowStopped === false || stopGeneration !== undefined
         ? {
-            ...(options?.allowStopped === false ? { allowStopped: false } : {}),
+            ...(ensureArgs?.allowStopped === false ? { allowStopped: false } : {}),
             ...(stopGeneration !== undefined ? { ifStopGeneration: stopGeneration } : {}),
           }
         : undefined
     return ensureOptions
-      ? storyServiceSupervisor.ensureRunning(
-          storyId,
-          resolve(workspacesRoot, requirement.workspacePath),
-          workspacesRoot,
-          ensureOptions,
-        )
-      : storyServiceSupervisor.ensureRunning(
-          storyId,
-          resolve(workspacesRoot, requirement.workspacePath),
-          workspacesRoot,
-        )
+      ? storyServiceSupervisor.ensureRunning(storyId, workspacePath, workspacesRoot, ensureOptions)
+      : storyServiceSupervisor.ensureRunning(storyId, workspacePath, workspacesRoot)
   }
   const cronExecutions =
     options.cronExecutionReader ?? new CronExecutionReader(workspacesRoot, scheduledTasks)

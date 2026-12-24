@@ -6,6 +6,10 @@ import { createEmptyConversationState, type AcpConversationState } from '../util
 
 const resolveInterruptionMock = vi.fn(async () => undefined)
 const syncActiveSessionMock = vi.fn(async () => true)
+const openSessionMock = vi.fn(async () => undefined)
+const refreshLiveSessionMock = vi.fn(async () => undefined)
+const instanceGroupsRef = ref<Array<Record<string, unknown>>>([])
+const sessionsByStoryRef = ref<Record<string, Array<Record<string, unknown>>>>({})
 const conversationRef = ref<AcpConversationState>(createEmptyConversationState())
 const isStreamingRef = ref(false)
 const turnExecutionRef = ref<{
@@ -43,7 +47,7 @@ vi.mock('../composables/useConsoleContext', () => ({
     hasServiceFailure: ref(false),
     dismissServiceEvent: vi.fn(),
     jobStateFilter: ref('all'),
-    instanceGroups: ref([]),
+    instanceGroups: instanceGroupsRef,
     selectEmptyWorkspace: vi.fn(),
     storyServices: ref({
       'story-1': { storyId: 'story-1', status: 'running', port: 3100, cwd: '/tmp/ws' },
@@ -75,7 +79,7 @@ vi.mock('../composables/useConsoleContext', () => ({
 
 vi.mock('../composables/useStoryAgentSession', () => ({
   useStoryAgentSession: () => ({
-    sessionsByStory: ref({}),
+    sessionsByStory: sessionsByStoryRef,
     sessionsLoadingByStory: ref({}),
     sessionsErrorByStory: ref({}),
     liveSessionByStory: ref({}),
@@ -110,11 +114,11 @@ vi.mock('../composables/useStoryAgentSession', () => ({
     settingBusy: ref(false),
     loadStorySessions: vi.fn(),
     loadStorySessionsOnly: vi.fn(),
-    refreshLiveSession: vi.fn(),
+    refreshLiveSession: refreshLiveSessionMock,
     clearStorySessions: vi.fn(),
     focusStoryWorkspace: vi.fn(),
     createNewSession: vi.fn(),
-    openSession: vi.fn(),
+    openSession: openSessionMock,
     settingsUnavailable: ref(false),
     sendPrompt: vi.fn(),
     cancelTurn: vi.fn(),
@@ -149,6 +153,10 @@ describe('InstancesView AskUserQuestion、Teammate 与 Team 状态栏集成', ()
   beforeEach(() => {
     resolveInterruptionMock.mockReset()
     syncActiveSessionMock.mockClear()
+    openSessionMock.mockClear()
+    refreshLiveSessionMock.mockClear()
+    instanceGroupsRef.value = []
+    sessionsByStoryRef.value = {}
     isStreamingRef.value = false
     turnExecutionRef.value = { active: false, phaseLabel: null, tone: null }
     submittingStateRef.value = {}
@@ -376,4 +384,35 @@ describe('InstancesView AskUserQuestion、Teammate 与 Team 状态栏集成', ()
     await wrapper.vm.$nextTick()
     expect(wrapper.find('.ac-msg-live-label').text()).toBe('正在等待响应')
   })
+
+  it('点击会话列表打开会话时不并发调用 refreshLiveSession', async () => {
+    instanceGroupsRef.value = [
+      {
+        key: 'ws-1',
+        name: '工作区 1',
+        missingProjects: [],
+        project: { name: 'demo', branch: 'main' },
+        stories: [{ storyId: 'story-1', title: '测试 Story', workspacePath: '/tmp/ws' }],
+      },
+    ]
+    sessionsByStoryRef.value = {
+      'story-1': [
+        { id: 'session-1', name: '会话 1', createdAt: 1, updatedAt: 1 },
+        { id: 'session-2', name: '会话 2', createdAt: 2, updatedAt: 2 },
+      ],
+    }
+
+    const wrapper = mount(InstancesView, { global: { plugins: [ElementPlus] } })
+    try {
+      const buttons = wrapper.findAll('.ac-session-select')
+      expect(buttons).toHaveLength(2)
+      await buttons[1]!.trigger('click')
+
+      expect(openSessionMock).toHaveBeenCalledTimes(1)
+      expect(openSessionMock).toHaveBeenCalledWith('story-1', 'session-2', '/tmp/ws')
+      expect(refreshLiveSessionMock).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  }, 15_000)
 })

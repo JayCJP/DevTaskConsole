@@ -6053,4 +6053,221 @@ describe('useStoryAgentSession SSE 看门狗重连、静默兜底对账与手动
 
     agent.disposeAll()
   })
+
+  it('切回已过静默阈值的流式会话时：同一次切换只发一套 /status 与 /replay，静默对账不在同周期 0ms 双发', async () => {
+    vi.useFakeTimers()
+    const stream = controllableEvents()
+    let statusCalls = 0
+    let replayCalls = 0
+    let capabilitiesCalls = 0
+    let trackedAOnServer = false
+    let resolveDelayedStatus: (() => void) | undefined
+
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) {
+        return {
+          sessions: [
+            { id: 'sess-a', name: 'A', createdAt: 1, updatedAt: 1 },
+            { id: 'sess-b', name: 'B', createdAt: 1, updatedAt: 1 },
+          ],
+          pinned: [],
+        }
+      }
+      if (path.includes('/sessions/sess-a/status')) {
+        statusCalls += 1
+        if (resolveDelayedStatus) {
+          await new Promise<void>((resolve) => {
+            const done = resolveDelayedStatus!
+            resolveDelayedStatus = undefined
+            // 让出微任务以暴露同周期 0ms 计时器竞态
+            setTimeout(() => {
+              done()
+              resolve()
+            }, 20)
+          })
+        }
+        return trackedAOnServer
+          ? {
+              storyId: 'story-switch',
+              sessionId: 'sess-a',
+              tracked: true,
+              turn: { turnId: 'turn-a', state: 'running', phase: 'model_streaming' },
+            }
+          : { storyId: 'story-switch', sessionId: 'sess-a', tracked: false }
+      }
+      if (path.includes('/sessions/sess-b/status')) {
+        return { storyId: 'story-switch', sessionId: 'sess-b', tracked: false }
+      }
+      if (path.endsWith('/replay')) {
+        replayCalls += 1
+        return { sessionId: path.includes('sess-a') ? 'sess-a' : 'sess-b', events: [] }
+      }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/console-capabilities')) {
+        capabilitiesCalls += 1
+        return { generation: 1 }
+      }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: { signal?: AbortSignal }) => {
+        if (url.startsWith('/api/v1/events')) return stream.response(init)
+        if (url.includes('/prompt')) {
+          trackedAOnServer = true
+          return new Response(JSON.stringify({ turnId: 'turn-a', status: 'accepted' }), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession({ sseHeartbeatTimeoutMs: 0, silentReconcileMs: 1000 })
+    await agent.openSession('story-switch', 'sess-a')
+    const sendPromise = agent.sendPrompt('启动 A 轮次')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await sendPromise).toBe(true)
+    expect(agent.isStreaming.value).toBe(true)
+
+    // 切走 B 并超过静默阈值（2s > 1s）
+    await agent.openSession('story-switch', 'sess-b')
+    await vi.advanceTimersByTimeAsync(2000)
+
+    // 重置计数并在切回 A 时让 /status 延迟 20ms，验证期间不会触发 0ms 静默双发
+    statusCalls = 0
+    replayCalls = 0
+    capabilitiesCalls = 0
+    resolveDelayedStatus = () => undefined
+    const reopenPromise = agent.openSession('story-switch', 'sess-a')
+    await vi.advanceTimersByTimeAsync(50)
+    await reopenPromise
+
+    expect(statusCalls).toBe(1)
+    expect(replayCalls).toBe(1)
+    expect(capabilitiesCalls).toBe(0)
+
+    // 完整经过一个静默周期后，兜底对账正常触发一次
+    await vi.advanceTimersByTimeAsync(1100)
+    expect(statusCalls).toBe(2)
+    expect(capabilitiesCalls).toBe(1)
+
+    agent.disposeAll()
+  })
+
+  it('状态接口返回 tracked=false 且无挂起发送时：不受 alreadyFresh 阻断，先清除过期流式态与停止按钮再重建回放', async () => {
+    const stream = controllableEvents()
+    let trackedOnServer = false
+    let replayEvents: Array<Record<string, unknown>> = []
+
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) {
+        return {
+          sessions: [
+            { id: 'sess-stale', name: 'Stale', createdAt: 1, updatedAt: 1 },
+            { id: 'sess-other', name: 'Other', createdAt: 1, updatedAt: 1 },
+          ],
+          pinned: [],
+        }
+      }
+      if (path.includes('/sessions/sess-stale/status')) {
+        return trackedOnServer
+          ? {
+              storyId: 'story-stale',
+              sessionId: 'sess-stale',
+              tracked: true,
+              turn: { turnId: 'turn-stale-1', state: 'running', phase: 'model_streaming' },
+            }
+          : { storyId: 'story-stale', sessionId: 'sess-stale', tracked: false }
+      }
+      if (path.includes('/sessions/sess-other/status')) {
+        return { storyId: 'story-stale', sessionId: 'sess-other', tracked: false }
+      }
+      if (path.includes('/sessions/sess-stale/replay')) {
+        return { sessionId: 'sess-stale', events: replayEvents }
+      }
+      if (path.endsWith('/replay')) {
+        return { sessionId: 'sess-other', events: [] }
+      }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: { signal?: AbortSignal }) => {
+        if (url.startsWith('/api/v1/events')) return stream.response(init)
+        if (url.includes('/prompt')) {
+          trackedOnServer = true
+          return new Response(JSON.stringify({ turnId: 'turn-stale-1', status: 'accepted' }), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession({ sseHeartbeatTimeoutMs: 0, silentReconcileMs: 0 })
+    // 1. 首次打开 sess-stale（写入 openSessionFreshKeys）并发送提示词进入流式生成态
+    await agent.openSession('story-stale', 'sess-stale')
+    expect(await agent.sendPrompt('第一轮问题')).toBe(true)
+    expect(agent.isStreaming.value).toBe(true)
+    expect(agent.turnExecution.value.active).toBe(true)
+
+    // 2. 切走至另一会话
+    await agent.openSession('story-stale', 'sess-other')
+
+    // 3. 后台已落定且 Node 不再跟踪（tracked: false），但本窗口因漏事件仍残留 running / streaming 缓存
+    trackedOnServer = false
+    replayEvents = [
+      {
+        type: 'sessionUpdate',
+        sessionId: 'sess-stale',
+        update: {
+          sessionUpdate: 'user_message_chunk',
+          messageId: 'u-stale-1',
+          content: { type: 'text', text: '第一轮问题' },
+        },
+      },
+      {
+        type: 'sessionUpdate',
+        sessionId: 'sess-stale',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'a-stale-1',
+          content: { type: 'text', text: '回放已完成的回答' },
+        },
+      },
+      {
+        type: 'sessionUpdate',
+        sessionId: 'sess-stale',
+        update: { sessionUpdate: 'session_end', stopReason: 'end_turn' },
+      },
+    ]
+
+    // 4. 切回 sess-stale：即使命中过 alreadyFresh，也必须清掉假流式与停止按钮并按回放重建
+    await agent.openSession('story-stale', 'sess-stale')
+    expect(agent.isStreaming.value).toBe(false)
+    expect(agent.turnExecution.value.active).toBe(false)
+    expect(agent.conversation.value.executionState).not.toBe('running')
+    expect(agent.conversation.value.messages.every((m) => m.status !== 'streaming')).toBe(true)
+    expect(agent.conversation.value.messages.map((m) => m.content)).toContain('回放已完成的回答')
+
+    // 5. 若后续再次陷入过期流式态且上游 /replay 仍为空（尚未落盘），同样必须清除停止按钮与流式占位
+    expect(await agent.sendPrompt('第二轮无回放问题')).toBe(true)
+    expect(agent.isStreaming.value).toBe(true)
+    await agent.openSession('story-stale', 'sess-other')
+    trackedOnServer = false
+    replayEvents = []
+    await agent.openSession('story-stale', 'sess-stale')
+    expect(agent.isStreaming.value).toBe(false)
+    expect(agent.turnExecution.value.active).toBe(false)
+    expect(agent.conversation.value.executionState).not.toBe('running')
+    expect(agent.conversation.value.messages.every((m) => m.status !== 'streaming')).toBe(true)
+
+    agent.disposeAll()
+  })
 })
