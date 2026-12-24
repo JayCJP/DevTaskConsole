@@ -582,9 +582,22 @@ describe('InstancesView AskUserQuestion、Teammate 与 Team 状态栏集成', ()
       const sendBtn = wrapper.findAll('button').find((btn) => btn.text().trim() === '发送')!
       expect((sendBtn.element as HTMLButtonElement).disabled).toBe(true)
       expect((activateBtn.element as HTMLButtonElement).disabled).toBe(true)
+
+      // cron 占用且 sessionId 为空字符串（创建/重建专属会话前）：同样展示定时巡检占用提示并禁用发送
+      sessionSendingBlockedRef.value = false
+      instanceBusyRef.value = {
+        kind: 'cron',
+        storyId: 'story-1',
+        sessionId: '',
+        taskId: 'cron-task-9',
+      }
+      await wrapper.vm.$nextTick()
+      expect(wrapper.text()).toContain('定时巡检任务')
+      expect(wrapper.text()).toContain('cron-task-9')
+      expect((sendBtn.element as HTMLButtonElement).disabled).toBe(true)
     } finally {
       await wrapper.vm.$nextTick()
       wrapper.unmount()
     }
-  })
+  }, 15_000)
 })

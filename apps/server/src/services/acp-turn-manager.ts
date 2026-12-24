@@ -49,6 +49,7 @@ import {
   type ManagedSettingScope,
   type PendingInteraction,
   type PromptAcceptance,
+  type ReplayBaseline,
   type ResolvedInteraction,
   type SessionActivationResult,
   type SessionExecutionStatus,
@@ -163,10 +164,8 @@ interface ManagedTurn {
   settled: boolean
   /** 本轮已收集到的真实用户消息 ID（用于回放空闲快照定位本轮起点） */
   userMessageId?: string
-  /** 轮次受理时回放缓存的基线长度与尾部键，避免同文本历史轮次串台 */
-  baselineLength?: number
-  baselineTailKey?: string
-  priorUserMessageIds?: Set<string>
+  /** 轮次受理时回放缓存的基线指纹，避免同文本历史轮次串台 */
+  replayBaseline?: ReplayBaseline
   /** 最近一条 session.update 事件携带的 update，供 POST 结束后的归属窗口读取 */
   lastUpdate?: Record<string, unknown>
   /** 当前轮次的 POST 流是否仍在读取：通知先暂存，POST 结束后按序归并 */
@@ -615,6 +614,19 @@ export class AcpTurnManager {
   }
 
   /**
+   * 退役单个会话归属槽及其活动 / 退役轮次，并递增槽代次。
+   */
+  private retireSlot(slot: TurnSlot): void {
+    slot.generation += 1
+    for (const turn of [slot.active, slot.retired]) {
+      if (turn) this.dropTurn(turn)
+    }
+    slot.active = undefined
+    slot.retired = undefined
+    slot.retiredAt = undefined
+  }
+
+  /**
    * 使某会话当前归属槽及其活动 / 退役轮次立即失效（会话清理时调用）：
    * 旧槽代次递增、旧轮次标记 invalidated，在途 POST 流的迟到回调不得再写入或广播。
    * @param storyId 需求 ID
@@ -622,21 +634,10 @@ export class AcpTurnManager {
    */
   private invalidateSessionTurns(storyId: string, sessionId: string): void {
     const slot = this.getSessionSlot(storyId, sessionId)
-    if (slot) {
-      slot.generation += 1
-      for (const turn of [slot.active, slot.retired]) {
-        if (turn) this.dropTurn(turn)
-      }
-      slot.active = undefined
-      slot.retired = undefined
-      slot.retiredAt = undefined
-    }
-    for (const [turnKey, turn] of [...this.turns.entries()]) {
+    if (slot) this.retireSlot(slot)
+    for (const turn of [...this.turns.values()]) {
       if (turn.key.storyId === storyId && turn.key.sessionId === sessionId) {
-        turn.invalidated = true
-        turn.releaseBusyLease?.()
-        turn.releaseBusyLease = undefined
-        this.turns.delete(turnKey)
+        this.dropTurn(turn)
       }
     }
   }
@@ -647,22 +648,12 @@ export class AcpTurnManager {
    */
   private invalidateStoryTurns(storyId: string): void {
     for (const slot of this.sessionSlots.values()) {
-      const story = parseConsoleSessionKey(slot.key)?.storyId
-      if (story !== storyId) continue
-      slot.generation += 1
-      for (const turn of [slot.active, slot.retired]) {
-        if (turn) this.dropTurn(turn)
+      if (parseConsoleSessionKey(slot.key)?.storyId === storyId) {
+        this.retireSlot(slot)
       }
-      slot.active = undefined
-      slot.retired = undefined
-      slot.retiredAt = undefined
     }
-    for (const [turnKey, turn] of [...this.turns.entries()]) {
-      if (turn.key.storyId !== storyId) continue
-      turn.invalidated = true
-      turn.releaseBusyLease?.()
-      turn.releaseBusyLease = undefined
-      this.turns.delete(turnKey)
+    for (const turn of [...this.turns.values()]) {
+      if (turn.key.storyId === storyId) this.dropTurn(turn)
     }
   }
 
@@ -924,6 +915,14 @@ export class AcpTurnManager {
       cachedUpdates.length > 0
         ? canonicalUpdateKey(cachedUpdates[cachedUpdates.length - 1])
         : undefined
+    const replayBaseline: ReplayBaseline | undefined =
+      cachedUpdates.length > 0 || baselineTailKey || priorUserMessageIds.size > 0
+        ? {
+            ...(cachedUpdates.length > 0 ? { length: cachedUpdates.length } : {}),
+            ...(baselineTailKey ? { tailKey: baselineTailKey } : {}),
+            ...(priorUserMessageIds.size > 0 ? { priorUserMessageIds } : {}),
+          }
+        : undefined
     // 新一轮次开始前：上一轮次（已落定，通常在归属窗口内）转为只读退役，迟到通知仍归并到原轮次
     if (slot.active) slot.retired = slot.active
     this.gapsBySession.delete(slot.key)
@@ -931,9 +930,7 @@ export class AcpTurnManager {
       turnId,
       key: { storyId, sessionId, sendId, content },
       acceptedAt: now,
-      ...(cachedUpdates.length > 0 ? { baselineLength: cachedUpdates.length } : {}),
-      ...(baselineTailKey ? { baselineTailKey } : {}),
-      ...(priorUserMessageIds.size > 0 ? { priorUserMessageIds } : {}),
+      ...(replayBaseline ? { replayBaseline } : {}),
       execution: {
         turnId,
         state: 'running',
@@ -2254,9 +2251,7 @@ export class AcpTurnManager {
           replayEvents: replayPayload.events,
           promptText: extractPromptText(turn.key.content),
           userMessageId: turn.userMessageId,
-          baselineLength: turn.baselineLength,
-          baselineTailKey: turn.baselineTailKey,
-          priorUserMessageIds: turn.priorUserMessageIds,
+          baseline: turn.replayBaseline,
         })
         if ((tailEval.seenTurnUserMessage || pastGracePeriod) && tailEval.hasAssistantOutput) {
           this.finishTurn(

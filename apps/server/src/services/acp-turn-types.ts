@@ -342,9 +342,15 @@ export type InstanceBusyOwner =
       startedAt: number
     }
 
+/** 轮次受理时回放缓存的基线指纹，用于空闲快照校准时隔离同文历史轮次 */
+export interface ReplayBaseline {
+  length?: number
+  tailKey?: string
+  priorUserMessageIds?: ReadonlySet<string>
+}
+
 /** 409 忙锁冲突附带的占用方元信息（透传给 HTTP 响应与前端提示） */
 export interface BusyConflictDetails {
-  busyOwner: InstanceBusyOwner
   busyKind: 'turn' | 'cron'
   busySessionId?: string
   busyTurnId?: string

@@ -30,13 +30,12 @@ export class AcpPromptConflictError extends Error {
 }
 
 /**
- * 构造实例级忙锁冲突（`409 STORY_TURN_BUSY`），附带占用方会话 / 轮次 / 定时任务详情。
+ * 构造实例级忙锁冲突（`409 STORY_TURN_BUSY`），附带占用方会话 / 轮次 / 定时巡检详情。
  * @param owner 当前持有实例忙锁的归属方
  * @returns 携带 `STORY_TURN_BUSY` 与 `details` 的冲突错误
  */
 export function buildStoryTurnBusyError(owner: InstanceBusyOwner): AcpPromptConflictError {
   const details: BusyConflictDetails = {
-    busyOwner: owner,
     busyKind: owner.kind,
     ...(owner.sessionId ? { busySessionId: owner.sessionId } : {}),
     ...(owner.kind === 'turn' ? { busyTurnId: owner.turnId } : {}),

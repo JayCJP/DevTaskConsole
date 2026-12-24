@@ -1,7 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import {
-  codeBuddyLiveSessionSchema,
   codeBuddySessionCostSchema,
   codeBuddySessionListResponseSchema,
   codeBuddySessionPinRequestSchema,
@@ -10,8 +9,8 @@ import {
   codeBuddySessionReplyRequestSchema,
   codeBuddySessionSchema,
   type CodeBuddySessionListResponse,
-  type WriterOwner,
 } from '@devtask/shared'
+import { probeLiveSessionWithOwner } from '../services/live-writer-owner.js'
 import type { AcpConnectionOwner } from '../services/acp-connection-owner.js'
 import type { AcpTurnManager } from '../services/acp-turn-manager.js'
 import {
@@ -215,19 +214,7 @@ export function registerCodeBuddySessionRoutes(
     try {
       const data = await loadLiveSession(storyId, async () => {
         const service = await deps.ensureStoryService(storyId, { allowStopped: false })
-        const result = await deps.api.request(
-          service.port,
-          '/api/v1/sessions/live',
-          'GET',
-          undefined,
-          SESSION_SUB_TIMEOUT_MS,
-        )
-        const parsed = codeBuddyLiveSessionSchema.safeParse(unwrapCodeBuddyData(result))
-        if (!parsed.success) {
-          throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid live session response.')
-        }
-        const writerOwner = await resolveWriterOwner(deps, storyId, service, parsed.data)
-        return { ...parsed.data, writerOwner }
+        return probeLiveSessionWithOwner(deps, storyId, service, SESSION_SUB_TIMEOUT_MS)
       })
       return data
     } catch (error) {
@@ -424,46 +411,4 @@ function isConfirmQuery(raw: unknown): boolean {
   if (typeof raw !== 'object' || raw === null) return false
   const value = (raw as Record<string, unknown>).confirm
   return value === true || value === 'true' || value === '1'
-}
-
-/**
- * 结合上游活会话状态、定时巡检占用、托管轮次与连接有效性裁决写入归属：
- * - 上游未占锁 → 'none'
- * - 定时巡检正在该会话预热或派发 → 'cron'
- * - 存在托管活动轮次 → 'self'
- * - 连接空闲持锁、最后激活会话一致且校验连接仍有效 → 'self'
- * - 其余占锁场景（无托管连接、会话不一致、或连接已被外部抢占踢掉）→ 'external'
- * @param deps 路由依赖
- * @param storyId 需求 ID
- * @param service 运行中的服务信息
- * @param live 上游 `/api/v1/sessions/live` 响应
- * @returns 裁决后的写入归属
- */
-async function resolveWriterOwner(
-  deps: CodeBuddySessionRouteDeps,
-  storyId: string,
-  service: StoryService,
-  live: { sessionId: string | null; writerOccupied: boolean },
-): Promise<WriterOwner> {
-  if (!live.writerOccupied) return 'none'
-  const sessionId = live.sessionId
-  if (
-    sessionId &&
-    (deps.isCronSessionBusy?.(storyId, sessionId) ||
-      deps.connectionOwner?.isCronSessionBusy(storyId, sessionId))
-  ) {
-    return 'cron'
-  }
-  if (sessionId && deps.turnManager?.hasActiveSessionTurn(storyId, sessionId)) {
-    return 'self'
-  }
-  if (
-    sessionId &&
-    deps.connectionOwner &&
-    deps.connectionOwner.getActiveSessionId(storyId) === sessionId
-  ) {
-    const valid = await deps.connectionOwner.verifyConnection(storyId, service)
-    if (valid) return 'self'
-  }
-  return 'external'
 }

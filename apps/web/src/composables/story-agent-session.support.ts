@@ -7,6 +7,7 @@ import {
   consoleSessionKey,
   parseConsoleSessionKey,
   type AcpSessionMetadataSnapshot,
+  type CodeBuddyLiveSession,
 } from '@devtask/shared'
 import type {
   AcpChatMessage,
@@ -131,6 +132,7 @@ export interface SessionNodeStatusPayload {
     instanceGeneration?: number
   }
   instanceBusy?: SessionNodeInstanceBusy
+  liveSession?: CodeBuddyLiveSession
   metadata?: AcpSessionMetadataSnapshot
   turn?: {
     turnId?: string
@@ -288,7 +290,7 @@ function formatStoryBusyMessage(error: ConflictResponseErrorBody): string {
 
 /**
  * 解析托管发送 / 设置 / 激活 409 响应为面向用户的中文提示：优先按 `error.code` 给出明确原因与下一步，
- * `STORY_TURN_BUSY` 附带当前占用会话或定时任务信息，未分类冲突回退到服务端 `error.message`。
+ * `STORY_TURN_BUSY` 附带当前占用会话或定时巡检信息，未分类冲突回退到服务端 `error.message`。
  * @param response 409 响应
  * @param actionPrefix 未分类冲突前缀文案（默认「发送被拒绝」）
  * @returns 中文提示文案
@@ -364,6 +366,63 @@ export function terminalMessageStatus(
   if (state === 'cancelled') return 'cancelled'
   if (state === 'error' || state === 'refusal' || state === 'unconfirmed') return 'error'
   return null
+}
+
+/**
+ * 轮次进入明确终态后统一收尾对话桶内仍处于 `streaming` 状态的助手消息与未完结工具调用。
+ */
+export function finalizeBucketStreamingMessages(
+  bucket: AcpConversationState,
+  state: AcpExecutionState,
+  options: { errorMessage?: string; managedAssistantId?: string } = {},
+): void {
+  const targetStatus = terminalMessageStatus(state)
+  if (!targetStatus) return
+  const messages = bucket.messages
+  const target =
+    (options.managedAssistantId
+      ? messages.find((m) => m.id === options.managedAssistantId)
+      : undefined) ??
+    [...messages].reverse().find((m) => m.role === 'assistant' && m.status === 'streaming')
+  if (target && target.role === 'assistant' && target.status === 'streaming') {
+    for (const tc of target.toolCalls) {
+      if (tc.status === 'pending' || tc.status === 'in_progress' || tc.status === 'running') {
+        tc.status = targetStatus === 'done' ? 'completed' : 'failed'
+      }
+    }
+    if (state === 'completed') delete bucket.executionToolName
+  }
+  for (const msg of messages) {
+    if (msg.role !== 'assistant' || msg.status !== 'streaming' || msg.kind === 'compact') {
+      continue
+    }
+    msg.status = targetStatus
+    if (state === 'unconfirmed') msg.errorMessage = '结果待确认'
+    else if ((state === 'error' || state === 'refusal') && options.errorMessage) {
+      msg.errorMessage = options.errorMessage
+    }
+  }
+}
+
+/**
+ * 依据回放顶层空闲快照（`snapshot.busy === false`）与已出现的助手输出收敛未带 `session_end` 的轮次。
+ * @returns 若发生收敛则返回 `finishedAt` 时间戳；否则返回 undefined
+ */
+export function applyIdleSnapshotCompletion(
+  rebuilt: AcpConversationState,
+  replaySnapshot: { busy?: boolean } | undefined,
+): number | undefined {
+  if (
+    replaySnapshot?.busy !== false ||
+    rebuilt.executionState ||
+    !hasIdleSnapshotAssistantCompletion(rebuilt.messages)
+  ) {
+    return undefined
+  }
+  const finishedAt = Date.now()
+  rebuilt.executionState = 'completed'
+  rebuilt.executionFinishedAt = finishedAt
+  return finishedAt
 }
 
 /**

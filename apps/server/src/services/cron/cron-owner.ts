@@ -27,7 +27,7 @@ export class CronError extends Error {
 }
 
 /**
- * 定时任务共享 ACP 执行通道配置（可选注入）。
+ * 定时巡检共享 ACP 执行通道配置（可选注入）。
  * 注入 `connectionOwner` 后统一复用 Story 级共享长连接，不再自行 connect/initialize/DELETE；
  * 注入 `isStoryBusy` 后，若同 Story 正有交互式 ACP 在途轮次，立即以 `CRON_OWNER_BUSY`（409）让路。
  */
@@ -43,7 +43,7 @@ export interface CronAcpChannel {
   storyId?: string
   /** 外层复合流程已持有实例忙锁租约时传入（允许复合步骤内可重入） */
   busyLeaseId?: string
-  /** 关联定时任务 ID（用于 409 STORY_TURN_BUSY 附带当前占用任务详情） */
+  /** 关联定时巡检 ID（用于 409 STORY_TURN_BUSY 附带当前占用详情） */
   taskId?: string
 }
 
@@ -70,7 +70,7 @@ export function creatingOwnerSessionName(uuid: string = randomUUID()): string {
 
 /**
  * 计算专属会话的最终展示名。
- * @param taskId 定时任务 ID
+ * @param taskId 定时巡检 ID
  * @returns 形如 `cron-{taskId}` 的展示名
  */
 export function cronOwnerSessionName(taskId: string): string {
@@ -162,11 +162,11 @@ export async function createSessionViaAcp(
 }
 
 /**
- * 控制台看门：为定时任务新建一个专属会话并设定临时名（`_creating-{uuid}`）。
+ * 控制台看门：为定时巡检新建一个专属会话并设定临时名（`_creating-{uuid}`）。
  * 最终重命名为 `cron-{taskId}` 要等任务与映射写入成功后再做（见 {@link renameCronOwnerSession}）。
  * @param api CodeBuddy 原始 API 客户端
  * @param service 运行中的 Story 服务
- * @param client 定时任务客户端（负责会话重命名）
+ * @param client 定时巡检客户端（负责会话重命名）
  * @param acpChannel 可选共享 ACP 通道与忙守卫
  * @returns 新会话 ID 与临时名
  */
@@ -190,10 +190,10 @@ export async function ensureCronOwnerSession(
 /**
  * 把控制台创建的专属会话重命名为 `cron-{taskId}`。
  * 重命名失败不视为创建失败（任务与映射已落库，展示名可后续修复）。
- * @param client 定时任务客户端（负责会话重命名）
+ * @param client 定时巡检客户端（负责会话重命名）
  * @param service 运行中的 Story 服务
  * @param ownerSessionId 专属会话 ID
- * @param taskId 定时任务 ID
+ * @param taskId 定时巡检 ID
  * @returns 重命名是否成功
  */
 export async function renameCronOwnerSession(
@@ -213,7 +213,7 @@ export async function renameCronOwnerSession(
 /**
  * 回滚删除刚创建的专属会话（任务或映射写入失败后的补偿）。
  * 删除失败只记日志，不覆盖原始错误。
- * @param client 定时任务客户端（负责会话删除）
+ * @param client 定时巡检客户端（负责会话删除）
  * @param service 运行中的 Story 服务
  * @param ownerSessionId 待删除的专属会话 ID
  * @param log 失败日志回调
@@ -306,7 +306,7 @@ async function acpJsonRpc(
 }
 
 /**
- * 定时任务专属会话的初始化提示词。
+ * 定时巡检专属会话的初始化提示词。
  * ACP session/new 创建的空白会话没有用户消息，CodeBuddy 的会话列表会用
  * HistoryUtils.hasResumableHistory 把它判为空会话而不返回；发一条初始化 prompt
  * 写入真实用户消息后，会话才会出现在实例页会话列表中。
@@ -671,7 +671,7 @@ export async function dispatchPromptViaAcp(
 }
 
 /**
- * 解析定时任务 ACP 操作所属的 storyId（显式配置优先，其次服务对象自带）。
+ * 解析定时巡检 ACP 操作所属的 storyId（显式配置优先，其次服务对象自带）。
  */
 function resolveStoryId(
   service: { storyId?: string },

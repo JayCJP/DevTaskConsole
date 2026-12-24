@@ -790,10 +790,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     executions: cronExecutions,
     mappings: cronMappings,
     connectionOwner: acpConnectionOwner,
-    isStoryAcpBusy: (storyId) =>
-      acpTurnManager.hasActiveStoryTurn(storyId) ||
-      acpConnectionOwner.getBusyOwner(storyId)?.kind === 'turn' ||
-      acpConnectionOwner.isControlBusy(storyId),
+    isStoryAcpBusy: createStoryAcpBusyChecker(acpTurnManager, acpConnectionOwner),
     log: options.cronLog ?? ((message) => app.log.warn(message)),
     // 后台 ACP（派发 / 专属会话重建）改变会话回放/用量或新增会话时失效会话缓存
     onSessionMutated: ({ storyId, sessionId, created }) => {
@@ -961,6 +958,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       acpTurnManager.hasActiveSessionTurn(storyId, sessionId, { includeUnconfirmed: true }),
   })
   registerAcpRoutes(app, {
+    supervisor: storyServiceSupervisor,
     ensureStoryService,
     api: codeBuddyApi,
     connectionOwner: acpConnectionOwner,
@@ -1159,6 +1157,16 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   return app
 }
 
+function createStoryAcpBusyChecker(
+  turnManager: AcpTurnManager,
+  connectionOwner: AcpConnectionOwner,
+): (storyId: string) => boolean {
+  return (storyId: string) =>
+    turnManager.hasActiveStoryTurn(storyId) ||
+    connectionOwner.getBusyOwner(storyId)?.kind === 'turn' ||
+    connectionOwner.isControlBusy(storyId)
+}
+
 /**
  * 把快照构建包装成单飞（single-flight）：
  * 同一时刻的并发请求共享同一次构建结果，构建结束后立即复位，
@@ -1333,10 +1341,10 @@ export async function startConsoleServer(
             ...(acpRuntime
               ? {
                   connectionOwner: acpRuntime.connectionOwner,
-                  isStoryAcpBusy: (storyId: string) =>
-                    acpRuntime!.turnManager.hasActiveStoryTurn(storyId) ||
-                    acpRuntime!.connectionOwner.getBusyOwner(storyId)?.kind === 'turn' ||
-                    acpRuntime!.connectionOwner.isControlBusy(storyId),
+                  isStoryAcpBusy: createStoryAcpBusyChecker(
+                    acpRuntime.turnManager,
+                    acpRuntime.connectionOwner,
+                  ),
                 }
               : {}),
             log: (message) => runningApp.log.info({ code: 'CRON_OWNER_RECOVERY' }, message),

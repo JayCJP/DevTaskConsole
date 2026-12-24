@@ -43,12 +43,13 @@ import {
 import {
   AcpRpcCallError,
   CONSOLE_SILENT_RECONCILE_MS,
+  applyIdleSnapshotCompletion,
   buildUnconfirmedExecution,
   describePromptConflict,
+  finalizeBucketStreamingMessages,
   findVisibleInterruption,
   hasAnySessionConfig,
   hasAnySessionConfigSettings,
-  hasIdleSnapshotAssistantCompletion,
   hasQuestionsInput,
   isExecutionActive,
   isExecutionStateValue,
@@ -60,7 +61,6 @@ import {
   preserveLocalConversationFacts,
   reorderInflightUserMessagesInConversation,
   resolvePendingToolInput,
-  terminalMessageStatus,
   toStringAnswersRecord,
   type AcpRpcResult,
   type ConsoleConnectionState,
@@ -846,44 +846,10 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       if (isTerminal) {
         bucket.executionFinishedAt = next.finishedAt
         const managed = nextTurnId ? managedTurns.get(nextTurnId) : undefined
-        const targetStatus = terminalMessageStatus(state)
-        if (targetStatus) {
-          const messages = bucket.messages
-          const target =
-            (managed && messages.find((m) => m.id === managed.assistantId)) ??
-            [...messages].reverse().find((m) => m.role === 'assistant' && m.status === 'streaming')
-          if (target && target.role === 'assistant' && target.status === 'streaming') {
-            target.status = targetStatus
-            if (state === 'unconfirmed') target.errorMessage = '结果待确认'
-            else if ((state === 'error' || state === 'refusal') && errorMessage) {
-              target.errorMessage = errorMessage
-            }
-            for (const tc of target.toolCalls) {
-              if (
-                tc.status === 'pending' ||
-                tc.status === 'in_progress' ||
-                tc.status === 'running'
-              ) {
-                tc.status = targetStatus === 'done' ? 'completed' : 'failed'
-              }
-            }
-            if (state === 'completed') delete bucket.executionToolName
-          }
-          // 同轮可能有多条 streaming 残留（如工具占位），统一收敛到终态消息状态
-          for (const msg of messages) {
-            if (msg.role !== 'assistant' || msg.status !== 'streaming' || msg.kind === 'compact')
-              continue
-            if (state === 'completed') msg.status = 'done'
-            else if (state === 'cancelled') msg.status = 'cancelled'
-            else {
-              msg.status = 'error'
-              if (state === 'unconfirmed') msg.errorMessage = '结果待确认'
-              else if ((state === 'error' || state === 'refusal') && errorMessage) {
-                msg.errorMessage = errorMessage
-              }
-            }
-          }
-        }
+        finalizeBucketStreamingMessages(bucket, state, {
+          ...(errorMessage ? { errorMessage } : {}),
+          ...(managed?.assistantId ? { managedAssistantId: managed.assistantId } : {}),
+        })
         if (nextTurnId) managedTurns.delete(nextTurnId)
         if (streamingSessionKey.value === key) streamingSessionKey.value = null
       }
@@ -1532,13 +1498,8 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
         if (previous.usage && !rebuilt.usage) rebuilt.usage = previous.usage
         if (previous.executionState === 'locally_cancelled') {
           preserveLocalConversationFacts(rebuilt, previous, { includeExecutionUsage: true })
-        } else if (
-          replaySnapshot?.busy === false &&
-          !rebuilt.executionState &&
-          hasIdleSnapshotAssistantCompletion(rebuilt.messages)
-        ) {
-          rebuilt.executionState = 'completed'
-          rebuilt.executionFinishedAt = Date.now()
+        } else {
+          applyIdleSnapshotCompletion(rebuilt, replaySnapshot)
         }
         setConversation(storyId, sessionId, rebuilt)
       }
@@ -2333,22 +2294,40 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
    * 查询某会话在 Node 侧的跟踪状态；旧服务（404）或网络失败时返回 undefined。
    * @param storyId 需求 ID
    * @param sessionId 会话 ID
+   * @param signal 可选中止信号
+   * @param options.includeLive 为 true 时附带 `?includeLive=1` 由服务端一并返回当前 liveSession/writerOwner
    * @returns 状态载荷或 undefined
    */
   async function fetchSessionNodeStatus(
     storyId: string,
     sessionId: string,
     signal?: AbortSignal,
+    options: { includeLive?: boolean } = {},
   ): Promise<SessionNodeStatusPayload | undefined> {
     try {
+      const suffix = options.includeLive ? '?includeLive=1' : ''
       const raw = await apiRequest<unknown>(
-        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/status`,
+        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/status${suffix}`,
         signal ? { signal } : undefined,
       )
       if (typeof raw !== 'object' || raw === null) return undefined
       return raw as SessionNodeStatusPayload
     } catch {
       return undefined
+    }
+  }
+
+  /**
+   * 从 `/status?includeLive=1` 响应合并写入归属快照到 `liveSessionByStory`（存在且格式合法时）。
+   */
+  function applyNodeLiveSession(
+    storyId: string,
+    status: SessionNodeStatusPayload | undefined,
+  ): void {
+    if (!status?.liveSession) return
+    const parsedLive = codeBuddyLiveSessionSchema.safeParse(status.liveSession)
+    if (parsedLive.success) {
+      liveSessionByStory.value = { ...liveSessionByStory.value, [storyId]: parsedLive.data }
     }
   }
 
@@ -2401,19 +2380,9 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     if (next.toolName) bucket.executionToolName = next.toolName
     if (next.finishedAt !== undefined) bucket.executionFinishedAt = next.finishedAt
     if (isExecutionTerminal(next.state) && next.state !== 'locally_cancelled') {
-      const targetStatus = terminalMessageStatus(next.state)
-      if (targetStatus) {
-        for (const msg of bucket.messages) {
-          if (msg.role !== 'assistant' || msg.status !== 'streaming' || msg.kind === 'compact') {
-            continue
-          }
-          msg.status = targetStatus
-          if (next.state === 'unconfirmed') msg.errorMessage = '结果待确认'
-          else if ((next.state === 'error' || next.state === 'refusal') && next.errorMessage) {
-            msg.errorMessage = next.errorMessage
-          }
-        }
-      }
+      finalizeBucketStreamingMessages(bucket, next.state, {
+        ...(next.errorMessage ? { errorMessage: next.errorMessage } : {}),
+      })
       if (streamingSessionKey.value === sessionExecKey(storyId, sessionId)) {
         streamingSessionKey.value = null
       }
@@ -2917,9 +2886,12 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       .catch(() => undefined)
 
     try {
-      // 先查询 Node 已跟踪状态（只读内存，不访问上游），用于判断是否可直接复用活动轮次与读取实例能力元数据缓存
-      const nodeStatus = await fetchSessionNodeStatus(storyId, sessionId, signal)
+      // 先查询 Node 已跟踪状态（只读内存，附带 ?includeLive=1 合并实时占用裁决，不增加额外并发请求）
+      const nodeStatus = await fetchSessionNodeStatus(storyId, sessionId, signal, {
+        includeLive: true,
+      })
       if (seq !== openSequence || signal.aborted) return
+      applyNodeLiveSession(storyId, nodeStatus)
 
       const serverActiveSessionId =
         typeof nodeStatus?.activeSessionId === 'string' && nodeStatus.activeSessionId
@@ -2995,20 +2967,16 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
             !hadStaleActiveLocal && !clearedStaleStreaming && hasLiveContent,
           includeExecutionUsage: true,
         })
-        if (
-          hadStaleActiveLocal &&
-          replay.snapshot?.busy === false &&
-          !rebuilt.executionState &&
-          hasIdleSnapshotAssistantCompletion(rebuilt.messages)
-        ) {
-          rebuilt.executionState = 'completed'
-          rebuilt.executionFinishedAt = Date.now()
-          setSessionExecution(storyId, sessionId, {
-            storyId,
-            sessionId,
-            state: 'completed',
-            finishedAt: rebuilt.executionFinishedAt,
-          })
+        if (hadStaleActiveLocal) {
+          const completedAt = applyIdleSnapshotCompletion(rebuilt, replay.snapshot)
+          if (completedAt !== undefined) {
+            setSessionExecution(storyId, sessionId, {
+              storyId,
+              sessionId,
+              state: 'completed',
+              finishedAt: completedAt,
+            })
+          }
         }
         setConversation(storyId, sessionId, rebuilt)
       } else if (clearedStaleStreaming || hadStaleActiveLocal) {
@@ -3063,12 +3031,15 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       // 仅在实例完全空闲、尚无其它激活会话、且本窗口尚未同步且未从 /status 取得缓存元数据时执行一次轻量初始化校准。
       const knownActiveSession =
         serverActiveSessionId ?? instanceActiveSessionByStory.value[storyId] ?? null
+      const alreadyActiveOnValidConnection =
+        nodeStatus?.activeSessionId === sessionId && nodeStatus?.connection?.connected !== false
       const instanceIdle =
         !hasActiveStoryTurn(storyId, sessionId) &&
         !nodeStatus?.instanceBusy &&
         !writerOccupiedByCron.value
       const shouldInitialIdleSync =
         instanceIdle &&
+        !alreadyActiveOnValidConnection &&
         (!knownActiveSession || knownActiveSession === sessionId) &&
         !syncedSessions.has(key) &&
         !hasCachedMetadata
@@ -3444,10 +3415,15 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       const bucket = ensureConversation(storyId, session)
       const now = Date.now()
       const messages = bucket.messages
-      // 仅检查最近轮次未落定尾部（上一条非流式助手消息之后）中尚未绑定真实标识的本地乐观气泡，
-      // 不再因历史或「无助手回复已结束的上一轮」存在同文用户消息而误吞新发送
+      // 仅检查当前仍处于在途/活动态尾部（上一条非流式助手消息之后）中尚未绑定真实标识的本地乐观气泡；
+      // 已落定失败或取消（error / locally_cancelled 等终态）的上一轮遗留 local-user-* 不得抑制本次重发。
       const tailMessages = messages.slice(findLastNonStreamingAssistantIndex(messages) + 1)
+      const hasInFlightTail =
+        !isExecutionTerminal(bucket.executionState) &&
+        (isExecutionActive(bucket.executionState) ||
+          tailMessages.some((msg) => msg.role === 'assistant' && msg.status === 'streaming'))
       if (
+        !hasInFlightTail ||
         !tailMessages.some(
           (msg) =>
             msg.role === 'user' &&

@@ -3,9 +3,12 @@ import type { AddressInfo } from 'node:net'
 import { Writable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildServer } from './server.js'
+import { AcpConnectionOwner } from './services/acp-connection-owner.js'
+import { CodeBuddyApi } from './services/codebuddy-api.js'
 import {
   StoryServiceStoppedError,
   StoryServiceSupervisor,
+  type StoryService,
 } from './services/story-service-supervisor.js'
 import {
   REPLAY_MAX_EVENTS,
@@ -2938,5 +2941,342 @@ describe('实例单连接串行调度、激活会话跟踪与懒 session/resume'
       sseController.abort()
       await sseDone.catch(() => undefined)
     }
+  })
+
+  it('原始 POST /acp session/prompt 在流期间持有实例忙锁并在结束后释放，并发受控方法返回 409 STORY_TURN_BUSY', async () => {
+    let releasePrompt: (() => void) | undefined
+    const promptCalls: Array<{ sessionId?: string }> = []
+    upstream = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const url = request.url ?? ''
+        const text = Buffer.concat(chunks).toString('utf8')
+        const body = text ? (JSON.parse(text) as Record<string, unknown>) : {}
+        if (url === '/api/v1/acp/connect') {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ data: { connectionId: 'conn-raw-busy-1' } }))
+          return
+        }
+        if (request.method === 'POST' && url === '/api/v1/acp') {
+          const method = String(body.method ?? '')
+          const params = (body.params ?? {}) as Record<string, unknown>
+          const sessionId = typeof params.sessionId === 'string' ? params.sessionId : undefined
+          if (method === 'session/prompt') {
+            promptCalls.push({ ...(sessionId ? { sessionId } : {}) })
+            response.writeHead(200, { 'content-type': 'text/event-stream' })
+            response.write(
+              `data: ${JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId,
+                  update: {
+                    sessionUpdate: 'agent_message_chunk',
+                    messageId: 'm-raw-1',
+                    content: { type: 'text', text: 'raw chunk' },
+                  },
+                },
+              })}\n\n`,
+            )
+            releasePrompt = () => {
+              response.end(
+                `data: ${JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: body.id,
+                  result: { stopReason: 'end_turn' },
+                })}\n\n`,
+              )
+            }
+            return
+          }
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(
+            JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: 1 } }),
+          )
+          return
+        }
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ data: {} }))
+      })
+    })
+    await listen(upstream)
+    const port = (upstream.address() as AddressInfo).port
+    const supervisor = new StoryServiceSupervisor({
+      dataDirectory: 'C:\\devtask-test-raw-prompt-busy',
+    })
+    supervisor.inspect = async (storyId) => ({
+      storyId,
+      port,
+      cwd: workspace,
+      status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    supervisor.ensureRunning = async (storyId) => ({
+      storyId,
+      port,
+      cwd: workspace,
+      status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    app = buildServer({
+      token: accessToken,
+      logger: false,
+      workspacesRoot: 'C:\\workspaces',
+      storyServiceSupervisor: supervisor,
+    })
+    await app.listen({ port: 0, host: '127.0.0.1' })
+    const addr = app.server.address() as AddressInfo
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+    const headers = { 'x-devtask-token': accessToken, 'content-type': 'application/json' }
+
+    const rawPromptPromise = fetch(`${baseUrl}/api/v1/stories/STORY-1/acp`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'session/prompt',
+        params: { sessionId: 'sess-raw-1', prompt: [{ type: 'text', text: 'hello' }] },
+      }),
+    })
+    await vi.waitFor(() => {
+      expect(releasePrompt).toBeDefined()
+    })
+
+    // 原始流在途期间：并发原始 session/prompt、session/resume 与托管 /prompt、/activate、/settings 全部返回 409 STORY_TURN_BUSY
+    const [rawDup, rawResume, managedPrompt, managedActivate, managedSettings] = await Promise.all([
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/stories/STORY-1/acp',
+        headers,
+        payload: {
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'session/prompt',
+          params: { sessionId: 'sess-raw-2', prompt: [{ type: 'text', text: 'other' }] },
+        },
+      }),
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/stories/STORY-1/acp',
+        headers,
+        payload: {
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'session/resume',
+          params: { sessionId: 'sess-raw-2' },
+        },
+      }),
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/stories/STORY-1/sessions/sess-raw-2/prompt',
+        headers,
+        payload: { sendId: 's-busy', prompt: [{ type: 'text', text: 'hi' }] },
+      }),
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/stories/STORY-1/sessions/sess-raw-2/activate',
+        headers,
+        payload: {},
+      }),
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/stories/STORY-1/sessions/sess-raw-2/settings',
+        headers,
+        payload: { action: 'set_model', modelId: 'm1' },
+      }),
+    ])
+    for (const res of [rawDup, rawResume, managedPrompt, managedActivate, managedSettings]) {
+      expect(res.statusCode).toBe(409)
+      expect(res.json()).toMatchObject({ error: { code: 'STORY_TURN_BUSY' } })
+    }
+    expect(promptCalls).toHaveLength(1)
+
+    // 放行并读完响应流：忙锁释放，后续操作恢复正常
+    releasePrompt?.()
+    const rawRes = await rawPromptPromise
+    expect(rawRes.status).toBe(200)
+    await rawRes.text()
+
+    const afterActivate = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stories/STORY-1/sessions/sess-raw-2/activate',
+      headers,
+      payload: {},
+    })
+    expect(afterActivate.statusCode).toBe(200)
+  })
+
+  it('GET /status?includeLive=1 在运行态合并 liveSession 与 writerOwner，失败降级且绝不唤醒已停止实例', async () => {
+    let serviceStatus: 'running' | 'stopped' = 'running'
+    let failLive = false
+    let liveHits = 0
+    const livePayload: Record<string, unknown> = {
+      sessionId: 'sess-ext-1',
+      writerOccupied: true,
+    }
+    upstream = createServer((request, response) => {
+      const url = request.url ?? ''
+      if (url === '/api/v1/sessions/live') {
+        liveHits += 1
+        if (failLive) {
+          response.writeHead(500, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ error: { message: 'boom' } }))
+          return
+        }
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ data: livePayload }))
+        return
+      }
+      response.writeHead(404).end()
+    })
+    await listen(upstream)
+    const port = (upstream.address() as AddressInfo).port
+    const supervisor = new StoryServiceSupervisor({
+      dataDirectory: 'C:\\devtask-test-status-include-live',
+    })
+    let ensureCalls = 0
+    supervisor.inspect = async (storyId) => ({
+      storyId,
+      port,
+      cwd: workspace,
+      status: serviceStatus,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    supervisor.ensureRunning = async (storyId) => {
+      ensureCalls += 1
+      return {
+        storyId,
+        port,
+        cwd: workspace,
+        status: serviceStatus,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      }
+    }
+    app = buildServer({
+      token: accessToken,
+      logger: false,
+      workspacesRoot: 'C:\\workspaces',
+      storyServiceSupervisor: supervisor,
+    })
+    const headers = { 'x-devtask-token': accessToken }
+
+    // 1) 未带 includeLive：不请求 /sessions/live
+    const plainRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/sess-ext-1/status',
+      headers,
+    })
+    expect(plainRes.statusCode).toBe(200)
+    expect(plainRes.json().liveSession).toBeUndefined()
+    expect(liveHits).toBe(0)
+
+    // 2) 运行态带 ?includeLive=1：返回合并后的 liveSession 与 writerOwner
+    const liveRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/sess-ext-1/status?includeLive=1',
+      headers,
+    })
+    expect(liveRes.statusCode).toBe(200)
+    expect(liveRes.json().liveSession).toEqual({
+      sessionId: 'sess-ext-1',
+      writerOccupied: true,
+      writerOwner: 'external',
+    })
+    expect(liveHits).toBe(1)
+
+    // 3) 上游 /sessions/live 失败时：/status 仍正常返回 200（省略 liveSession）
+    failLive = true
+    const fallbackRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/sess-ext-1/status?includeLive=1',
+      headers,
+    })
+    expect(fallbackRes.statusCode).toBe(200)
+    expect(fallbackRes.json().tracked).toBe(false)
+    expect(fallbackRes.json().liveSession).toBeUndefined()
+
+    // 4) 实例已停止：绝不唤醒实例、不发任何上游请求
+    serviceStatus = 'stopped'
+    failLive = false
+    const hitsBeforeStop = liveHits
+    const stoppedRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/stories/STORY-1/sessions/sess-ext-1/status?includeLive=1',
+      headers,
+    })
+    expect(stoppedRes.statusCode).toBe(200)
+    expect(stoppedRes.json().liveSession).toBeUndefined()
+    expect(liveHits).toBe(hitsBeforeStop)
+    expect(ensureCalls).toBe(0)
+  })
+
+  it('ensureActiveSessionOnConnection 在等待 ensureStoryService 期间实例停止时不再发出 session/resume', async () => {
+    const rpcMethods: string[] = []
+    upstream = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const url = request.url ?? ''
+        const text = Buffer.concat(chunks).toString('utf8')
+        const body = text ? (JSON.parse(text) as Record<string, unknown>) : {}
+        if (url === '/api/v1/acp/connect') {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ data: { connectionId: 'conn-stop-guard-1' } }))
+          return
+        }
+        if (request.method === 'POST' && url === '/api/v1/acp') {
+          if (typeof body.method === 'string') rpcMethods.push(body.method)
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(
+            JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: 1 } }),
+          )
+          return
+        }
+        response.writeHead(404).end()
+      })
+    })
+    await listen(upstream)
+    const port = (upstream.address() as AddressInfo).port
+    let resolveDelayedService: ((service: StoryService) => void) | undefined
+    let callIndex = 0
+    const api = new CodeBuddyApi()
+    const owner = new AcpConnectionOwner({
+      api,
+      ensureStoryService: async (storyId) => {
+        callIndex += 1
+        if (callIndex === 1) {
+          return {
+            storyId,
+            port,
+            cwd: workspace,
+            status: 'running',
+            updatedAt: '2026-01-01T00:00:00.000Z',
+          }
+        }
+        return await new Promise<StoryService>((resolve) => {
+          resolveDelayedService = resolve
+        })
+      },
+    })
+    // 先建立连接（无 activeSessionId）
+    await owner.ensure('STORY-1')
+    const pendingActivation = owner.runWithActiveSession('STORY-1', 'sess-late', async () => 'ok')
+    await vi.waitFor(() => {
+      expect(resolveDelayedService).toBeDefined()
+    })
+    // 在 ensureStoryService 解析前标记实例停止：后续不得发出 session/resume 或 session/load
+    owner.markStopped('STORY-1')
+    resolveDelayedService?.({
+      storyId: 'STORY-1',
+      port,
+      cwd: workspace,
+      status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    await expect(pendingActivation).rejects.toThrow()
+    expect(rpcMethods).toEqual(['initialize'])
+    owner.releaseAll()
   })
 })
