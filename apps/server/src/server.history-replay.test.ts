@@ -14,10 +14,13 @@ let app: ReturnType<typeof buildServer> | undefined
  * @param predicate 条件
  * @param timeoutMs 超时毫秒
  */
-async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
+async function waitFor(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 3000,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    if (predicate()) return
+    if (await predicate()) return
     await new Promise((resolve) => setTimeout(resolve, 5))
   }
   throw new Error('waitFor timeout')
@@ -300,6 +303,7 @@ describe('历史会话恢复与回放一致性服务端契约', () => {
     expect(accepted.status).toBe(202)
     const acceptance = (await accepted.json()) as { turnId: string }
     await waitFor(() => env.getPrompt() !== undefined)
+    const resumesBeforeStatus = env.methods.filter((method) => method === 'session/resume').length
     const status = await fetch(
       `${env.baseUrl}/api/v1/stories/STORY-1/sessions/sess-history/status`,
       { headers: { 'x-devtask-token': accessToken } },
@@ -311,8 +315,20 @@ describe('历史会话恢复与回放一致性服务端契约', () => {
     expect(statusBody.tracked).toBe(true)
     expect(statusBody.turn?.turnId).toBe(acceptance.turnId)
     expect(statusBody.turn?.state).toBe('running')
-    expect(env.methods.filter((method) => method === 'session/resume')).toHaveLength(0)
+    // /status 查询自身不触发 session/resume 或 session/load
+    expect(env.methods.filter((method) => method === 'session/resume')).toHaveLength(
+      resumesBeforeStatus,
+    )
     expect(env.methods.filter((method) => method === 'session/load')).toHaveLength(0)
+
+    // 等待在途轮次结束后，验证空闲态 POST /acp 错误码透传（在途期间会被忙锁拦截为 409）
+    await waitFor(async () => {
+      const s = await fetch(`${env.baseUrl}/api/v1/stories/STORY-1/sessions/sess-history/status`, {
+        headers: { 'x-devtask-token': accessToken },
+      })
+      const body = (await s.json()) as { turn?: { state?: string } }
+      return body.turn?.state !== 'running'
+    })
 
     // 上游流水线错误码透传：-32601 由前端/调用方判定单次回退
     env.setResumeError({ code: -32601, message: 'Method not found' })

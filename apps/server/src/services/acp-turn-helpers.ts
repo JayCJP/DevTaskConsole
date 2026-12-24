@@ -184,7 +184,11 @@ function parseJsonRpcFromTextStream(text: string): Record<string, unknown> | und
  * @param raw 上游响应（`CodeBuddyApi.request` 的返回）
  * @returns 解析出的 JSON-RPC 错误消息与 result
  */
-export function readAcpRpcReply(raw: unknown): { result?: unknown; error?: string } {
+export function readAcpRpcReply(raw: unknown): {
+  result?: unknown
+  error?: string
+  errorCode?: number
+} {
   const fromStream = typeof raw === 'string' ? parseJsonRpcFromTextStream(raw) : undefined
   const source = fromStream ?? raw
   const root = isRecord(source) && isRecord(source.data) ? source.data : source
@@ -196,7 +200,8 @@ export function readAcpRpcReply(raw: unknown): { result?: unknown; error?: strin
       typeof root.error.message === 'string' && root.error.message
         ? root.error.message
         : 'ACP request failed'
-    return { error: message }
+    const errorCode = typeof root.error.code === 'number' ? root.error.code : undefined
+    return { error: message, ...(errorCode !== undefined ? { errorCode } : {}) }
   }
   return { result: root.result }
 }

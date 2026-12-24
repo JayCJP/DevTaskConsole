@@ -1,6 +1,21 @@
+import { randomUUID } from 'node:crypto'
 import { consoleSessionKey, consoleStoryKeyPrefix, isRecord } from '@devtask/shared'
+import { readAcpRpcReply } from './acp-turn-helpers.js'
+import type { InstanceBusyOwner } from './acp-turn-types.js'
 import { CodeBuddyApiError, unwrapCodeBuddyData, type CodeBuddyApi } from './codebuddy-api.js'
 import { StoryServiceStoppedError, type StoryService } from './story-service-supervisor.js'
+
+export type { InstanceBusyOwner }
+
+/** 尝试获取实例忙锁的结果 */
+export type BusyLockAcquireResult =
+  | {
+      acquired: true
+      leaseId: string
+      release: () => void
+      setSessionId: (sessionId: string) => void
+    }
+  | { acquired: false; owner: InstanceBusyOwner }
 
 /** 校验空闲托管连接是否仍有效的 RPC 超时（毫秒） */
 const CONNECTION_VERIFY_TIMEOUT_MS = 3_000
@@ -122,6 +137,12 @@ export class AcpConnectionOwner {
   private readonly instanceGenerations = new Map<string, number>()
   /** 正在执行定时巡检预热或派发的会话引用计数（`storyId \0 sessionId` → count） */
   private readonly cronActiveSessions = new Map<string, number>()
+  /** 每实例唯一串行调度队列尾（`storyId` → Promise） */
+  private readonly serialQueues = new Map<string, Promise<void>>()
+  /** 每实例统一忙锁（主会话轮次或定时巡检互斥共用） */
+  private readonly busyOwners = new Map<string, { owner: InstanceBusyOwner; leaseId: string }>()
+  /** 正在执行的主会话控制/设置操作计数（保护激活/改设置在途期间不被定时巡检抢占） */
+  private readonly controlActiveCounts = new Map<string, number>()
 
   /**
    * @param deps 连接所有者依赖
@@ -159,6 +180,7 @@ export class AcpConnectionOwner {
   getConnectionInfo(storyId: string): {
     connected: boolean
     connectionId?: string
+    activeSessionId?: string
     instanceGeneration: number
   } {
     const connection = this.connections.get(storyId)
@@ -170,6 +192,116 @@ export class AcpConnectionOwner {
         ? { activeSessionId: connection.activeSessionId }
         : {}),
       instanceGeneration,
+    }
+  }
+
+  /**
+   * 按 `storyId` 串行化所有 ACP 连接操作，避免同实例单连接上并发交错。
+   * @param storyId 需求 ID
+   * @param operation 待串行执行的异步操作
+   * @returns 操作结果
+   */
+  runSerialized<T>(storyId: string, operation: () => Promise<T>): Promise<T> {
+    const previous = this.serialQueues.get(storyId) ?? Promise.resolve()
+    let releaseQueue!: () => void
+    const current = new Promise<void>((resolve) => {
+      releaseQueue = resolve
+    })
+    this.serialQueues.set(storyId, current)
+    return previous.then(async () => {
+      try {
+        return await operation()
+      } finally {
+        if (this.serialQueues.get(storyId) === current) {
+          this.serialQueues.delete(storyId)
+        }
+        releaseQueue()
+      }
+    })
+  }
+
+  /**
+   * 读取某实例当前持有忙锁的归属方（不发起上游请求）。
+   * @param storyId 需求 ID
+   * @returns 当前占用者；空闲返回 undefined
+   */
+  getBusyOwner(storyId: string): InstanceBusyOwner | undefined {
+    return this.busyOwners.get(storyId)?.owner
+  }
+
+  /**
+   * 判断某实例此刻是否处于忙锁占用态。
+   * @param storyId 需求 ID
+   * @returns 被占用返回 true
+   */
+  isInstanceBusy(storyId: string): boolean {
+    return this.busyOwners.has(storyId)
+  }
+
+  /**
+   * 判断某实例此刻是否处于主会话控制/设置操作在途态。
+   * @param storyId 需求 ID
+   * @returns 在途返回 true
+   */
+  isControlBusy(storyId: string): boolean {
+    return (this.controlActiveCounts.get(storyId) ?? 0) > 0
+  }
+
+  /**
+   * 尝试获取某实例的统一忙锁；若调用方携带已持有的 `leaseId`（如定时巡检创建+预热复合流程）则允许可重入复用。
+   * @param input 申请占用的归属方信息
+   * @param options.leaseId 可选已持有的租约 ID（仅同一租约可重入）
+   * @returns 成功返回释放与会话更新句柄；冲突返回当前占用方
+   */
+  tryAcquireBusyOwner(
+    input:
+      | { kind: 'turn'; storyId: string; sessionId: string; turnId: string }
+      | {
+          kind: 'cron'
+          storyId: string
+          sessionId: string
+          taskId?: string
+          operation?: 'create' | 'prime' | 'dispatch' | 'rebuild'
+        },
+    options: { leaseId?: string } = {},
+  ): BusyLockAcquireResult {
+    const existing = this.busyOwners.get(input.storyId)
+    if (existing) {
+      if (options.leaseId && existing.leaseId === options.leaseId) {
+        return {
+          acquired: true,
+          leaseId: existing.leaseId,
+          release: () => undefined,
+          setSessionId: (sessionId: string) => {
+            const current = this.busyOwners.get(input.storyId)
+            if (current?.leaseId === existing.leaseId) {
+              current.owner = { ...current.owner, sessionId }
+            }
+          },
+        }
+      }
+      return { acquired: false, owner: existing.owner }
+    }
+    const leaseId = randomUUID()
+    const owner: InstanceBusyOwner = { ...input, startedAt: Date.now() }
+    this.busyOwners.set(input.storyId, { owner, leaseId })
+    let released = false
+    return {
+      acquired: true,
+      leaseId,
+      release: () => {
+        if (released) return
+        released = true
+        if (this.busyOwners.get(input.storyId)?.leaseId === leaseId) {
+          this.busyOwners.delete(input.storyId)
+        }
+      },
+      setSessionId: (sessionId: string) => {
+        const current = this.busyOwners.get(input.storyId)
+        if (current?.leaseId === leaseId) {
+          current.owner = { ...current.owner, sessionId }
+        }
+      },
     }
   }
 
@@ -282,6 +414,8 @@ export class AcpConnectionOwner {
   markStopped(storyId: string): void {
     // 停止后不再向实例发请求：先登记停止标记，释放时不会尝试通知实例断开
     this.stoppedSignals.set(storyId, true)
+    this.busyOwners.delete(storyId)
+    this.controlActiveCounts.delete(storyId)
     const prefix = consoleStoryKeyPrefix(storyId)
     for (const key of [...this.cronActiveSessions.keys()]) {
       if (key.startsWith(prefix)) this.cronActiveSessions.delete(key)
@@ -445,6 +579,8 @@ export class AcpConnectionOwner {
 
   /** 释放所有连接（服务关闭时调用；不发起上游请求） */
   releaseAll(): void {
+    this.busyOwners.clear()
+    this.controlActiveCounts.clear()
     this.cronActiveSessions.clear()
     for (const storyId of [...this.connections.keys()]) this.release(storyId, 'server_closed')
   }
@@ -487,6 +623,121 @@ export class AcpConnectionOwner {
     operation: (connectionId: string) => Promise<T>,
     knownService?: Pick<StoryService, 'port'>,
   ): Promise<T> {
+    return this.runSerialized(storyId, () =>
+      this.withConnectionUnlocked(storyId, operation, knownService),
+    )
+  }
+
+  /**
+   * 在已持有连接上执行一次**可安全重放**的上游调用（如只读/设置修改）：
+   * 只有确认 connectionId 失效（400/404/409）时才释放当前连接并重新 connect + initialize 重试一次，
+   * 其它错误原样抛出（由调用方按退避重试）。并发调用共享同一次重建（`ensure` 单飞），且按 `storyId` 串行排队。
+   * @param storyId 需求 ID
+   * @param operation 使用 connectionId 执行的上游调用
+   * @param knownService 可选已解析服务端口（供定时任务避免重复触发快照解析）
+   * @returns 调用结果
+   */
+  async runWithConnection<T>(
+    storyId: string,
+    operation: (connectionId: string) => Promise<T>,
+    knownService?: Pick<StoryService, 'port'>,
+  ): Promise<T> {
+    return this.runSerialized(storyId, () =>
+      this.runWithConnectionUnlocked(storyId, operation, knownService),
+    )
+  }
+
+  /**
+   * 在串行队列与可重放连接保护下，按需懒激活目标会话后执行操作（用于设置修改、显式激活）：
+   * - 若当前有效连接已激活同一会话，跳过重复 `session/resume`；
+   * - 否则先发送 `session/resume`（仅 `-32601` 时回退 `session/load`）并更新 `activeSessionId`；
+   * - 若连接失效（400/404/409）自动释放连接（清空 `activeSessionId`）并重连补做一次。
+   * @param storyId 需求 ID
+   * @param sessionId 目标会话 ID
+   * @param operation 目标会话激活后执行的操作
+   * @param options.cwd 可选工作区路径
+   * @param options.beforeRun 进入队列后、发任何上游 RPC 前的校验钩子（例如二次检查忙锁）
+   * @returns 操作结果
+   */
+  async runWithActiveSession<T>(
+    storyId: string,
+    sessionId: string,
+    operation: (
+      connectionId: string,
+      activation: { resumed: boolean; result?: unknown },
+    ) => Promise<T>,
+    options: {
+      cwd?: string
+      knownService?: Pick<StoryService, 'port' | 'cwd'>
+      beforeRun?: () => void
+    } = {},
+  ): Promise<T> {
+    this.controlActiveCounts.set(storyId, (this.controlActiveCounts.get(storyId) ?? 0) + 1)
+    try {
+      return await this.runSerialized(storyId, () =>
+        this.runWithConnectionUnlocked(
+          storyId,
+          async (connectionId) => {
+            options.beforeRun?.()
+            const activation = await this.ensureActiveSessionOnConnection(
+              storyId,
+              connectionId,
+              sessionId,
+              options,
+            )
+            return operation(connectionId, activation)
+          },
+          options.knownService,
+        ),
+      )
+    } finally {
+      const current = this.controlActiveCounts.get(storyId) ?? 0
+      if (current <= 1) this.controlActiveCounts.delete(storyId)
+      else this.controlActiveCounts.set(storyId, current - 1)
+    }
+  }
+
+  /**
+   * 在同一串行队列槽位内完成「按需懒 `session/resume` + 打开一次性 `session/prompt` 流」：
+   * - `session/resume` 阶段若连接失效可安全重连并重试一次；
+   * - 一旦进入 `operation`（`session/prompt`），绝不自动重放。
+   * @param storyId 需求 ID
+   * @param sessionId 目标会话 ID
+   * @param operation 打开提示词流的操作（不自动重试）
+   * @param options.cwd 可选工作区路径
+   * @param options.beforeRun 进入队列后、发任何上游 RPC 前的校验钩子
+   * @returns `operation` 返回值
+   */
+  async withActiveSessionPrompt<T>(
+    storyId: string,
+    sessionId: string,
+    operation: (connectionId: string) => Promise<T>,
+    options: {
+      cwd?: string
+      knownService?: Pick<StoryService, 'port' | 'cwd'>
+      beforeRun?: () => void
+    } = {},
+  ): Promise<T> {
+    return this.runSerialized(storyId, async () => {
+      options.beforeRun?.()
+      await this.runWithConnectionUnlocked(
+        storyId,
+        async (connectionId) => {
+          options.beforeRun?.()
+          await this.ensureActiveSessionOnConnection(storyId, connectionId, sessionId, options)
+        },
+        options.knownService,
+      )
+      options.beforeRun?.()
+      return this.withConnectionUnlocked(storyId, operation, options.knownService)
+    })
+  }
+
+  private async withConnectionUnlocked<T>(
+    storyId: string,
+    operation: (connectionId: string) => Promise<T>,
+    knownService?: Pick<StoryService, 'port'>,
+  ): Promise<T> {
     const { connectionId } = await this.ensure(storyId, false, knownService)
     const release = this.beginUse(storyId)
     try {
@@ -496,16 +747,7 @@ export class AcpConnectionOwner {
     }
   }
 
-  /**
-   * 在已持有连接上执行一次**可安全重放**的上游调用（如只读/设置修改）：
-   * 只有确认 connectionId 失效（400/404/409）时才释放当前连接并重新 connect + initialize 重试一次，
-   * 其它错误原样抛出（由调用方按退避重试）。并发调用共享同一次重建（`ensure` 单飞）。
-   * @param storyId 需求 ID
-   * @param operation 使用 connectionId 执行的上游调用
-   * @param knownService 可选已解析服务端口（供定时任务避免重复触发快照解析）
-   * @returns 调用结果
-   */
-  async runWithConnection<T>(
+  private async runWithConnectionUnlocked<T>(
     storyId: string,
     operation: (connectionId: string) => Promise<T>,
     knownService?: Pick<StoryService, 'port'>,
@@ -523,11 +765,59 @@ export class AcpConnectionOwner {
       return await runWithUse(connectionId)
     } catch (error) {
       if (!isAcpConnectionInvalidError(error)) throw error
-      // 连接已失效：丢弃本次使用的连接并重新握手；并发失败只重建一次
+      // 连接已失效：丢弃本次使用的连接（同时清空 activeSessionId）并重新握手；并发失败只重建一次
       this.releaseIfCurrent(storyId, connectionId)
       const reconnected = await this.ensure(storyId, false, knownService)
       return runWithUse(reconnected.connectionId)
     }
+  }
+
+  /**
+   * 在已持有的 `connectionId` 上按需懒激活 `sessionId`：
+   * 若当前连接的 `activeSessionId` 已等于 `sessionId` 则跳过 `session/resume`；
+   * 否则发送 `session/resume`（`-32601` 时回退 `session/load`）并在成功后更新 `activeSessionId`。
+   */
+  private async ensureActiveSessionOnConnection(
+    storyId: string,
+    connectionId: string,
+    sessionId: string,
+    options: { cwd?: string; knownService?: Pick<StoryService, 'port' | 'cwd'> } = {},
+  ): Promise<{ resumed: boolean; result?: unknown }> {
+    if (this.getActiveSessionId(storyId) === sessionId) {
+      return { resumed: false }
+    }
+    const service =
+      options.knownService ?? (await this.deps.ensureStoryService(storyId, { allowStopped: false }))
+    const cwd = options.cwd || service.cwd
+    const sendRpc = async (method: 'session/resume' | 'session/load', params: unknown) => {
+      const response = await this.deps.api.request(
+        service.port,
+        '/api/v1/acp',
+        'POST',
+        { jsonrpc: '2.0', id: randomUUID(), method, params },
+        {
+          headers: { 'acp-connection-id': connectionId },
+          accept: 'application/json, text/event-stream',
+        },
+      )
+      return readAcpRpcReply(response)
+    }
+
+    let rpc = await sendRpc('session/resume', { sessionId, ...(cwd ? { cwd } : {}) })
+    if (rpc.error) {
+      if (rpc.errorCode === -32601) {
+        rpc = await sendRpc('session/load', {
+          sessionId,
+          ...(cwd ? { cwd } : {}),
+          mcpServers: [],
+        })
+      }
+      if (rpc.error) {
+        throw new Error(rpc.error)
+      }
+    }
+    this.setActiveSession(storyId, sessionId)
+    return { resumed: true, result: rpc.result }
   }
 
   /**

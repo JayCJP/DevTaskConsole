@@ -26,10 +26,13 @@ afterEach(async () => {
 })
 
 /** 等待条件成立。 */
-async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
+async function waitFor(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 3000,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    if (predicate()) return
+    if (await predicate()) return
     await new Promise((resolve) => setTimeout(resolve, 5))
   }
   throw new Error('waitFor timeout')
@@ -1051,5 +1054,167 @@ describe('Session 执行状态外部行为', () => {
     const currentStatus = await fetchStatus(baseUrl, 'sess-retired')
     expect(currentStatus.turn.turnId).toBe(activeAccepted.turnId)
     expect(currentStatus.turn.state).toBe('running')
+  }, 15000)
+
+  it('实例单连接忙锁：sess-1 轮次在途时拦截同实例 sess-2 的 prompt/settings/activate 并返回 409 STORY_TURN_BUSY，结束后恢复并懒切回', async () => {
+    let finishSess1: (() => void) | undefined
+    const recordedAcp: Array<{ method: string; sessionId?: string }> = []
+    upstream = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const url = request.url ?? ''
+        const text = Buffer.concat(chunks).toString('utf8')
+        const body = text ? (JSON.parse(text) as Record<string, unknown>) : {}
+        if (url === '/api/v1/acp/connect') {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ data: { connectionId: 'conn-mutex-1' } }))
+          return
+        }
+        if (request.method === 'POST' && url === '/api/v1/acp') {
+          const method = String(body.method ?? '')
+          const params = (body.params ?? {}) as Record<string, unknown>
+          const sessionId = typeof params.sessionId === 'string' ? params.sessionId : undefined
+          recordedAcp.push({ method, ...(sessionId ? { sessionId } : {}) })
+          if (method === 'session/prompt' && sessionId === 'sess-1') {
+            response.writeHead(200, { 'content-type': 'text/event-stream' })
+            response.write(phaseFrame('model_streaming', 'sess-1'))
+            finishSess1 = () => {
+              response.end(
+                sessionUpdateFrame(
+                  { sessionUpdate: 'session_end', stopReason: 'end_turn' },
+                  'sess-1',
+                ),
+              )
+            }
+            return
+          }
+          if (method === 'session/prompt' && sessionId === 'sess-2') {
+            response.writeHead(200, { 'content-type': 'text/event-stream' })
+            response.end(
+              sessionUpdateFrame(
+                { sessionUpdate: 'session_end', stopReason: 'end_turn' },
+                'sess-2',
+              ),
+            )
+            return
+          }
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: {} }))
+          return
+        }
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ data: {} }))
+      })
+    })
+    await new Promise<void>((resolve, reject) => {
+      upstream?.once('error', reject)
+      upstream?.listen(0, '127.0.0.1', resolve)
+    })
+    const port = (upstream.address() as AddressInfo).port
+    const supervisor = new StoryServiceSupervisor({
+      dataDirectory: 'C:\\devtask-exec-mutex-test-data',
+    })
+    supervisor.inspect = async (storyId) => ({
+      storyId,
+      port,
+      cwd: 'C:\\workspaces\\story-one\\repo',
+      status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    supervisor.ensureRunning = async (storyId) => ({
+      storyId,
+      port,
+      cwd: 'C:\\workspaces\\story-one\\repo',
+      status: 'running',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    app = buildServer({
+      token: accessToken,
+      logger: false,
+      workspacesRoot: 'C:\\workspaces',
+      storyServiceSupervisor: supervisor,
+      snapshotProvider: async () => ({
+        snapshotAt: '2026-01-01T00:00:00.000Z',
+        channels: {},
+        requirements: [
+          { storyId: 'STORY-1', title: 'Requirement', workspacePath: 'story-one\\repo' },
+        ],
+        bugs: [],
+        harnessBugs: [],
+        openQuestions: [],
+        harnessActive: [],
+        inbox: [],
+        jobs: [],
+        crons: [],
+      }),
+    })
+    await app.listen({ port: 0, host: '127.0.0.1' })
+    const baseUrl = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`
+
+    // 1) sess-1 启动轮次并进入流式在途
+    const p1 = await fetch(`${baseUrl}/api/v1/stories/STORY-1/sessions/sess-1/prompt`, {
+      method: 'POST',
+      headers: { 'x-devtask-token': accessToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ sendId: 'send-s1', prompt: [{ type: 'text', text: 'run s1' }] }),
+    })
+    expect(p1.status).toBe(202)
+    const { turnId: turn1 } = (await p1.json()) as { turnId: string }
+    await waitFor(() => finishSess1 !== undefined)
+
+    // 2) 在途期间：同实例 sess-2 的发送、改设置、显式激活一律返回 409 STORY_TURN_BUSY，不抢占连接
+    const headers = { 'x-devtask-token': accessToken, 'content-type': 'application/json' }
+    const [p2, set2, act2] = await Promise.all([
+      fetch(`${baseUrl}/api/v1/stories/STORY-1/sessions/sess-2/prompt`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ sendId: 'send-s2', prompt: [{ type: 'text', text: 'run s2' }] }),
+      }),
+      fetch(`${baseUrl}/api/v1/stories/STORY-1/sessions/sess-2/settings`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ action: 'set_model', modelId: 'model-x' }),
+      }),
+      fetch(`${baseUrl}/api/v1/stories/STORY-1/sessions/sess-2/activate`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      }),
+    ])
+    for (const res of [p2, set2, act2]) {
+      expect(res.status).toBe(409)
+      expect(await res.json()).toMatchObject({
+        error: {
+          code: 'STORY_TURN_BUSY',
+          busyKind: 'turn',
+          busySessionId: 'sess-1',
+          busyTurnId: turn1,
+        },
+      })
+    }
+    expect(recordedAcp.some((item) => item.sessionId === 'sess-2')).toBe(false)
+
+    // 3) sess-1 收敛后：sess-2 发送恢复正常，并自动懒切活 session/resume(sess-2)
+    finishSess1?.()
+    await waitFor(async () => {
+      const s = await fetch(`${baseUrl}/api/v1/stories/STORY-1/sessions/sess-1/status`, {
+        headers: { 'x-devtask-token': accessToken },
+      })
+      const body = (await s.json()) as { turn?: { state?: string } }
+      return body.turn?.state === 'completed'
+    })
+
+    const p2After = await fetch(`${baseUrl}/api/v1/stories/STORY-1/sessions/sess-2/prompt`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ sendId: 'send-s2-after', prompt: [{ type: 'text', text: 'run s2' }] }),
+    })
+    expect(p2After.status).toBe(202)
+    await waitFor(() =>
+      recordedAcp.some((item) => item.method === 'session/prompt' && item.sessionId === 'sess-2'),
+    )
+    expect(
+      recordedAcp.some((item) => item.method === 'session/resume' && item.sessionId === 'sess-2'),
+    ).toBe(true)
   }, 15000)
 })

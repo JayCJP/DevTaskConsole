@@ -790,7 +790,10 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     executions: cronExecutions,
     mappings: cronMappings,
     connectionOwner: acpConnectionOwner,
-    isStoryAcpBusy: (storyId) => acpTurnManager.hasActiveStoryTurn(storyId),
+    isStoryAcpBusy: (storyId) =>
+      acpTurnManager.hasActiveStoryTurn(storyId) ||
+      acpConnectionOwner.getBusyOwner(storyId)?.kind === 'turn' ||
+      acpConnectionOwner.isControlBusy(storyId),
     log: options.cronLog ?? ((message) => app.log.warn(message)),
     // 后台 ACP（派发 / 专属会话重建）改变会话回放/用量或新增会话时失效会话缓存
     onSessionMutated: ({ storyId, sessionId, created }) => {
@@ -1331,7 +1334,9 @@ export async function startConsoleServer(
               ? {
                   connectionOwner: acpRuntime.connectionOwner,
                   isStoryAcpBusy: (storyId: string) =>
-                    acpRuntime!.turnManager.hasActiveStoryTurn(storyId),
+                    acpRuntime!.turnManager.hasActiveStoryTurn(storyId) ||
+                    acpRuntime!.connectionOwner.getBusyOwner(storyId)?.kind === 'turn' ||
+                    acpRuntime!.connectionOwner.isControlBusy(storyId),
                 }
               : {}),
             log: (message) => runningApp.log.info({ code: 'CRON_OWNER_RECOVERY' }, message),

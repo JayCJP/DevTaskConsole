@@ -16,6 +16,7 @@ import {
   AcpPromptConflictError,
   InteractionDecisionError,
   TurnCancelMismatchError,
+  buildStoryTurnBusyError,
 } from './acp-turn-errors.js'
 import {
   ACP_TRACE_LIMITS,
@@ -46,6 +47,7 @@ import {
   type PendingInteraction,
   type PromptAcceptance,
   type ResolvedInteraction,
+  type SessionActivationResult,
   type SessionExecutionStatus,
   type SubscribeOptions,
   type TurnCancelOutcome,
@@ -178,6 +180,8 @@ interface ManagedTurn {
   toolCallInputsById?: Map<string, { toolName?: string; rawInput?: unknown }>
   /** 本轮最近一次收到的 AskUserQuestion 工具调用，用于缺少 toolCallId 时的兜底关联 */
   lastAskUserQuestionCall?: { toolCallId?: string; toolName: 'AskUserQuestion'; rawInput?: unknown }
+  /** 持有的实例忙锁释放回调（落定或失效时幂等释放） */
+  releaseBusyLease?: () => void
 }
 
 /** 判断工具入参是否已包含结构化 questions 数组 */
@@ -601,6 +605,8 @@ export class AcpTurnManager {
    */
   private dropTurn(turn: ManagedTurn): void {
     turn.invalidated = true
+    turn.releaseBusyLease?.()
+    turn.releaseBusyLease = undefined
     const turnKey = this.turnKeyOf(turn.key)
     if (this.turns.get(turnKey) === turn) this.turns.delete(turnKey)
   }
@@ -625,6 +631,8 @@ export class AcpTurnManager {
     for (const [turnKey, turn] of [...this.turns.entries()]) {
       if (turn.key.storyId === storyId && turn.key.sessionId === sessionId) {
         turn.invalidated = true
+        turn.releaseBusyLease?.()
+        turn.releaseBusyLease = undefined
         this.turns.delete(turnKey)
       }
     }
@@ -649,6 +657,8 @@ export class AcpTurnManager {
     for (const [turnKey, turn] of [...this.turns.entries()]) {
       if (turn.key.storyId !== storyId) continue
       turn.invalidated = true
+      turn.releaseBusyLease?.()
+      turn.releaseBusyLease = undefined
       this.turns.delete(turnKey)
     }
   }
@@ -882,6 +892,17 @@ export class AcpTurnManager {
     }
 
     const turnId = randomUUID()
+    // 实例级统一忙锁：同实例已有其它主会话轮次或定时巡检在途时拒绝，返回 409 STORY_TURN_BUSY
+    this.assertInstanceIdle(storyId)
+    const busyLease = this.deps.connectionOwner.tryAcquireBusyOwner({
+      kind: 'turn',
+      storyId,
+      sessionId,
+      turnId,
+    })
+    if (!busyLease.acquired) {
+      throw buildStoryTurnBusyError(busyLease.owner)
+    }
     const now = Date.now()
     // 记录受理时刻回放缓存的基线长度/尾部指纹与既有用户消息 ID，防止同文本历史轮次在空闲快照校准时串台
     const cachedUpdates = (peekSessionReplayEvents(storyId, sessionId) ?? [])
@@ -919,6 +940,7 @@ export class AcpTurnManager {
       },
       settled: false,
       postActive: true,
+      releaseBusyLease: busyLease.release,
     }
     this.turns.set(dedupeKey, turn)
     // 同一主会话同时只允许一个主动轮次；GET 通知按当前活动轮次归属，绝不写入未登记会话。
@@ -1171,8 +1193,72 @@ export class AcpTurnManager {
   }
 
   /**
+   * 校验实例当前空闲（既无在途主会话轮次也无定时巡检占用）；若被占用则抛出 `409 STORY_TURN_BUSY`。
+   * @param storyId 需求 ID
+   */
+  private assertInstanceIdle(storyId: string): void {
+    const busy = this.deps.connectionOwner.getBusyOwner(storyId)
+    if (busy) throw buildStoryTurnBusyError(busy)
+    if (this.hasActiveStoryTurn(storyId)) {
+      const activeSlot = [...this.sessionSlots.values()].find(
+        (slot) => slot.active && slot.active.key.storyId === storyId && !slot.active.settled,
+      )
+      if (activeSlot?.active) {
+        throw buildStoryTurnBusyError({
+          kind: 'turn',
+          storyId,
+          sessionId: activeSlot.active.key.sessionId,
+          turnId: activeSlot.active.turnId,
+          startedAt: activeSlot.active.acceptedAt,
+        })
+      }
+    }
+  }
+
+  /**
+   * 显式激活目标会话：实例空闲且目标尚未成为当前有效连接激活会话时，
+   * 在串行队列内懒执行 `session/resume` 并更新激活会话标识；实例忙时返回 `409 STORY_TURN_BUSY`。
+   * @param storyId 需求 ID
+   * @param sessionId 目标会话 ID
+   * @param cwd 可选工作区路径
+   * @returns 激活结果
+   */
+  async activateSession(
+    storyId: string,
+    sessionId: string,
+    cwd?: string,
+  ): Promise<SessionActivationResult> {
+    if (this.closed || this.deps.connectionOwner.isStopped(storyId)) {
+      throw new AcpPromptConflictError(
+        'PROMPT_INSTANCE_STOPPED',
+        'Story service is stopped; session cannot be activated.',
+      )
+    }
+    this.assertInstanceIdle(storyId)
+    this.registerSession(storyId, sessionId)
+    const outcome = await this.deps.connectionOwner.runWithActiveSession(
+      storyId,
+      sessionId,
+      async (_connectionId, activation) => activation,
+      {
+        ...(cwd ? { cwd } : {}),
+        beforeRun: () => this.assertInstanceIdle(storyId),
+      },
+    )
+    return {
+      ok: true,
+      storyId,
+      sessionId,
+      activeSessionId: sessionId,
+      resumed: outcome.resumed,
+      ...(isRecord(outcome.result) ? { result: outcome.result } : {}),
+    }
+  }
+
+  /**
    * 设置类修改的统一执行器：
-   * - Node 侧复用连接所有者（`runWithConnection`：连接失效时重建一次）；
+   * - 实例忙时直接抛出 `409 STORY_TURN_BUSY`（含当前占用会话 / 任务信息）；
+   * - 经 Node 串行队列按需懒执行 `session/resume` 后复用连接调用对应 ACP 方法（连接失效时重建一次）；
    * - 上游响应若携带 JSON-RPC `error` 立即按失败回滚，不广播错误事件；
    * - 成功结果仅广播到请求自身的需求/会话，迟到回调不得写入其它会话（按 sessionId 归属）；
    * - 修改期间 `beginUse` 挂起空闲回收，结束后释放。
@@ -1189,9 +1275,17 @@ export class AcpTurnManager {
     readResult: (result: unknown) => Partial<ManagedSettingResult>,
   ): Promise<ManagedSettingResult> {
     const { storyId, sessionId } = scope
+    if (this.closed || this.deps.connectionOwner.isStopped(storyId)) {
+      throw new AcpPromptConflictError(
+        'PROMPT_INSTANCE_STOPPED',
+        'Story service is stopped; settings cannot be updated.',
+      )
+    }
+    this.assertInstanceIdle(storyId)
     try {
-      const result = await this.deps.connectionOwner.runWithConnection(
+      const result = await this.deps.connectionOwner.runWithActiveSession(
         storyId,
+        sessionId,
         async (connectionId) => {
           const service = await this.deps.ensureStoryService(storyId, { allowStopped: false })
           const response = await this.deps.api.request(
@@ -1208,8 +1302,8 @@ export class AcpTurnManager {
           if (rpc.error) throw new Error(rpc.error)
           return rpc.result
         },
+        { beforeRun: () => this.assertInstanceIdle(storyId) },
       )
-      this.deps.connectionOwner.setActiveSession(storyId, sessionId)
       const extra = readResult(result)
       const outcome: ManagedSettingResult = { ...scope, ok: true, ...extra }
       // 成功结果只广播到请求自身的需求与会话：迟到回调不会写入其他会话。
@@ -1221,6 +1315,7 @@ export class AcpTurnManager {
       this.emit('turn.settings', storyId, sessionId, '', broadcastPayload)
       return outcome
     } catch (error) {
+      if (error instanceof AcpPromptConflictError) throw error
       const message = error instanceof Error ? error.message : '会话设置修改失败。'
       // 失败不广播设置事件（避免其他窗口把失败当成生效）；由调用方回滚本地值并提示。
       return { ...scope, ok: false, message }
@@ -1330,15 +1425,31 @@ export class AcpTurnManager {
       // 提示词请求不自动重放：上游可能已受理，连接失效 / 4xx 响应重试会导致同一提示词执行两次。
       // 连接失效只进入结果待确认并依赖 sendId 幂等与显式重试；在 ensure 取得连接后立刻 beginUse 挂起空闲回收。
       let upstream: Response | undefined
+      let promptDispatched = false
       try {
-        upstream = await this.deps.connectionOwner.withConnection(storyId, (connectionId) => {
-          releaseUse = this.deps.connectionOwner.beginUse(storyId)
-          return this.openPromptStream(turn, prompt, controller.signal, connectionId)
-        })
+        upstream = await this.deps.connectionOwner.withActiveSessionPrompt(
+          storyId,
+          sessionId,
+          (connectionId) => {
+            promptDispatched = true
+            releaseUse = this.deps.connectionOwner.beginUse(storyId)
+            return this.openPromptStream(turn, prompt, controller.signal, connectionId)
+          },
+          {
+            beforeRun: () => {
+              if (!this.isTurnLive(turn) || turn.settled) {
+                throw new Error('Turn is no longer live.')
+              }
+            },
+          },
+        )
         if (upstream) {
           this.deps.connectionOwner.setActiveSession(storyId, sessionId)
         }
       } catch (error) {
+        if (!promptDispatched) {
+          throw error
+        }
         if (isAcpConnectionInvalidError(error)) {
           // 连接失效（400/404/409）：不重建连接、不重发 prompt，按读取失败进入结果待确认
           readFailed = true
@@ -3588,6 +3699,8 @@ export class AcpTurnManager {
     }
     const now = Date.now()
     turn.settled = true
+    turn.releaseBusyLease?.()
+    turn.releaseBusyLease = undefined
     // 轮次落定：会话的消息数/更新时间等列表字段随之变化，通知调用方失效会话列表缓存
     this.notifySessionMutated(turn)
     // 轮次已落定：唤醒等待它收敛的新消息受理流程（取消确认后的短暂等待）。

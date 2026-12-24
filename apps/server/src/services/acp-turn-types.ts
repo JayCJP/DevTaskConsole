@@ -312,7 +312,44 @@ export interface ConsoleSubscriberObserver {
 
 /** 托管发送被拒绝的原因码：路由层据此返回可区分的 `error.code`（均为 409 冲突） */
 export type PromptConflictCode =
-  'PROMPT_CONTENT_CONFLICT' | 'PROMPT_TURN_OVERLAP' | 'PROMPT_INSTANCE_STOPPED'
+  'PROMPT_CONTENT_CONFLICT' | 'PROMPT_TURN_OVERLAP' | 'PROMPT_INSTANCE_STOPPED' | 'STORY_TURN_BUSY'
+
+/** 实例当前占用忙锁的归属描述（主会话轮次或定时巡检操作） */
+export type InstanceBusyOwner =
+  | {
+      kind: 'turn'
+      storyId: string
+      sessionId: string
+      turnId: string
+      startedAt: number
+    }
+  | {
+      kind: 'cron'
+      storyId: string
+      sessionId: string
+      taskId?: string
+      operation?: 'create' | 'prime' | 'dispatch' | 'rebuild'
+      startedAt: number
+    }
+
+/** 409 忙锁冲突附带的占用方元信息（透传给 HTTP 响应与前端提示） */
+export interface BusyConflictDetails {
+  busyOwner: InstanceBusyOwner
+  busyKind: 'turn' | 'cron'
+  busySessionId?: string
+  busyTurnId?: string
+  busyTaskId?: string
+}
+
+/** 显式激活会话结果 */
+export interface SessionActivationResult {
+  ok: true
+  storyId: string
+  sessionId: string
+  activeSessionId: string
+  resumed: boolean
+  result?: Record<string, unknown>
+}
 
 /** 取消失败但已写入本地远端未确认事实：调用方仍返回 200，不谎报远端已停止 */
 export interface TurnCancelOutcome {
