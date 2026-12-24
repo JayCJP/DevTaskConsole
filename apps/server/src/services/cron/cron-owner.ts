@@ -33,7 +33,8 @@ export class CronError extends Error {
  */
 export interface CronAcpChannel {
   /** Story 级共享 ACP 连接所有者 */
-  connectionOwner?: Pick<AcpConnectionOwner, 'withConnection' | 'runWithConnection'>
+  connectionOwner?: Pick<AcpConnectionOwner, 'withConnection' | 'runWithConnection'> &
+    Partial<Pick<AcpConnectionOwner, 'setActiveSession' | 'beginCronSession'>>
   /** 判断目标 Story 当前是否存在交互式 ACP 在途轮次 */
   isStoryBusy?: (storyId: string) => boolean
   /** 目标 Story ID（缺省回退 service.storyId） */
@@ -107,6 +108,7 @@ export async function createSessionViaAcp(
     if (!sessionId) {
       throw new Error('ACP session/new 未返回会话 ID，无法创建专属会话。')
     }
+    acpChannel.connectionOwner.setActiveSession?.(storyId, sessionId)
     return sessionId
   }
 
@@ -324,24 +326,14 @@ export async function primeCronOwnerSession(
     if (!storyId) {
       throw new Error('使用共享 ACP 连接初始化专属会话时缺少 storyId。')
     }
-    return acpChannel.connectionOwner.withConnection(
-      storyId,
-      async (connectionId) => {
-        await acpJsonRpc(api, service.port, connectionId, 'session/resume', {
-          sessionId: ownerSessionId,
-          cwd: service.cwd,
-        })
-        return acpJsonRpc(
-          api,
-          service.port,
-          connectionId,
-          'session/prompt',
-          { sessionId: ownerSessionId, prompt: [{ type: 'text', text: CRON_OWNER_PRIME_PROMPT }] },
-          randomUUID(),
-          ACP_DISPATCH_TIMEOUT_MS,
-        )
-      },
+    return runCronPromptViaConnectionOwner(
+      api,
       service,
+      storyId,
+      ownerSessionId,
+      CRON_OWNER_PRIME_PROMPT,
+      acpChannel.connectionOwner,
+      randomUUID(),
     )
   }
 
@@ -482,6 +474,51 @@ function matchResponse(
     : {}
 }
 
+/**
+ * 通过共享连接所有者执行一次定时巡检的 `session/resume` + `session/prompt`：
+ * 期间登记定时巡检占用标记（供 `writerOwner === 'cron'` 裁决）并刷新连接最后激活会话。
+ */
+async function runCronPromptViaConnectionOwner(
+  api: Pick<CodeBuddyApi, 'request'>,
+  service: Pick<StoryService, 'port' | 'cwd'>,
+  storyId: string,
+  ownerSessionId: string,
+  prompt: string,
+  connectionOwner: NonNullable<CronAcpChannel['connectionOwner']>,
+  promptRequestId?: string,
+): Promise<Record<string, unknown>> {
+  const endCron = connectionOwner.beginCronSession?.(storyId, ownerSessionId)
+  try {
+    return await connectionOwner.withConnection(
+      storyId,
+      async (connectionId) => {
+        await acpJsonRpc(
+          api,
+          service.port,
+          connectionId,
+          'session/resume',
+          { sessionId: ownerSessionId, cwd: service.cwd },
+          undefined,
+          ACP_DISPATCH_TIMEOUT_MS,
+        )
+        connectionOwner.setActiveSession?.(storyId, ownerSessionId)
+        return acpJsonRpc(
+          api,
+          service.port,
+          connectionId,
+          'session/prompt',
+          { sessionId: ownerSessionId, prompt: [{ type: 'text', text: prompt }] },
+          promptRequestId,
+          ACP_DISPATCH_TIMEOUT_MS,
+        )
+      },
+      service,
+    )
+  } finally {
+    endCron?.()
+  }
+}
+
 /** 异步直发派发占用的 writer 被占用时抛出的冲突错误码 */
 export const CRON_OWNER_BUSY_CODE = 'CRON_OWNER_BUSY'
 
@@ -514,29 +551,13 @@ export async function dispatchPromptViaAcp(
     if (!storyId) {
       throw new Error('使用共享 ACP 连接直发专属会话时缺少 storyId。')
     }
-    return acpChannel.connectionOwner.withConnection(
-      storyId,
-      async (connectionId) => {
-        await acpJsonRpc(
-          api,
-          service.port,
-          connectionId,
-          'session/resume',
-          { sessionId: ownerSessionId, cwd: service.cwd },
-          undefined,
-          ACP_DISPATCH_TIMEOUT_MS,
-        )
-        return acpJsonRpc(
-          api,
-          service.port,
-          connectionId,
-          'session/prompt',
-          { sessionId: ownerSessionId, prompt: [{ type: 'text', text: prompt }] },
-          undefined,
-          ACP_DISPATCH_TIMEOUT_MS,
-        )
-      },
+    return runCronPromptViaConnectionOwner(
+      api,
       service,
+      storyId,
+      ownerSessionId,
+      prompt,
+      acpChannel.connectionOwner,
     )
   }
 

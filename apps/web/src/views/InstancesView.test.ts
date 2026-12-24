@@ -24,6 +24,11 @@ const turnExecutionRef = ref<{
   tone: 'neutral' | 'brand' | 'warning' | 'success' | null
 }>({ active: false, phaseLabel: null, tone: null })
 const submittingStateRef = ref<Record<string, 'approve' | 'reject'>>({})
+const writerOccupiedByExternalRef = ref(false)
+const writerOccupiedByCronRef = ref(false)
+const activeDraftRef = ref('')
+const sendPromptMock = vi.fn(async () => true)
+const sendLightReplyMock = vi.fn(async () => true)
 
 vi.mock('vue-router', () => ({
   useRoute: () => ({ path: '/instances', query: {} }),
@@ -106,7 +111,8 @@ vi.mock('../composables/useStoryAgentSession', () => ({
     startConsoleEventStream: vi.fn(),
     stopConsoleEventStream: vi.fn(),
     syncActiveSession: syncActiveSessionMock,
-    writerOccupiedByExternal: ref(false),
+    writerOccupiedByExternal: writerOccupiedByExternalRef,
+    writerOccupiedByCron: writerOccupiedByCronRef,
     availableCommands: ref([]),
     sessionExecutionMarks: computed(() => ({})),
     turnExecution: turnExecutionRef,
@@ -120,12 +126,12 @@ vi.mock('../composables/useStoryAgentSession', () => ({
     createNewSession: vi.fn(),
     openSession: openSessionMock,
     settingsUnavailable: ref(false),
-    sendPrompt: vi.fn(),
+    sendPrompt: sendPromptMock,
     cancelTurn: vi.fn(),
     retryCancelTurn: vi.fn(),
     recheckRemoteStatus: vi.fn(),
     activeCancelObservation: ref(undefined),
-    sendLightReply: vi.fn(),
+    sendLightReply: sendLightReplyMock,
     setModel: vi.fn(),
     setMode: vi.fn(),
     setConfigOption: vi.fn(),
@@ -139,8 +145,10 @@ vi.mock('../composables/useStoryAgentSession', () => ({
     pendingDeleteConfirm: ref(null),
     confirmPendingDeleteSession: vi.fn(),
     cancelPendingDeleteSession: vi.fn(),
-    activeDraft: ref(''),
-    setDraft: vi.fn(),
+    activeDraft: activeDraftRef,
+    setDraft: vi.fn((_sessionId: string | null, value: string) => {
+      activeDraftRef.value = value
+    }),
     sessionSendingBlocked: ref(false),
     unseenUpdateCount: ref(0),
     setScrollState: vi.fn(),
@@ -157,6 +165,11 @@ describe('InstancesView AskUserQuestion、Teammate 与 Team 状态栏集成', ()
     refreshLiveSessionMock.mockClear()
     instanceGroupsRef.value = []
     sessionsByStoryRef.value = {}
+    sendPromptMock.mockClear()
+    sendLightReplyMock.mockClear()
+    writerOccupiedByExternalRef.value = false
+    writerOccupiedByCronRef.value = false
+    activeDraftRef.value = ''
     isStreamingRef.value = false
     turnExecutionRef.value = { active: false, phaseLabel: null, tone: null }
     submittingStateRef.value = {}
@@ -383,6 +396,43 @@ describe('InstancesView AskUserQuestion、Teammate 与 Team 状态栏集成', ()
     conversationRef.value.lastPhase = undefined
     await wrapper.vm.$nextTick()
     expect(wrapper.find('.ac-msg-live-label').text()).toBe('正在等待响应')
+  })
+
+  it('根据写入归属路由发送与提示：仅外部占用走轻量投递，自身占用走托管发送，定时巡检占用禁发并提示', async () => {
+    const wrapper = mount(InstancesView, { global: { plugins: [ElementPlus] } })
+    const findSendButton = () =>
+      wrapper.findAll('button').find((btn) => btn.text().trim() === '发送')!
+
+    // 1) writerOwner !== external（如 self / none）：不显示外部占用横幅，发送走 sendPrompt
+    expect(wrapper.text()).not.toContain('轻量投递')
+    const textarea = wrapper.find('textarea')
+    await textarea.setValue('正常托管提问')
+    await findSendButton().trigger('click')
+    expect(sendPromptMock).toHaveBeenCalledWith('正常托管提问', '/tmp/ws')
+    expect(sendLightReplyMock).not.toHaveBeenCalled()
+
+    // 2) writerOccupiedByExternal = true：显示外部占用横幅，发送走 sendLightReply
+    sendPromptMock.mockClear()
+    writerOccupiedByExternalRef.value = true
+    await wrapper.vm.$nextTick()
+    expect(wrapper.text()).toContain('轻量投递')
+    await textarea.setValue('外部追加消息')
+    await findSendButton().trigger('click')
+    expect(sendLightReplyMock).toHaveBeenCalledWith('story-1', 'session-1', '外部追加消息')
+    expect(sendPromptMock).not.toHaveBeenCalled()
+
+    // 3) writerOccupiedByCron = true：显示定时巡检占用提示，发送按钮禁用且不调用 sendPrompt/sendLightReply
+    sendLightReplyMock.mockClear()
+    writerOccupiedByExternalRef.value = false
+    writerOccupiedByCronRef.value = true
+    await wrapper.vm.$nextTick()
+    expect(wrapper.text()).toContain('定时巡检')
+    await textarea.setValue('巡检期间尝试发送')
+    const sendBtn = findSendButton()
+    expect((sendBtn.element as HTMLButtonElement).disabled).toBe(true)
+    await sendBtn.trigger('click')
+    expect(sendPromptMock).not.toHaveBeenCalled()
+    expect(sendLightReplyMock).not.toHaveBeenCalled()
   })
 
   it('点击会话列表打开会话时不并发调用 refreshLiveSession', async () => {

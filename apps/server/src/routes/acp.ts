@@ -1443,6 +1443,21 @@ export function registerAcpRoutes(app: FastifyInstance, deps: AcpRouteDeps): voi
         }
         throw error
       } finally {
+        if (
+          managed &&
+          !outcome.failed &&
+          !outcome.aborted &&
+          sessionIdOut.value &&
+          (method === 'session/new' ||
+            method === 'session/resume' ||
+            method === 'session/load' ||
+            method === 'session/prompt' ||
+            method === 'session/set_model' ||
+            method === 'session/set_mode' ||
+            method === 'session/set_config_option')
+        ) {
+          deps.connectionOwner?.setActiveSession(storyId, sessionIdOut.value)
+        }
         // 正常完成 / 上游报错 / 客户端 abort（pipeline 抛错）都执行：确保会话缓存不会长期陈旧
         deps.onAcpExchange?.(
           buildExchangeInput(

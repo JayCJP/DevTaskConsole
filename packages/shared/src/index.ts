@@ -502,10 +502,14 @@ export const codeBuddySessionReplyRequestSchema = z.object({
   text: z.string().trim().min(1).max(40_000),
 })
 
+/** 写入占位会话的写入归属：控制台自身 / 外部客户端 / 定时巡检 / 无人占用 */
+export const writerOwnerSchema = z.enum(['self', 'external', 'cron', 'none'])
+
 /** 当前活会话与 ACP writer 占用状态（对应 `GET /api/v1/sessions/live`） */
 export const codeBuddyLiveSessionSchema = z.object({
   sessionId: z.string().nullable(),
   writerOccupied: z.boolean(),
+  writerOwner: writerOwnerSchema.optional(),
 })
 
 /** 会话回放顶层空闲快照（对应 `GET /api/v1/sessions/{id}/replay` 可选 `snapshot` 字段） */
@@ -572,6 +576,7 @@ export const acpJsonRpcRequestSchema = z.object({
   params: z.record(z.string(), z.unknown()).optional(),
 })
 
+export type WriterOwner = z.infer<typeof writerOwnerSchema>
 export type CodeBuddySession = z.infer<typeof codeBuddySessionSchema>
 export type CodeBuddySessionListResponse = z.infer<typeof codeBuddySessionListResponseSchema>
 export type CodeBuddyLiveSession = z.infer<typeof codeBuddyLiveSessionSchema>

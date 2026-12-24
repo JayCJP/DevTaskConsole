@@ -4868,7 +4868,7 @@ describe('useStoryAgentSession Web QA 修复回归（BUG-01 / BUG-03 / OBS-03）
     const sessionId = 'session-live'
     mockedRequest.mockImplementation(async (path: string) => {
       if (path.endsWith('/sessions/live')) {
-        return { sessionId, writerOccupied: true }
+        return { sessionId, writerOccupied: true, writerOwner: 'external' }
       }
       if (path.endsWith('/replay')) return { sessionId, events: [] }
       if (path.endsWith('/cost')) return { totalCost: 0 }
@@ -4889,6 +4889,7 @@ describe('useStoryAgentSession Web QA 修复回归（BUG-01 / BUG-03 / OBS-03）
     expect(agent.liveSessionByStory.value[storyId]).toEqual({
       sessionId,
       writerOccupied: true,
+      writerOwner: 'external',
     })
     expect(agent.writerOccupiedByExternal.value).toBe(true)
 
@@ -4898,6 +4899,7 @@ describe('useStoryAgentSession Web QA 修复回归（BUG-01 / BUG-03 / OBS-03）
     expect(agent.liveSessionByStory.value[storyId]).toEqual({
       sessionId,
       writerOccupied: true,
+      writerOwner: 'external',
     })
   })
 
@@ -6829,5 +6831,108 @@ describe('useStoryAgentSession SSE 看门狗重连、静默兜底对账与手动
     expect(agent.conversation.value.messages.map((m) => m.content)).toContain('重启前已完成回复')
     expect(agent.conversation.value.messages.every((m) => m.status !== 'streaming')).toBe(true)
     agent.disposeAll()
+  })
+})
+
+describe('写入归属裁决与轻量投递隔离', () => {
+  beforeEach(() => {
+    mockedRequest.mockReset()
+  })
+
+  it('仅 writerOwner=external 且命中当前会话时启用 writerOccupiedByExternal；self/cron/none 或未命中当前会话均为 false', async () => {
+    const storyId = 'story-owner-gate'
+    const sessionId = 'sess-main'
+    let livePayload: Record<string, unknown> = {
+      sessionId,
+      writerOccupied: true,
+      writerOwner: 'self',
+    }
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions/live')) return livePayload
+      if (/\/replay(?:\?|$)/.test(path)) return { sessionId, events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/status')) return { storyId, sessionId, tracked: false }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])),
+    )
+
+    const agent = useStoryAgentSession()
+    await agent.openSession(storyId, sessionId)
+
+    // self：控制台自身持锁，不误判为外部占用
+    await agent.refreshLiveSession(storyId)
+    expect(agent.writerOccupiedByExternal.value).toBe(false)
+    expect(agent.writerOccupiedByCron.value).toBe(false)
+
+    // external 但活会话不是当前浏览会话：不启用当前会话轻量投递
+    livePayload = { sessionId: 'sess-other', writerOccupied: true, writerOwner: 'external' }
+    await agent.refreshLiveSession(storyId)
+    expect(agent.writerOccupiedByExternal.value).toBe(false)
+
+    // external 且命中当前会话：激活外部占用提示与轻量投递
+    livePayload = { sessionId, writerOccupied: true, writerOwner: 'external' }
+    await agent.refreshLiveSession(storyId)
+    expect(agent.writerOccupiedByExternal.value).toBe(true)
+
+    // cron 占用（即使活会话是定时任务专属会话）：禁止主会话发送
+    livePayload = { sessionId: 'cron-sess-1', writerOccupied: true, writerOwner: 'cron' }
+    await agent.refreshLiveSession(storyId)
+    expect(agent.writerOccupiedByExternal.value).toBe(false)
+    expect(agent.writerOccupiedByCron.value).toBe(true)
+    expect(await agent.sendPrompt('定时巡检期间提问')).toBe(false)
+    expect(agent.actionError.value).toContain('定时巡检')
+
+    // none：释放后恢复可发送
+    livePayload = { sessionId: null, writerOccupied: false, writerOwner: 'none' }
+    await agent.refreshLiveSession(storyId)
+    expect(agent.writerOccupiedByExternal.value).toBe(false)
+    expect(agent.writerOccupiedByCron.value).toBe(false)
+
+    agent.disposeAll()
+    vi.unstubAllGlobals()
+  })
+
+  it('轻量投递只写追加用户气泡：不建本地助手流式占位、不登记托管轮次、断线也不进入结果待确认', async () => {
+    const storyId = 'story-light-iso'
+    const sessionId = 'sess-light-iso'
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions/live'))
+        return { sessionId, writerOccupied: true, writerOwner: 'external' }
+      if (/\/replay(?:\?|$)/.test(path)) return { sessionId, events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/status')) return { storyId, sessionId, tracked: false }
+      if (path.endsWith('/reply')) return { delivered: true }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])),
+    )
+
+    const agent = useStoryAgentSession()
+    await agent.openSession(storyId, sessionId)
+    await agent.refreshLiveSession(storyId)
+    expect(agent.writerOccupiedByExternal.value).toBe(true)
+
+    const ok = await agent.sendLightReply(storyId, sessionId, '外部追加一句')
+    expect(ok).toBe(true)
+    expect(agent.conversation.value.messages).toHaveLength(1)
+    expect(agent.conversation.value.messages[0]!.role).toBe('user')
+    expect(agent.conversation.value.messages[0]!.id.startsWith('light-user-')).toBe(true)
+    expect(agent.conversation.value.managedAssistantId).toBeUndefined()
+    expect(agent.turnExecution.value.active).toBe(false)
+    expect(agent.conversation.value.executionState).toBeUndefined()
+
+    // 即使随后断流触发 applyStreamDisconnected，轻量投递也不会进入 unconfirmed
+    agent.applyStreamDisconnected()
+    expect(agent.turnExecution.value.active).toBe(false)
+    expect(agent.conversation.value.executionState).toBeUndefined()
+
+    agent.disposeAll()
+    vi.unstubAllGlobals()
   })
 })

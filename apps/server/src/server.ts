@@ -946,11 +946,16 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     mappings: cronMappings,
     deleteSession: (port, sessionId, cwd) => scheduledTasks.deleteSession(port, sessionId, cwd),
     invalidateSessionsCache,
+    connectionOwner: acpConnectionOwner,
+    turnManager: acpTurnManager,
+    isCronSessionBusy: (storyId, sessionId) =>
+      acpConnectionOwner.isCronSessionBusy(storyId, sessionId),
     // 会话删除：按归属清理该会话的订阅、计时器与缓冲（不影响同需求其他会话）
     onSessionDeleted: ({ storyId, sessionId }) => {
       acpTurnManager.cleanupSession(storyId, sessionId)
     },
-    hasActiveTurn: (storyId, sessionId) => acpTurnManager.hasActiveSessionTurn(storyId, sessionId),
+    hasActiveTurn: (storyId, sessionId) =>
+      acpTurnManager.hasActiveSessionTurn(storyId, sessionId, { includeUnconfirmed: true }),
   })
   registerAcpRoutes(app, {
     ensureStoryService,

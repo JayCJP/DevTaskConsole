@@ -1,6 +1,9 @@
-import { isRecord } from '@devtask/shared'
+import { consoleSessionKey, consoleStoryKeyPrefix, isRecord } from '@devtask/shared'
 import { CodeBuddyApiError, unwrapCodeBuddyData, type CodeBuddyApi } from './codebuddy-api.js'
 import { StoryServiceStoppedError, type StoryService } from './story-service-supervisor.js'
+
+/** 校验空闲托管连接是否仍有效的 RPC 超时（毫秒） */
+const CONNECTION_VERIFY_TIMEOUT_MS = 3_000
 
 /** 空闲连接回收的默认宽限期（毫秒） */
 export const ACP_IDLE_RELEASE_MS = 10 * 60 * 1000
@@ -31,6 +34,8 @@ interface ManagedAcpConnection {
   protocolVersion: string | number | undefined
   serverInfo: AcpServerInfo | undefined
   capabilities: Record<string, unknown> | undefined
+  /** 该连接上最近一次激活或操作的会话 ID（连接释放/重建/代次变化时自动失效） */
+  activeSessionId: string | undefined
   inFlight: number
   idleTimer: NodeJS.Timeout | undefined
 }
@@ -115,6 +120,8 @@ export class AcpConnectionOwner {
   private readonly stoppedSignals = new Map<string, true>()
   /** 各实例代次：实例停止/重新启动/更换时递增；旧连接与旧回调不再写入新状态 */
   private readonly instanceGenerations = new Map<string, number>()
+  /** 正在执行定时巡检预热或派发的会话引用计数（`storyId \0 sessionId` → count） */
+  private readonly cronActiveSessions = new Map<string, number>()
 
   /**
    * @param deps 连接所有者依赖
@@ -159,7 +166,112 @@ export class AcpConnectionOwner {
     return {
       connected: Boolean(connection) && connection?.instanceGeneration === instanceGeneration,
       ...(connection ? { connectionId: connection.connectionId } : {}),
+      ...(connection?.activeSessionId && connection.instanceGeneration === instanceGeneration
+        ? { activeSessionId: connection.activeSessionId }
+        : {}),
       instanceGeneration,
+    }
+  }
+
+  /**
+   * 读取某实例当前代次连接上记录的最后激活会话 ID（不发起上游请求）。
+   * @param storyId 需求 ID
+   * @returns 最后激活会话 ID；无连接或代次不匹配时返回 undefined
+   */
+  getActiveSessionId(storyId: string): string | undefined {
+    const connection = this.connections.get(storyId)
+    if (!connection) return undefined
+    if (connection.instanceGeneration !== this.getInstanceGeneration(storyId)) return undefined
+    return connection.activeSessionId
+  }
+
+  /**
+   * 更新某实例当前代次连接上最近激活/操作的会话 ID。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID（传 undefined 清空）
+   */
+  setActiveSession(storyId: string, sessionId: string | undefined): void {
+    const connection = this.connections.get(storyId)
+    if (!connection) return
+    if (connection.instanceGeneration !== this.getInstanceGeneration(storyId)) return
+    connection.activeSessionId = sessionId
+  }
+
+  /**
+   * 登记某会话正在执行定时巡检的预热或派发（支持引用计数），返回释放函数。
+   * @param storyId 需求 ID
+   * @param sessionId 专属会话 ID
+   * @returns 释放函数（幂等）
+   */
+  beginCronSession(storyId: string, sessionId: string): () => void {
+    const key = consoleSessionKey(storyId, sessionId)
+    this.cronActiveSessions.set(key, (this.cronActiveSessions.get(key) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const current = this.cronActiveSessions.get(key) ?? 0
+      if (current <= 1) this.cronActiveSessions.delete(key)
+      else this.cronActiveSessions.set(key, current - 1)
+    }
+  }
+
+  /**
+   * 判断指定会话此刻是否有定时巡检正在执行预热或派发。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @returns 巡检占用中返回 true
+   */
+  isCronSessionBusy(storyId: string, sessionId: string): boolean {
+    return (this.cronActiveSessions.get(consoleSessionKey(storyId, sessionId)) ?? 0) > 0
+  }
+
+  /**
+   * 校验某实例当前持有的托管连接在上游是否仍然有效（未被外部客户端抢占踢掉）。
+   * - 无当前代次连接或实例已停止：返回 false；
+   * - 上游返回 400/404/409 连接失效错误：立即释放当前失效连接并返回 false；
+   * - 其他错误/超时：无法确认连接有效，保守返回 false。
+   * @param storyId 需求 ID
+   * @param knownService 可选已解析服务端口
+   * @returns 确认连接仍有效返回 true
+   */
+  async verifyConnection(
+    storyId: string,
+    knownService?: Pick<StoryService, 'port'>,
+  ): Promise<boolean> {
+    if (this.stoppedSignals.has(storyId)) return false
+    const currentGeneration = this.getInstanceGeneration(storyId)
+    const connection = this.connections.get(storyId)
+    if (!connection || connection.instanceGeneration !== currentGeneration) return false
+    const connectionId = connection.connectionId
+    try {
+      const service =
+        knownService ?? (await this.deps.ensureStoryService(storyId, { allowStopped: false }))
+      await this.deps.api.request(
+        service.port,
+        '/api/v1/acp',
+        'POST',
+        {
+          jsonrpc: '2.0',
+          id: 'verify-connection',
+          method: '_codebuddy.ai/getUserInfo',
+          params: {},
+        },
+        {
+          headers: { 'acp-connection-id': connectionId },
+          accept: 'application/json, text/event-stream',
+          timeoutMs: CONNECTION_VERIFY_TIMEOUT_MS,
+        },
+      )
+      return (
+        this.connections.get(storyId) === connection &&
+        this.getInstanceGeneration(storyId) === currentGeneration
+      )
+    } catch (error) {
+      if (isAcpConnectionInvalidError(error)) {
+        this.releaseIfCurrent(storyId, connectionId)
+      }
+      return false
     }
   }
 
@@ -170,6 +282,10 @@ export class AcpConnectionOwner {
   markStopped(storyId: string): void {
     // 停止后不再向实例发请求：先登记停止标记，释放时不会尝试通知实例断开
     this.stoppedSignals.set(storyId, true)
+    const prefix = consoleStoryKeyPrefix(storyId)
+    for (const key of [...this.cronActiveSessions.keys()]) {
+      if (key.startsWith(prefix)) this.cronActiveSessions.delete(key)
+    }
     this.release(storyId, 'stopped')
   }
 
@@ -329,6 +445,7 @@ export class AcpConnectionOwner {
 
   /** 释放所有连接（服务关闭时调用；不发起上游请求） */
   releaseAll(): void {
+    this.cronActiveSessions.clear()
     for (const storyId of [...this.connections.keys()]) this.release(storyId, 'server_closed')
   }
 
@@ -481,6 +598,7 @@ export class AcpConnectionOwner {
       connectionId,
       instanceGeneration,
       ...metadata,
+      activeSessionId: undefined,
       inFlight: 0,
       idleTimer: undefined,
     }

@@ -124,7 +124,7 @@ describe('会话子接口缓存（live / replay / cost）', () => {
     vi.restoreAllMocks()
   })
 
-  it('live / replay / cost 命中缓存不重复调用 loader，TTL 常量符合约定', async () => {
+  it('replay / cost 命中缓存不重复调用 loader，TTL 常量符合约定；live 取消 3 小时长期缓存改为实时单飞', async () => {
     const live = vi.fn(async () => ({ sessionId: 's1' }))
     const replay = vi.fn(async () => ({ events: [] }))
     const cost = vi.fn(async () => ({ totalCost: 1 }))
@@ -136,12 +136,32 @@ describe('会话子接口缓存（live / replay / cost）', () => {
     await loadSessionCost('story-1', 'sess-1', cost)
     await loadSessionCost('story-1', 'sess-1', cost)
 
-    expect(LIVE_SESSION_CACHE_TTL_MS).toBe(3 * 60 * 60 * 1000)
+    expect(LIVE_SESSION_CACHE_TTL_MS).toBe(0)
     expect(SESSION_REPLAY_CACHE_TTL_MS).toBe(3 * 60 * 60 * 1000)
     expect(SESSION_COST_CACHE_TTL_MS).toBe(3 * 60 * 60 * 1000)
-    expect(live).toHaveBeenCalledTimes(1)
+    expect(live).toHaveBeenCalledTimes(2)
     expect(replay).toHaveBeenCalledTimes(1)
     expect(cost).toHaveBeenCalledTimes(1)
+  })
+
+  it('loadLiveSession 并发调用仍合并为单飞请求', async () => {
+    let resolveLive: ((value: { sessionId: string }) => void) | undefined
+    const live = vi.fn(
+      () =>
+        new Promise<{ sessionId: string }>((resolve) => {
+          resolveLive = resolve
+        }),
+    )
+
+    const p1 = loadLiveSession('story-1', live)
+    const p2 = loadLiveSession('story-1', live)
+    await Promise.resolve()
+    expect(live).toHaveBeenCalledTimes(1)
+    resolveLive?.({ sessionId: 's-concurrent' })
+    expect(await Promise.all([p1, p2])).toEqual([
+      { sessionId: 's-concurrent' },
+      { sessionId: 's-concurrent' },
+    ])
   })
 
   it('invalidateSessionsCache(storyId) 同时清掉该 Story 的列表、实时、回放、用量缓存', async () => {
@@ -500,12 +520,13 @@ describe('会话回放独立版本与在途写回竞态', () => {
     resolveCost?.({ totalCost: 42 })
     await Promise.all([livePending, costPending])
 
-    const liveAgain = vi.fn(async () => ({ sessionId: 'live-unexpected' }))
     const costAgain = vi.fn(async () => ({ totalCost: -1 }))
-    expect(await loadLiveSession('story-1', liveAgain)).toEqual({ sessionId: 'live-fresh' })
-    expect(await loadSessionCost('story-1', 'sess-1', costAgain)).toEqual({ totalCost: 42 })
-    expect(liveAgain).not.toHaveBeenCalled()
+    expect(await loadCostResult()).toEqual({ totalCost: 42 })
     expect(costAgain).not.toHaveBeenCalled()
+
+    async function loadCostResult() {
+      return loadSessionCost('story-1', 'sess-1', costAgain)
+    }
 
     // 反向：只失效 live/cost，不应影响回放的在途写回（story 级 gen 不变）
     const inFlightReplay = createControlledReplayLoader()
