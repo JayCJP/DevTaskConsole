@@ -31,6 +31,7 @@ import {
   type PageChangeNotifier,
 } from './aggregator/page-change-notifier.js'
 import {
+  clearCachedReplaySnapshot,
   invalidateLiveSession,
   invalidateSessionCost,
   invalidateSessionList,
@@ -174,6 +175,8 @@ export interface ServerOptions {
   acpGeneration?: number
   /** 页面级 SSE 保活心跳间隔（毫秒）；测试可注入短值（<= 0 禁用） */
   acpSseHeartbeatMs?: number
+  /** 回放空闲快照校准的安全宽限期（毫秒）；测试可注入短值 */
+  acpIdleCalibrationGraceMs?: number
   /** 注入 Node 侧 ACP 连接所有者（测试可替换） */
   acpConnectionOwner?: AcpConnectionOwner
   /** 内部/生命周期回调：ACP 连接所有者与轮次管理器就绪后通知（供启动恢复复用共享连接） */
@@ -729,6 +732,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         }
       : {}),
     ...(options.acpGeneration !== undefined ? { generation: options.acpGeneration } : {}),
+    ...(options.acpIdleCalibrationGraceMs !== undefined
+      ? { idleCalibrationGraceMs: options.acpIdleCalibrationGraceMs }
+      : {}),
   }
   const acpTurnManager = new AcpTurnManager({
     ensureStoryService,
@@ -740,7 +746,10 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     logConfigSkip: (entry) => app.log.warn(entry, 'ACP config sub-option skipped'),
     // 托管轮次（受理 / 落定）改变会话列表内容：只清该 Story 的列表缓存让下次读取重新拉取；
     // 不用 invalidateSessionsCache（会连同回放增量 / 待合并队列一起清，丢失页面正在观看的当前轮次回放）
-    onSessionMutated: ({ storyId }) => invalidateSessionList(storyId),
+    onSessionMutated: ({ storyId, sessionId }) => {
+      invalidateSessionList(storyId)
+      clearCachedReplaySnapshot(storyId, sessionId)
+    },
     // 增量缓存/订阅者溢出日志（脱敏）
     logOverflow: (entry) => {
       try {
@@ -941,6 +950,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     onSessionDeleted: ({ storyId, sessionId }) => {
       acpTurnManager.cleanupSession(storyId, sessionId)
     },
+    hasActiveTurn: (storyId, sessionId) => acpTurnManager.hasActiveSessionTurn(storyId, sessionId),
   })
   registerAcpRoutes(app, {
     ensureStoryService,

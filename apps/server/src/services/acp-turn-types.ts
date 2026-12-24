@@ -175,6 +175,8 @@ export interface TurnExecutionSnapshot {
   finishedAt?: number
   /** 明确上报的终态原因（end_turn / cancelled / refusal / error / eof / read_failed） */
   stopReason?: string
+  /** 终态收敛来源（post / get / replay / replay_idle_snapshot / shutdown） */
+  terminalSource?: TurnTerminalSource
   /** 错误说明（明确执行错误） */
   errorMessage?: string
   /** 运行时辅助标记（不参与终态判定） */
@@ -298,8 +300,8 @@ export type AcpSubscriberLog = {
   reason?: 'queue_full' | 'write_backpressure' | 'client_gone'
 }
 
-/** 终态来源：POST 主来源 / GET 通知 / 回放校准 / 服务收敛 */
-export type TurnTerminalSource = 'post' | 'get' | 'replay' | 'shutdown'
+/** 终态来源：POST 主来源 / GET 通知 / 回放校准 / 回放空闲快照校准 / 服务收敛 */
+export type TurnTerminalSource = 'post' | 'get' | 'replay' | 'replay_idle_snapshot' | 'shutdown'
 
 /** 订阅者溢出 / 慢连接诊断观察回调（路由层用于记录日志与关闭/重同步） */
 export interface ConsoleSubscriberObserver {
@@ -384,3 +386,9 @@ export const HOST_FINISH_TIMEOUT_MS = 2_000
 
 /** 取消已获上游确认后，新消息到达时等待旧轮次落定的最长毫秒数 */
 export const CANCEL_SETTLE_WAIT_MS = 5_000
+
+/** 回放空闲快照校准的安全宽限期（毫秒）：排除刚发出请求尚未落盘 JSONL 的窗口 */
+export const DEFAULT_IDLE_CALIBRATION_GRACE_MS = 8_000
+
+/** 上游已空闲且无任何助手输出时的明确异常终态提示 */
+export const IDLE_NO_RESPONSE_MESSAGE = '上游已空闲且未返回响应，可手动重试发送'

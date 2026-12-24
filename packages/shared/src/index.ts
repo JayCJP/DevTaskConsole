@@ -508,11 +508,18 @@ export const codeBuddyLiveSessionSchema = z.object({
   writerOccupied: z.boolean(),
 })
 
+/** 会话回放顶层空闲快照（对应 `GET /api/v1/sessions/{id}/replay` 可选 `snapshot` 字段） */
+export const codeBuddySessionReplaySnapshotSchema = z.object({
+  busy: z.boolean().optional(),
+  activeGoal: z.unknown().optional(),
+})
+
 /** 会话历史回放事件序列（对应 `GET /api/v1/sessions/{id}/replay`） */
 export const codeBuddySessionReplaySchema = z.object({
   sessionId: z.string().min(1),
   cwd: z.string().optional(),
   events: z.array(z.record(z.string(), z.unknown())),
+  snapshot: codeBuddySessionReplaySnapshotSchema.optional(),
 })
 
 /** 会话 token 用量统计（对应 `SessionCostTokenUsage`） */
@@ -568,6 +575,7 @@ export const acpJsonRpcRequestSchema = z.object({
 export type CodeBuddySession = z.infer<typeof codeBuddySessionSchema>
 export type CodeBuddySessionListResponse = z.infer<typeof codeBuddySessionListResponseSchema>
 export type CodeBuddyLiveSession = z.infer<typeof codeBuddyLiveSessionSchema>
+export type CodeBuddySessionReplaySnapshot = z.infer<typeof codeBuddySessionReplaySnapshotSchema>
 export type CodeBuddySessionReplay = z.infer<typeof codeBuddySessionReplaySchema>
 export type CodeBuddySessionCost = z.infer<typeof codeBuddySessionCostSchema>
 export type AcpConnectResponse = z.infer<typeof acpConnectResponseSchema>

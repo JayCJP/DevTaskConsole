@@ -636,7 +636,11 @@ const executionBanner = computed(() => {
     return { kind: 'refusal', tone: 'err', text: '模型拒绝执行该请求' }
   }
   if (tracked.state === 'error') {
-    return { kind: 'error', tone: 'err', text: '执行失败：未收到成功结果' }
+    return {
+      kind: 'error',
+      tone: 'err',
+      text: tracked.errorMessage || '执行失败：未收到成功结果',
+    }
   }
   if (tracked.state === 'locally_cancelled') {
     return localCancelBanner.value

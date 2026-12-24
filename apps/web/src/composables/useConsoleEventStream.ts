@@ -453,7 +453,7 @@ export function useConsoleEventStream(
     consoleConnection.value = 'resyncing'
     try {
       const replayRaw = await apiRequest<unknown>(
-        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/replay`,
+        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/replay?fresh=1`,
       )
       const replay = codeBuddySessionReplaySchema.parse(replayRaw)
       if (seq !== consoleResyncSeq) return true

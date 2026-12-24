@@ -1773,7 +1773,7 @@ describe('useStoryAgentSession 页面级 SSE 自动重连与增量补齐', () =>
   function mockExecutionApi(replayEvents: Array<Record<string, unknown>> = []) {
     mockedRequest.mockImplementation(async (path: string) => {
       if (path.endsWith('/sessions')) return sessionListPayload()
-      if (path.endsWith('/replay')) return { sessionId: 'session-exec', events: replayEvents }
+      if (/\/replay(?:\?|$)/.test(path)) return { sessionId: 'session-exec', events: replayEvents }
       if (path.endsWith('/cost')) return { totalCost: 0 }
       if (path.endsWith('/sessions/live'))
         return { sessionId: 'session-exec', writerOccupied: false }
@@ -2064,7 +2064,7 @@ describe('useStoryAgentSession 页面级 SSE 自动重连与增量补齐', () =>
     expect(beforeResync.messages.some((m) => m.content.includes('已知尾部'))).toBe(true)
     // 新连接：服务端提示缺口（过期游标 / 代次变化），随后继续送达快照与增量
     const replayCallsBefore = mockedRequest.mock.calls.filter(([p]) =>
-      String(p).endsWith('/replay'),
+      /\/replay(?:\?|$)/.test(String(p)),
     ).length
     first.close()
     await vi.advanceTimersByTimeAsync(1000)
@@ -2079,7 +2079,7 @@ describe('useStoryAgentSession 页面级 SSE 自动重连与增量补齐', () =>
     })
     await vi.advanceTimersByTimeAsync(20)
     // 重新同步拉取权威历史
-    const replayCalls = mockedRequest.mock.calls.filter(([p]) => String(p).endsWith('/replay'))
+    const replayCalls = mockedRequest.mock.calls.filter(([p]) => /\/replay(?:\?|$)/.test(String(p)))
     expect(replayCalls.length).toBe(replayCallsBefore + 1)
     // 权威历史 + 合并已知尾部：可见内容不丢
     const contents = agent.conversation.value.messages.map((m) => m.content)
@@ -2120,7 +2120,7 @@ describe('useStoryAgentSession 页面级 SSE 自动重连与增量补齐', () =>
     await vi.advanceTimersByTimeAsync(20)
     // 重连时 /replay 失败：提示缺口，不清空当前可见内容
     mockedRequest.mockImplementation(async (path: string) => {
-      if (path.endsWith('/replay')) throw new Error('replay unavailable')
+      if (/\/replay(?:\?|$)/.test(path)) throw new Error('replay unavailable')
       if (path.endsWith('/sessions')) return sessionListPayload()
       if (path.endsWith('/cost')) return { totalCost: 0 }
       if (path.endsWith('/sessions/live')) return { sessionId, writerOccupied: false }
@@ -5891,7 +5891,7 @@ describe('useStoryAgentSession SSE 看门狗重连、静默兜底对账与手动
           pinned: [],
         }
       }
-      if (path.endsWith('/replay')) return { sessionId: 'sess-silent', events: replayEvents }
+      if (/\/replay(?:\?|$)/.test(path)) return { sessionId: 'sess-silent', events: replayEvents }
       if (path.endsWith('/cost')) return { totalCost: 0 }
       if (path.endsWith('/console-capabilities')) return { generation: serverGeneration }
       if (path.endsWith('/status')) {
@@ -5976,7 +5976,7 @@ describe('useStoryAgentSession SSE 看门狗重连、静默兜底对账与手动
           pinned: [],
         }
       }
-      if (path.endsWith('/replay')) {
+      if (/\/replay(?:\?|$)/.test(path)) {
         return {
           sessionId: 'sess-sync',
           events: [
@@ -6042,7 +6042,7 @@ describe('useStoryAgentSession SSE 看门狗重连、静默兜底对账与手动
           pinned: [],
         }
       }
-      if (path.endsWith('/replay')) {
+      if (/\/replay(?:\?|$)/.test(path)) {
         if (failReplay) throw new Error('replay unavailable')
         return { sessionId: 'sess-active-sync', events: replayEvents }
       }
@@ -6346,7 +6346,7 @@ describe('useStoryAgentSession SSE 看门狗重连、静默兜底对账与手动
       if (path.includes('/sessions/sess-b/status')) {
         return { storyId: 'story-switch', sessionId: 'sess-b', tracked: false }
       }
-      if (path.endsWith('/replay')) {
+      if (/\/replay(?:\?|$)/.test(path)) {
         replayCalls += 1
         return { sessionId: path.includes('sess-a') ? 'sess-a' : 'sess-b', events: [] }
       }
@@ -6436,7 +6436,7 @@ describe('useStoryAgentSession SSE 看门狗重连、静默兜底对账与手动
       if (path.includes('/sessions/sess-stale/replay')) {
         return { sessionId: 'sess-stale', events: replayEvents }
       }
-      if (path.endsWith('/replay')) {
+      if (/\/replay(?:\?|$)/.test(path)) {
         return { sessionId: 'sess-other', events: [] }
       }
       if (path.endsWith('/cost')) return { totalCost: 0 }
@@ -6516,6 +6516,318 @@ describe('useStoryAgentSession SSE 看门狗重连、静默兜底对账与手动
     expect(agent.conversation.value.executionState).not.toBe('running')
     expect(agent.conversation.value.messages.every((m) => m.status !== 'streaming')).toBe(true)
 
+    agent.disposeAll()
+  })
+
+  it('空闲快照校准收敛为 completed 时结束流式状态与停止按钮，且 syncActiveSession 携带 ?fresh=1 穿透缓存', async () => {
+    vi.useFakeTimers()
+    const stream = controllableEvents()
+    const replayRequests: string[] = []
+    let serverTurn: Record<string, unknown> | undefined
+    let replayPayload: Record<string, unknown> = {
+      sessionId: 'sess-snap-ui',
+      events: [],
+    }
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) {
+        return {
+          sessions: [{ id: 'sess-snap-ui', name: 'SnapUI', createdAt: 1, updatedAt: 1 }],
+          pinned: [],
+        }
+      }
+      if (/\/replay(?:\?|$)/.test(path)) {
+        replayRequests.push(path)
+        return replayPayload
+      }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/status')) {
+        return {
+          storyId: 'story-snap',
+          sessionId: 'sess-snap-ui',
+          tracked: Boolean(serverTurn),
+          ...(serverTurn ? { turn: serverTurn } : {}),
+        }
+      }
+      if (path === '/api/v1/console/session-status') return { sessions: [] }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: { signal?: AbortSignal }) => {
+        if (url.startsWith('/api/v1/events')) return stream.response(init)
+        if (url.includes('/prompt')) {
+          serverTurn = {
+            turnId: 'turn-snap-1',
+            state: 'running',
+            phase: 'model_streaming',
+          }
+          return new Response(JSON.stringify({ turnId: 'turn-snap-1', status: 'accepted' }), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession({ sseHeartbeatTimeoutMs: 0, silentReconcileMs: 0 })
+    await agent.openSession('story-snap', 'sess-snap-ui')
+    const sendPromise = agent.sendPrompt('总结这次改动')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await sendPromise).toBe(true)
+    expect(agent.isStreaming.value).toBe(true)
+
+    // 先进入结果待确认，再由服务端校准为 completed（无 session_end，仅回放正文 + snapshot.busy=false）
+    stream.pushJson({
+      type: 'turn.finished',
+      sequence: 1,
+      generation: 1,
+      sessionSequence: 1,
+      storyId: 'story-snap',
+      sessionId: 'sess-snap-ui',
+      turnId: 'turn-snap-1',
+      status: 'unconfirmed',
+      execution: { turnId: 'turn-snap-1', state: 'unconfirmed', phase: 'model_streaming' },
+    })
+    await vi.advanceTimersByTimeAsync(25)
+    expect(agent.turnExecution.value.state).toBe('unconfirmed')
+    expect(agent.isStreaming.value).toBe(false)
+
+    serverTurn = {
+      turnId: 'turn-snap-1',
+      state: 'completed',
+      phase: 'model_streaming',
+      terminalSource: 'replay_idle_snapshot',
+      finishedAt: 2000,
+    }
+    replayPayload = {
+      sessionId: 'sess-snap-ui',
+      events: [
+        {
+          type: 'sessionUpdate',
+          sessionId: 'sess-snap-ui',
+          update: {
+            sessionUpdate: 'user_message_chunk',
+            messageId: 'u-snap',
+            content: { type: 'text', text: '总结这次改动' },
+          },
+        },
+        {
+          type: 'sessionUpdate',
+          sessionId: 'sess-snap-ui',
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'a-snap',
+            content: { type: 'text', text: '这是空闲快照恢复出的最终答案' },
+          },
+        },
+      ],
+      snapshot: { busy: false },
+    }
+
+    expect(await agent.syncActiveSession()).toBe(true)
+    expect(replayRequests.some((path) => path.endsWith('/replay?fresh=1'))).toBe(true)
+    expect(agent.isStreaming.value).toBe(false)
+    expect(agent.turnExecution.value.active).toBe(false)
+    expect(agent.turnExecution.value.state).toBe('completed')
+    expect(agent.conversation.value.messages.map((m) => m.content)).toContain(
+      '这是空闲快照恢复出的最终答案',
+    )
+    expect(agent.conversation.value.messages.every((m) => m.status !== 'streaming')).toBe(true)
+    agent.disposeAll()
+  })
+
+  it('无回复过宽限期收敛为 error 时清除停止按钮、保留明确错误提示、绝不自动重发，且允许手动重试生成新 sendId', async () => {
+    vi.useFakeTimers()
+    const stream = controllableEvents()
+    const promptPayloads: Array<{ sendId?: string }> = []
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) {
+        return {
+          sessions: [{ id: 'sess-err-retry', name: 'ErrRetry', createdAt: 1, updatedAt: 1 }],
+          pinned: [],
+        }
+      }
+      if (/\/replay(?:\?|$)/.test(path)) return { sessionId: 'sess-err-retry', events: [] }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/status')) {
+        return { storyId: 'story-err', sessionId: 'sess-err-retry', tracked: false }
+      }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: { body?: string; signal?: AbortSignal }) => {
+        if (url.startsWith('/api/v1/events')) return stream.response(init)
+        if (url.includes('/prompt')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { sendId?: string }
+          promptPayloads.push(parsed)
+          return new Response(
+            JSON.stringify({ turnId: `turn-err-${promptPayloads.length}`, status: 'accepted' }),
+            {
+              status: 202,
+              headers: { 'content-type': 'application/json' },
+            },
+          )
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession({ sseHeartbeatTimeoutMs: 0, silentReconcileMs: 0 })
+    await agent.openSession('story-err', 'sess-err-retry')
+    const firstSend = agent.sendPrompt('手动重试问题')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await firstSend).toBe(true)
+    expect(promptPayloads).toHaveLength(1)
+    expect(agent.isStreaming.value).toBe(true)
+
+    // 先进入 unconfirmed（会缓存原 sendId 供未确认阶段复用），再由空闲快照校准升级为 error
+    stream.pushJson({
+      type: 'turn.finished',
+      sequence: 1,
+      generation: 1,
+      sessionSequence: 1,
+      storyId: 'story-err',
+      sessionId: 'sess-err-retry',
+      turnId: 'turn-err-1',
+      status: 'unconfirmed',
+      execution: { turnId: 'turn-err-1', state: 'unconfirmed', phase: 'model_requesting' },
+    })
+    await vi.advanceTimersByTimeAsync(25)
+    stream.pushJson({
+      type: 'turn.finished',
+      sequence: 2,
+      generation: 1,
+      sessionSequence: 2,
+      storyId: 'story-err',
+      sessionId: 'sess-err-retry',
+      turnId: 'turn-err-1',
+      status: 'error',
+      message: '上游已空闲且未返回响应，可手动重试发送',
+      execution: {
+        turnId: 'turn-err-1',
+        state: 'error',
+        terminalSource: 'replay_idle_snapshot',
+        errorMessage: '上游已空闲且未返回响应，可手动重试发送',
+        finishedAt: 3000,
+      },
+    })
+    await vi.advanceTimersByTimeAsync(20)
+
+    expect(agent.isStreaming.value).toBe(false)
+    expect(agent.turnExecution.value.active).toBe(false)
+    expect(agent.turnExecution.value.state).toBe('error')
+    expect(agent.turnExecution.value.errorMessage).toBe('上游已空闲且未返回响应，可手动重试发送')
+    // 绝不自动重发
+    expect(promptPayloads).toHaveLength(1)
+
+    // 用户手动重试相同文本：必须使用全新的 sendId（不能复用已失效的旧 turn-err-1 sendId）
+    const retrySend = agent.sendPrompt('手动重试问题')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await retrySend).toBe(true)
+    expect(promptPayloads).toHaveLength(2)
+    expect(promptPayloads[1]?.sendId).toBeTruthy()
+    expect(promptPayloads[1]?.sendId).not.toBe(promptPayloads[0]?.sendId)
+    agent.disposeAll()
+  })
+
+  it('openSession 切回 tracked=false 但本地残留 running/streaming 的已打开会话时，先清残留再绕过 alreadyFresh 用 ?fresh=1 重建', async () => {
+    vi.useFakeTimers()
+    const stream = controllableEvents()
+    const replayRequests: string[] = []
+    let sessionATracked = false
+    let sessionAReplay: Record<string, unknown> = { sessionId: 'sess-a', events: [] }
+    mockedRequest.mockImplementation(async (path: string) => {
+      if (path.endsWith('/sessions')) {
+        return {
+          sessions: [
+            { id: 'sess-a', name: 'A', createdAt: 2, updatedAt: 2 },
+            { id: 'sess-b', name: 'B', createdAt: 1, updatedAt: 1 },
+          ],
+          pinned: [],
+        }
+      }
+      if (/\/replay(?:\?|$)/.test(path)) {
+        replayRequests.push(path)
+        if (path.includes('sess-a')) return sessionAReplay
+        return { sessionId: 'sess-b', events: [] }
+      }
+      if (path.endsWith('/cost')) return { totalCost: 0 }
+      if (path.endsWith('/status')) {
+        if (path.includes('sess-a')) {
+          return sessionATracked
+            ? {
+                storyId: 'story-stale',
+                sessionId: 'sess-a',
+                tracked: true,
+                turn: { turnId: 'turn-a-1', state: 'running', phase: 'model_streaming' },
+              }
+            : { storyId: 'story-stale', sessionId: 'sess-a', tracked: false }
+        }
+        return { storyId: 'story-stale', sessionId: 'sess-b', tracked: false }
+      }
+      return {}
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: { signal?: AbortSignal }) => {
+        if (url.startsWith('/api/v1/events')) return stream.response(init)
+        if (url.includes('/prompt')) {
+          sessionATracked = true
+          return new Response(JSON.stringify({ turnId: 'turn-a-1', status: 'accepted' }), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return sseResponse([{ jsonrpc: '2.0', id: 1, result: {} }])
+      }),
+    )
+
+    const agent = useStoryAgentSession({ sseHeartbeatTimeoutMs: 0, silentReconcileMs: 0 })
+    await agent.openSession('story-stale', 'sess-a')
+    const sendTask = agent.sendPrompt('离开前发出的消息')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await sendTask).toBe(true)
+    expect(agent.isStreaming.value).toBe(true)
+
+    // 切到 sess-b 后，后端不再跟踪 sess-a（且回放已出现助手输出与 snapshot.busy=false，无 session_end）
+    await agent.openSession('story-stale', 'sess-b')
+    sessionATracked = false
+    sessionAReplay = {
+      sessionId: 'sess-a',
+      events: [
+        {
+          type: 'sessionUpdate',
+          sessionId: 'sess-a',
+          update: {
+            sessionUpdate: 'user_message_chunk',
+            messageId: 'u-a-1',
+            content: { type: 'text', text: '离开前发出的消息' },
+          },
+        },
+        {
+          type: 'sessionUpdate',
+          sessionId: 'sess-a',
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'a-a-1',
+            content: { type: 'text', text: '重启前已完成回复' },
+          },
+        },
+      ],
+      snapshot: { busy: false },
+    }
+    replayRequests.length = 0
+
+    // 切回 sess-a：即使 openSessionFreshKeys 已登记 sess-a，也必须先清理残留 running/streaming，绕过 alreadyFresh 并用 ?fresh=1 重建
+    await agent.openSession('story-stale', 'sess-a')
+    expect(replayRequests).toContain('/api/v1/stories/story-stale/sessions/sess-a/replay?fresh=1')
+    expect(agent.isStreaming.value).toBe(false)
+    expect(agent.turnExecution.value.active).toBe(false)
+    expect(agent.conversation.value.executionState).not.toBe('running')
+    expect(agent.conversation.value.messages.map((m) => m.content)).toContain('重启前已完成回复')
+    expect(agent.conversation.value.messages.every((m) => m.status !== 'streaming')).toBe(true)
     agent.disposeAll()
   })
 })

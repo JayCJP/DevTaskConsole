@@ -48,6 +48,7 @@ import {
   findVisibleInterruption,
   hasAnySessionConfig,
   hasAnySessionConfigSettings,
+  hasIdleSnapshotAssistantCompletion,
   hasQuestionsInput,
   isExecutionActive,
   isExecutionStateValue,
@@ -361,6 +362,8 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
           phaseStartedAt?: unknown
           lastEventAt?: unknown
           finishedAt?: unknown
+          terminalSource?: unknown
+          errorMessage?: unknown
         }
       | undefined
     if (typeof turn?.turnId === 'string' && turn.turnId) {
@@ -382,6 +385,12 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
               : {}),
             ...(typeof turn.lastEventAt === 'number' ? { lastEventAt: turn.lastEventAt } : {}),
             ...(typeof turn.finishedAt === 'number' ? { finishedAt: turn.finishedAt } : {}),
+            ...(typeof turn.terminalSource === 'string' && turn.terminalSource
+              ? { terminalSource: turn.terminalSource }
+              : {}),
+            ...(typeof turn.errorMessage === 'string' && turn.errorMessage
+              ? { errorMessage: turn.errorMessage }
+              : {}),
           })
         }
       }
@@ -690,10 +699,18 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
   ): void {
     clearTurnLocalTracking(key, turnId)
     if (turnId) clearInflightTurnUpdates(storyId, sessionId, turnId)
-    if (state === 'completed' || state === 'cancelled' || state === 'refusal') {
-      // 明确终态：该会话未确认的发送已确定受理结果，清理发送标识记录
+    if (
+      state === 'completed' ||
+      state === 'cancelled' ||
+      state === 'refusal' ||
+      state === 'error'
+    ) {
+      // 明确终态（含 error）：清理该会话已受理与未确认发送记录，允许用户手动重试时使用全新 sendId
       const accepted = acceptedManagedSends.get(key)
       if (accepted) pendingManagedSends.delete(managedSendKey(key, accepted.prompt))
+      for (const [sendKey, record] of [...pendingManagedSends.entries()]) {
+        if (record.sessionKey === key) pendingManagedSends.delete(sendKey)
+      }
       acceptedManagedSends.delete(key)
     } else if (state === 'unconfirmed') {
       // 结果待确认：恢复为「未确认发送」，保留原 sendId 供显式重试复用（服务端幂等返回原轮次）
@@ -724,11 +741,16 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       return
     }
     const isTerminal = isExecutionTerminal(state) && state !== 'locally_cancelled'
+    const isExplicitRemoteTerminal =
+      state === 'completed' || state === 'cancelled' || state === 'refusal' || state === 'error'
+    // 结果待确认（unconfirmed）允许在收到明确终态（如回放空闲快照校准）时升级一次；其它终态只归并一次
+    const canUpgradeUnconfirmed = previous?.state === 'unconfirmed' && isExplicitRemoteTerminal
     // 同一轮次已落定的终态只归并一次：迟到的状态事件不重启动画、不改写终态。
     // 本地已中断后，迟到远端结果只在后端事实层面更新（远端停止/完成），不得把本地中断标记改为普通终态。
     if (
       previous &&
       (previous.turnId === nextTurnId || nextTurnId === undefined) &&
+      !canUpgradeUnconfirmed &&
       (previous.state === 'locally_cancelled' || isExecutionTerminal(previous.state))
     ) {
       if (previous.state === 'locally_cancelled' && isRemoteTerminalState(state)) {
@@ -745,6 +767,17 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     const toolName = execution?.toolName ?? (execution ? undefined : event.toolName) ?? undefined
     const phaseStartedAt =
       execution?.phaseStartedAt ?? event.phaseStartedAt ?? previous?.phaseStartedAt
+    const terminalSource =
+      typeof (execution as { terminalSource?: unknown } | undefined)?.terminalSource === 'string'
+        ? (execution as { terminalSource: string }).terminalSource
+        : undefined
+    const errorMessage =
+      typeof (execution as { errorMessage?: unknown } | undefined)?.errorMessage === 'string' &&
+      (execution as { errorMessage: string }).errorMessage
+        ? (execution as { errorMessage: string }).errorMessage
+        : typeof event.message === 'string' && event.message
+          ? event.message
+          : undefined
     const next: TrackedSessionExecution = {
       storyId,
       sessionId,
@@ -753,6 +786,8 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       ...(phase ? { phase } : {}),
       ...(toolName ? { toolName } : {}),
       ...(phaseStartedAt !== undefined ? { phaseStartedAt } : {}),
+      ...(terminalSource ? { terminalSource } : {}),
+      ...(errorMessage && (state === 'error' || state === 'refusal') ? { errorMessage } : {}),
       lastEventAt: execution?.lastEventAt ?? previous?.lastEventAt ?? Date.now(),
       ...(execution?.finishedAt !== undefined
         ? { finishedAt: execution.finishedAt }
@@ -803,6 +838,9 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
           if (target && target.role === 'assistant' && target.status === 'streaming') {
             target.status = targetStatus
             if (state === 'unconfirmed') target.errorMessage = '结果待确认'
+            else if ((state === 'error' || state === 'refusal') && errorMessage) {
+              target.errorMessage = errorMessage
+            }
             for (const tc of target.toolCalls) {
               if (
                 tc.status === 'pending' ||
@@ -823,6 +861,9 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
             else {
               msg.status = 'error'
               if (state === 'unconfirmed') msg.errorMessage = '结果待确认'
+              else if ((state === 'error' || state === 'refusal') && errorMessage) {
+                msg.errorMessage = errorMessage
+              }
             }
           }
         }
@@ -1187,6 +1228,12 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
         ...(typeof turn.phaseStartedAt === 'number' ? { phaseStartedAt: turn.phaseStartedAt } : {}),
         ...(typeof turn.lastEventAt === 'number' ? { lastEventAt: turn.lastEventAt } : {}),
         ...(typeof turn.finishedAt === 'number' ? { finishedAt: turn.finishedAt } : {}),
+        ...(typeof turn.terminalSource === 'string' && turn.terminalSource
+          ? { terminalSource: turn.terminalSource }
+          : {}),
+        ...(typeof turn.errorMessage === 'string' && turn.errorMessage
+          ? { errorMessage: turn.errorMessage }
+          : {}),
       },
     })
   }
@@ -1386,14 +1433,16 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
 
     let replayEvents: Array<Record<string, unknown>> = []
     let replayCwd: string | undefined
+    let replaySnapshot: { busy?: boolean; activeGoal?: unknown } | undefined
     try {
       const replayRaw = await apiRequest<unknown>(
-        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/replay`,
+        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/replay?fresh=1`,
       )
       if (disposed || !isActiveSession(storyId, sessionId)) return false
       const replay = codeBuddySessionReplaySchema.parse(replayRaw)
       replayEvents = replay.events
       replayCwd = replay.cwd
+      replaySnapshot = replay.snapshot
     } catch {
       return false
     }
@@ -1447,16 +1496,33 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     }
 
     // 服务端不再跟踪、代次变化、或已进入明确终态/待确认：仅当回放不丢失本地已展示的当前轮内容时替换
+    // 若本地多出的仅是尚未落入内容的乐观 streaming 占位，允许在终态/untracked 下直接用权威回放收敛
     if (replayEvents.length > 0) {
       const rebuilt = buildConversationFromReplay(replayEvents, previous.settings)
+      const previousWithoutEmptyStreaming = previous.messages.filter(
+        (m) =>
+          !(
+            m.role === 'assistant' &&
+            m.status === 'streaming' &&
+            !m.content.trim() &&
+            m.toolCalls.length === 0
+          ),
+      )
       const safeToReplace =
         previous.messages.length === 0 ||
-        rebuilt.messages.length >= previous.messages.length ||
+        rebuilt.messages.length >= previousWithoutEmptyStreaming.length ||
         measureConversationRichness(rebuilt) >= measureConversationRichness(previous)
       if (safeToReplace) {
         if (previous.usage && !rebuilt.usage) rebuilt.usage = previous.usage
         if (previous.executionState === 'locally_cancelled') {
           preserveLocalConversationFacts(rebuilt, previous, { includeExecutionUsage: true })
+        } else if (
+          replaySnapshot?.busy === false &&
+          !rebuilt.executionState &&
+          hasIdleSnapshotAssistantCompletion(rebuilt.messages)
+        ) {
+          rebuilt.executionState = 'completed'
+          rebuilt.executionFinishedAt = Date.now()
         }
         setConversation(storyId, sessionId, rebuilt)
       }
@@ -2116,6 +2182,8 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       ...(tracked.phaseStartedAt !== undefined ? { phaseStartedAt: tracked.phaseStartedAt } : {}),
       ...(tracked.lastEventAt !== undefined ? { lastEventAt: tracked.lastEventAt } : {}),
       ...(tracked.finishedAt !== undefined ? { finishedAt: tracked.finishedAt } : {}),
+      ...(tracked.terminalSource ? { terminalSource: tracked.terminalSource } : {}),
+      ...(tracked.errorMessage ? { errorMessage: tracked.errorMessage } : {}),
       phaseLabel: label?.label ?? null,
       tone: label?.tone ?? null,
     }
@@ -2186,6 +2254,12 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       ...(typeof turn.phaseStartedAt === 'number' ? { phaseStartedAt: turn.phaseStartedAt } : {}),
       ...(typeof turn.lastEventAt === 'number' ? { lastEventAt: turn.lastEventAt } : {}),
       ...(typeof turn.finishedAt === 'number' ? { finishedAt: turn.finishedAt } : {}),
+      ...(typeof turn.terminalSource === 'string' && turn.terminalSource
+        ? { terminalSource: turn.terminalSource }
+        : {}),
+      ...(typeof turn.errorMessage === 'string' && turn.errorMessage
+        ? { errorMessage: turn.errorMessage }
+        : {}),
     }
     setSessionExecution(storyId, sessionId, next)
     if (next.turnId) turnIdBySession.set(sessionExecKey(storyId, sessionId), next.turnId)
@@ -2196,6 +2270,24 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     if (next.phaseStartedAt !== undefined) bucket.executionPhaseStartedAt = next.phaseStartedAt
     if (next.toolName) bucket.executionToolName = next.toolName
     if (next.finishedAt !== undefined) bucket.executionFinishedAt = next.finishedAt
+    if (isExecutionTerminal(next.state) && next.state !== 'locally_cancelled') {
+      const targetStatus = terminalMessageStatus(next.state)
+      if (targetStatus) {
+        for (const msg of bucket.messages) {
+          if (msg.role !== 'assistant' || msg.status !== 'streaming' || msg.kind === 'compact') {
+            continue
+          }
+          msg.status = targetStatus
+          if (next.state === 'unconfirmed') msg.errorMessage = '结果待确认'
+          else if ((next.state === 'error' || next.state === 'refusal') && next.errorMessage) {
+            msg.errorMessage = next.errorMessage
+          }
+        }
+      }
+      if (streamingSessionKey.value === sessionExecKey(storyId, sessionId)) {
+        streamingSessionKey.value = null
+      }
+    }
   }
 
   /**
@@ -2640,13 +2732,18 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
     const hasStaleStreaming =
       streamingSessionKey.value === key ||
       isExecutionActive(trackedExec?.state) ||
+      trackedExec?.state === 'unconfirmed' ||
       isExecutionActive(bucket.executionState) ||
+      bucket.executionState === 'unconfirmed' ||
       Boolean(bucket.managedAssistantId) ||
       bucket.messages.some((m) => m.status === 'streaming')
     if (!hasStaleStreaming) return false
 
     if (streamingSessionKey.value === key) streamingSessionKey.value = null
-    if (trackedExec && isExecutionActive(trackedExec.state)) {
+    if (
+      trackedExec &&
+      (isExecutionActive(trackedExec.state) || trackedExec.state === 'unconfirmed')
+    ) {
       const nextExec = { ...turnExecutionBySession.value }
       delete nextExec[key]
       turnExecutionBySession.value = nextExec
@@ -2658,18 +2755,27 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
         clearInflightTurnUpdates(storyId, sessionId, turnId)
       }
     }
+    clearTurnLocalTracking(key)
     forgetManagedTurn(key)
     pendingInflightRestore.delete(key)
     openSessionFreshKeys.delete(key)
 
-    if (isExecutionActive(bucket.executionState)) delete bucket.executionState
+    if (isExecutionActive(bucket.executionState) || bucket.executionState === 'unconfirmed') {
+      delete bucket.executionState
+    }
     delete bucket.agentPhase
     delete bucket.executionToolName
     delete bucket.executionPhaseStartedAt
     delete bucket.executionFinishedAt
     delete bucket.managedAssistantId
     for (const msg of bucket.messages) {
-      if (msg.status === 'streaming') msg.status = 'done'
+      if (msg.status === 'streaming') {
+        if (msg.role === 'assistant' && msg.kind !== 'compact') {
+          msg.status = msg.content.trim() ? 'done' : 'error'
+        } else {
+          msg.status = 'done'
+        }
+      }
     }
     return true
   }
@@ -2716,10 +2822,43 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       const nodeStatus = await fetchSessionNodeStatus(storyId, sessionId, signal)
       if (seq !== openSequence || signal.aborted) return
 
+      const trackedBefore = getTrackedExecution(storyId, sessionId)
+      const trackedTurn = nodeStatus?.turn
+      const trackedState = isExecutionStateValue(trackedTurn?.state) ? trackedTurn.state : undefined
+      const hasPendingInteractions = (nodeStatus?.pendingInteractions?.length ?? 0) > 0
+      const isStaleUntracked = nodeStatus?.tracked === false && inFlightSendKey.value !== key
+      const hadStaleActiveLocal =
+        isStaleUntracked &&
+        (isPendingTerminalExecution(trackedBefore, bucket) ||
+          trackedBefore?.state === 'unconfirmed' ||
+          bucket.executionState === 'unconfirmed')
+      // 若后端已明确不再跟踪且本窗口无挂起发送，先清掉本地遗留流式/等待/待确认状态，
+      // 禁止 preserveLocalConversationFacts 把过期的 running / unconfirmed 状态回写到重建结果上
+      const clearedStaleStreaming =
+        isStaleUntracked && clearStaleLocalStreamingState(storyId, sessionId, key, bucket)
+
+      const localActiveOrPending =
+        isPendingTerminalExecution(trackedBefore, bucket) ||
+        isExecutionActive(bucket.executionState) ||
+        bucket.executionState === 'unconfirmed' ||
+        trackedBefore?.state === 'unconfirmed'
+      const serverTerminalWhileLocalActive = Boolean(
+        nodeStatus?.tracked &&
+        isExecutionTerminal(trackedState) &&
+        (localActiveOrPending ||
+          (trackedBefore !== undefined && trackedBefore.state !== trackedState)),
+      )
+      const shouldBypassReplayCache =
+        hadStaleActiveLocal ||
+        clearedStaleStreaming ||
+        serverTerminalWhileLocalActive ||
+        trackedState === 'unconfirmed' ||
+        trackedTurn?.terminalSource === 'replay_idle_snapshot'
+
       // 历史先展示：仅首次进入或桶内无内容时应用 /replay，避免二次回放闪烁；
       // 快速切换时迟到的 replay 结果由上方序号守卫丢弃，不覆盖新会话。
       const replayRaw = await apiRequest<unknown>(
-        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/replay`,
+        `/api/v1/stories/${encodeURIComponent(storyId)}/sessions/${encodeURIComponent(sessionId)}/replay${shouldBypassReplayCache ? '?fresh=1' : ''}`,
         { signal },
       )
       if (seq !== openSequence || signal.aborted) return
@@ -2727,29 +2866,39 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
       // 深链 / 书签直接进入时实例服务列表可能尚未加载（视图层拿不到 cwd）：
       // 上游 session/resume 要求 cwd 必填，从权威回放响应补齐，避免 -32602 Invalid params
       if (!activeCwd.value && replay.cwd) activeCwd.value = replay.cwd
-      // 若后端已明确不再跟踪且本窗口无挂起发送，先清掉本地遗留流式态，再按权威 /replay 重建（不受 alreadyFresh 阻断）
-      const clearedStaleStreaming =
-        nodeStatus?.tracked === false &&
-        inFlightSendKey.value !== key &&
-        clearStaleLocalStreamingState(storyId, sessionId, key, bucket)
       // 历史只用于首次展示与会话校准：切回已由实时事件采集过的会话时保留其桶内最新内容，
       // 避免用较旧/为空的 /replay 覆盖切回前已采集的后台消息与流式状态（不闪空、不丢进度）
       const hasLiveContent = bucket.messages.length > 0
       const alreadyFresh = openSessionFreshKeys.has(key)
-      if (!hasLiveContent) {
-        const rebuilt = buildConversationFromReplay(replay.events, bucket.settings)
-        preserveLocalConversationFacts(rebuilt, bucket, { includeExecutionUsage: true })
-        setConversation(storyId, sessionId, rebuilt)
-      } else if ((!alreadyFresh || clearedStaleStreaming) && replay.events.length > 0) {
-        // 桶内已有内容但并非本窗口打开过（例如切换到未打开过的会话后有后台更新），或已清除过期流式态：
-        // 以权威历史为底合并，保留已知执行事实；不清空草稿
+      if (
+        !hasLiveContent ||
+        (!alreadyFresh && replay.events.length > 0) ||
+        ((clearedStaleStreaming || hadStaleActiveLocal || serverTerminalWhileLocalActive) &&
+          replay.events.length > 0)
+      ) {
         const rebuilt = buildConversationFromReplay(replay.events, bucket.settings)
         preserveLocalConversationFacts(rebuilt, bucket, {
-          includeExecutionToolName: true,
+          includeExecutionToolName:
+            !hadStaleActiveLocal && !clearedStaleStreaming && hasLiveContent,
           includeExecutionUsage: true,
         })
+        if (
+          hadStaleActiveLocal &&
+          replay.snapshot?.busy === false &&
+          !rebuilt.executionState &&
+          hasIdleSnapshotAssistantCompletion(rebuilt.messages)
+        ) {
+          rebuilt.executionState = 'completed'
+          rebuilt.executionFinishedAt = Date.now()
+          setSessionExecution(storyId, sessionId, {
+            storyId,
+            sessionId,
+            state: 'completed',
+            finishedAt: rebuilt.executionFinishedAt,
+          })
+        }
         setConversation(storyId, sessionId, rebuilt)
-      } else if (clearedStaleStreaming) {
+      } else if (clearedStaleStreaming || hadStaleActiveLocal) {
         setConversation(storyId, sessionId, { ...bucket })
       }
       openSessionFreshKeys.add(key)
@@ -2757,9 +2906,6 @@ export function useStoryAgentSession(options: UseStoryAgentSessionOptions = {}) 
 
       // 由本控制台持续跟踪的活动 / 待确认 / 待交互轮次直接复用 Node 状态：不重复 session/resume 或 session/load；
       // 若轮次已明确落定且无待处理交互，仍继续运行态恢复以补齐模型/模式/配置/命令。
-      const trackedTurn = nodeStatus?.turn
-      const trackedState = isExecutionStateValue(trackedTurn?.state) ? trackedTurn.state : undefined
-      const hasPendingInteractions = (nodeStatus?.pendingInteractions?.length ?? 0) > 0
       const shouldReuseTrackedOnly =
         Boolean(nodeStatus?.tracked) &&
         (isExecutionActive(trackedState) ||

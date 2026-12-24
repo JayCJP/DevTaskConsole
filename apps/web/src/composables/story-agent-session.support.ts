@@ -3,13 +3,14 @@
  * 不含任何响应式状态或实例级可变状态，便于页面级 SSE 控制器与会话编排复用。
  */
 import { consoleScopedKey, consoleSessionKey, parseConsoleSessionKey } from '@devtask/shared'
-import {
-  isExecutionTerminal,
-  type AcpConversationState,
-  type AcpExecutionState,
-  type AcpInterruptionItem,
-  type AcpSessionSettings,
+import type {
+  AcpChatMessage,
+  AcpConversationState,
+  AcpExecutionState,
+  AcpInterruptionItem,
+  AcpSessionSettings,
 } from '../utils/acp-events'
+import { isExecutionTerminal } from '../utils/acp-events'
 
 /** Node 托管设置接口（POST /sessions/:id/settings）的返回体 */
 export interface ManagedSettingReply {
@@ -45,6 +46,10 @@ export interface TrackedSessionExecution {
   lastEventAt?: number
   /** 终态或结果待确认时间（毫秒） */
   finishedAt?: number
+  /** 终态收敛来源（如 replay_idle_snapshot） */
+  terminalSource?: string
+  /** 明确执行错误提示 */
+  errorMessage?: string
 }
 
 /** 当前跟踪的轮次执行展示数据（当前会话视图消费） */
@@ -56,6 +61,10 @@ export interface TurnExecutionView {
   phaseStartedAt?: number
   lastEventAt?: number
   finishedAt?: number
+  /** 终态收敛来源 */
+  terminalSource?: string
+  /** 明确执行错误提示 */
+  errorMessage?: string
   /** 阶段中文标签（未知阶段为 null） */
   phaseLabel: string | null
   /** 展示色调，未知阶段为空 */
@@ -106,6 +115,8 @@ export interface SessionNodeStatusPayload {
     phaseStartedAt?: number
     lastEventAt?: number
     finishedAt?: number
+    terminalSource?: string
+    errorMessage?: string
   }
   /** 当前在途轮次的提示词原文（仅内存态，用于刷新/重开恢复用户消息；无在途轮次时省略） */
   prompt?: string
@@ -175,6 +186,8 @@ export interface ConsoleEventPayload {
     phaseStartedAt?: number
     lastEventAt?: number
     finishedAt?: number
+    terminalSource?: string
+    errorMessage?: string
   }
 }
 
@@ -426,6 +439,23 @@ export function reorderInflightUserMessagesInConversation(bucket: AcpConversatio
   if (trailing.length === 0 || trailing.some((msg) => msg.role !== 'user')) return
   bucket.messages.splice(placeholderIndex + 1, trailing.length)
   bucket.messages.splice(placeholderIndex, 0, ...trailing)
+}
+
+export function hasIdleSnapshotAssistantCompletion(messages: readonly AcpChatMessage[]): boolean {
+  let lastUserIndex = -1
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]!.role === 'user') {
+      lastUserIndex = i
+      break
+    }
+  }
+  const tail = messages.slice(lastUserIndex + 1)
+  return tail.some(
+    (msg) =>
+      msg.role === 'assistant' &&
+      (msg.content.trim().length > 0 ||
+        msg.toolCalls.some((tc) => tc.status === 'completed' || tc.status === 'failed')),
+  )
 }
 
 /**

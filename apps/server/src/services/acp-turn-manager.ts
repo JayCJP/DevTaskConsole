@@ -8,7 +8,7 @@ import {
   parseConfigOptions,
   parseConsoleSessionKey,
 } from '@devtask/shared'
-import { appendSessionReplayEvents } from '../aggregator/sessions-cache.js'
+import { appendSessionReplayEvents, peekSessionReplayEvents } from '../aggregator/sessions-cache.js'
 import { isAcpConnectionInvalidError, type AcpConnectionOwner } from './acp-connection-owner.js'
 import { CodeBuddyApiError, type CodeBuddyApi } from './codebuddy-api.js'
 import { StoryServiceStoppedError, type StoryService } from './story-service-supervisor.js'
@@ -20,10 +20,12 @@ import {
 import {
   ACP_TRACE_LIMITS,
   CANCEL_SETTLE_WAIT_MS,
+  DEFAULT_IDLE_CALIBRATION_GRACE_MS,
   GAP_CALIBRATION_FAILED,
   GAP_FINAL_UNKNOWN,
   GAP_NOTIFY_LOST,
   HOST_FINISH_TIMEOUT_MS,
+  IDLE_NO_RESPONSE_MESSAGE,
   MAX_NOTIFY_BUFFER,
   NOTIFY_STABLE_MS,
   SETTING_UPDATE_KINDS,
@@ -56,7 +58,11 @@ import {
   applyExecutionPatch,
   canonicalUpdateKey,
   cloneCancelOutcome,
-  extractReplayEvents,
+  evaluateIdleSnapshotTail,
+  extractPromptText,
+  extractReplayPayload,
+  extractReplayUpdate,
+  extractUpdateMessageId,
   isAgentPhase,
   isExplicitStopReason,
   isExplicitTerminalState,
@@ -68,6 +74,7 @@ import {
   readUpdateTurnId,
   reconnectDelayMs,
   type ExecutionPatch,
+  type ExtractedReplayPayload,
 } from './acp-turn-helpers.js'
 import { ConsoleEventTrace } from './acp-event-trace.js'
 import { ConsoleSubscriberHub } from './acp-console-subscribers.js'
@@ -144,9 +151,17 @@ interface TurnKey {
 interface ManagedTurn {
   turnId: string
   key: TurnKey
+  /** 轮次受理时间戳（毫秒），用于空闲快照校准的安全宽限期判断 */
+  acceptedAt: number
   execution: TurnExecutionSnapshot
   /** 明确终态已落定后，迟到事件不再改写执行事实，也不重复广播终态；结果待确认可升级一次 */
   settled: boolean
+  /** 本轮已收集到的真实用户消息 ID（用于回放空闲快照定位本轮起点） */
+  userMessageId?: string
+  /** 轮次受理时回放缓存的基线长度与尾部键，避免同文本历史轮次串台 */
+  baselineLength?: number
+  baselineTailKey?: string
+  priorUserMessageIds?: Set<string>
   /** 最近一条 session.update 事件携带的 update，供 POST 结束后的归属窗口读取 */
   lastUpdate?: Record<string, unknown>
   /** 当前轮次的 POST 流是否仍在读取：通知先暂存，POST 结束后按序归并 */
@@ -276,6 +291,8 @@ interface TurnManagerDeps {
     configId: string
     reason: string
   }) => void
+  /** 可选：回放空闲快照校准的安全宽限期（毫秒；测试可注入短值） */
+  idleCalibrationGraceMs?: number
 }
 
 /**
@@ -325,6 +342,8 @@ export class AcpTurnManager {
   private sequence = 0
   /** 进程内控制台代次；服务重启后递增，供后续游标恢复识别旧代次 */
   private readonly generation: number
+  /** 回放空闲快照校准的安全宽限期（毫秒） */
+  private readonly idleCalibrationGraceMs: number
   /** 服务是否已关闭：关闭后不再重连 */
   private closed = false
   /** 主动停止的会话（DELETE /acp 等）：不因停止而重连通知流 */
@@ -401,15 +420,26 @@ export class AcpTurnManager {
    */
   constructor(
     private readonly deps: TurnManagerDeps,
-    options: { traceLimit?: number; trace?: Partial<AcpTraceLimits>; generation?: number } = {},
+    options: {
+      traceLimit?: number
+      trace?: Partial<AcpTraceLimits>
+      generation?: number
+      idleCalibrationGraceMs?: number
+    } = {},
   ) {
     // 选项来自构造第二参数；部分测试/装配合并写法会把 trace/generation 挂在 deps 上，这里兼容读取
     const depsLike = this.deps as TurnManagerDeps & {
       trace?: Partial<AcpTraceLimits>
       generation?: number
+      idleCalibrationGraceMs?: number
     }
     const trace = options.trace ?? depsLike.trace
     const generation = options.generation ?? depsLike.generation
+    const graceMs = options.idleCalibrationGraceMs ?? depsLike.idleCalibrationGraceMs
+    this.idleCalibrationGraceMs =
+      typeof graceMs === 'number' && Number.isFinite(graceMs) && graceMs >= 0
+        ? graceMs
+        : DEFAULT_IDLE_CALIBRATION_GRACE_MS
     this.traceLimits = {
       maxEvents: Math.max(1, trace?.maxEvents ?? ACP_TRACE_LIMITS.maxEvents),
       maxBytes: Math.max(64, trace?.maxBytes ?? ACP_TRACE_LIMITS.maxBytes),
@@ -853,12 +883,33 @@ export class AcpTurnManager {
 
     const turnId = randomUUID()
     const now = Date.now()
+    // 记录受理时刻回放缓存的基线长度/尾部指纹与既有用户消息 ID，防止同文本历史轮次在空闲快照校准时串台
+    const cachedUpdates = (peekSessionReplayEvents(storyId, sessionId) ?? [])
+      .map((item) => extractReplayUpdate(item))
+      .filter((item): item is Record<string, unknown> => item !== undefined)
+    const priorUserMessageIds = new Set<string>()
+    for (const item of cachedUpdates) {
+      if (item.sessionUpdate === 'user_message_chunk') {
+        const msgId = extractUpdateMessageId(item)
+        if (msgId) priorUserMessageIds.add(msgId)
+      }
+    }
+    if (slot.active?.userMessageId) priorUserMessageIds.add(slot.active.userMessageId)
+    if (slot.retired?.userMessageId) priorUserMessageIds.add(slot.retired.userMessageId)
+    const baselineTailKey =
+      cachedUpdates.length > 0
+        ? canonicalUpdateKey(cachedUpdates[cachedUpdates.length - 1])
+        : undefined
     // 新一轮次开始前：上一轮次（已落定，通常在归属窗口内）转为只读退役，迟到通知仍归并到原轮次
     if (slot.active) slot.retired = slot.active
     this.gapsBySession.delete(slot.key)
     const turn: ManagedTurn = {
       turnId,
       key: { storyId, sessionId, sendId, content },
+      acceptedAt: now,
+      ...(cachedUpdates.length > 0 ? { baselineLength: cachedUpdates.length } : {}),
+      ...(baselineTailKey ? { baselineTailKey } : {}),
+      ...(priorUserMessageIds.size > 0 ? { priorUserMessageIds } : {}),
       execution: {
         turnId,
         state: 'running',
@@ -2027,14 +2078,14 @@ export class AcpTurnManager {
       this.updateExecution(turn, { live: isLive, writerOccupied: live.writerOccupied })
     }
     // 2) 新鲜回放：绕过旧缓存读取当前权威事件，合并本轮尚未收到的可靠事件
-    let replayData: Array<Record<string, unknown>> | undefined
+    let replayPayload: ExtractedReplayPayload | undefined
     try {
       const rawReplay = await this.deps.api.request(
         service.port,
         `/api/v1/sessions/${encodeURIComponent(sessionId)}/replay`,
         'GET',
       )
-      replayData = this.extractReplayEvents(rawReplay)
+      replayPayload = extractReplayPayload(rawReplay)
     } catch {
       // 校准失败：保留最后已知阶段与待确认标记，明确提示缺口
       this.reportGap(turn, 'post', 'calibration_failed', GAP_CALIBRATION_FAILED)
@@ -2042,7 +2093,44 @@ export class AcpTurnManager {
     }
     if (!this.turnNeedsCalibration(turn)) return false
     let upgraded = false
-    if (replayData) upgraded = this.replayFromSnapshot(turn, replayData)
+    let upgradedReason: 'replay_terminal' | 'replay_idle_snapshot' = 'replay_terminal'
+    if (replayPayload) {
+      upgraded = this.replayFromSnapshot(turn, replayPayload.events)
+      if (
+        !upgraded &&
+        turn.execution.state === 'unconfirmed' &&
+        replayPayload.snapshot?.busy === false &&
+        this.getSessionSlot(storyId, sessionId)?.active === turn
+      ) {
+        const idleAnchorMs = Math.max(turn.acceptedAt, turn.execution.lastEventAt ?? 0)
+        const pastGracePeriod = Date.now() - idleAnchorMs >= this.idleCalibrationGraceMs
+        const tailEval = evaluateIdleSnapshotTail({
+          replayEvents: replayPayload.events,
+          promptText: extractPromptText(turn.key.content),
+          userMessageId: turn.userMessageId,
+          baselineLength: turn.baselineLength,
+          baselineTailKey: turn.baselineTailKey,
+          priorUserMessageIds: turn.priorUserMessageIds,
+        })
+        if ((tailEval.seenTurnUserMessage || pastGracePeriod) && tailEval.hasAssistantOutput) {
+          this.finishTurn(
+            turn,
+            { state: 'completed', stopReason: 'end_turn' },
+            'replay_idle_snapshot',
+          )
+          upgraded = true
+          upgradedReason = 'replay_idle_snapshot'
+        } else if (pastGracePeriod && !tailEval.hasAssistantOutput) {
+          this.finishTurn(
+            turn,
+            { state: 'error', stopReason: 'error', errorMessage: IDLE_NO_RESPONSE_MESSAGE },
+            'replay_idle_snapshot',
+          )
+          upgraded = true
+          upgradedReason = 'replay_idle_snapshot'
+        }
+      }
+    }
     // 校准结果：
     // - 回放补齐了明确终态（结果从 unconfirmed 升级为 completed/cancelled/refusal/error）：记录恢复结果；
     // - 仍无终态：保持结果待确认，明确提示缺口（只提示一次，避免重复）
@@ -2054,7 +2142,7 @@ export class AcpTurnManager {
         sessionId,
         turnId: turn.turnId,
         direction: 'post',
-        reason: 'replay_terminal',
+        reason: upgradedReason,
         outcome: 'recovered',
         recoveredCount: turn.receivedCount ?? 0,
       })
@@ -2067,15 +2155,6 @@ export class AcpTurnManager {
       }
     }
     return false
-  }
-
-  /**
-   * 从回放响应中取出事件数组。
-   * @param rawReplay 上游响应
-   * @returns 规范化后的 ReplayUpdate 数组；无法识别时返回 undefined
-   */
-  private extractReplayEvents(rawReplay: unknown): Array<Record<string, unknown>> | undefined {
-    return extractReplayEvents(rawReplay)
   }
 
   /**
@@ -2121,6 +2200,7 @@ export class AcpTurnManager {
         },
         update,
         storyId,
+        { isSnapshotReplay: true },
       )
       if (appended) recovered += 1
     }
@@ -2389,7 +2469,7 @@ export class AcpTurnManager {
     event: Record<string, unknown>,
     update: Record<string, unknown>,
     storyId: string = turn.key.storyId,
-    options: { allowSettledFlush?: boolean } = {},
+    options: { allowSettledFlush?: boolean; isSnapshotReplay?: boolean } = {},
   ): boolean {
     if (!this.isTurnLive(turn)) return false
     // 携带显式轮次归属的更新必须与目标轮次匹配；不匹配（迟到/错归属）不写入、不广播执行状态。
@@ -2420,8 +2500,14 @@ export class AcpTurnManager {
     }
     const sessionId = turn.key.sessionId
     const turnId = turn.turnId
+    if (update.sessionUpdate === 'user_message_chunk' && !turn.userMessageId) {
+      const msgId = extractUpdateMessageId(update)
+      if (msgId) turn.userMessageId = msgId
+    }
     // 执行状态推进在回放去重之前按事件语义处理：重复事件的终态只归并一次，状态推进本身幂等。
-    this.applyUpdateToExecution(turn, update, source)
+    this.applyUpdateToExecution(turn, update, source, {
+      suppressSettledTimestamp: options.isSnapshotReplay === true,
+    })
     const dedupeOccurrence = this.nextChunkOccurrence(turn, source, update)
     let appendResult: ReturnType<typeof appendSessionReplayEvents>
     try {
@@ -3198,6 +3284,20 @@ export class AcpTurnManager {
   }
 
   /**
+   * 判断指定会话当前是否存在未终结（含结果待确认）的活动 ACP 轮次（只读内存状态）。
+   * @param storyId 需求 ID
+   * @param sessionId 会话 ID
+   * @returns 存在未终结或待确认活动轮次时返回 true
+   */
+  hasActiveSessionTurn(storyId: string, sessionId: string): boolean {
+    if (this.closed) return false
+    const turn = this.sessionSlots.get(consoleSessionKey(storyId, sessionId))?.active
+    return Boolean(
+      turn && !turn.invalidated && (!turn.settled || turn.execution.state === 'unconfirmed'),
+    )
+  }
+
+  /**
    * 将一条 session/update 应用到轮次的执行状态，并在变化时广播 turn.status / turn.finished。
    * @param turn 轮次
    * @param update 归一化后的 SessionUpdate 体
@@ -3206,6 +3306,7 @@ export class AcpTurnManager {
     turn: ManagedTurn,
     update: Record<string, unknown>,
     source: TurnTerminalSource = 'post',
+    options: { suppressSettledTimestamp?: boolean } = {},
   ): void {
     if (!this.isTurnLive(turn)) return
     const now = Date.now()
@@ -3215,7 +3316,9 @@ export class AcpTurnManager {
       if (turn.execution.state === 'unconfirmed' && update.sessionUpdate === 'session_end') {
         if (this.applySessionEndTerminal(turn, update, source)) return
       }
-      turn.execution.lastEventAt = now
+      if (!options.suppressSettledTimestamp) {
+        turn.execution.lastEventAt = now
+      }
       return
     }
     const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
@@ -3485,6 +3588,7 @@ export class AcpTurnManager {
       finishedAt: now,
       ...(terminal.stopReason ? { stopReason: terminal.stopReason } : {}),
       ...(terminal.errorMessage ? { errorMessage: terminal.errorMessage } : {}),
+      ...(terminal.state !== 'unconfirmed' ? { terminalSource } : {}),
     }
     if (
       terminal.state === 'completed' ||

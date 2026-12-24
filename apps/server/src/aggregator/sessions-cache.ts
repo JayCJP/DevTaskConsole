@@ -147,6 +147,7 @@ interface CodeBuddySessionReplayValue {
   sessionId?: string
   cwd?: string
   events: Record<string, unknown>[]
+  snapshot?: { busy?: boolean; activeGoal?: unknown; [key: string]: unknown }
   [key: string]: unknown
 }
 
@@ -975,6 +976,24 @@ export function invalidateSessionReplay(storyId: string, sessionId: string): voi
 }
 
 /**
+ * 清除某会话回放缓存条目上陈旧的顶层 `snapshot` 字段（保留已缓冲事件与去重集合）。
+ * 若存在在途回放读取，推进版本以拦截旧快照写回。
+ * @param storyId Story ID
+ * @param sessionId 会话 ID
+ */
+export function clearCachedReplaySnapshot(storyId: string, sessionId: string): void {
+  const key = replayKeyOf(storyId, sessionId)
+  const cached = replayBySession.get(key)
+  if (cached && 'snapshot' in cached.value) {
+    delete cached.value.snapshot
+  }
+  if (replayInFlight.has(key)) {
+    registerReplayGen(key)
+    bumpReplayGen(storyId, sessionId)
+  }
+}
+
+/**
  * 只清某会话的用量缓存（reply / ACP 对话后调用；缓存不存在时 no-op）。
  * @param storyId Story ID
  * @param sessionId 会话 ID
@@ -1107,29 +1126,39 @@ export async function loadLiveSession<T>(storyId: string, loader: () => Promise<
  *    - 归并失败或合并后超上限：清空该会话回放与待合并队列、推进版本并记录回退日志，返回 loader 原结果。
  * 注意：并发回放请求不做单飞合并；每个 loader 各自校验版本，最多一个写回。
  * @param storyId Story ID
+ * @param storyId Story ID
  * @param sessionId 会话 ID
  * @param loader 未命中时拉取上游的函数
+ * @param options.force 为 true 时绕过 3 小时回放缓存与既有非强制单飞，直接拉取新鲜上游数据
  * @returns 回放响应
  */
 export async function loadSessionReplay<T>(
   storyId: string,
   sessionId: string,
   loader: () => Promise<T>,
+  options: { force?: boolean } = {},
 ): Promise<T> {
   const replayKey = replayKeyOf(storyId, sessionId)
   // 懒登记回放版本：首次读取即登记 0，之后的单会话失效（bump）与按需求清空（Story 偏移）都能拦住本次在途读取
   registerReplayGen(replayKey)
   const now = Date.now()
+  const force = options.force === true
   const cached = replayBySession.get(replayKey)
   // 命中：刷新 LRU 访问顺序但不刷新 at（TTL 从写入/追加算起，避免热点会话被反复读取无限延长寿命）
-  if (cached && !isReplayEntryExpired(cached, now)) {
+  if (!force && cached && !isReplayEntryExpired(cached, now)) {
     touchReplayAccess(replayKey)
     return cached.value as T
   }
 
+  if (force) {
+    // 强制穿透缓存：推进版本使任何更早启动的在途非强制读取不再写回旧快照
+    bumpReplayGen(storyId, sessionId)
+    replayInFlight.delete(replayKey)
+  }
+
   const before = genOfReplay(replayKey)
   const existingFlight = replayInFlight.get(replayKey)
-  if (existingFlight && existingFlight.before === before) {
+  if (!force && existingFlight && existingFlight.before === before) {
     return (await existingFlight.promise) as T
   }
 
@@ -1376,9 +1405,12 @@ export function appendSessionReplayEvents(
     return { status: 'appended', appended: 0, dropped: 0 }
   }
 
-  // 命中缓存且未过期：追加
+  // 命中缓存且未过期：追加实时事件时清除条目上陈旧的顶层 snapshot，防止后续误读旧空闲快照
   if (cached && !cacheExpired) {
     const entry = cached
+    if ('snapshot' in entry.value) {
+      delete entry.value.snapshot
+    }
     pruneSeenKeys(entry.seenKeys, now)
     // 既有事件身份（窗口内）作为出现序号基准；新分配的身份暂存到 commitSeen，超限回退时不会污染
     const knownIds = new Set<string>(entry.seenKeys.keys())

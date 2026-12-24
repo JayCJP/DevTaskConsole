@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
+import { z } from 'zod'
 import {
   codeBuddyLiveSessionSchema,
   codeBuddySessionCostSchema,
@@ -25,6 +26,7 @@ import { invalidParameters } from './support.js'
 import { findCronOwnerTasksForSession } from '../services/cron/cron-owner.js'
 import type { CronMappingStore } from '../aggregator/cron-data.js'
 import {
+  clearCachedReplaySnapshot,
   invalidateLiveSession,
   invalidateSessionCost,
   invalidateSessionReplay,
@@ -46,6 +48,11 @@ const SESSION_SUB_TIMEOUT_MS = 8_000
 /** 历史回放单次上游超时：20 秒（实测慢回放 13.4 秒，留出余量） */
 const SESSION_REPLAY_TIMEOUT_MS = 20_000
 
+const replayQuerySchema = z.object({
+  fresh: z.enum(['0', '1', 'true', 'false']).optional(),
+  refresh: z.enum(['0', '1', 'true', 'false']).optional(),
+})
+
 /** CodeBuddy 会话路由依赖 */
 export interface CodeBuddySessionRouteDeps {
   /** 服务登记表；列表接口用它查询服务状态而不触发启动 */
@@ -65,6 +72,8 @@ export interface CodeBuddySessionRouteDeps {
   invalidateSessionsCache?: (storyId: string) => void
   /** 可选：会话删除成功后的通知（供 ACP 通知流清理该会话监听，不重连） */
   onSessionDeleted?: (input: { storyId: string; sessionId: string }) => void
+  /** 可选：检查某会话当前是否存在未终结活动轮次（存在时清除陈旧 snapshot 字段） */
+  hasActiveTurn?: (storyId: string, sessionId: string) => boolean
 }
 
 /**
@@ -217,23 +226,46 @@ export function registerCodeBuddySessionRoutes(
 
   app.get('/api/v1/stories/:storyId/sessions/:sessionId/replay', async (request, reply) => {
     const params = codeBuddySessionParamsSchema.safeParse(request.params)
-    if (!params.success) return invalidParameters(reply)
+    const query = replayQuerySchema.safeParse(request.query)
+    if (!params.success || !query.success) return invalidParameters(reply)
+    const force =
+      query.data.fresh === '1' ||
+      query.data.fresh === 'true' ||
+      query.data.refresh === '1' ||
+      query.data.refresh === 'true'
     try {
-      const data = await loadSessionReplay(params.data.storyId, params.data.sessionId, async () => {
-        const service = await deps.ensureStoryService(params.data.storyId, { allowStopped: false })
-        const result = await deps.api.request(
-          service.port,
-          `/api/v1/sessions/${encodeURIComponent(params.data.sessionId)}/replay`,
-          'GET',
-          undefined,
-          SESSION_REPLAY_TIMEOUT_MS,
-        )
-        const parsed = codeBuddySessionReplaySchema.safeParse(unwrapCodeBuddyData(result))
-        if (!parsed.success) {
-          throw new CodeBuddyApiError(502, 'CodeBuddy returned an invalid session replay response.')
+      const data = await loadSessionReplay(
+        params.data.storyId,
+        params.data.sessionId,
+        async () => {
+          const service = await deps.ensureStoryService(params.data.storyId, {
+            allowStopped: false,
+          })
+          const result = await deps.api.request(
+            service.port,
+            `/api/v1/sessions/${encodeURIComponent(params.data.sessionId)}/replay`,
+            'GET',
+            undefined,
+            SESSION_REPLAY_TIMEOUT_MS,
+          )
+          const parsed = codeBuddySessionReplaySchema.safeParse(unwrapCodeBuddyData(result))
+          if (!parsed.success) {
+            throw new CodeBuddyApiError(
+              502,
+              'CodeBuddy returned an invalid session replay response.',
+            )
+          }
+          return parsed.data
+        },
+        { force },
+      )
+      if (deps.hasActiveTurn?.(params.data.storyId, params.data.sessionId)) {
+        clearCachedReplaySnapshot(params.data.storyId, params.data.sessionId)
+        if ('snapshot' in data) {
+          const { snapshot: _stale, ...rest } = data
+          return rest
         }
-        return parsed.data
-      })
+      }
       return data
     } catch (error) {
       return sessionUpstreamError(request, reply, error)
