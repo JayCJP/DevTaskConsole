@@ -14,6 +14,7 @@ import {
   CopyDocument,
   Delete,
   EditPen,
+  FolderOpened,
   MoreFilled,
   Plus,
   Promotion,
@@ -74,6 +75,7 @@ import SessionThoughtChain, {
 } from '../components/chat/SessionThoughtChain.vue'
 import AgentAskQuestionPanel from '../components/AgentAskQuestionPanel.vue'
 import InstanceStoryCard from '../components/InstanceStoryCard.vue'
+import InstanceFilesDrawer from '../components/InstanceFilesDrawer.vue'
 
 const ctx = useConsoleContext()
 const {
@@ -1184,11 +1186,35 @@ const decisionLabels: Record<string, string> = {
   rejectAndExitPlan: '拒绝并退出计划',
 }
 
-/** 切换 Story 时复位局部编辑态 */
+/** 实例文件树抽屉显隐 */
+const filesDrawerOpen = ref(false)
+/** 实例文件树抽屉引用，关闭时显式调用其 close 清空树缓存与预览 */
+const filesDrawerRef = ref<InstanceType<typeof InstanceFilesDrawer> | null>(null)
+/** 当前抽屉绑定的实例标识：优先 selectedStoryId，缺省回退到运行中的 currentStory */
+const filesDrawerStoryId = computed(
+  () => selectedStoryId.value || currentStory.value?.storyId || '',
+)
+
+/**
+ * 关闭实例文件树抽屉并清空树缓存与预览，避免旧实例内容串台。
+ */
+function closeFilesDrawer(): void {
+  if (!filesDrawerOpen.value) return
+  filesDrawerOpen.value = false
+  filesDrawerRef.value?.close()
+}
+
+/** 切换 Story 时复位局部编辑态并关闭实例文件树抽屉 */
 watch(selectedStoryId, () => {
   renamingSessionId.value = null
   confirmingDeleteId.value = null
   agent.cancelPendingDeleteSession()
+  closeFilesDrawer()
+})
+
+/** 服务离线时自动收起实例文件树抽屉 */
+watch(currentServiceRunning, (running) => {
+  if (!running) closeFilesDrawer()
 })
 
 /** 轮次执行中每秒刷新已用时间；空闲时停止计时器，避免无意义重渲染 */
@@ -1550,6 +1576,13 @@ watch(
                 title="刷新会话列表"
                 @click="refreshSessions"
               />
+              <el-button
+                size="small"
+                :icon="FolderOpened"
+                title="查看实例文件树"
+                @click="filesDrawerOpen = true"
+                >文件目录</el-button
+              >
               <el-button
                 size="small"
                 plain
@@ -2299,6 +2332,14 @@ watch(
       </template>
     </section>
   </div>
+
+  <InstanceFilesDrawer
+    v-if="currentServiceRunning"
+    ref="filesDrawerRef"
+    v-model="filesDrawerOpen"
+    :story-id="filesDrawerStoryId"
+    :cwd="cwdOf(filesDrawerStoryId)"
+  />
 </template>
 
 <style scoped>

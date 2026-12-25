@@ -44,6 +44,10 @@ const actionErrorRef = ref('')
 const activeDraftRef = ref('')
 const sendPromptMock = vi.fn(async () => true)
 const sendLightReplyMock = vi.fn(async () => true)
+const currentServiceRunningRef = ref(true)
+const selectedStoryIdRef = ref('story-1')
+const instanceFilesOpenMock = vi.fn(async () => undefined)
+const instanceFilesCloseMock = vi.fn()
 
 vi.mock('vue-router', () => ({
   useRoute: () => ({ path: '/instances', query: {} }),
@@ -81,8 +85,8 @@ vi.mock('../composables/useConsoleContext', () => ({
     startStoryService: vi.fn(),
     stopStoryService: vi.fn(),
     removeStoryService: vi.fn(),
-    selectedStoryId: ref('story-1'),
-    currentServiceRunning: ref(true),
+    selectedStoryId: selectedStoryIdRef,
+    currentServiceRunning: currentServiceRunningRef,
     selectedEmptyGroupKey: ref(''),
     storyTargetWorkspace: ref({ name: '' }),
     storyDraft: ref({ storyId: '', title: '' }),
@@ -94,6 +98,43 @@ vi.mock('../composables/useConsoleContext', () => ({
     promptTemplateOf: () => '',
     crons: ref([]),
     focusStory: vi.fn(),
+  }),
+}))
+
+vi.mock('../composables/useInstanceFiles', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../composables/useInstanceFiles')>()),
+  useInstanceFiles: () => ({
+    treeNodes: ref([]),
+    rootCache: ref([]),
+    isOpen: ref(false),
+    loading: ref(false),
+    error: ref(''),
+    expandedPaths: ref([]),
+    selectedFile: ref(null),
+    previewLoading: ref(false),
+    previewType: ref('empty'),
+    previewText: ref(''),
+    previewBlobUrl: ref(''),
+    previewError: ref(''),
+    previewMimeType: ref(''),
+    maxPreviewSize: 2 * 1024 * 1024,
+    formatSize: (bytes: number) => `${bytes} B`,
+    currentStoryId: selectedStoryIdRef,
+    open: instanceFilesOpenMock,
+    close: instanceFilesCloseMock,
+    loadChildren: vi.fn(),
+    selectNode: vi.fn(),
+    markNodeExpanded: vi.fn(),
+    markNodeCollapsed: vi.fn(),
+    refresh: vi.fn(),
+    downloadSelected: vi.fn(),
+    searchQuery: ref(''),
+    searchResults: ref([]),
+    searchLoading: ref(false),
+    searchError: ref(''),
+    searchActive: ref(false),
+    searchFiles: vi.fn(),
+    clearSearch: vi.fn(),
   }),
 }))
 
@@ -200,6 +241,10 @@ describe('InstancesView AskUserQuestion、Teammate 与 Team 状态栏集成', ()
     turnExecutionRef.value = { active: false, phaseLabel: null, tone: null }
     submittingStateRef.value = {}
     conversationRef.value = createEmptyConversationState()
+    currentServiceRunningRef.value = true
+    selectedStoryIdRef.value = 'story-1'
+    instanceFilesOpenMock.mockClear()
+    instanceFilesCloseMock.mockClear()
     Element.prototype.scrollTo = vi.fn()
   })
 
@@ -607,4 +652,32 @@ describe('InstancesView AskUserQuestion、Teammate 与 Team 状态栏集成', ()
       wrapper.unmount()
     }
   }, 15_000)
+
+  it('「实例文件树」按钮（文案为「文件目录」）仅在运行态展示，点击打开抽屉并在关闭时调用 close', async () => {
+    const wrapper = mount(InstancesView, {
+      global: { plugins: [ElementPlus] },
+      attachTo: document.body,
+    })
+    try {
+      const findFilesButton = () =>
+        wrapper.findAll('.ac-head-actions button').find((btn) => btn.text().trim() === '文件目录')
+
+      // 运行态显示入口，点击后抽屉出现并调用 open 加载根层
+      expect(findFilesButton()).toBeTruthy()
+      await findFilesButton()!.trigger('click')
+      await wrapper.vm.$nextTick()
+      expect(instanceFilesOpenMock).toHaveBeenCalled()
+      expect(document.querySelector('.instance-files-drawer')).toBeTruthy()
+      expect(document.querySelector('.ifd-cwd')?.textContent).toContain('/tmp/ws')
+
+      // 服务离线时隐藏入口并收起抽屉，同时调用 close 清空树与预览
+      currentServiceRunningRef.value = false
+      await wrapper.vm.$nextTick()
+      expect(findFilesButton()).toBeUndefined()
+      expect(instanceFilesCloseMock).toHaveBeenCalled()
+    } finally {
+      await wrapper.vm.$nextTick()
+      wrapper.unmount()
+    }
+  })
 })

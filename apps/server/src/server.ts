@@ -100,6 +100,7 @@ import {
   type AcpReplaySourceResolver,
 } from './routes/acp.js'
 import { registerFsSearchRoutes } from './routes/fs-search.js'
+import { registerInstanceFilesRoutes } from './routes/instance-files.js'
 import { registerDevOpsRoutes } from './routes/devops.js'
 import { registerGitLabRoutes } from './routes/gitlab.js'
 import { registerWorkspaceRoutes } from './routes/workspaces.js'
@@ -957,6 +958,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   })
   registerUploadRoutes(app, { ensureStoryService })
   registerFsSearchRoutes(app, { ensureStoryService, api: codeBuddyApi })
+  registerInstanceFilesRoutes(app, { ensureStoryService, api: codeBuddyApi })
   registerCodeBuddySessionRoutes(app, {
     supervisor: storyServiceSupervisor,
     ensureStoryService,
